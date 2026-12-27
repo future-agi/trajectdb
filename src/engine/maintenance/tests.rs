@@ -2095,3 +2095,1207 @@ fn restore_waiting_on_scrub_does_not_block_lww_write() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+fn lww_deleted_span(id: u64, version: i64, name: &str) -> Span {
+    let mut sp = span(id, version, name);
+    sp.attributes
+        .insert("is_deleted".into(), JsonValue::Bool(true));
+    sp
+}
+
+fn stored_segment_rows(db: &TrajectDb) -> usize {
+    let inner = db.inner.read().unwrap();
+    inner
+        .columnar
+        .segments
+        .iter()
+        .map(|s| s.zonemap.row_count as usize)
+        .sum()
+}
+
+fn lww_tombstone_test_cfg(dir: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg
+}
+
+fn seed_late_copy_after_lww_delete(db: &TrajectDb, use_lww_dedup: bool, vacuum_before_late: bool) {
+    let s_v1 = span(101, 1, "deleted_target");
+    let s_del_v2 = lww_deleted_span(101, 2, "deleted_target");
+    let other = unversioned_span(102, "u_other", "survivor");
+
+    db.ingest_spans(vec![s_v1.clone()]).unwrap();
+    if !use_lww_dedup {
+        db.flush().unwrap();
+    }
+    if use_lww_dedup {
+        db.ingest_spans_lww(vec![s_del_v2]).unwrap();
+    } else {
+        db.ingest_spans(vec![s_del_v2]).unwrap();
+        db.flush().unwrap();
+    }
+    if vacuum_before_late {
+        db.query("VACUUM").unwrap();
+    }
+    db.ingest_spans(vec![s_v1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![other]).unwrap();
+    db.flush().unwrap();
+}
+
+fn assert_fully_reconciled_single_survivor(dir: &Path, db: &TrajectDb, label: &str) {
+    assert_eq!(count(db), 1, "{label}: visible span count must be 1");
+    assert_eq!(
+        stored_segment_rows(db),
+        1,
+        "{label}: stored segment row count must be 1"
+    );
+    assert_eq!(
+        db.inner.read().unwrap().columnar.total_rows(),
+        1,
+        "{label}: live segment row count must be 1"
+    );
+    assert!(
+        dir.join("lww_reconciled").exists(),
+        "{label}: lww_reconciled marker must exist on disk"
+    );
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "{label}: lww_unreconciled marker must be absent on disk"
+    );
+    assert!(
+        !db.inner
+            .read()
+            .unwrap()
+            .lww_read_dedup_needed
+            .load(Ordering::Acquire),
+        "{label}: lww_read_dedup_needed must be cleared"
+    );
+}
+
+#[test]
+fn lww_tombstone_late_copy_reconciled_across_full_compactions() {
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-reconcile-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1, "{mode}: pre-compaction count must be 1");
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db.compact().unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_fully_reconciled_single_survivor(&dir, &db, mode);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_fully_reconciled_single_survivor(&dir, &reopened, &format!("{mode} after reopen"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_late_copy_without_dedup_param_after_prior_vacuum() {
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-plain-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, false, true);
+        assert_eq!(count(&db), 1, "{mode}: pre-compaction count must be 1");
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db.compact().unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_fully_reconciled_single_survivor(&dir, &db, mode);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_fully_reconciled_single_survivor(&dir, &reopened, &format!("{mode} after reopen"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_lookup_failure_during_merge_keeps_rows_and_unreconciled_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "lww-tomb-lookup-fail-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = lww_tombstone_test_cfg(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    seed_late_copy_after_lww_delete(&db, true, false);
+    assert_eq!(count(&db), 1);
+
+    let (entered, release) = hook(&db, "merge");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.query("VACUUM"));
+
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.lww_tombstones.checkpoint(None, true).unwrap();
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+
+    assert_eq!(
+        count(&db),
+        1,
+        "visible count must stay 1 when mark lookup fails during merge"
+    );
+    assert_eq!(
+        stored_segment_rows(&db),
+        2,
+        "late row must be retained on disk when mark lookup fails"
+    );
+    assert!(
+        dir.join("lww_unreconciled").exists(),
+        "lww_unreconciled marker must remain on disk when mark lookup fails"
+    );
+    assert!(
+        !dir.join("lww_reconciled").exists(),
+        "lww_reconciled marker must not be written when mark lookup fails"
+    );
+    assert!(
+        db.inner
+            .read()
+            .unwrap()
+            .lww_read_dedup_needed
+            .load(Ordering::Acquire),
+        "lww_read_dedup_needed must stay true when mark lookup fails"
+    );
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 1);
+    assert!(dir.join("lww_unreconciled").exists());
+    drop(reopened);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn lww_tombstone_compaction_guards_newer_version_and_multi_raft_final() {
+    // Guard 1: A live version 3 of S (above delete mark v2) is shown once across VACUUM and FINAL,
+    // including when the v2 delete mark is still present in the tombstone store.
+    for mode in ["vacuum", "final"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-v3-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let s_v1 = span(201, 1, "old_v1");
+        let s_del_v2 = lww_deleted_span(201, 2, "del_v2");
+        let s_v3 = span(201, 3, "live_v3");
+
+        db.ingest_spans(vec![s_v1.clone()]).unwrap();
+        db.ingest_spans_lww(vec![s_del_v2.clone()]).unwrap();
+        db.ingest_spans(vec![s_v1]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![s_v3.clone()]).unwrap();
+        db.flush().unwrap();
+        // Ensure a v2 delete mark is present while v3 is on disk so lookup_many exercises ver > tv.
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsn = inner.wal.last_lsn();
+            inner
+                .lww_tombstones
+                .record_tombstone(&s_del_v2.lww_key(), 2, lsn, None)
+                .unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+        }
+        assert_eq!(count(&db), 1);
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(count(&db), 1, "{mode}: live version 3 must be shown once");
+        let rows = db.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_str(), Some("live_v3"));
+        assert_eq!(stored_segment_rows(&db), 1);
+        assert!(dir.join("lww_reconciled").exists());
+        assert!(!dir.join("lww_unreconciled").exists());
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), 1);
+        let rows = reopened.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows[0][0].as_str(), Some("live_v3"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Guard 1b: A genuine zero span_id row (written directly via `columnar.flush_spans` because
+    // `ingest_spans` assigns a random ID) is never dropped by an LWW delete mark, even in a pass
+    // that actively drops another marked non-zero span_id row.
+    for mode in ["vacuum", "final"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-zero-sid-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut zero_sp = span(202, 1, "zero_sid_row");
+        zero_sp.span_id = SpanId::ZERO;
+        let marked_nonzero = span(204, 1, "marked_nonzero");
+        let other = unversioned_span(203, "u_other", "survivor");
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsn = inner.wal.last_lsn().saturating_add(1);
+            inner
+                .columnar
+                .flush_spans(std::slice::from_ref(&zero_sp), lsn, lsn)
+                .unwrap();
+            inner
+                .columnar
+                .flush_spans(&[marked_nonzero.clone(), other], lsn + 1, lsn + 1)
+                .unwrap();
+            inner
+                .lww_tombstones
+                .record_tombstone(&zero_sp.lww_key(), 2, lsn + 2, None)
+                .unwrap();
+            inner
+                .lww_tombstones
+                .record_tombstone(&marked_nonzero.lww_key(), 2, lsn + 2, None)
+                .unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+            super::set_lww_dedup_needed_durable(&inner);
+        }
+        assert!(
+            segment_contains_span_id(&db, zero_sp.trace_id, SpanId::ZERO),
+            "{mode}: pre-compaction segment must hold a genuine zero span_id row"
+        );
+        assert_eq!(stored_segment_rows(&db), 3);
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            segment_contains_span_id(&db, zero_sp.trace_id, SpanId::ZERO),
+            "{mode}: genuine zero span_id row must remain stored after compaction"
+        );
+        assert!(
+            !segment_contains_span_id(&db, marked_nonzero.trace_id, marked_nonzero.span_id),
+            "{mode}: positive control marked non-zero span_id row must be dropped"
+        );
+        assert_eq!(
+            count(&db),
+            2,
+            "{mode}: zero span_id row and survivor must stay visible"
+        );
+        assert_eq!(stored_segment_rows(&db), 2);
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Guard 2: FINAL with multi_raft_member = true keeps the late row on disk.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-mr-final-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        cfg.multi_raft_member = true;
+        let db = TrajectDb::open(cfg).unwrap();
+        assert!(!db.inner.read().unwrap().columnar.write_order());
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1);
+
+        db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+        assert_eq!(
+            stored_segment_rows(&db),
+            2,
+            "FINAL with multi_raft_member=true must keep the late row on disk"
+        );
+        let mut has_late_target = false;
+        {
+            let inner = db.inner.read().unwrap();
+            let target_tid = TraceId((101u128).to_be_bytes());
+            let target_sid = SpanId(101u64.to_be_bytes());
+            for seg in &inner.columnar.segments {
+                seg.visit_live_span_bytes(|_, bytes| {
+                    let sp = Span::decode_bin(bytes)?;
+                    if sp.trace_id == target_tid && sp.span_id == target_sid {
+                        has_late_target = true;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        assert!(
+            has_late_target,
+            "FINAL with multi_raft_member=true must retain the late span row in storage"
+        );
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn segment_contains_span_id(db: &TrajectDb, target_tid: TraceId, target_sid: SpanId) -> bool {
+    let mut found = false;
+    let inner = db.inner.read().unwrap();
+    for seg in &inner.columnar.segments {
+        seg.visit_live_span_bytes(|_, bytes| {
+            let sp = Span::decode_bin(bytes)?;
+            if sp.trace_id == target_tid && sp.span_id == target_sid {
+                found = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    found
+}
+
+#[test]
+fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
+    use crate::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let make_reg = || {
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("default", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        reg
+    };
+    let count_name = |db: &TrajectDb, name: &str| -> i64 {
+        db.query(&format!("SELECT COUNT(*) FROM spans WHERE name = '{name}'"))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap()
+    };
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == ".trajectdb.lock" {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(name);
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let suffix = TraceId::new_random().to_hex();
+        let dir_a = std::env::temp_dir().join(format!("lww-tomb-wan-a-{mode}-{suffix}"));
+        let dir_b = std::env::temp_dir().join(format!("lww-tomb-wan-b-{mode}-{suffix}"));
+        let cfg_a = lww_tombstone_test_cfg(&dir_a);
+        let cfg_b = lww_tombstone_test_cfg(&dir_b);
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b.clone()).unwrap());
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                make_reg(),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_b
+            .add_peer(
+                us.clone(),
+                mesh_a.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let s = Span {
+            trace_id: TraceId((501u128).to_be_bytes()),
+            span_id: SpanId(501u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_000_000,
+            end_ns: 1_760_000_050_000_001_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_target".into(),
+            ..Span::default()
+        };
+        let other = Span {
+            trace_id: TraceId((502u128).to_be_bytes()),
+            span_id: SpanId(502u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_002_000,
+            end_ns: 1_760_000_050_000_003_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_other".into(),
+            ..Span::default()
+        };
+
+        // S in A -> sync -> DELETE FROM spans WHERE trace_id = .. in A -> sync.
+        db_a.ingest_spans(vec![s.clone()]).unwrap();
+        db_a.flush().unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+        assert_eq!(count_name(&db_a, "wan_target"), 1);
+        assert_eq!(count_name(&db_b, "wan_target"), 1);
+
+        db_a.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            s.trace_id.to_hex()
+        ))
+        .unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+        assert_eq!(count_name(&db_a, "wan_target"), 0);
+        assert_eq!(count_name(&db_b, "wan_target"), 0);
+
+        // S again in B without `_version`, flush, another span, flush, sync B -> A.
+        db_b.ingest_spans(vec![s.clone()]).unwrap();
+        db_b.flush().unwrap();
+        db_b.ingest_spans(vec![other]).unwrap();
+        db_b.flush().unwrap();
+        mesh_b.sync_peer(&us).unwrap();
+        db_a.flush().unwrap();
+
+        assert_eq!(
+            count_name(&db_a, "wan_target"),
+            1,
+            "{mode}: region A must show resent span once before B compacts"
+        );
+        assert_eq!(
+            count_name(&db_b, "wan_target"),
+            0,
+            "{mode}: region B must hide resent span against remote delete mark"
+        );
+        assert!(
+            segment_contains_span_id(&db_b, s.trace_id, s.span_id),
+            "{mode}: region B must hold S in a segment file before compaction"
+        );
+
+        match mode {
+            "vacuum" => {
+                db_b.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db_b.compact().unwrap();
+            }
+            "final" => {
+                db_b.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db_b.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            segment_contains_span_id(&db_b, s.trace_id, s.span_id),
+            "{mode}: WAN-attached region B must keep S in a segment file after compaction"
+        );
+        assert!(
+            db_b.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "{mode}: WAN-attached region B must leave lww_read_dedup_needed on"
+        );
+        assert!(
+            dir_b.join("lww_unreconciled").exists(),
+            "{mode}: WAN-attached region B must keep lww_unreconciled on disk"
+        );
+        assert!(
+            !dir_b.join("lww_reconciled").exists(),
+            "{mode}: WAN-attached region B must not write lww_reconciled"
+        );
+        assert_eq!(
+            count_name(&db_b, "wan_target"),
+            0,
+            "{mode}: region B must still hide S on SELECT"
+        );
+        assert_eq!(
+            count_name(&db_a, "wan_target"),
+            1,
+            "{mode}: region A must still show S once"
+        );
+
+        db_a.detach_wan_mesh();
+        db_b.detach_wan_mesh();
+        drop(mesh_a);
+        drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+
+        let reopened_b = TrajectDb::open(cfg_b).unwrap();
+        assert!(
+            segment_contains_span_id(&reopened_b, s.trace_id, s.span_id),
+            "{mode} after reopen: S must remain in B's segment file"
+        );
+        assert!(
+            dir_b.join("lww_unreconciled").exists(),
+            "{mode} after reopen: lww_unreconciled must remain on disk"
+        );
+        assert_eq!(count_name(&reopened_b, "wan_target"), 0);
+        drop(reopened_b);
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    // Stopped-region / reopened-without-mesh coverage: after the WAN mesh is gone and B is
+    // reopened on its data directory (with `<dir>/cluster/wan_outbound` written as `serve` does),
+    // each compaction path on a fresh copy must keep the marked row on disk and leave
+    // `lww_unreconciled` in place (`lww_reconciled` absent). Also verify `<dir>/cluster/wan_checkpoint.twnc`
+    // alone preserves the row, while a control copy without WAN state drops the late copy.
+    {
+        let suffix = TraceId::new_random().to_hex();
+        let dir_a = std::env::temp_dir().join(format!("lww-tomb-wan-stopped-a-{suffix}"));
+        let dir_b = std::env::temp_dir().join(format!("lww-tomb-wan-stopped-b-{suffix}"));
+        let cfg_a = lww_tombstone_test_cfg(&dir_a);
+        let cfg_b = lww_tombstone_test_cfg(&dir_b);
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                make_reg(),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_b
+            .add_peer(
+                us.clone(),
+                mesh_a.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let s = Span {
+            trace_id: TraceId((505u128).to_be_bytes()),
+            span_id: SpanId(505u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_000_000,
+            end_ns: 1_760_000_050_000_001_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_target".into(),
+            ..Span::default()
+        };
+        let other = Span {
+            trace_id: TraceId((506u128).to_be_bytes()),
+            span_id: SpanId(506u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_002_000,
+            end_ns: 1_760_000_050_000_003_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_other".into(),
+            ..Span::default()
+        };
+
+        db_a.ingest_spans(vec![s.clone()]).unwrap();
+        db_a.flush().unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+
+        db_a.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            s.trace_id.to_hex()
+        ))
+        .unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+
+        db_b.ingest_spans(vec![s.clone()]).unwrap();
+        db_b.flush().unwrap();
+        db_b.ingest_spans(vec![other]).unwrap();
+        db_b.flush().unwrap();
+        mesh_b.sync_peer(&us).unwrap();
+        db_a.flush().unwrap();
+
+        assert_eq!(count_name(&db_a, "wan_target"), 1);
+        assert_eq!(count_name(&db_b, "wan_target"), 0);
+        assert!(segment_contains_span_id(&db_b, s.trace_id, s.span_id));
+
+        db_a.detach_wan_mesh();
+        db_b.detach_wan_mesh();
+        drop(mesh_a);
+        drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+
+        assert!(
+            dir_b.join("cluster").join("wan_outbound").exists(),
+            "serve-layout outbound log directory must exist on disk after shutdown"
+        );
+
+        for mode in ["compact_tenant_partitioned", "compact", "vacuum", "final"] {
+            let copy_dir =
+                std::env::temp_dir().join(format!("lww-tomb-wan-reopened-{mode}-{suffix}"));
+            copy_dir_recursive(&dir_b, &copy_dir);
+            let copy_cfg = lww_tombstone_test_cfg(&copy_dir);
+            let reopened_b = TrajectDb::open(copy_cfg.clone()).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+
+            match mode {
+                "compact_tenant_partitioned" => {
+                    reopened_b.compact_tenant_partitioned(16_384).unwrap();
+                }
+                "compact" => {
+                    reopened_b.compact().unwrap();
+                }
+                "vacuum" => {
+                    reopened_b.query("VACUUM").unwrap();
+                }
+                "final" => {
+                    reopened_b.query("OPTIMIZE TABLE spans FINAL").unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                segment_contains_span_id(&reopened_b, s.trace_id, s.span_id),
+                "stopped region ({mode}): S must remain in a segment file without attached mesh"
+            );
+            assert!(
+                reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "stopped region ({mode}): lww_read_dedup_needed must stay on"
+            );
+            assert!(
+                copy_dir.join("lww_unreconciled").exists(),
+                "stopped region ({mode}): lww_unreconciled must remain on disk"
+            );
+            assert!(
+                !copy_dir.join("lww_reconciled").exists(),
+                "stopped region ({mode}): lww_reconciled must not exist"
+            );
+            assert_eq!(
+                count_name(&reopened_b, "wan_target"),
+                0,
+                "stopped region ({mode}): S must remain hidden on SELECT"
+            );
+
+            drop(reopened_b);
+            let reopened_again = TrajectDb::open(copy_cfg).unwrap();
+            assert!(segment_contains_span_id(
+                &reopened_again,
+                s.trace_id,
+                s.span_id
+            ));
+            assert!(copy_dir.join("lww_unreconciled").exists());
+            assert!(!copy_dir.join("lww_reconciled").exists());
+            assert_eq!(count_name(&reopened_again, "wan_target"), 0);
+            drop(reopened_again);
+            fs::remove_dir_all(&copy_dir).unwrap();
+        }
+
+        // Checkpoint-only region state (`<dir>/cluster/wan_checkpoint.twnc` without `wan_outbound`)
+        // must also keep the marked row and leave `lww_unreconciled` in place.
+        {
+            let ckpt_dir = std::env::temp_dir().join(format!("lww-tomb-wan-ckpt-only-{suffix}"));
+            copy_dir_recursive(&dir_b, &ckpt_dir);
+            fs::remove_dir_all(ckpt_dir.join("cluster").join("wan_outbound")).unwrap();
+            fs::write(
+                ckpt_dir.join("cluster").join("wan_checkpoint.twnc"),
+                b"twnc",
+            )
+            .unwrap();
+            let reopened_b = TrajectDb::open(lww_tombstone_test_cfg(&ckpt_dir)).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+            reopened_b.compact_tenant_partitioned(16_384).unwrap();
+            assert!(segment_contains_span_id(&reopened_b, s.trace_id, s.span_id));
+            assert!(
+                reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+            assert!(ckpt_dir.join("lww_unreconciled").exists());
+            assert!(!ckpt_dir.join("lww_reconciled").exists());
+            drop(reopened_b);
+            fs::remove_dir_all(&ckpt_dir).unwrap();
+        }
+
+        // Control: when the store has neither an attached mesh nor WAN region files under
+        // `<dir>/cluster/`, full compaction drops the late copy and clears read-time dedup.
+        {
+            let control_dir =
+                std::env::temp_dir().join(format!("lww-tomb-wan-control-noregion-{suffix}"));
+            copy_dir_recursive(&dir_b, &control_dir);
+            fs::remove_dir_all(control_dir.join("cluster").join("wan_outbound")).unwrap();
+            let reopened_b = TrajectDb::open(lww_tombstone_test_cfg(&control_dir)).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+            reopened_b.compact_tenant_partitioned(16_384).unwrap();
+            assert!(
+                !segment_contains_span_id(&reopened_b, s.trace_id, s.span_id),
+                "non-region control must drop late copy below active delete mark"
+            );
+            assert!(
+                !reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+            assert!(control_dir.join("lww_reconciled").exists());
+            assert!(!control_dir.join("lww_unreconciled").exists());
+            drop(reopened_b);
+            fs::remove_dir_all(&control_dir).unwrap();
+        }
+
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    // Negative control: with a WAN mesh attached and active marks on disk, if NO live row matches
+    // a mark, full compaction must still clear lww_read_dedup_needed and write lww_reconciled.
+    for mode in ["vacuum", "final"] {
+        let suffix = TraceId::new_random().to_hex();
+        let dir_b = std::env::temp_dir().join(format!("lww-tomb-wan-nomatch-{mode}-{suffix}"));
+        let cfg_b = lww_tombstone_test_cfg(&dir_b);
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let s_v1 = span(510, 1, "deleted_target");
+        let s_del_v2 = lww_deleted_span(510, 2, "deleted_target");
+        let live_a = unversioned_span(511, "u_a", "live_a");
+        let live_b = unversioned_span(512, "u_b", "live_b");
+        db_b.ingest_spans(vec![s_v1, live_a]).unwrap();
+        db_b.flush().unwrap();
+        db_b.ingest_spans(vec![s_del_v2, live_b]).unwrap();
+        db_b.flush().unwrap();
+        assert!(db_b.inner.read().unwrap().has_active_lww_tombstones());
+        assert!(
+            db_b.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire)
+        );
+
+        match mode {
+            "vacuum" => {
+                db_b.query("VACUUM").unwrap();
+            }
+            "final" => {
+                db_b.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(count(&db_b), 2, "{mode}: unmatched live rows must remain");
+        assert!(
+            !db_b
+                .inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "{mode}: WAN-attached compaction must clear lww_read_dedup_needed when no live row matched a mark"
+        );
+        assert!(dir_b.join("lww_reconciled").exists());
+        assert!(!dir_b.join("lww_unreconciled").exists());
+
+        db_b.detach_wan_mesh();
+        drop(mesh_b);
+        drop(db_b);
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_ignored_when_lww_read_dedup_needed_is_false() {
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-dedup-off-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let s_v1 = span(601, 1, "upgraded_visible");
+        let s_del_v2 = lww_deleted_span(601, 2, "upgraded_visible");
+        let other = unversioned_span(602, "u_other", "survivor");
+
+        db.ingest_spans(vec![s_v1.clone()]).unwrap();
+        db.ingest_spans_lww(vec![s_del_v2]).unwrap();
+        db.query("VACUUM").unwrap();
+
+        // Simulate a v1.13.2 store where a late copy was resent and a prior VACUUM cleared
+        // `lww_read_dedup_needed` while the durable delete mark stayed on disk, making the row
+        // visible to SELECT.
+        db.ingest_spans(vec![s_v1.clone()]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![other]).unwrap();
+        db.flush().unwrap();
+        {
+            let inner = db.inner.read().unwrap();
+            super::clear_lww_dedup_if_fully_reconciled(&inner, true);
+        }
+        assert!(
+            db.inner.read().unwrap().has_active_lww_tombstones(),
+            "{mode}: stale active delete mark must still exist on disk"
+        );
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "{mode}: lww_read_dedup_needed must start false"
+        );
+        assert_eq!(
+            count(&db),
+            2,
+            "{mode}: both rows must be visible before merge"
+        );
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db.compact().unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            count(&db),
+            2,
+            "{mode}: full merge with lww_read_dedup_needed=false must leave the visible row visible"
+        );
+        assert_eq!(
+            stored_segment_rows(&db),
+            2,
+            "{mode}: full merge with lww_read_dedup_needed=false must keep both rows on disk"
+        );
+        assert!(
+            segment_contains_span_id(&db, s_v1.trace_id, s_v1.span_id),
+            "{mode}: visible row must still be stored after merge"
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), 2);
+        assert_eq!(stored_segment_rows(&reopened), 2);
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_lookup_failure_in_tenant_partitioned_keeps_rows_and_unreconciled_flag() {
+    for mode in ["compact_tenant_partitioned", "final"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-tp-lookup-fail-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1);
+
+        // Ensure active marks live in on-disk `.rrun` file(s), then remove them temporarily so
+        // `lookup_many` returns an I/O error during the tenant-partitioned merge pass.
+        {
+            let mut inner = db.inner.write().unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+        }
+        let tomb_dir = dir.join("lww_tombstones");
+        let mut saved_runs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for entry in fs::read_dir(&tomb_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("rrun") {
+                saved_runs.push((path.clone(), fs::read(&path).unwrap()));
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        assert!(
+            !saved_runs.is_empty(),
+            "{mode}: expected at least one checkpointed .rrun mark file"
+        );
+
+        match mode {
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let target_tid = TraceId((101u128).to_be_bytes());
+        let target_sid = SpanId(101u64.to_be_bytes());
+        assert_eq!(
+            stored_segment_rows(&db),
+            2,
+            "{mode}: late row must be retained on disk when mark lookup fails"
+        );
+        assert!(
+            segment_contains_span_id(&db, target_tid, target_sid),
+            "{mode}: marked row must stay stored when mark lookup fails"
+        );
+        assert!(
+            dir.join("lww_unreconciled").exists(),
+            "{mode}: lww_unreconciled marker must remain on disk when mark lookup fails"
+        );
+        assert!(
+            !dir.join("lww_reconciled").exists(),
+            "{mode}: lww_reconciled marker must not be written when mark lookup fails"
+        );
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "{mode}: lww_read_dedup_needed must stay true when mark lookup fails"
+        );
+
+        // Restore the `.rrun` file(s) so SELECT and reopen can read the active mark again.
+        for (path, bytes) in saved_runs {
+            fs::write(path, bytes).unwrap();
+        }
+        assert_eq!(count(&db), 1);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), 1);
+        assert!(dir.join("lww_unreconciled").exists());
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_multi_batch_lookup_reconciles_across_batch_boundary() {
+    const TOTAL_KEYS: u64 = 9_000;
+    const HALF_KEYS: u64 = 4_500;
+    // Keys spanning batch 1 (1..=8_192) and batch 2 (8_193..=9_000), including exact boundary.
+    const MARKED_DROP_IDS: &[u64] = &[1, 4_000, 8_192, 8_193, 8_500, 9_000];
+    const BATCH2_V3_SURVIVOR_ID: u64 = 8_600;
+
+    for mode in ["vacuum", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-multibatch-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        cfg.span_memtable_flush_rows = 16_384;
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let make_row = |id: u64| {
+            let ver = if id == BATCH2_V3_SURVIVOR_ID { 3 } else { 1 };
+            let name = match id {
+                1 => "mark_b1_first",
+                8_192 => "mark_b1_last",
+                8_193 => "mark_b2_first",
+                9_000 => "mark_b2_last",
+                BATCH2_V3_SURVIVOR_ID => "batch2_survivor_v3",
+                _ => "live_row",
+            };
+            span(id, ver, name)
+        };
+
+        let seg1: Vec<Span> = (1..=HALF_KEYS).map(make_row).collect();
+        let seg2: Vec<Span> = ((HALF_KEYS + 1)..=TOTAL_KEYS).map(make_row).collect();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsn = inner.wal.last_lsn().saturating_add(1);
+            inner.columnar.flush_spans(&seg1, lsn, lsn).unwrap();
+            inner.columnar.flush_spans(&seg2, lsn + 1, lsn + 1).unwrap();
+            for &id in MARKED_DROP_IDS {
+                let k = span(id, 2, "del").lww_key();
+                inner
+                    .lww_tombstones
+                    .record_tombstone(&k, 2, lsn + 2, None)
+                    .unwrap();
+            }
+            let surv_key = span(BATCH2_V3_SURVIVOR_ID, 2, "del").lww_key();
+            inner
+                .lww_tombstones
+                .record_tombstone(&surv_key, 2, lsn + 2, None)
+                .unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+            super::set_lww_dedup_needed_durable(&inner);
+        }
+
+        let expected_live = (TOTAL_KEYS as usize) - MARKED_DROP_IDS.len();
+        assert_eq!(stored_segment_rows(&db), TOTAL_KEYS as usize);
+        assert_eq!(count(&db), expected_live as i64);
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            count(&db),
+            expected_live as i64,
+            "{mode}: visible count must exclude all marked rows across both 8,192-key batches"
+        );
+        assert_eq!(
+            stored_segment_rows(&db),
+            expected_live,
+            "{mode}: stored rows must drop all marked rows across both 8,192-key batches"
+        );
+        for &id in MARKED_DROP_IDS {
+            assert!(
+                !segment_contains_span_id(
+                    &db,
+                    TraceId((id as u128).to_be_bytes()),
+                    SpanId(id.to_be_bytes()),
+                ),
+                "{mode}: marked key id={id} must be dropped from storage"
+            );
+        }
+        assert!(
+            segment_contains_span_id(
+                &db,
+                TraceId((BATCH2_V3_SURVIVOR_ID as u128).to_be_bytes()),
+                SpanId(BATCH2_V3_SURVIVOR_ID.to_be_bytes()),
+            ),
+            "{mode}: batch-2 live v3 row above v2 mark must survive"
+        );
+        assert!(dir.join("lww_reconciled").exists());
+        assert!(!dir.join("lww_unreconciled").exists());
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire)
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), expected_live as i64);
+        assert_eq!(stored_segment_rows(&reopened), expected_live);
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

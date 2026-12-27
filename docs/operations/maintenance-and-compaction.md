@@ -82,7 +82,7 @@ The state is recorded by two marker files in the data directory:
 1. **Zonemap prefilter:** the segment's attribute trigram bloom is checked for the LWW key names. A "no" settles it (no LWW rows). The bloom also indexes attribute values and is missing on segments with interned attribute blobs, so it can only say "maybe".
 2. **Shredded-key check:** for a "maybe", the key-level directory of the segment's shredded attributes is checked for an LWW key. When the directory cannot answer, a cached read of the shredded LWW key columns decides. A read error counts as "may hold". A mounted cold segment is not read (no object-store I/O at open): if it passes the prefilter, it counts as "may hold".
 
-Dedup is switched off only by a compaction pass that provably reconciled the whole store: every segment merged in one pass, both memtables empty, and no cold segment (pending or mounted).
+Dedup is switched off only by a compaction pass that provably reconciled the whole store: every segment merged in one pass, both memtables empty, and no cold segment (pending or mounted). A full merge removes copies at or below a delete mark (except on a WAN-replicated region store, which keeps matched rows and leaves dedup on); a higher `_version` brings a span back.
 
 !!! note "Stores with cold (object-store) segments"
     - **Cold store configured:** the open mounts the cold segments listed in the MANIFEST. `lww_reconciled` does not describe them, so (when `lww_unreconciled` is absent) the open re-derives the flag. A mounted cold segment that passes the zonemap prefilter switches dedup on. The cost of that check grows with the number of cold segments, but it does no object-store I/O.
@@ -129,9 +129,10 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 - the node runs in object-store-primary or stateless S3 mode;
 - an incremental Iceberg schedule on `spans` holds a watermark barrier;
 - merges are paused (`SYSTEM STOP MERGES`);
-- one tenant scope's rows land in more than one project group of the pass.
+- one tenant scope's rows land in more than one project group of the pass;
+- reading an active LWW delete mark fails during the pass (logged as a warning; rows are kept) or the store belongs to a WAN-replicated region (mesh attached or WAN state in the data directory) and a live row matches an active delete mark.
 
-In the first two cases the statement skips the full rewrite and runs only the ordinary compaction; with a pending cold segment, a single server merges nothing until the cold store is attached, while otherwise ordinary compaction still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
+In the first two cases the statement skips the full rewrite and runs only the ordinary compaction; with a pending cold segment, a single server merges nothing until the cold store is attached, while otherwise ordinary compaction still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last two cases the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
 
 #### Offline alternative
 

@@ -5,6 +5,33 @@ use super::*;
 const MAX_ATTEMPTS: usize = 4;
 
 impl TrajectDb {
+    /// Policy for reconciling active LWW delete marks during full segment compaction.
+    ///
+    /// Keeps matched live rows on disk and leaves `lww_read_dedup_needed` enabled whenever a WAN
+    /// replication mesh is attached or the data directory holds WAN state written by `serve`
+    /// (`<data>/cluster/wan_outbound` or `<data>/cluster/wan_checkpoint.twnc`), so offline or
+    /// pre-attach compaction on a region's data directory does not remove rows that may still be
+    /// visible in another region.
+    pub(super) fn lww_tombstone_merge_policy(
+        &self,
+    ) -> crate::storage::columnar_seg::LwwTombstoneMergePolicy {
+        let cluster_dir = self.storage_root.join("cluster");
+        let is_wan_region = self.attached_wan_mesh().is_some()
+            || cluster_dir
+                .join("wan_outbound")
+                .try_exists()
+                .unwrap_or(true)
+            || cluster_dir
+                .join("wan_checkpoint.twnc")
+                .try_exists()
+                .unwrap_or(true);
+        if is_wan_region {
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
+        } else {
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
+        }
+    }
+
     pub(super) fn merge_hot_segments(&self) -> Result<usize> {
         // Reserved IDs must be encoded under the same TDE epoch as publication.
         let _tde = self
@@ -31,13 +58,24 @@ impl TrajectDb {
                 allow_reconcile &=
                     barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
                 let lww_dedup_needed = db.lww_read_dedup_needed.load(Ordering::Acquire);
-                let plan = db.columnar.plan_hot_merge_with_barriers(
+                let mut plan = db.columnar.plan_hot_merge_with_barriers(
                     true,
                     allow_reconcile,
                     lww_dedup_needed,
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
+                if lww_dedup_needed
+                    && plan.report.fully_reconciled
+                    && db.columnar.write_order()
+                    && db.has_active_lww_tombstones()
+                {
+                    plan.set_lww_tombstones(
+                        db.active_lww_tombstone_snapshot(),
+                        db.config.resolved_key_ring(),
+                        self.lww_tombstone_merge_policy(),
+                    );
+                }
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
@@ -92,7 +130,11 @@ impl TrajectDb {
                 allow_reconcile = false;
                 continue;
             };
-            let reconciled = report.fully_reconciled && full_still_valid && !had_delta_tdv;
+            let reconciled = report.fully_reconciled
+                && full_still_valid
+                && !had_delta_tdv
+                && !output.lww_tombstone_lookup_failed
+                && !output.lww_tombstone_kept_marked_rows;
 
             let tier_updates: Vec<_> = output
                 .segments
@@ -125,8 +167,14 @@ impl TrajectDb {
                 .iter()
                 .map(|s| s.zonemap.segment_id)
                 .collect();
+            let dropped_by_lww_marks = output.dropped_by_lww_tombstone_marks;
             let superseded_refs = std::mem::take(&mut output.superseded_refs);
             output.commit(&mut db.columnar)?;
+            if dropped_by_lww_marks > 0 {
+                eprintln!(
+                    "[trajectdb] compaction (hot_merge): dropped {dropped_by_lww_marks} span row(s) superseded by active LWW delete marks"
+                );
+            }
             if !superseded_refs.is_empty()
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
             {
