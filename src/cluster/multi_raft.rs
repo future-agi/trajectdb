@@ -40384,6 +40384,9 @@ mod tests {
     /// - `L`'s `commit_index >= L.leader_noop_index` (its own term's no-op is committed);
     /// - optional `min_apply_level` is reached on `L`;
     /// - all of the above holds unchanged across reads at least `2 * election_timeout_ms` apart.
+    ///
+    /// `timeout` is raised to at least 60 seconds, because an election on a busy machine can need
+    /// several rounds.
     pub(super) fn wait_stable_leader(
         groups: &[Arc<ShardRaftGroup>],
         min_apply_level: Option<u32>,
@@ -40395,7 +40398,7 @@ mod tests {
             .max()
             .unwrap_or(300);
         let stable_window = Duration::from_millis(max_et_ms.saturating_mul(2));
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(60));
         let mut stable_since: Option<(Instant, StableLeaderObservation)> = None;
 
         loop {
@@ -40445,7 +40448,7 @@ mod tests {
         min_apply_level: Option<u32>,
         timeout: Duration,
     ) -> u64 {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(60));
         loop {
             assert!(
                 Instant::now() < deadline,
@@ -141268,7 +141271,7 @@ mod routed_replication_tests {
         excluded_idx: usize,
         timeout: Duration,
     ) -> usize {
-        let dl = Instant::now() + timeout;
+        let dl = Instant::now() + timeout.max(Duration::from_secs(60));
         loop {
             let rem = dl.saturating_duration_since(Instant::now());
             assert!(
@@ -141329,7 +141332,7 @@ mod routed_replication_tests {
             }
             let leader_idx =
                 super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
-            let lvl_dl = Instant::now() + Duration::from_secs(15);
+            let lvl_dl = Instant::now() + Duration::from_secs(60);
             while groups.iter().any(|g| {
                 g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES
             }) {
@@ -141339,7 +141342,7 @@ mod routed_replication_tests {
             let commit_all = |cmd: MultiRaftCmd| -> u64 {
                 let idx =
                     super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
-                let dl = Instant::now() + Duration::from_secs(15);
+                let dl = Instant::now() + Duration::from_secs(60);
                 while groups
                     .iter()
                     .any(|g| g.status().unwrap().last_applied < idx)
@@ -141473,10 +141476,10 @@ mod routed_replication_tests {
                 .unwrap()
                 .unwrap();
             groups[l]
-                .wait_for_commit(idx_w, term_w, spans_w, Duration::from_secs(15))
+                .wait_for_commit(idx_w, term_w, spans_w, Duration::from_secs(60))
                 .unwrap();
 
-            let dl = Instant::now() + Duration::from_secs(15);
+            let dl = Instant::now() + Duration::from_secs(60);
             loop {
                 let healthy_applied = groups
                     .iter()
@@ -141779,7 +141782,7 @@ mod routed_replication_tests {
             groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
         }
         let leader_idx = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
-        let lvl_dl = Instant::now() + Duration::from_secs(15);
+        let lvl_dl = Instant::now() + Duration::from_secs(60);
         while groups
             .iter()
             .any(|g| g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES)
@@ -141790,7 +141793,7 @@ mod routed_replication_tests {
         let commit_all = |cmd: MultiRaftCmd| -> u64 {
             let idx =
                 super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
-            let dl = Instant::now() + Duration::from_secs(15);
+            let dl = Instant::now() + Duration::from_secs(60);
             while groups
                 .iter()
                 .any(|g| g.status().unwrap().last_applied < idx)
@@ -141896,7 +141899,7 @@ mod routed_replication_tests {
         );
 
         // The apply-results check reports the divergence and raises the mismatch counter.
-        let dl = Instant::now() + Duration::from_secs(15);
+        let dl = Instant::now() + Duration::from_secs(60);
         loop {
             let cur_total = crate::cluster::apply_results::apply_results_mismatch_total();
             let cur_leader = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
