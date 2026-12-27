@@ -5498,3 +5498,278 @@ fn test_select_added_column_org_and_parent_without_default() {
         );
     }
 }
+
+
+#[test]
+fn test_select_added_column_org_and_parent_converted_types() {
+    use trajectdb::{EvalScore, ScoreSource, SpanId, TraceId};
+
+    // Case A: `ALTER TABLE spans ADD COLUMN organization_id Bool`, span stored BEFORE ALTER with
+    // raw integer `1` (plus a non-matching parent span with `0` and scores on both).
+    {
+        let tdb = open_no_cache_db("org_converted_bool", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+        });
+        let tid = TraceId([0xB8; 16]);
+        let root_sid = SpanId(1u64.to_be_bytes());
+        let child_sid = SpanId(2u64.to_be_bytes());
+        tdb.db
+            .ingest_spans(vec![
+                make_default_filter_span(
+                    tid,
+                    1,
+                    None,
+                    "root_zero",
+                    "m1",
+                    START_LLM_NS,
+                    "r",
+                    &[("organization_id", JsonValue::Int(0))],
+                ),
+                make_default_filter_span(
+                    tid,
+                    2,
+                    Some(root_sid),
+                    "child_one",
+                    "m1",
+                    START_RERANK_NS,
+                    "c",
+                    &[("organization_id", JsonValue::Int(1))],
+                ),
+            ])
+            .unwrap();
+        for (idx, sid) in [(1u8, root_sid), (2u8, child_sid)] {
+            tdb.db
+                .put_score(EvalScore {
+                    score_id: format!("sc_bool_{idx}"),
+                    trace_id: tid,
+                    span_id: Some(sid),
+                    name: "quality".into(),
+                    value_num: Some(0.9),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Heuristic,
+                    evaluator_version: String::new(),
+                    rationale: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: START_LLM_NS + idx as u64,
+                    version_ns: START_LLM_NS + idx as u64,
+                })
+                .unwrap();
+        }
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN organization_id Bool")
+            .unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, "org_converted_bool");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE organization_id = true"),
+                Some(1),
+                "Bool plain WHERE flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s WHERE s.organization_id = true",
+                ),
+                Some(1),
+                "Bool aliased WHERE flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.organization_id = true",
+                ),
+                Some(1),
+                "Bool spans JOIN spans flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.organization_id = true",
+                ),
+                Some(1),
+                "Bool spans JOIN scores flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT countIf(organization_id = true) FROM spans",
+                ),
+                Some(1),
+                "Bool countIf flushed={flushed}"
+            );
+        }
+    }
+
+    // Case B: `ALTER TABLE spans ADD COLUMN organization_id Int64`, span stored BEFORE ALTER with
+    // raw float `5.7` (`= 5`), plus a non-matching parent span with `9.2` and scores on both.
+    {
+        let tdb = open_no_cache_db("org_converted_int64", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+        });
+        let tid = TraceId([0xB9; 16]);
+        let root_sid = SpanId(1u64.to_be_bytes());
+        let child_sid = SpanId(2u64.to_be_bytes());
+        tdb.db
+            .ingest_spans(vec![
+                make_default_filter_span(
+                    tid,
+                    1,
+                    None,
+                    "root_other",
+                    "m1",
+                    START_LLM_NS,
+                    "r",
+                    &[("organization_id", JsonValue::Float(9.2))],
+                ),
+                make_default_filter_span(
+                    tid,
+                    2,
+                    Some(root_sid),
+                    "child_57",
+                    "m1",
+                    START_RERANK_NS,
+                    "c",
+                    &[("organization_id", JsonValue::Float(5.7))],
+                ),
+            ])
+            .unwrap();
+        for (idx, sid) in [(1u8, root_sid), (2u8, child_sid)] {
+            tdb.db
+                .put_score(EvalScore {
+                    score_id: format!("sc_i64_{idx}"),
+                    trace_id: tid,
+                    span_id: Some(sid),
+                    name: "quality".into(),
+                    value_num: Some(0.8),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Heuristic,
+                    evaluator_version: String::new(),
+                    rationale: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: START_LLM_NS + idx as u64,
+                    version_ns: START_LLM_NS + idx as u64,
+                })
+                .unwrap();
+        }
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN organization_id Int64")
+            .unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, "org_converted_int64");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE organization_id = 5"),
+                Some(1),
+                "Int64 plain WHERE flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s WHERE s.organization_id = 5",
+                ),
+                Some(1),
+                "Int64 aliased WHERE flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.organization_id = 5",
+                ),
+                Some(1),
+                "Int64 spans JOIN spans flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.organization_id = 5",
+                ),
+                Some(1),
+                "Int64 spans JOIN scores flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT countIf(organization_id = 5) FROM spans",
+                ),
+                Some(1),
+                "Int64 countIf flushed={flushed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_http_ingest_added_parent_id_json_and_json_each_row() {
+    for (route, label) in [
+        (Route::Json, "added_parent_id_http_json"),
+        (Route::JsonEachRow, "added_parent_id_http_json_each_row"),
+    ] {
+        let tdb = open_no_cache_db(label, |cfg| {
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+        });
+        let db = &tdb.db;
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+            .unwrap();
+
+        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+        let rows = vec![
+            format!(
+                "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"0000000000000001\",\"name\":\"root\",\"start_ns\":{START_LLM_NS}}}"
+            ),
+            format!(
+                "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"0000000000000002\",\"parent_id\":\"0000000000000001\",\"name\":\"child\",\"start_ns\":{START_RERANK_NS}}}"
+            ),
+        ];
+        route.post(&http.addr, &rows);
+
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, route.label());
+            }
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans c JOIN spans p ON c.parent_id = p.span_id",
+                ),
+                Some(1),
+                "{} flushed={flushed}: self-join on added parent_id must find 1 match",
+                route.label()
+            );
+            let child_val = db
+                .query("SELECT parent_id, parent_span_id FROM spans WHERE span_id = '0000000000000002'")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                child_val,
+                vec![vec![
+                    JsonValue::String("0000000000000001".into()),
+                    JsonValue::String("0000000000000001".into()),
+                ]],
+                "{} flushed={flushed}: SELECT parent_id and parent_span_id on child span",
+                route.label()
+            );
+            let root_val = db
+                .query("SELECT parent_id FROM spans WHERE span_id = '0000000000000001'")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                root_val,
+                vec![vec![JsonValue::Null]],
+                "{} flushed={flushed}: SELECT parent_id on root span must be NULL",
+                route.label()
+            );
+        }
+    }
+}

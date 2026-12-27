@@ -29212,6 +29212,16 @@ fn is_lossy_native_span_ext(name_low: &str) -> bool {
     )
 }
 
+/// A stored text of this type is shown as it was sent.
+fn keeps_text(col_type: &crate::storage::custom_tables::CustomColType) -> bool {
+    use crate::storage::custom_tables::CustomColType;
+    match col_type {
+        CustomColType::String | CustomColType::Uuid => true,
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => keeps_text(inner),
+        _ => false,
+    }
+}
+
 /// Lower-cased names of the `spans` extension columns the native span fast path must not answer
 /// for: renamed or cleared extensions, extensions with no native SIMD column, and lossy
 /// native-named extensions ([`is_lossy_native_span_ext`]).
@@ -29229,11 +29239,14 @@ fn non_native_span_extension_cols(
         let has_default = ext.default_value.is_some() || ext.default_expr.is_some();
         let map_with_default =
             map_default_non_native && is_virtual_attr_map_name(&low) && has_default;
+        let converted =
+            map_default_non_native && is_fast_unheld_span_ext(&low) && !keeps_text(&ext.col_type);
         let native_ok = !ext.is_cleared()
             && ext.attr_key.eq_ignore_ascii_case(&ext.name)
             && is_native_simd_span_col(&low)
             && !is_lossy_native_span_ext(&low)
-            && !map_with_default;
+            && !map_with_default
+            && !converted;
         if !native_ok {
             ext_names.insert(low);
         }
@@ -29369,6 +29382,17 @@ impl AddedDefaults {
     #[inline]
     fn is_empty(&self) -> bool {
         self.cols.is_empty()
+    }
+
+    fn without_fast_unheld(&self) -> Self {
+        Self {
+            cols: self
+                .cols
+                .iter()
+                .filter(|(name, _)| !is_fast_unheld_span_ext(name))
+                .map(|(name, spec)| (name.clone(), spec.clone()))
+                .collect(),
+        }
     }
 }
 
@@ -30195,10 +30219,23 @@ pub(super) fn where_with_defaults(expr: &Expr, ctx: &EvalContext) -> Expr {
     let Some(defaults) = ctx.added_defaults.as_deref() else {
         return expr.clone();
     };
-    if defaults.is_empty() {
+    // `organization_id` and `parent_id` are compared after the conversion to the type of the
+    // column, and only whole rows and the fast statement hold that value.
+    let held = defaults.without_fast_unheld();
+    if held.is_empty() {
         return expr.clone();
     }
-    where_with_defaults_inner(expr, ctx, defaults, false)
+    where_with_defaults_inner(expr, ctx, &held, false)
+}
+
+/// [`where_with_defaults`] with all names, only for [`rewrite_fast_stmt_with_defaults`].
+fn where_with_defaults_fast(expr: &Expr, ctx: &EvalContext) -> Expr {
+    match ctx.added_defaults.as_deref() {
+        Some(defaults) if !defaults.is_empty() => {
+            where_with_defaults_inner(expr, ctx, defaults, false)
+        }
+        _ => expr.clone(),
+    }
 }
 
 #[inline]
@@ -30939,7 +30976,7 @@ fn rewrite_fast_expr_with_defaults(
                 .enumerate()
                 .map(|(idx, a)| {
                     if cond_idx == Some(idx) {
-                        where_with_defaults(a, ctx)
+                        where_with_defaults_fast(a, ctx)
                     } else {
                         rewrite_fast_expr_with_defaults(a, ctx, arg_shadow)
                     }
@@ -31193,7 +31230,7 @@ fn rewrite_fast_stmt_with_defaults(stmt: &SelectStmt, ctx: &EvalContext) -> Opti
     let mut changed = false;
 
     if let Some(ref w) = stmt.where_clause {
-        let new_w = where_with_defaults(w, ctx);
+        let new_w = where_with_defaults_fast(w, ctx);
         if new_w != *w {
             fast.where_clause = Some(new_w);
             changed = true;
@@ -154591,6 +154628,203 @@ mod tests {
             let _ = std::fs::remove_dir_all(&d_mem);
             let _ = std::fs::remove_dir_all(&d_fl);
             let _ = std::fs::remove_dir_all(&d_ver);
+        }
+    }
+
+    #[test]
+    fn added_column_org_and_parent_converted_type_delete_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use crate::storage::custom_tables::CustomColType;
+        use std::collections::BTreeMap;
+
+        // `keeps_text` admits only String / Uuid (including Nullable and LowCardinality wrappers).
+        assert!(keeps_text(&CustomColType::String));
+        assert!(keeps_text(&CustomColType::Uuid));
+        assert!(keeps_text(&CustomColType::Nullable(Box::new(
+            CustomColType::String
+        ))));
+        assert!(keeps_text(&CustomColType::LowCardinality(Box::new(
+            CustomColType::String
+        ))));
+        assert!(keeps_text(&CustomColType::LowCardinality(Box::new(
+            CustomColType::Nullable(Box::new(CustomColType::Uuid))
+        ))));
+        assert!(!keeps_text(&CustomColType::Bool));
+        assert!(!keeps_text(&CustomColType::Int64));
+        assert!(!keeps_text(&CustomColType::Float64));
+        assert!(!keeps_text(&CustomColType::Nullable(Box::new(
+            CustomColType::Bool
+        ))));
+        assert!(!keeps_text(&CustomColType::LowCardinality(Box::new(
+            CustomColType::Int64
+        ))));
+
+        // `non_native_span_extension_cols` keeps text-typed `organization_id`/`parent_id` on the
+        // fast path and routes converted types (`Bool`, `Int64`) to the row path at level 3.
+        let dir_meta = test_temp_dir("org_par_converted_meta");
+        let db_meta = TrajectDb::open(DbConfig::new(&dir_meta)).unwrap();
+        db_meta
+            .query("ALTER TABLE spans ADD COLUMN organization_id Bool")
+            .unwrap();
+        db_meta
+            .query("ALTER TABLE spans ADD COLUMN parent_id LowCardinality(String)")
+            .unwrap();
+        db_meta
+            .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p_def'")
+            .unwrap();
+        let exts = db_meta.builtin_table_extensions("spans");
+        let non_native = non_native_span_extension_cols(&exts, false);
+        assert!(
+            non_native.contains("organization_id"),
+            "Bool organization_id must be marked non-native"
+        );
+        assert!(
+            !non_native.contains("parent_id"),
+            "LowCardinality(String) parent_id must remain fast-path eligible"
+        );
+
+        // `where_with_defaults` leaves `organization_id`/`parent_id` alone while still rewriting
+        // promoted attributes, whereas `where_with_defaults_fast` rewrites all eligible columns.
+        let ctx = EvalContext {
+            added_defaults: AddedDefaults::build(&db_meta, &exts, &[]),
+            ..Default::default()
+        };
+        let org_pred = Expr::Binary {
+            left: Box::new(Expr::Column("organization_id".into())),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Bool(true))),
+        };
+        assert_eq!(
+            where_with_defaults(&org_pred, &ctx),
+            org_pred,
+            "where_with_defaults must leave organization_id untouched"
+        );
+        assert_ne!(
+            where_with_defaults_fast(&org_pred, &ctx),
+            org_pred,
+            "where_with_defaults_fast must rewrite organization_id"
+        );
+        let proj_pred = Expr::Binary {
+            left: Box::new(Expr::Column("project_id".into())),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Str("p_def".into()))),
+        };
+        assert_ne!(
+            where_with_defaults(&proj_pred, &ctx),
+            proj_pred,
+            "where_with_defaults must still rewrite promoted defaulted columns"
+        );
+        drop(db_meta);
+        let _ = std::fs::remove_dir_all(&dir_meta);
+
+        // Level-3 DELETE with subquery over converted `Bool` (stored 1) and `Int64` (stored 5.7)
+        // must produce identical results on flushed and unflushed stores.
+        let cases: &[(&str, &str, JsonValue, JsonValue, &str)] = &[
+            (
+                "bool_alias",
+                "ALTER TABLE spans ADD COLUMN organization_id Bool",
+                JsonValue::Int(1),
+                JsonValue::Int(0),
+                "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.organization_id = true)",
+            ),
+            (
+                "bool_plain",
+                "ALTER TABLE spans ADD COLUMN organization_id Bool",
+                JsonValue::Int(1),
+                JsonValue::Int(0),
+                "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE organization_id = true)",
+            ),
+            (
+                "int64_alias",
+                "ALTER TABLE spans ADD COLUMN organization_id Int64",
+                JsonValue::Float(5.7),
+                JsonValue::Float(9.2),
+                "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.organization_id = 5)",
+            ),
+            (
+                "int64_plain",
+                "ALTER TABLE spans ADD COLUMN organization_id Int64",
+                JsonValue::Float(5.7),
+                JsonValue::Float(9.2),
+                "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE organization_id = 5)",
+            ),
+        ];
+
+        for (label, alter_sql, match_val, other_val, del_sql) in cases {
+            let run_store = |flushed: bool| -> (i64, Vec<Vec<JsonValue>>) {
+                let dir = test_temp_dir(&format!("org_conv_del_{label}_{flushed}"));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                cfg.async_secondary_indexing = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let tid = TraceId([0x95; 16]);
+                let mut attrs_match = BTreeMap::new();
+                attrs_match.insert("organization_id".into(), match_val.clone());
+                let mut attrs_other = BTreeMap::new();
+                attrs_other.insert("organization_id".into(), other_val.clone());
+                // Spans arrive before ALTER TABLE, storing raw uncoerced attribute values.
+                db.ingest_spans(vec![
+                    Span {
+                        trace_id: tid,
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_match".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        attributes: attrs_match,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: tid,
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_other".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: attrs_other,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 970, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    db.query(alter_sql).unwrap();
+                });
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    971,
+                    || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                        db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                    },
+                );
+                let remaining = db
+                    .query("SELECT name FROM spans ORDER BY start_time ASC")
+                    .unwrap()
+                    .rows;
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+                (deleted, remaining)
+            };
+
+            let (del_mem, rem_mem) = run_store(false);
+            let (del_fl, rem_fl) = run_store(true);
+            assert_eq!(del_mem, 1, "{label}: unflushed store must delete 1 row");
+            assert_eq!(del_fl, 1, "{label}: flushed store must delete 1 row");
+            assert_eq!(
+                rem_mem, rem_fl,
+                "{label}: flushed and unflushed stores must retain identical rows after level-3 DELETE"
+            );
+            assert_eq!(
+                rem_fl,
+                vec![vec![JsonValue::String("s_other".into())]],
+                "{label}: only non-matching span must remain"
+            );
         }
     }
 
