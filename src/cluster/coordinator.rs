@@ -14906,16 +14906,94 @@ fn route_span_write(
                                 && expected_lvl
                                     < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                             let payload = if legacy_chat {
-                                match reparse_validated_legacy() {
-                                    Ok(reparsed) => JsonValue::Array(
-                                        reparsed.iter().map(|sp| sp.to_internal_json()).collect(),
-                                    )
-                                    .to_canonical_string()
-                                    .into_bytes(),
-                                    Err((code, msg)) => {
-                                        return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                let mut rows_out = Vec::with_capacity(batch.len());
+                                for (item, raw_opt, omitted) in batch {
+                                    if let Some(raw) = raw_opt {
+                                        let mut sp = match crate::cluster::apply_level::with_legacy_chat_input(
+                                            true,
+                                            || Span::from_json(raw),
+                                        ) {
+                                            Ok(sp) => sp,
+                                            Err(e) => {
+                                                return (
+                                                    sid,
+                                                    is_dual,
+                                                    cnt,
+                                                    Ok((
+                                                        400,
+                                                        format!("invalid span JSON: {e}").into_bytes(),
+                                                    )),
+                                                );
+                                            }
+                                        };
+                                        if let JsonValue::Object(map) = item {
+                                            if let Some(tid) = map
+                                                .get("trace_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| TraceId::parse_flexible(s).ok())
+                                            {
+                                                sp.trace_id = tid;
+                                            }
+                                            if let Some(sid_val) = map
+                                                .get("span_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| SpanId::parse_flexible(s).ok())
+                                            {
+                                                sp.span_id = sid_val;
+                                            }
+                                            if let Some(st) = map.get("start_ns").and_then(|v| v.as_u64()) {
+                                                sp.start_ns = st;
+                                            }
+                                            if let Some(en) = map.get("end_ns").and_then(|v| v.as_u64()) {
+                                                sp.end_ns = en;
+                                            }
+                                        }
+                                        let mut one = vec![sp];
+                                        if enforce_policy
+                                            && let Err((code, msg)) =
+                                                state.enforce_span_write_policy(req, &mut one)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((code, msg.into_bytes())),
+                                            );
+                                        }
+                                        if let Some(policies) = lww_scope_ref
+                                            && let Err(e) =
+                                                crate::engine::stamp_span_lww_scope(&mut one, policies)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((
+                                                    500,
+                                                    format!("failed to stamp span LWW scope: {e}")
+                                                        .into_bytes(),
+                                                )),
+                                            );
+                                        }
+                                        let reparsed = one.pop().unwrap();
+                                        let mut row =
+                                            span_to_http_forward_json(&reparsed, *omitted);
+                                        if omitted.is_some()
+                                            && let JsonValue::Object(ref mut m) = row
+                                        {
+                                            m.insert(
+                                                "start_ns".into(),
+                                                JsonValue::Int(reparsed.start_ns as i64),
+                                            );
+                                        }
+                                        rows_out.push(row);
+                                    } else {
+                                        rows_out.push(item.clone());
                                     }
                                 }
+                                JsonValue::Array(rows_out)
+                                    .to_canonical_string()
+                                    .into_bytes()
                             } else {
                                 JsonValue::Array(
                                     batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
@@ -79626,4 +79704,202 @@ tb_writer:KB:project_id=tb
             JsonValue::Bool(true)
         );
     }
+    #[test]
+    fn coordinator_forwarded_legacy_chat_batch_preserves_partial_fields_and_branch() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        fn post_http(addr: &str, path: &str, api_key: &str, body: &str) -> (u16, String) {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-API-Key: {api_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (status, body_part)
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l2_fwd_partial_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_plain = "k_norole_l2_partial";
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("shard 0 leader at level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_api_keys(vec![key_plain.to_string()])
+            .with_multi_raft_router(router);
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+        let (st_br, br_body) = post_http(
+            &coord.addr,
+            "/api/v1/query",
+            key_plain,
+            r#"{"sql":"CREATE BRANCH exp"}"#,
+        );
+        assert_eq!(st_br, 200, "CREATE BRANCH exp failed: {br_body}");
+
+        for branch_opt in [None, Some("exp")] {
+            let tid = TraceId::new_random().to_hex();
+            let sid1 = SpanId::new_random().to_hex();
+            let sid2 = SpanId::new_random().to_hex();
+            let query_suffix = match branch_opt {
+                Some(b) => format!("?branch={b}&dedup_span_id=1"),
+                None => "?dedup_span_id=1".to_string(),
+            };
+            let full_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","name":"span_one","model":"gpt-4o","input_tokens":11,"output_tokens":22,"start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","name":"span_two","model":"claude-3","input_tokens":33,"output_tokens":44,"start_ns":1700000003000000000,"end_ns":1700000004000000000,"_version":1}}
+                ]"#
+            );
+            let (st1, b1) = post_http(
+                &coord.addr,
+                &format!("/api/v1/spans/batch{query_suffix}"),
+                key_plain,
+                &full_batch,
+            );
+            assert!(st1 == 200 || st1 == 201, "seed batch ({branch_opt:?}) failed {st1}: {b1}");
+
+            let partial_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc1","type":"function","function":{{"name":"lookup","arguments":"{{\"k\":1}}"}}}}]}}],"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","cost_usd":0.42,"_version":2}}
+                ]"#
+            );
+            let (st2, b2) = post_http(
+                &coord.addr,
+                &format!("/api/v1/spans/batch{query_suffix}"),
+                key_plain,
+                &partial_batch,
+            );
+            assert!(st2 == 200 || st2 == 201, "partial batch ({branch_opt:?}) failed {st2}: {b2}");
+
+            let branch_clause = match branch_opt {
+                Some(b) => format!(" BRANCH '{b}'"),
+                None => String::new(),
+            };
+            let check_sql = format!(
+                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd FROM spans{branch_clause} WHERE trace_id = '{tid}' ORDER BY span_id ASC"
+            );
+            let mut expected = vec![
+                (sid1.clone(), "span_one", "gpt-4o", 11i64, 22i64),
+                (sid2.clone(), "span_two", "claude-3", 33i64, 44i64),
+            ];
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (idx, db) in dbs.iter().enumerate() {
+                wait_until(&format!("replica {idx} sees partial update ({branch_opt:?})"), || {
+                    let Ok(res) = db.query(&check_sql) else {
+                        return false;
+                    };
+                    res.rows.len() == 2
+                        && res.rows.iter().any(|r| {
+                            r[0].as_str() == Some(sid2.as_str())
+                                && r[5].as_f64().is_some_and(|c| (c - 0.42).abs() < 1e-6)
+                        })
+                });
+                let rows = db.query(&check_sql).unwrap().rows;
+                assert_eq!(rows.len(), 2, "replica {idx} ({branch_opt:?}): {rows:?}");
+                for (row, exp) in rows.iter().zip(&expected) {
+                    assert_eq!(row[0].as_str(), Some(exp.0.as_str()), "replica {idx} span_id");
+                    assert_eq!(row[1].as_str(), Some(exp.1), "replica {idx} ({branch_opt:?}) name emptied: {rows:?}");
+                    assert_eq!(row[2].as_str(), Some(exp.2), "replica {idx} ({branch_opt:?}) model emptied: {rows:?}");
+                    assert_eq!(row[3].as_i64(), Some(exp.3), "replica {idx} ({branch_opt:?}) input_tokens emptied: {rows:?}");
+                    assert_eq!(row[4].as_i64(), Some(exp.4), "replica {idx} ({branch_opt:?}) output_tokens emptied: {rows:?}");
+                }
+            }
+        }
+
+        coord.stop();
+        for n in &nodes {
+            n.stop();
+        }
+        for s in srvs {
+            s.stop();
+        }
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
