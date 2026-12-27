@@ -19396,7 +19396,7 @@ impl TrajectDb {
                         mem_spans.push((*sp).clone());
                     }
                     (
-                        db.columnar.in_write_order(),
+                        db.columnar.in_write_order_or_id(),
                         db.columnar.has_pending_cold(),
                         Some((
                             db.active_lww_tombstone_snapshot(),

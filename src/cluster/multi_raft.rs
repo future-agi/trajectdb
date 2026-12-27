@@ -107838,6 +107838,229 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn level2_sql_score_scope_cold_before_hot_uses_segment_id_order() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::RetentionPolicy;
+
+        let dir = temp_dir("score_scope_cold_before_hot_l2");
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let newer_ns = old_ns + 7200 * 1_000_000_000;
+
+        let ann_rp = ReplicatedPrincipal {
+            actor: "ann".into(),
+            resolved_role: Some("ann".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let run_case = |sub: &str,
+                        cold_user: &str,
+                        hot_user: &str,
+                        expect_store: bool|
+         -> Result<()> {
+            let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let db_dir = dir.join(format!("{sub}_db"));
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let tid_hex = tid.to_string();
+            let sid_hex = sid.to_string();
+
+            {
+                let mut cfg = DbConfig::new(db_dir.clone());
+                cfg.api_keys = vec!["admin_key".into()];
+                cfg.cold_store = Some(cold.clone());
+                cfg.multi_raft_member = true;
+                let db = TrajectDb::open(cfg)?;
+                for q in [
+                    "CREATE ROLE ann API_KEY 'k_ann'",
+                    "GRANT SELECT ON spans TO ann",
+                    "GRANT WRITE ON scores TO ann",
+                    "CREATE POLICY p ON spans FOR ann USING (user_id = 'alice')",
+                ] {
+                    db.query(q)?;
+                }
+
+                // File 1: older copy tiered to the cold store.
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "call".into(),
+                    user_id: cold_user.into(),
+                    start_ns: old_ns,
+                    end_ns: old_ns + 1_000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+                db.set_retention_policy(RetentionPolicy {
+                    policy_id: "cold_score_scope_order".into(),
+                    warm_after_secs: Some(60),
+                    cold_after_secs: Some(3600),
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    keep_eval_scores_forever: true,
+                    rules: Vec::new(),
+                    created_ns: old_ns,
+                })?;
+                let moved = db.apply_retention(None, None, Some(newer_ns))?;
+                assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+
+                // File 2: newer hot copy with the same span identity.
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: "call".into(),
+                    user_id: hot_user.into(),
+                    start_ns: newer_ns,
+                    end_ns: newer_ns + 1_000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+            }
+
+            // Reopen with the cold store attached on a shard-member store so cold file 1 stands
+            // behind hot file 2 in catalog order while `write_order()` is false.
+            let mut reopen_cfg = DbConfig::new(db_dir);
+            reopen_cfg.api_keys = vec!["admin_key".into()];
+            reopen_cfg.cold_store = Some(cold.clone());
+            reopen_cfg.multi_raft_member = true;
+            let leader_db = Arc::new(TrajectDb::open(reopen_cfg)?);
+            assert!(!leader_db.has_pending_cold_segments()?);
+            {
+                let guard = leader_db.inner.read().unwrap();
+                assert!(
+                    !guard.columnar.write_order(),
+                    "{sub}: shard-member store must order segments by segment_id"
+                );
+                let seg_meta: Vec<(u64, bool)> = guard
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| (s.zonemap.segment_id, s.is_cold_remote()))
+                    .collect();
+                assert_eq!(
+                    seg_meta.len(),
+                    2,
+                    "{sub}: expected hot and cold segments, got {seg_meta:?}"
+                );
+                assert!(
+                    !seg_meta[0].1 && seg_meta[1].1 && seg_meta[0].0 > seg_meta[1].0,
+                    "{sub}: reopened catalog must place cold file 1 behind hot file 2: {seg_meta:?}"
+                );
+            }
+
+            // SELECT as ann reflects hot file 2 (segment_id order).
+            let sel = leader_db.query_as_role(
+                &format!("SELECT user_id FROM spans WHERE trace_id = '{tid_hex}'"),
+                Some("ann"),
+            )?;
+            assert_eq!(
+                sel.rows.len(),
+                usize::from(expect_store),
+                "{sub}: SELECT visibility for ann must follow newer hot file 2"
+            );
+
+            let raft_dir = dir.join(format!("{sub}_raft"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(LEVEL_STRICT_SCORE_TRACE_RLS),
+            )?;
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                leader_db.clone(),
+            );
+            rcfg.apply_level_max_override = Some(LEVEL_STRICT_SCORE_TRACE_RLS);
+            let leader = ShardRaftGroup::open(rcfg)?;
+            let _ = leader.trigger_election()?;
+            leader.apply_committed()?;
+            assert_eq!(leader.apply_level(), LEVEL_STRICT_SCORE_TRACE_RLS);
+
+            let sql_queries = [
+                format!(
+                    r#"{{"query":"INSERT INTO scores (trace_id, span_id, name, value) VALUES ('{tid_hex}', '{sid_hex}', 'quality', 0.9)"}}"#
+                ),
+                format!(
+                    r#"{{"query":"INSERT INTO scores (trace_id, name, value) VALUES ('{tid_hex}', 'trace_quality', 0.8)"}}"#
+                ),
+            ];
+            let log_before = leader.status()?.log_len;
+
+            for body in sql_queries {
+                let mut headers = BTreeMap::new();
+                headers.insert("x-api-key".into(), "k_ann".into());
+                headers.insert("content-type".into(), "application/json".into());
+                let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body.as_bytes()),
+                    headers,
+                    auth_token: None,
+                    principal: Some(ann_rp.clone()),
+                };
+                if expect_store {
+                    let (idx, term, _) = leader
+                        .propose_cmd_local(cmd, None)?
+                        .expect("leader accepted SQL score INSERT for hot alice copy");
+                    let rec = leader.wait_for_commit(idx, term, 1, Duration::from_secs(5))?;
+                    assert_eq!(
+                        rec.http_status,
+                        Some(200),
+                        "{sub}: expected HTTP 200 for hot alice copy, got {:?}",
+                        rec.http_body_b64
+                    );
+                } else {
+                    let err = leader
+                        .propose_cmd_local(cmd, None)
+                        .expect_err("hot bob copy must refuse SQL score INSERT before log");
+                    assert!(
+                        matches!(err, DbError::PermissionDenied(_)),
+                        "{sub}: expected PermissionDenied, got {err:?}"
+                    );
+                    assert_eq!(
+                        leader.status()?.log_len,
+                        log_before,
+                        "{sub}: refused SQL score INSERT must not append to Raft log"
+                    );
+                }
+            }
+
+            let count_q = format!("SELECT count() FROM scores WHERE trace_id = '{tid_hex}'");
+            let expected_count = if expect_store { 2 } else { 0 };
+            assert_eq!(
+                leader_db.query(&count_q)?.rows[0][0].as_i64(),
+                Some(expected_count),
+                "{sub}: unexpected stored score count"
+            );
+
+            drop(leader);
+            drop(leader_db);
+            Ok(())
+        };
+
+        // Case 1: alice in cold file 1, bob in hot file 2 -> PermissionDenied, log_len unchanged.
+        run_case("cold_alice_hot_bob", "alice", "bob", false)?;
+        // Case 2: bob in cold file 1, alice in hot file 2 -> stored.
+        run_case("cold_bob_hot_alice", "bob", "alice", true)?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn level2_score_rls_pending_cold_halts_follower_and_converges_after_attach() -> Result<()> {
         use crate::cluster::apply_level::{
             encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_STRICT_SCORE_TRACE_RLS,
