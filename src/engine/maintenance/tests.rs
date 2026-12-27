@@ -1886,3 +1886,147 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn pin_export_snapshot_after_paused_merge_joins_to_one_new_row() {
+    for apply_level in [1u32, 2, 3] {
+        let dir = std::env::temp_dir().join(format!(
+            "pin-export-merge-joined-l{apply_level}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_tenant_compaction.enabled = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.note_raft_apply_level(0, apply_level).unwrap();
+
+        let tid = TraceId([0x71; 16]);
+        let sid = SpanId([0x72; 8]);
+        let other_sid = SpanId([0x73; 8]);
+        let make_row = |span_id: SpanId, name: &str| Span {
+            trace_id: tid,
+            span_id,
+            name: name.into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+
+        // Flush `old` and another span as two separate segment files.
+        db.ingest_spans(vec![make_row(sid, "old")]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![make_row(other_sid, "other")]).unwrap();
+        db.flush().unwrap();
+
+        // Pause a hot merge, flush `new` concurrently, then let the merge finish.
+        let (entered, release) = hook(&db, "merge");
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let res = worker_db.query("OPTIMIZE TABLE spans").unwrap();
+            assert!(res.rows[0][2].as_i64().unwrap() > 0);
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        db.ingest_spans(vec![make_row(sid, "new")]).unwrap();
+        db.flush().unwrap();
+
+        release.send(()).unwrap();
+        worker.join().unwrap();
+
+        // Verify catalog order holds the concurrently flushed segment before the older merged one.
+        {
+            let inner = db.inner.read().unwrap();
+            let seg_ids: Vec<u64> = inner
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            assert_eq!(
+                seg_ids.len(),
+                2,
+                "expected 2 segments after merge + concurrent flush"
+            );
+            assert!(
+                seg_ids[0] > seg_ids[1],
+                "catalog order must place concurrently flushed segment before merged segment: {seg_ids:?}"
+            );
+        }
+
+        let total = db.pin_export_snapshot("paused-merge-export").unwrap();
+        assert_eq!(total, 3);
+        let mut exported = Vec::new();
+        let stats = {
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+            db.export_pinned_spans_joined(
+                "paused-merge-export",
+                None,
+                None,
+                || false,
+                |ev| {
+                    if let crate::engine::JoinedSpanEvent::Batch(b) = ev {
+                        exported.extend(b);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        db.release_export_snapshot("paused-merge-export");
+
+        assert_eq!(stats.rows_read, 3);
+        assert_eq!(stats.partition_rows_in, 2);
+        assert_eq!(stats.partition_rows_out, 2);
+        assert!(!stats.stopped);
+        assert_eq!(
+            exported.len(),
+            2,
+            "l{apply_level}: joined export must emit one row for sid plus other_sid"
+        );
+        let sid_rows: Vec<&Span> = exported.iter().filter(|s| s.span_id == sid).collect();
+        assert_eq!(sid_rows.len(), 1, "l{apply_level}: sid must be emitted once");
+        assert_eq!(sid_rows[0].name, "new", "l{apply_level}: sid winner must be `new`");
+
+        let tid_hex = tid.to_hex();
+        let sid_hex = sid.to_hex();
+        let query_name = |target: &TrajectDb| -> String {
+            let rows = target
+                .query(&format!(
+                    "SELECT name FROM spans WHERE trace_id = '{tid_hex}' AND span_id = '{sid_hex}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1);
+            rows[0][0].as_str().unwrap().to_string()
+        };
+
+        let dir_target = std::env::temp_dir().join(format!(
+            "pin-export-merge-joined-target-l{apply_level}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        {
+            let target = TrajectDb::open(DbConfig::new(&dir_target)).unwrap();
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            target
+                .import_stored_spans_for_snapshot(exported, false, apply_level)
+                .unwrap();
+            assert_eq!(
+                query_name(&target),
+                "new",
+                "live l{apply_level}: imported row must be `new`"
+            );
+        }
+        {
+            let reopened = TrajectDb::open(DbConfig::new(&dir_target)).unwrap();
+            assert_eq!(
+                query_name(&reopened),
+                "new",
+                "reopen l{apply_level}: imported row must remain `new`"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir_target);
+    }
+}

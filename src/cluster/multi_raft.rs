@@ -8766,11 +8766,17 @@ pub struct ShardRaftGroup {
     #[cfg(test)]
     test_after_span_export_page_hook: SpanExportPageHook,
     #[cfg(test)]
+    test_span_export_stop_hook: SpanExportStopHook,
+    #[cfg(test)]
+    test_max_joined_span_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     test_inject_row_count_mismatch: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
 type SpanExportPageHook = Arc<Mutex<Option<Box<dyn FnMut(usize) + Send + 'static>>>>;
+#[cfg(test)]
+type SpanExportStopHook = Arc<Mutex<Option<Box<dyn FnMut() + Send + 'static>>>>;
 
 /// Minimum wait after a failed background snapshot compaction before another background attempt
 /// may start. The actual wait is `attempt_elapsed.max(MIN_FAILED_SNAPSHOT_BACKOFF)`.
@@ -9281,6 +9287,10 @@ impl ShardRaftGroup {
             noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
             #[cfg(test)]
             test_after_span_export_page_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_span_export_stop_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_max_joined_span_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             test_inject_row_count_mismatch: Arc::new(AtomicBool::new(false)),
         }))
@@ -13225,6 +13235,10 @@ impl ShardRaftGroup {
             #[cfg(test)]
             let test_after_page_hook = self.test_after_span_export_page_hook.clone();
             #[cfg(test)]
+            let test_stop_hook = self.test_span_export_stop_hook.clone();
+            #[cfg(test)]
+            let test_max_joined_bytes = self.test_max_joined_span_bytes.clone();
+            #[cfg(test)]
             let test_inject_row_mismatch = self.test_inject_row_count_mismatch.clone();
             let spawn_res = std::thread::Builder::new()
                 .name(format!("raft-snap-s{shard_id}-n{node_id}"))
@@ -13256,6 +13270,10 @@ impl ShardRaftGroup {
                         key_ring.as_ref(),
                         #[cfg(test)]
                         &test_after_page_hook,
+                        #[cfg(test)]
+                        &test_stop_hook,
+                        #[cfg(test)]
+                        &test_max_joined_bytes,
                         #[cfg(test)]
                         &test_inject_row_mismatch,
                     ) {
@@ -13960,6 +13978,20 @@ impl ShardRaftGroup {
         *self.test_after_span_export_page_hook.lock().unwrap() = hook;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_span_export_stop_hook(
+        &self,
+        hook: Option<Box<dyn FnMut() + Send + 'static>>,
+    ) {
+        *self.test_span_export_stop_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_max_joined_span_bytes(&self, limit: Option<usize>) {
+        self.test_max_joined_span_bytes
+            .store(limit.unwrap_or(0), Ordering::Release);
+    }
+
     /// Force an immediate point-in-time snapshot compaction at `last_applied_index` (tests & ops).
     pub fn force_compact_snapshot(&self) -> Result<u64> {
         // First drain any pending committed entries so snapshot captures latest committed state
@@ -13980,6 +14012,10 @@ impl ShardRaftGroup {
             self.key_ring.as_ref(),
             #[cfg(test)]
             &self.test_after_span_export_page_hook,
+            #[cfg(test)]
+            &self.test_span_export_stop_hook,
+            #[cfg(test)]
+            &self.test_max_joined_span_bytes,
             #[cfg(test)]
             &self.test_inject_row_count_mismatch,
         );
@@ -31435,6 +31471,8 @@ fn compact_snapshot_io(
     election_timeout_ms: u64,
     key_ring: Option<&KeyRing>,
     #[cfg(test)] test_after_page_hook: &SpanExportPageHook,
+    #[cfg(test)] test_stop_hook: &SpanExportStopHook,
+    #[cfg(test)] test_max_joined_span_bytes: &Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)] test_inject_row_count_mismatch: &Arc<AtomicBool>,
 ) -> Result<u64> {
     let _io_guard = snapshot_io_lock
@@ -31464,6 +31502,19 @@ fn compact_snapshot_io(
         db,
         key: export_key.clone(),
     };
+
+    // Serialize joined snapshot span exports per database BEFORE taking `apply_lock` so a
+    // shard waiting for another shard's export on a shared database never stalls its own Raft
+    // apply loop.
+    let _export_permit = db.acquire_snapshot_export_permit()?;
+    if shutdown.load(Ordering::Relaxed) {
+        let snap_idx = runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .node
+            .snapshot_index;
+        return Ok(snap_idx);
+    }
 
     // Acquire `apply_lock` briefly (following `apply_lock -> runtime`, then dropping `runtime`
     // before touching `db`) to capture `target_idx`, trace ownership, apply level, durable LWW
@@ -31674,106 +31725,176 @@ fn compact_snapshot_io(
         )
     };
 
-    let page_size = 256usize;
-    let mut offset = 0usize;
-    let mut exported_pin_rows = 0usize;
     let mut exported_owned_spans = 0usize;
     let mut staged_chunk_spans = 0usize;
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    let mut hook_offset = 0usize;
+    #[cfg(test)]
+    let mut hook_fired = false;
+
+    let export_res = {
+        let _fold_level =
+            crate::cluster::apply_level::ApplyLevelScope::enter(snapshot_apply_level);
+        let tomb_ref = durable_tombstone_snapshot
+            .as_ref()
+            .map(|(snap, kr)| (snap, kr.as_ref()));
+        let mut stop_cb = || {
+            #[cfg(test)]
+            if let Ok(mut guard) = test_stop_hook.lock()
+                && let Some(cb) = guard.as_mut()
+            {
+                cb();
+            }
+            shutdown.load(Ordering::Relaxed)
+        };
+        let mut emit_cb = |event: crate::engine::JoinedSpanEvent| match event {
+                crate::engine::JoinedSpanEvent::Batch(batch) => {
+                    #[cfg(test)]
+                    let batch_len = batch.len();
+                    for sp in batch {
+                        exported_owned_spans = exported_owned_spans.saturating_add(1);
+                        let mut est = 512usize
+                            .saturating_add(sp.output_text.len())
+                            .saturating_add(sp.tool_args.len())
+                            .saturating_add(sp.tool_result.len());
+                        for m in &sp.input_messages {
+                            est = est
+                                .saturating_add(m.content.len())
+                                .saturating_add(32)
+                                .saturating_add(m.estimated_parts_bytes());
+                        }
+                        for (k, v) in &sp.attributes {
+                            est = est.saturating_add(k.len()).saturating_add(16);
+                            match v {
+                                JsonValue::String(s) => est = est.saturating_add(s.len()),
+                                JsonValue::Object(_) | JsonValue::Array(_) => {
+                                    let est_len = if snapshot_use_internal_floats {
+                                        v.to_internal_string().len()
+                                    } else {
+                                        v.to_canonical_string().len()
+                                    };
+                                    est = est.saturating_add(est_len);
+                                }
+                                _ => est = est.saturating_add(32),
+                            }
+                        }
+                        if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
+                            && !cur_spans.is_empty()
+                        {
+                            let flushed_spans = cur_spans.len();
+                            write_chunk_file(
+                                std::mem::take(&mut cur_spans),
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                                chunk_count,
+                            )?;
+                            staged_chunk_spans = staged_chunk_spans.saturating_add(flushed_spans);
+                            chunk_count += 1;
+                            cur_est_bytes = 0;
+                        }
+                        cur_est_bytes = cur_est_bytes.saturating_add(est);
+                        cur_spans.push(sp);
+                    }
+                    #[cfg(test)]
+                    {
+                        hook_fired = true;
+                        if let Ok(mut guard) = test_after_page_hook.lock()
+                            && let Some(cb) = guard.as_mut()
+                        {
+                            cb(hook_offset);
+                        }
+                        hook_offset = hook_offset.saturating_add(batch_len);
+                    }
+                    Ok(())
+                }
+                crate::engine::JoinedSpanEvent::EndPiece => {
+                    if !cur_spans.is_empty() {
+                        let flushed_spans = cur_spans.len();
+                        write_chunk_file(
+                            std::mem::take(&mut cur_spans),
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            chunk_count,
+                        )?;
+                        staged_chunk_spans = staged_chunk_spans.saturating_add(flushed_spans);
+                        chunk_count += 1;
+                        cur_est_bytes = 0;
+                    }
+                    Ok(())
+                }
+            };
+        #[cfg(test)]
+        let max_joined_bytes = {
+            let v = test_max_joined_span_bytes.load(Ordering::Acquire);
+            (v > 0).then_some(v)
+        };
+        #[cfg(test)]
+        {
+            if let Some(limit) = max_joined_bytes {
+                db.export_pinned_spans_joined_with_limit(
+                    &export_key,
+                    Some(&owned_traces),
+                    tomb_ref,
+                    Some(limit),
+                    &mut stop_cb,
+                    &mut emit_cb,
+                )
+            } else {
+                db.export_pinned_spans_joined(
+                    &export_key,
+                    Some(&owned_traces),
+                    tomb_ref,
+                    &mut stop_cb,
+                    &mut emit_cb,
+                )
+            }
+        }
+        #[cfg(not(test))]
+        {
+            db.export_pinned_spans_joined(
+                &export_key,
+                Some(&owned_traces),
+                tomb_ref,
+                &mut stop_cb,
+                &mut emit_cb,
+            )
+        }
+    };
+    drop(_export_permit);
+
+    let export_stats = match export_res {
+        Ok(stats) if stats.stopped => {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Ok(snap_idx);
         }
-        let page = match db.export_pinned_spans_page_for_with_total(&export_key, offset, page_size)
-        {
-            Ok((page, pin_total)) => {
-                if pin_total != expected_pin_rows {
-                    MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL
-                        .fetch_add(1, Ordering::Relaxed);
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err(DbError::Conflict(format!(
-                        "multi-raft shard {shard_id} snapshot span export at index {target_idx} observed pin row-count change ({expected_pin_rows} -> {pin_total}); Raft log left uncompacted"
-                    )));
-                }
-                page
-            }
-            Err(DbError::Conflict(msg)) => {
-                MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] snapshot span export at index {target_idx} conflicted: {msg}; removing staged snapshot and leaving Raft log uncompacted"
-                );
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(DbError::Conflict(msg));
-            }
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
-            }
-        };
-        let n = page.len();
-        exported_pin_rows = exported_pin_rows.saturating_add(n);
-        for sp in page {
-            if !owned_traces.contains(&sp.trace_id) {
-                continue;
-            }
-            exported_owned_spans = exported_owned_spans.saturating_add(1);
-            let mut est = 512usize
-                .saturating_add(sp.output_text.len())
-                .saturating_add(sp.tool_args.len())
-                .saturating_add(sp.tool_result.len());
-            for m in &sp.input_messages {
-                est = est
-                    .saturating_add(m.content.len())
-                    .saturating_add(32)
-                    .saturating_add(m.estimated_parts_bytes());
-            }
-            for (k, v) in &sp.attributes {
-                est = est.saturating_add(k.len()).saturating_add(16);
-                match v {
-                    JsonValue::String(s) => est = est.saturating_add(s.len()),
-                    JsonValue::Object(_) | JsonValue::Array(_) => {
-                        let est_len = if snapshot_use_internal_floats {
-                            v.to_internal_string().len()
-                        } else {
-                            v.to_canonical_string().len()
-                        };
-                        est = est.saturating_add(est_len);
-                    }
-                    _ => est = est.saturating_add(32),
-                }
-            }
-            if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
-                && !cur_spans.is_empty()
-            {
-                let flushed_spans = cur_spans.len();
-                write_chunk_file(
-                    std::mem::take(&mut cur_spans),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    chunk_count,
-                )?;
-                staged_chunk_spans = staged_chunk_spans.saturating_add(flushed_spans);
-                chunk_count += 1;
-                cur_est_bytes = 0;
-            }
-            cur_est_bytes = cur_est_bytes.saturating_add(est);
-            cur_spans.push(sp);
+        Ok(stats) => stats,
+        Err(DbError::Conflict(msg)) => {
+            MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] snapshot span export at index {target_idx} conflicted: {msg}; removing staged snapshot and leaving Raft log uncompacted"
+            );
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(DbError::Conflict(msg));
         }
-        #[cfg(test)]
-        {
-            if let Ok(mut guard) = test_after_page_hook.lock()
-                && let Some(cb) = guard.as_mut()
-            {
-                cb(offset);
-            }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
         }
-        if n < page_size {
-            break;
-        }
-        offset = offset.saturating_add(n);
+    };
+    #[cfg(test)]
+    if !hook_fired
+        && let Ok(mut guard) = test_after_page_hook.lock()
+        && let Some(cb) = guard.as_mut()
+    {
+        cb(0);
     }
+    let exported_pin_rows = export_stats.rows_read;
+    let partition_rows_in = export_stats.partition_rows_in;
+    let partition_rows_out = export_stats.partition_rows_out;
 
     // Stream eval scores per owned trace in bounded raw chunks (the keyed-table export below
     // also covers non-trace-scoped eval_lsm records including roles, RLS policies, and views).
@@ -32019,13 +32140,19 @@ fn compact_snapshot_io(
     // pinned snapshot match the pin's expected live span count and every owned span reached
     // staged chunks before promoting or truncating the Raft log. Traces with only scores and
     // zero spans are valid and do not trigger this guard.
-    if exported_pin_rows != expected_pin_rows || staged_chunk_spans != exported_owned_spans {
+    if exported_pin_rows != expected_pin_rows
+        || partition_rows_out != partition_rows_in
+        || staged_chunk_spans != exported_owned_spans
+        || exported_owned_spans != export_stats.emitted_spans
+    {
         let _ = fs::remove_dir_all(&tmp_dir);
         eprintln!(
-            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] aborting snapshot compaction at index {target_idx}: span export row-count mismatch (exported_pin_rows={exported_pin_rows}, expected_pin_rows={expected_pin_rows}, staged_owned={staged_chunk_spans}, exported_owned={exported_owned_spans}); Raft log left uncompacted"
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] aborting snapshot compaction at index {target_idx}: span export row-count mismatch (exported_pin_rows={exported_pin_rows}, expected_pin_rows={expected_pin_rows}, partition_rows_out={partition_rows_out}, partition_rows_in={partition_rows_in}, staged_owned={staged_chunk_spans}, exported_owned={exported_owned_spans}, emitted_spans={}); Raft log left uncompacted",
+            export_stats.emitted_spans
         );
         return Err(DbError::Storage(format!(
-            "multi-raft shard {shard_id} snapshot span export row-count mismatch: exported {exported_pin_rows} (expected {expected_pin_rows}), staged owned {staged_chunk_spans} (expected {exported_owned_spans})"
+            "multi-raft shard {shard_id} snapshot span export row-count mismatch: exported {exported_pin_rows} (expected {expected_pin_rows}), partition rows out {partition_rows_out} (in {partition_rows_in}), staged owned {staged_chunk_spans} (expected {exported_owned_spans}, emitted {})",
+            export_stats.emitted_spans
         )));
     }
 
@@ -37858,6 +37985,851 @@ mod tests {
                 );
             }
             let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    fn test_fast_db_cfg(dir: &Path) -> DbConfig {
+        let mut cfg = DbConfig::new(dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+        cfg.async_secondary_indexing = false;
+        cfg.enable_query_cache = false;
+        cfg.span_memtable_flush_rows = 10_000_000;
+        cfg.span_memtable_flush_bytes = usize::MAX;
+        cfg
+    }
+
+    fn open_test_leader_at_level(
+        dir: &Path,
+        apply_level: u32,
+    ) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>, u64)> {
+        let db = Arc::new(TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?);
+        let peers: HashMap<u64, String> = [(2u64, "127.0.0.1:19991".to_string())].into();
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.snapshot_threshold = 0;
+        cfg.apply_level_max_override = Some(apply_level);
+        let group = ShardRaftGroup::open(cfg)?;
+        let term = {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.active_apply_level = apply_level;
+            rt.node.start_election()?;
+            let t = rt.node.current_term;
+            assert!(
+                rt.node.handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )?
+            );
+            rt.on_became_leader()?;
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        db.note_raft_apply_level(0, apply_level)?;
+        group.apply_committed()?;
+        Ok((db, group, term))
+    }
+
+    fn open_test_follower_at_level(
+        dir: &Path,
+        apply_level: u32,
+    ) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+        let db = Arc::new(TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?);
+        let peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19992".to_string())].into();
+        let mut cfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.snapshot_threshold = 0;
+        cfg.apply_level_max_override = Some(apply_level);
+        let group = ShardRaftGroup::open(cfg)?;
+        group.runtime.lock().unwrap().active_apply_level = apply_level;
+        db.note_raft_apply_level(0, apply_level)?;
+        Ok((db, group))
+    }
+
+    fn commit_cmd_at_level(
+        group: &ShardRaftGroup,
+        apply_level: u32,
+        cmd: MultiRaftCmd,
+    ) -> Result<u64> {
+        let idx = {
+            let mut rt = group.runtime.lock().unwrap();
+            let idx = rt.node.propose(cmd.to_log_bytes(apply_level))?;
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            idx
+        };
+        group.apply_committed()?;
+        Ok(idx)
+    }
+
+    fn post_spans_http_cmd(body: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: true,
+                auth_method: "open_dev".into(),
+            }),
+        }
+    }
+
+    type RealSnapshotChunk = (usize, SnapshotStreamChunk, Vec<u8>);
+
+    fn read_real_snapshot_chunks(
+        leader: &ShardRaftGroup,
+    ) -> Result<(SnapshotStreamManifest, u64, Vec<RealSnapshotChunk>)> {
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .ok_or_else(|| DbError::Corruption("missing snapshot manifest".into()))?,
+                rt.node.snapshot_term,
+            )
+        };
+        let cdir = PathBuf::from(&manifest.chunks_dir);
+        let mut out = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin")))?;
+            let bytes = decrypt_snapshot_chunk_from_disk(
+                manifest.shard_id,
+                manifest.applied_index,
+                seq,
+                &disk,
+                leader.key_ring(),
+            )?;
+            let parsed = SnapshotStreamChunk::try_from_bytes(&bytes, manifest.shard_id)?
+                .ok_or_else(|| DbError::Corruption(format!("invalid chunk {seq}")))?;
+            out.push((seq, parsed, bytes));
+        }
+        Ok((manifest, snap_term, out))
+    }
+
+    fn install_real_chunks_onto(
+        follower: &ShardRaftGroup,
+        manifest: &SnapshotStreamManifest,
+        snap_term: u64,
+        chunks: &[(usize, SnapshotStreamChunk, Vec<u8>)],
+    ) -> Result<()> {
+        for (seq, _, bytes) in chunks {
+            let req = InstallSnapshotReq {
+                term: snap_term,
+                leader_id: manifest.fencing_leader_id,
+                last_included_index: manifest.applied_index,
+                last_included_term: snap_term,
+                data: bytes.clone(),
+            };
+            let resp = follower.handle_install_snapshot_chunk(
+                &req,
+                *seq,
+                manifest.chunk_count,
+                *seq + 1 == manifest.chunk_count,
+            )?;
+            assert!(resp.success, "chunk {seq} install must succeed");
+        }
+        Ok(())
+    }
+
+    struct TestPageHookGuard<'a>(&'a ShardRaftGroup);
+    impl<'a> TestPageHookGuard<'a> {
+        fn install(
+            group: &'a ShardRaftGroup,
+            hook: impl FnMut(usize) + Send + 'static,
+        ) -> Self {
+            group.set_test_after_span_export_page_hook(Some(Box::new(hook)));
+            Self(group)
+        }
+    }
+    impl Drop for TestPageHookGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_test_after_span_export_page_hook(None);
+        }
+    }
+
+    fn has_no_files_under(dir: &Path) -> bool {
+        if !dir.exists() {
+            return true;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                return false;
+            }
+            if path.is_dir() && !has_no_files_under(&path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Test 1: Two separate posts of one span with 16 spans of 600,000 bytes between them (plus
+    /// `_version` 2 then 1, and a 3,000-byte `input`) must be joined by the sender so each span is
+    /// emitted once across real snapshot chunks and installs completely onto an empty follower at
+    /// levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_each_span_once() -> Result<()> {
+        let tid_plain = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_plain = "00f067aa0ba902b7";
+        let tid_rev = "4bf92f3577b34da6a3ce929d0e0e4737";
+        let sid_rev = "00f067aa0ba902b8";
+        let tid_long = "4bf92f3577b34da6a3ce929d0e0e4738";
+        let sid_long = "00f067aa0ba902b9";
+        let long_input = "p".repeat(3_000);
+        let big_payload = "b".repeat(600_000);
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_sends_each_span_once_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+            // First posts before the 16 x 600,000-byte spans.
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_plain}","span_id":"{sid_plain}","name":"chat","input":"2+2?","start_ns":1760000000000000000}}"#
+                )),
+            )?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_rev}","span_id":"{sid_rev}","start_ns":1760000000000000000,"output":"4","status":"OK","end_ns":1760000001000000000,"_version":2}}"#
+                )),
+            )?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_long}","span_id":"{sid_long}","name":"chat","input":"{long_input}","start_ns":1760000000000000000}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            // 16 spans of 600,000 bytes between the two posts (~9.6 MiB -> multiple real 2 MiB chunks).
+            for i in 0..16usize {
+                let ftid = TraceId::new_random().to_hex();
+                let fsid = SpanId::new_random().to_hex();
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"filler_{i}","output":"{big_payload}","start_ns":{}}}"#,
+                        1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                    )),
+                )?;
+                if i % 4 == 3 {
+                    leader_db.flush()?;
+                }
+            }
+
+            // Second posts after the filler spans.
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_plain}","span_id":"{sid_plain}","start_ns":1760000000000000000,"output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                )),
+            )?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_rev}","span_id":"{sid_rev}","name":"chat","input":"2+2?","start_ns":1760000000000000000,"_version":1}}"#
+                )),
+            )?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_long}","span_id":"{sid_long}","start_ns":1760000000000000000,"output":"4","status":"OK","end_ns":1760000001000000000}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            let snap_idx = leader.force_compact_snapshot()?;
+            assert!(snap_idx > 0);
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+            let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+            assert!(
+                span_chunks >= 4,
+                "l{apply_level}: expected >= 4 real span chunks, got {span_chunks}"
+            );
+            for (label, tid, sid) in [
+                ("plain", tid_plain, sid_plain),
+                ("rev_v2_then_v1", tid_rev, sid_rev),
+                ("long_input", tid_long, sid_long),
+            ] {
+                let occurrences: usize = chunks
+                    .iter()
+                    .flat_map(|(_, c, _)| c.spans.iter())
+                    .filter(|s| s.trace_id.to_hex() == tid && s.span_id.to_hex() == sid)
+                    .count();
+                assert_eq!(
+                    occurrences, 1,
+                    "l{apply_level} {label}: span must appear once across real chunks"
+                );
+            }
+
+            let check_follower = |db: &TrajectDb, stage: &str| -> Result<()> {
+                for (label, tid, sid, expected_input) in [
+                    ("plain", tid_plain, sid_plain, "2+2?"),
+                    ("rev_v2_then_v1", tid_rev, sid_rev, "2+2?"),
+                    ("long_input", tid_long, sid_long, long_input.as_str()),
+                ] {
+                    let rows = db
+                        .query(&format!(
+                            "SELECT name, output_text, status, attributes->'input' FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                        ))?
+                        .rows;
+                    assert_eq!(
+                        rows.len(),
+                        1,
+                        "l{apply_level} {stage} {label}: expected 1 row, got {}",
+                        rows.len()
+                    );
+                    assert_eq!(rows[0][0].as_str(), Some("chat"), "l{apply_level} {stage} {label}: name");
+                    assert_eq!(rows[0][1].as_str(), Some("4"), "l{apply_level} {stage} {label}: output");
+                    assert_eq!(rows[0][2].as_str(), Some("OK"), "l{apply_level} {stage} {label}: status");
+                    assert_eq!(
+                        rows[0][3].as_str(),
+                        Some(expected_input),
+                        "l{apply_level} {stage} {label}: input"
+                    );
+                    let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+                    assert_eq!(
+                        hydrated.len(),
+                        1,
+                        "l{apply_level} {stage} {label}: physical stored row count must be 1"
+                    );
+                }
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                check_follower(&follower_db, "live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_follower(&reopened, "reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 2: V (version 1, `chat`, `alice`), stored delete (version 2), open partial update
+    /// (version 3, `4`) installed onto a returning follower holding V must leave `''`, `''`, `4`
+    /// at levels 1, 2, and 3, live and reopened, by ending the piece after the stored delete row
+    /// before sending the open live winner.
+    #[test]
+    fn copy_sends_delete_before_open_live_winner_across_pieces() -> Result<()> {
+        let tid = "5bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "10f067aa0ba902b7";
+        let v1_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"_version":1}}"#
+        );
+        let d2_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+        );
+        let p3_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+        );
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_open_winner_above_delete_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&v1_body))?;
+            leader_db.flush()?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&d2_body))?;
+            leader_db.flush()?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&p3_body))?;
+            leader_db.flush()?;
+
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+            // Verify real pieces put the stored delete row (version 2) strictly before the open
+            // live winner (version 3) in separate pieces, and never emit V (version 1).
+            let mut del_seqs = Vec::new();
+            let mut live_seqs = Vec::new();
+            for (seq, chunk, _) in &chunks {
+                for sp in &chunk.spans {
+                    if sp.trace_id.to_hex() == tid && sp.span_id.to_hex() == sid {
+                        if sp.is_lww_deleted() {
+                            assert_eq!(sp.lww_version(), 2);
+                            del_seqs.push(*seq);
+                        } else {
+                            assert_eq!(sp.lww_version(), 3);
+                            assert!(
+                                sp.has_incomplete_partial_mask(),
+                                "l{apply_level}: open mask above delete must stay open"
+                            );
+                            live_seqs.push(*seq);
+                        }
+                    }
+                }
+            }
+            assert_eq!(del_seqs.len(), 1, "l{apply_level}: expected 1 delete row sent");
+            assert_eq!(live_seqs.len(), 1, "l{apply_level}: expected 1 live winner sent");
+            assert!(
+                del_seqs[0] < live_seqs[0],
+                "l{apply_level}: delete piece ({}) must strictly precede joined live piece ({})",
+                del_seqs[0],
+                live_seqs[0]
+            );
+
+            let check_returning = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let rows = db
+                    .query(&format!(
+                        "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                    ))?
+                    .rows;
+                assert_eq!(rows.len(), 1, "l{apply_level} {stage}: expected 1 row");
+                assert_eq!(
+                    rows[0][0].as_str(),
+                    Some(""),
+                    "l{apply_level} {stage}: deleted name must not resurrect"
+                );
+                assert_eq!(
+                    rows[0][1].as_str(),
+                    Some(""),
+                    "l{apply_level} {stage}: deleted user_id must not resurrect"
+                );
+                assert_eq!(
+                    rows[0][2].as_str(),
+                    Some("4"),
+                    "l{apply_level} {stage}: part output must survive"
+                );
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                // Seed returning follower with V (version 1) and mark trace owned so stale-trace
+                // reconciliation keeps local V before data chunks replay.
+                let v1_span = Span::from_json(&json::parse(&v1_body)?)?;
+                follower_db.ingest_spans(vec![v1_span])?;
+                follower_db.flush()?;
+                follower
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .owned_traces
+                    .insert(TraceId::from_hex(tid).unwrap());
+
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                check_returning(&follower_db, "live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_returning(&reopened, "reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 4: Rollup view `COUNT, SUM(output_tokens)` when 7 tokens arrive in part 2 (separated
+    /// from part 1 by 16 x 600,000-byte spans) must report `(1, 7)` in both the view and `spans`
+    /// on an empty follower at levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_each_span_once_rollup_view_counts_part2_tokens() -> Result<()> {
+        let tid = "6bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "20f067aa0ba902b7";
+        let big_payload = "m".repeat(600_000);
+        let rollup_ddl =
+            "CREATE ROLLUP VIEW tok_view BUCKET 60s GROUP BY name METRICS COUNT, SUM(output_tokens)";
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_rollup_tokens_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+            // Part 1: name = "chat", no output_tokens.
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            // 16 x 600,000-byte spans between parts to guarantee multiple real chunks.
+            for i in 0..16usize {
+                let ftid = TraceId::new_random().to_hex();
+                let fsid = SpanId::new_random().to_hex();
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"filler","output":"{big_payload}","start_ns":{}}}"#,
+                        1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                    )),
+                )?;
+                if i % 4 == 3 {
+                    leader_db.flush()?;
+                }
+            }
+
+            // Part 2: 7 output_tokens.
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","output_tokens":7,"start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+            let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+            assert!(span_chunks >= 4, "l{apply_level}: expected >= 4 real span chunks");
+
+            let check_counts = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let mv_rows = db
+                    .query(
+                        "SELECT name, count, sum_output_tokens FROM rollup('tok_view') WHERE name = 'chat'",
+                    )?
+                    .rows;
+                assert_eq!(mv_rows.len(), 1, "l{apply_level} {stage}: tok_view rows: {mv_rows:?}");
+                assert_eq!(
+                    mv_rows[0][1].as_i64(),
+                    Some(1),
+                    "l{apply_level} {stage}: tok_view count"
+                );
+                let sum_toks = mv_rows[0][2]
+                    .as_f64()
+                    .expect("tok_view sum_output_tokens must be numeric");
+                assert!(
+                    (sum_toks - 7.0).abs() < 1e-9,
+                    "l{apply_level} {stage}: tok_view sum(output_tokens) = {sum_toks}, expected 7"
+                );
+
+                let sp_rows = db
+                    .query("SELECT COUNT(*), SUM(output_tokens) FROM spans WHERE name = 'chat'")?
+                    .rows;
+                assert_eq!(sp_rows.len(), 1, "l{apply_level} {stage}: spans agg rows");
+                assert_eq!(
+                    sp_rows[0][0].as_i64(),
+                    Some(1),
+                    "l{apply_level} {stage}: spans count"
+                );
+                assert_eq!(
+                    sp_rows[0][1].as_i64(),
+                    Some(7),
+                    "l{apply_level} {stage}: spans sum(output_tokens)"
+                );
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                follower_db.query(rollup_ddl)?;
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                check_counts(&follower_db, "live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_counts(&reopened, "reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 5:
+    /// (a) PURGE TRACE in pass 1 -> Conflict, no files left;
+    /// (b) PURGE TRACE between batches -> Conflict, no files left;
+    /// (c) Shutdown in pass 1 -> returns old snapshot index, no files left;
+    /// (d) Small test limit -> oversized joined span's stored rows sent separately.
+    #[test]
+    fn copy_sends_each_span_once_abort_shutdown_and_small_limit() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        // (a) PURGE TRACE in pass 1, (b) PURGE TRACE between batches, (c) Shutdown in pass 1.
+        {
+            let dir = temp_dir("copy_abort_and_shutdown");
+            let (db, leader, term) = open_test_leader_at_level(&dir, 3)?;
+
+            // Seed an initial snapshot so `old_snap_idx > 0`.
+            let init_tid = TraceId::new_random();
+            commit_cmd_at_level(
+                &leader,
+                3,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"seed","start_ns":1760000000000000000}}"#,
+                    init_tid.to_hex(),
+                    SpanId::new_random().to_hex()
+                )),
+            )?;
+            db.flush()?;
+            let old_snap_idx = leader.force_compact_snapshot()?;
+            assert!(old_snap_idx > 0);
+
+            // Seed 1,200 spans (spanning > 1,024 rows in pass 1 and > 256 spans across batches),
+            // including a repeated two-part span.
+            let purge_tid = TraceId::new_random();
+            let dup_tid = TraceId::new_random();
+            let dup_sid = SpanId::new_random();
+            let mut batch_json = Vec::with_capacity(200);
+            for i in 0..1_200usize {
+                let tid = if i == 0 {
+                    purge_tid
+                } else if i == 1 || i == 1_199 {
+                    dup_tid
+                } else {
+                    TraceId::new_random()
+                };
+                let sid = if i == 1 || i == 1_199 {
+                    dup_sid
+                } else {
+                    SpanId::new_random()
+                };
+                batch_json.push(format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"r_{i}","start_ns":{}}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    1_760_000_001_000_000_000u64 + (i as u64) * 1_000
+                ));
+                if batch_json.len() == 200 {
+                    let body = format!("[{}]", batch_json.join(","));
+                    commit_cmd_at_level(&leader, 3, post_spans_http_cmd(&body))?;
+                    batch_json.clear();
+                }
+            }
+            db.flush()?;
+
+            // (a) PURGE TRACE during pass 1 (fires on the 2nd check inside pass 1, before any batch).
+            let conflicts_before = raft_snapshot_span_export_conflicts_total();
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let batch_calls = Arc::new(AtomicUsize::new(0));
+            {
+                let stop_calls_c = stop_calls.clone();
+                let batch_calls_c = batch_calls.clone();
+                let leader_c = leader.clone();
+                let purge_sql = format!("PURGE TRACE '{}'", purge_tid.to_hex());
+                leader.set_test_span_export_stop_hook(Some(Box::new(move || {
+                    let n = stop_calls_c.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 {
+                        // Evict active export pin directly via PURGE TRACE inside pass 1.
+                        let _ = leader_c.db.query(&purge_sql);
+                    }
+                })));
+                let _page_guard = TestPageHookGuard::install(&leader, move |_| {
+                    batch_calls_c.fetch_add(1, Ordering::AcqRel);
+                });
+                let err = leader.force_compact_snapshot().unwrap_err();
+                leader.set_test_span_export_stop_hook(None);
+                assert!(
+                    matches!(err, DbError::Conflict(_)),
+                    "PURGE TRACE in pass 1 must return Conflict, got {err:?}"
+                );
+            }
+            assert!(stop_calls.load(Ordering::Acquire) >= 2, "stop hook must run in pass 1");
+            assert_eq!(
+                batch_calls.load(Ordering::Acquire),
+                0,
+                "conflict in pass 1 must abort before emitting any batch"
+            );
+            assert!(raft_snapshot_span_export_conflicts_total() > conflicts_before);
+            assert_eq!(leader.status()?.snapshot_index, old_snap_idx);
+            assert!(!leader.persist_dir.join("snapshot_stream_v2.tmp").exists());
+            assert!(has_no_files_under(&dir.join("db").join(".spill")));
+
+            // (b) PURGE TRACE between batches (after batch 0, before batch 1).
+            let conflicts_before_b = raft_snapshot_span_export_conflicts_total();
+            let purge_tid_b = TraceId::new_random();
+            commit_cmd_at_level(
+                &leader,
+                3,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"purge_b","start_ns":1760000009000000000}}"#,
+                    purge_tid_b.to_hex(),
+                    SpanId::new_random().to_hex()
+                )),
+            )?;
+            db.flush()?;
+            {
+                let db_c = db.clone();
+                let purge_sql_b = format!("PURGE TRACE '{}'", purge_tid_b.to_hex());
+                let _page_guard = TestPageHookGuard::install(&leader, move |offset| {
+                    if offset == 0 {
+                        let _ = db_c.query(&purge_sql_b);
+                    }
+                });
+                let err = leader.force_compact_snapshot().unwrap_err();
+                assert!(
+                    matches!(err, DbError::Conflict(_)),
+                    "PURGE TRACE between batches must return Conflict, got {err:?}"
+                );
+            }
+            assert!(raft_snapshot_span_export_conflicts_total() > conflicts_before_b);
+            assert_eq!(leader.status()?.snapshot_index, old_snap_idx);
+            assert!(!leader.persist_dir.join("snapshot_stream_v2.tmp").exists());
+            assert!(has_no_files_under(&dir.join("db").join(".spill")));
+
+            // (c) Shutdown in pass 1 -> returns old snapshot index, no files left.
+            let stop_calls_sd = Arc::new(AtomicUsize::new(0));
+            let batch_calls_sd = Arc::new(AtomicUsize::new(0));
+            {
+                let stop_calls_c = stop_calls_sd.clone();
+                let batch_calls_c = batch_calls_sd.clone();
+                let shutdown_c = leader.shutdown.clone();
+                leader.set_test_span_export_stop_hook(Some(Box::new(move || {
+                    let n = stop_calls_c.fetch_add(1, Ordering::AcqRel);
+                    if n == 1 {
+                        shutdown_c.store(true, Ordering::Release);
+                    }
+                })));
+                let _page_guard = TestPageHookGuard::install(&leader, move |_| {
+                    batch_calls_c.fetch_add(1, Ordering::AcqRel);
+                });
+                let res_idx = leader.force_compact_snapshot()?;
+                leader.set_test_span_export_stop_hook(None);
+                assert_eq!(
+                    res_idx, old_snap_idx,
+                    "shutdown in pass 1 must return old snapshot index"
+                );
+            }
+            assert!(stop_calls_sd.load(Ordering::Acquire) >= 2);
+            assert_eq!(
+                batch_calls_sd.load(Ordering::Acquire),
+                0,
+                "shutdown in pass 1 must stop before emitting any batch"
+            );
+            assert_eq!(leader.status()?.snapshot_index, old_snap_idx);
+            assert!(!leader.persist_dir.join("snapshot_stream_v2.tmp").exists());
+            assert!(has_no_files_under(&dir.join("db").join(".spill")));
+
+            // Clearing shutdown allows the next compaction to succeed cleanly.
+            leader.shutdown.store(false, Ordering::Release);
+            let new_snap_idx = leader.force_compact_snapshot()?;
+            assert!(new_snap_idx > old_snap_idx);
+            let _ = term;
+
+            drop((leader, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // (d) Small test limit: joined row above limit falls back to sending stored rows separately.
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_small_limit_l{apply_level}"));
+            let (db, leader, _term) = open_test_leader_at_level(&dir, apply_level)?;
+
+            let tid = "7bf92f3577b34da6a3ce929d0e0e4736";
+            let sid = "30f067aa0ba902b7";
+            let part1_input = "a".repeat(800);
+            let part2_output = "z".repeat(800);
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","input":"{part1_input}","start_ns":1760000000000000000}}"#
+                )),
+            )?;
+            db.flush()?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"{part2_output}","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                )),
+            )?;
+            db.flush()?;
+
+            // With a 1,024-byte test limit, the ~2,100-byte joined span exceeds the limit so both
+            // stored rows must be emitted separately.
+            leader.set_test_max_joined_span_bytes(Some(1_024));
+            leader.force_compact_snapshot()?;
+            let (_, _, chunks_small) = read_real_snapshot_chunks(&leader)?;
+            let sent_with_small_limit: Vec<&Span> = chunks_small
+                .iter()
+                .flat_map(|(_, c, _)| c.spans.iter())
+                .filter(|s| s.trace_id.to_hex() == tid && s.span_id.to_hex() == sid)
+                .collect();
+            assert_eq!(
+                sent_with_small_limit.len(),
+                2,
+                "l{apply_level}: small test limit must send both stored rows separately"
+            );
+            assert!(
+                sent_with_small_limit.iter().any(|s| {
+                    s.attributes.get("input").and_then(|v| v.as_str())
+                        == Some(part1_input.as_str())
+                        && s.output_text.is_empty()
+                }),
+                "l{apply_level}: small test limit must send unjoined part 1"
+            );
+            assert!(
+                sent_with_small_limit.iter().any(|s| {
+                    s.output_text == part2_output && !s.attributes.contains_key("input")
+                }),
+                "l{apply_level}: small test limit must send unjoined part 2"
+            );
+
+            // Restoring the default 32 MiB limit joins the same two stored rows into one emitted row.
+            leader.set_test_max_joined_span_bytes(None);
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"advance","start_ns":1760000002000000000}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex()
+                )),
+            )?;
+            db.flush()?;
+            leader.force_compact_snapshot()?;
+            let (_, _, chunks_default) = read_real_snapshot_chunks(&leader)?;
+            let sent_with_default_limit: usize = chunks_default
+                .iter()
+                .flat_map(|(_, c, _)| c.spans.iter())
+                .filter(|s| s.trace_id.to_hex() == tid && s.span_id.to_hex() == sid)
+                .count();
+            assert_eq!(
+                sent_with_default_limit, 1,
+                "l{apply_level}: default 32 MiB limit must emit joined span once"
+            );
+
+            drop((leader, db));
+            let _ = fs::remove_dir_all(&dir);
         }
         Ok(())
     }
