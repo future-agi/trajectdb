@@ -24,8 +24,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -92,13 +94,23 @@ type BatchSpanProcessorConfig struct {
 	// MaxBatchAge bounds how long a failed retryable batch may be retained
 	// before it is dropped and reported via OnExportError. Zero defaults to
 	// DefaultMaxBatchAge (15m).
-	MaxBatchAge   time.Duration
-	OnDrop        func(span map[string]any)
+	MaxBatchAge time.Duration
+	// OnDrop is invoked when a span is dropped because the queue is full or
+	// closed. Spans that were encoded before dropping arrive in their JSON form
+	// (numbers as json.Number).
+	OnDrop func(span map[string]any)
+	// OnExportError is invoked sequentially on a background goroutine when a
+	// batch fails to export or expires. Spans arrive in their JSON form
+	// (numbers as json.Number), except when JSON marshaling itself fails, in
+	// which case a field-by-field copy of the caller's map is passed.
 	OnExportError func(batch []map[string]any, err error)
 }
 
 // ClientConfig configures a production TrajectDB client.
 type ClientConfig struct {
+	// BaseURL is the TrajectDB server URL (default "http://127.0.0.1:4318").
+	// HTTP 307 and 308 redirects are followed only to the same host name and
+	// never from https to http; all other redirects are refused.
 	BaseURL string
 	APIKey  string
 	Timeout time.Duration
@@ -120,8 +132,15 @@ type ClientConfig struct {
 	BatchFlushInterval time.Duration
 	MaxQueueSize       int
 	MaxBatchAge        time.Duration
-	OnDrop             func(span map[string]any)
-	OnExportError      func(batch []map[string]any, err error)
+	// OnDrop is invoked when a span is dropped because the queue is full or
+	// closed. Spans that were encoded before dropping arrive in their JSON form
+	// (numbers as json.Number).
+	OnDrop func(span map[string]any)
+	// OnExportError is invoked sequentially on a background goroutine when a
+	// batch fails to export or expires. Spans arrive in their JSON form
+	// (numbers as json.Number), except when JSON marshaling itself fails, in
+	// which case a field-by-field copy of the caller's map is passed.
+	OnExportError func(batch []map[string]any, err error)
 }
 
 // Client is a goroutine-safe, pooled HTTP/HTTPS client for TrajectDB.
@@ -346,22 +365,19 @@ func (c *Client) DroppedSpans() int64 {
 	return c.BatchProcessor.DroppedSpans()
 }
 
-type queuedSpan struct {
-	raw      json.RawMessage
-	snapshot map[string]any
-}
-
 type pendingBatchState struct {
-	items      []queuedSpan
-	idempKey   string
-	retainedAt time.Time
-	lastErr    error
+	items       []json.RawMessage
+	idempKey    string
+	retainedAt  time.Time
+	lastErr     error
+	timeoutHits int
 }
 
 type exportErrorEvent struct {
-	batch []map[string]any
-	err   error
-	done  chan struct{}
+	rawItems   []json.RawMessage
+	preDecoded []map[string]any
+	err        error
+	done       chan struct{}
 }
 
 type responseDecodeError struct {
@@ -382,23 +398,25 @@ func (e *responseDecodeError) Unwrap() error {
 type BatchSpanProcessor struct {
 	client        *Client
 	maxBatchSize  int
+	maxQueueSize  int
 	flushInterval time.Duration
 	maxBatchAge   time.Duration
 	onDrop        func(span map[string]any)
 	onExportError func(batch []map[string]any, err error)
 
-	queue      chan queuedSpan
+	queue      chan json.RawMessage
 	batchReady chan struct{}
 	flushReq   chan chan error
 	stopCh     chan struct{}
 	doneCh     chan struct{}
 
-	errMu        sync.Mutex
-	errCond      *sync.Cond
-	errQueue     []exportErrorEvent
-	errClosed    bool
-	errDoneCh    chan struct{}
-	errWorkerGID atomic.Uint64
+	errMu          sync.Mutex
+	errCond        *sync.Cond
+	errQueue       []exportErrorEvent
+	errQueuedSpans int
+	errClosed      bool
+	errDoneCh      chan struct{}
+	errWorkerGID   atomic.Uint64
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -409,9 +427,9 @@ type BatchSpanProcessor struct {
 	shutdownDeadline time.Time
 	activeCancel     context.CancelFunc
 
-	pendingBatch  *pendingBatchState
-	outageAttempt int
-	outageUntil   time.Time
+	pendingBatches []*pendingBatchState
+	outageAttempt  int
+	outageUntil    time.Time
 
 	exportedSpans atomic.Int64
 	droppedSpans  atomic.Int64
@@ -443,11 +461,12 @@ func NewBatchSpanProcessor(client *Client, cfg BatchSpanProcessorConfig) *BatchS
 	p := &BatchSpanProcessor{
 		client:        client,
 		maxBatchSize:  maxBatch,
+		maxQueueSize:  maxQueue,
 		flushInterval: interval,
 		maxBatchAge:   maxBatchAge,
 		onDrop:        cfg.OnDrop,
 		onExportError: cfg.OnExportError,
-		queue:         make(chan queuedSpan, maxQueue),
+		queue:         make(chan json.RawMessage, maxQueue),
 		batchReady:    make(chan struct{}, 1),
 		flushReq:      make(chan chan error, 1),
 		stopCh:        make(chan struct{}),
@@ -518,10 +537,29 @@ func (p *BatchSpanProcessor) runErrCallbacks() {
 			close(ev.done)
 			continue
 		}
+		spanCount := len(ev.rawItems) + len(ev.preDecoded)
+		batch := ev.preDecoded
+		if len(ev.rawItems) > 0 {
+			batch = decodeRawSpans(ev.rawItems)
+		}
 		func() {
 			defer func() { _ = recover() }()
-			p.onExportError(ev.batch, ev.err)
+			p.onExportError(batch, ev.err)
 		}()
+		p.errMu.Lock()
+		prev := p.errQueuedSpans
+		p.errQueuedSpans -= spanCount
+		if p.errQueuedSpans < 0 {
+			p.errQueuedSpans = 0
+		}
+		resumed := prev >= p.maxQueueSize && p.errQueuedSpans < p.maxQueueSize
+		p.errMu.Unlock()
+		if resumed && len(p.queue) >= p.maxBatchSize {
+			select {
+			case p.batchReady <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
@@ -593,8 +631,35 @@ func (p *BatchSpanProcessor) waitErrCallbacks(wait time.Duration) error {
 	}
 }
 
-func (p *BatchSpanProcessor) notifyExportError(batch []map[string]any, err error) {
+func (p *BatchSpanProcessor) errQueueBackpressured() bool {
 	if p.onExportError == nil {
+		return false
+	}
+	p.errMu.Lock()
+	full := p.errQueuedSpans >= p.maxQueueSize
+	p.errMu.Unlock()
+	return full
+}
+
+func (p *BatchSpanProcessor) notifyExportErrorRaw(items []json.RawMessage, err error) {
+	if p.onExportError == nil || len(items) == 0 {
+		return
+	}
+	cp := make([]json.RawMessage, len(items))
+	copy(cp, items)
+	p.errMu.Lock()
+	if p.errClosed {
+		p.errMu.Unlock()
+		return
+	}
+	p.errQueue = append(p.errQueue, exportErrorEvent{rawItems: cp, err: err})
+	p.errQueuedSpans += len(cp)
+	p.errCond.Signal()
+	p.errMu.Unlock()
+}
+
+func (p *BatchSpanProcessor) notifyExportErrorMaps(batch []map[string]any, err error) {
+	if p.onExportError == nil || len(batch) == 0 {
 		return
 	}
 	cp := make([]map[string]any, len(batch))
@@ -604,46 +669,146 @@ func (p *BatchSpanProcessor) notifyExportError(batch []map[string]any, err error
 		p.errMu.Unlock()
 		return
 	}
-	p.errQueue = append(p.errQueue, exportErrorEvent{batch: cp, err: err})
+	p.errQueue = append(p.errQueue, exportErrorEvent{preDecoded: cp, err: err})
+	p.errQueuedSpans += len(cp)
 	p.errCond.Signal()
 	p.errMu.Unlock()
 }
 
-func snapshotQueuedSpans(items []queuedSpan) []map[string]any {
-	out := make([]map[string]any, len(items))
-	for i, it := range items {
-		out[i] = it.snapshot
+func decodeRawSpans(items []json.RawMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, raw := range items {
+		var m map[string]any
+		if err := unmarshalJSONLossless(raw, &m); err == nil && m != nil {
+			out = append(out, m)
+		} else {
+			out = append(out, map[string]any{})
+		}
 	}
 	return out
 }
 
-func buildRawSpansBatchPayload(items []queuedSpan) []byte {
+func (p *BatchSpanProcessor) decodeSpanForDrop(raw json.RawMessage, fallback map[string]any) map[string]any {
+	if p.onDrop == nil {
+		return nil
+	}
+	var m map[string]any
+	if err := unmarshalJSONLossless(raw, &m); err == nil && m != nil {
+		return m
+	}
+	return fallback
+}
+
+func buildRawSpansBatchPayload(items []json.RawMessage) []byte {
 	var buf bytes.Buffer
 	buf.WriteString(`{"spans":[`)
 	for i, it := range items {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		buf.Write(it.raw)
+		buf.Write(it)
 	}
 	buf.WriteString(`]}`)
 	return buf.Bytes()
 }
 
-func hasNonEmptyStringField(m map[string]any, key string) bool {
+func isMissingNullOrBlank(m map[string]any, key string) bool {
 	if m == nil {
-		return false
+		return true
 	}
 	v, ok := m[key]
 	if !ok || v == nil {
-		return false
+		return true
 	}
-	s, ok := v.(string)
-	return ok && strings.TrimSpace(s) != ""
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+func encodeSpanForQueue(span map[string]any) (json.RawMessage, error) {
+	raw, err := json.Marshal(span)
+	if err != nil {
+		return nil, err
+	}
+	var decoded map[string]any
+	if err := unmarshalJSONLossless(raw, &decoded); err != nil {
+		return json.RawMessage(raw), nil
+	}
+	if decoded == nil {
+		decoded = map[string]any{}
+	}
+	needsTraceID := isMissingNullOrBlank(decoded, "trace_id")
+	needsSpanID := isMissingNullOrBlank(decoded, "span_id") && isMissingNullOrBlank(decoded, "id")
+	if !needsTraceID && !needsSpanID {
+		return json.RawMessage(raw), nil
+	}
+	if needsTraceID {
+		decoded["trace_id"] = NewTraceID()
+	}
+	if needsSpanID {
+		decoded["span_id"] = NewSpanID()
+	}
+	updated, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(updated), nil
+}
+
+func copySpanMapFieldByField(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	seenMaps := make(map[uintptr]map[string]any)
+	seenSlices := make(map[uintptr][]any)
+	var cloneVal func(any) any
+	cloneVal = func(v any) any {
+		switch x := v.(type) {
+		case map[string]any:
+			if x == nil {
+				return nil
+			}
+			ptr := reflect.ValueOf(x).Pointer()
+			if existing, ok := seenMaps[ptr]; ok {
+				return existing
+			}
+			cp := make(map[string]any, len(x))
+			seenMaps[ptr] = cp
+			for k, val := range x {
+				cp[k] = cloneVal(val)
+			}
+			return cp
+		case []any:
+			if x == nil {
+				return nil
+			}
+			ptr := reflect.ValueOf(x).Pointer()
+			if len(x) > 0 {
+				if existing, ok := seenSlices[ptr]; ok {
+					return existing
+				}
+			}
+			cp := make([]any, len(x))
+			if len(x) > 0 {
+				seenSlices[ptr] = cp
+			}
+			for i, val := range x {
+				cp[i] = cloneVal(val)
+			}
+			return cp
+		default:
+			return v
+		}
+	}
+	return cloneVal(src).(map[string]any)
 }
 
 func isConnectionTransportErr(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	if strings.Contains(err.Error(), "http: server closed idle connection") {
 		return true
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) ||
@@ -659,6 +824,44 @@ func isConnectionTransportErr(err error) bool {
 		return true
 	}
 	return false
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		if amb.Status == http.StatusGatewayTimeout {
+			return true
+		}
+		if amb.Err != nil && isTimeoutErr(amb.Err) {
+			return true
+		}
+	}
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == http.StatusGatewayTimeout {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ETIMEDOUT)
+}
+
+func isRetryableRequestTransportErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return isRetryableOutageErr(err)
 }
 
 func isRetryableOutageErr(err error) bool {
@@ -714,6 +917,10 @@ func isRetryableOutageErr(err error) bool {
 			he.Status == http.StatusServiceUnavailable ||
 			he.Status == http.StatusGatewayTimeout
 	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTemporary || dnsErr.IsTimeout
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -721,51 +928,52 @@ func isRetryableOutageErr(err error) bool {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial", "read", "write":
+			return true
+		}
+	}
 	return isConnectionTransportErr(err)
 }
 
-// Enqueue snapshots and adds a span without blocking. Returns false and invokes OnDrop when full or closed.
-// Missing or empty trace_id and span_id fields are populated on enqueue without mutating the caller's map
-// so delayed outage retries remain idempotent even after the server's Idempotency-Key window expires.
+// Enqueue snapshots and adds a span without blocking. Returns false and invokes OnDrop when full or closed,
+// or returns false immediately when span is nil.
+// Missing, null, or blank trace_id and span_id (when id is also unset) are populated on enqueue without
+// mutating the caller's map so delayed outage retries match the same trace and span IDs in queries.
 func (p *BatchSpanProcessor) Enqueue(span map[string]any) bool {
+	if span == nil {
+		return false
+	}
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	if p.closed || len(p.queue) >= cap(p.queue) {
+		p.mu.Unlock()
 		p.droppedSpans.Add(1)
 		p.notifyDrop(span)
 		return false
 	}
-	needsTraceID := !hasNonEmptyStringField(span, "trace_id")
-	needsSpanID := !hasNonEmptyStringField(span, "span_id")
-	toMarshal := span
-	if needsTraceID || needsSpanID {
-		copied := make(map[string]any, len(span)+2)
-		for k, v := range span {
-			copied[k] = v
-		}
-		if needsTraceID {
-			copied["trace_id"] = NewTraceID()
-		}
-		if needsSpanID {
-			copied["span_id"] = NewSpanID()
-		}
-		toMarshal = copied
-	}
-	raw, err := json.Marshal(toMarshal)
+	p.mu.Unlock()
+
+	raw, err := encodeSpanForQueue(span)
 	if err != nil {
 		p.failedSpans.Add(1)
-		p.notifyExportError([]map[string]any{span}, err)
+		p.notifyExportErrorMaps([]map[string]any{copySpanMapFieldByField(span)}, err)
 		return false
 	}
-	var snap map[string]any
-	if err := unmarshalJSONLossless(raw, &snap); err != nil {
-		snap = toMarshal
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.droppedSpans.Add(1)
+		p.notifyDrop(p.decodeSpanForDrop(raw, span))
+		return false
 	}
-	entry := queuedSpan{raw: json.RawMessage(raw), snapshot: snap}
 	select {
-	case p.queue <- entry:
-		if len(p.queue) >= p.maxBatchSize {
+	case p.queue <- raw:
+		qLen := len(p.queue)
+		p.mu.Unlock()
+		if qLen >= p.maxBatchSize {
 			select {
 			case p.batchReady <- struct{}{}:
 			default:
@@ -773,8 +981,9 @@ func (p *BatchSpanProcessor) Enqueue(span map[string]any) bool {
 		}
 		return true
 	default:
+		p.mu.Unlock()
 		p.droppedSpans.Add(1)
-		p.notifyDrop(snap)
+		p.notifyDrop(p.decodeSpanForDrop(raw, span))
 		return false
 	}
 }
@@ -942,15 +1151,15 @@ func (p *BatchSpanProcessor) clearActiveCancel(cancel context.CancelFunc) {
 	}
 }
 
-func (p *BatchSpanProcessor) drainBatchUpTo(limit int) []queuedSpan {
+func (p *BatchSpanProcessor) drainBatchUpTo(limit int) []json.RawMessage {
 	if limit <= 0 || limit > p.maxBatchSize {
 		limit = p.maxBatchSize
 	}
-	batch := make([]queuedSpan, 0, limit)
+	batch := make([]json.RawMessage, 0, limit)
 	for len(batch) < limit {
 		select {
 		case sp := <-p.queue:
-			if len(sp.raw) > 0 {
+			if len(sp) > 0 {
 				batch = append(batch, sp)
 			}
 		default:
@@ -960,12 +1169,12 @@ func (p *BatchSpanProcessor) drainBatchUpTo(limit int) []queuedSpan {
 	return batch
 }
 
-func (p *BatchSpanProcessor) drainAllRemaining() []queuedSpan {
-	var rem []queuedSpan
+func (p *BatchSpanProcessor) drainAllRemaining() []json.RawMessage {
+	var rem []json.RawMessage
 	for {
 		select {
 		case sp := <-p.queue:
-			if len(sp.raw) > 0 {
+			if len(sp) > 0 {
 				rem = append(rem, sp)
 			}
 		default:
@@ -975,7 +1184,7 @@ func (p *BatchSpanProcessor) drainAllRemaining() []queuedSpan {
 }
 
 // exportBatch returns (keepDraining, outagePaused).
-func (p *BatchSpanProcessor) exportBatch(items []queuedSpan, idempKey string, retainedAt time.Time, allowRequeue bool) (bool, bool) {
+func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
 	if len(items) == 0 {
 		return true, false
 	}
@@ -985,7 +1194,7 @@ func (p *BatchSpanProcessor) exportBatch(items []queuedSpan, idempKey string, re
 	ctx, cancel, preErr := p.exportContext()
 	if preErr != nil {
 		p.failedSpans.Add(int64(len(items)))
-		p.notifyExportError(snapshotQueuedSpans(items), preErr)
+		p.notifyExportErrorRaw(items, preErr)
 		return false, false
 	}
 	defer p.clearActiveCancel(cancel)
@@ -1006,11 +1215,35 @@ func (p *BatchSpanProcessor) exportBatch(items []queuedSpan, idempKey string, re
 				retainedAt = now
 			}
 			if now.Sub(retainedAt) < p.maxBatchAge {
-				p.pendingBatch = &pendingBatchState{
-					items:      items,
-					idempKey:   idempKey,
-					retainedAt: retainedAt,
-					lastErr:    err,
+				if isTimeoutErr(err) {
+					timeoutHits++
+				}
+				if timeoutHits >= 2 && len(items) > 1 {
+					mid := len(items) / 2
+					left := &pendingBatchState{
+						items:       append([]json.RawMessage(nil), items[:mid]...),
+						idempKey:    NewTraceID(),
+						retainedAt:  retainedAt,
+						lastErr:     err,
+						timeoutHits: 0,
+					}
+					right := &pendingBatchState{
+						items:       append([]json.RawMessage(nil), items[mid:]...),
+						idempKey:    NewTraceID(),
+						retainedAt:  retainedAt,
+						lastErr:     err,
+						timeoutHits: 0,
+					}
+					p.pendingBatches = append([]*pendingBatchState{left, right}, p.pendingBatches...)
+				} else {
+					pb := &pendingBatchState{
+						items:       items,
+						idempKey:    idempKey,
+						retainedAt:  retainedAt,
+						lastErr:     err,
+						timeoutHits: timeoutHits,
+					}
+					p.pendingBatches = append([]*pendingBatchState{pb}, p.pendingBatches...)
 				}
 				shift := p.outageAttempt
 				if shift > 10 {
@@ -1025,12 +1258,12 @@ func (p *BatchSpanProcessor) exportBatch(items []queuedSpan, idempKey string, re
 				return false, true
 			}
 		}
-		if !retainedAt.IsZero() {
+		if len(p.pendingBatches) == 0 {
 			p.outageAttempt = 0
 			p.outageUntil = time.Time{}
 		}
 		p.failedSpans.Add(int64(len(items)))
-		p.notifyExportError(snapshotQueuedSpans(items), err)
+		p.notifyExportErrorRaw(items, err)
 		return ctx.Err() == nil && p.rootCtx.Err() == nil, false
 	}
 	p.exportedSpans.Add(int64(len(items)))
@@ -1049,59 +1282,83 @@ func (p *BatchSpanProcessor) run() {
 	defer ticker.Stop()
 
 	expirePendingIfAgedOut := func() {
-		if p.pendingBatch == nil {
+		if len(p.pendingBatches) == 0 {
 			return
 		}
-		if time.Since(p.pendingBatch.retainedAt) < p.maxBatchAge {
-			return
+		now := time.Now()
+		kept := p.pendingBatches[:0]
+		for _, pb := range p.pendingBatches {
+			if now.Sub(pb.retainedAt) >= p.maxBatchAge {
+				expErr := pb.lastErr
+				if expErr == nil {
+					expErr = errors.New("trajectdb pending batch exceeded maximum retention age")
+				}
+				p.failedSpans.Add(int64(len(pb.items)))
+				p.notifyExportErrorRaw(pb.items, expErr)
+				continue
+			}
+			kept = append(kept, pb)
 		}
-		pb := p.pendingBatch
-		p.pendingBatch = nil
-		p.outageAttempt = 0
-		p.outageUntil = time.Time{}
-		expErr := pb.lastErr
-		if expErr == nil {
-			expErr = errors.New("trajectdb pending batch exceeded maximum retention age")
+		if len(kept) == 0 {
+			p.pendingBatches = nil
+			p.outageAttempt = 0
+			p.outageUntil = time.Time{}
+		} else {
+			p.pendingBatches = kept
 		}
-		p.failedSpans.Add(int64(len(pb.items)))
-		p.notifyExportError(snapshotQueuedSpans(pb.items), expErr)
 	}
 
-	flushPending := func(allowRequeue bool) (bool, bool) {
-		expirePendingIfAgedOut()
-		if p.pendingBatch == nil {
-			return true, false
+	flushPending := func(allowRequeue bool, respectErrBackpressure bool) (bool, bool) {
+		for {
+			expirePendingIfAgedOut()
+			if len(p.pendingBatches) == 0 {
+				return true, false
+			}
+			if respectErrBackpressure && p.errQueueBackpressured() {
+				return false, false
+			}
+			pb := p.pendingBatches[0]
+			p.pendingBatches = p.pendingBatches[1:]
+			if len(p.pendingBatches) == 0 {
+				p.pendingBatches = nil
+			}
+			ok, paused := p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, pb.timeoutHits, allowRequeue)
+			if !ok || paused {
+				return ok, paused
+			}
 		}
-		pb := p.pendingBatch
-		p.pendingBatch = nil
-		return p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, allowRequeue)
 	}
 
-	// drainSnapshot drains at most maxSpans items (plus pendingBatch) so steady traffic
-	// cannot starve Flush() or shrink batches indefinitely.
-	drainSnapshot := func(maxSpans int, fullBatchesOnly bool, allowRequeue bool) bool {
-		if ok, paused := flushPending(allowRequeue); !ok || paused {
+	// drainSnapshot drains at most maxSpans items (plus pendingBatches) so steady traffic
+	// cannot starve Flush() or shrink batches indefinitely. maxSpans < 0 means unlimited.
+	drainSnapshot := func(maxSpans int, fullBatchesOnly bool, allowRequeue bool, respectErrBackpressure bool) bool {
+		if ok, paused := flushPending(allowRequeue, respectErrBackpressure); !ok || paused {
 			return ok && !paused
 		}
 		drained := 0
 		for {
-			if fullBatchesOnly && len(p.queue) < p.maxBatchSize {
-				return true
+			if respectErrBackpressure && p.errQueueBackpressured() {
+				return false
 			}
-			rem := maxSpans - drained
-			if maxSpans > 0 && rem <= 0 {
+			if fullBatchesOnly && (len(p.queue) < p.maxBatchSize || len(p.flushReq) > 0 || p.isClosed()) {
 				return true
 			}
 			limit := p.maxBatchSize
-			if maxSpans > 0 && rem < limit {
-				limit = rem
+			if maxSpans >= 0 {
+				rem := maxSpans - drained
+				if rem <= 0 {
+					return true
+				}
+				if rem < limit {
+					limit = rem
+				}
 			}
 			batch := p.drainBatchUpTo(limit)
 			if len(batch) == 0 {
 				return true
 			}
 			drained += len(batch)
-			ok, paused := p.exportBatch(batch, "", time.Time{}, allowRequeue)
+			ok, paused := p.exportBatch(batch, "", time.Time{}, 0, allowRequeue)
 			if !ok || paused {
 				return false
 			}
@@ -1112,27 +1369,33 @@ func (p *BatchSpanProcessor) run() {
 		select {
 		case <-p.batchReady:
 			expirePendingIfAgedOut()
-			if p.pendingBatch != nil && time.Now().Before(p.outageUntil) {
+			if p.errQueueBackpressured() {
+				continue
+			}
+			if len(p.pendingBatches) > 0 && time.Now().Before(p.outageUntil) {
 				continue
 			}
 			// Drain full batches promptly while keeping partial spans buffered until tick/Flush.
-			drainSnapshot(0, true, true)
+			drainSnapshot(-1, true, true, true)
 		case <-ticker.C:
 			expirePendingIfAgedOut()
-			if p.pendingBatch != nil && time.Now().Before(p.outageUntil) {
+			if p.errQueueBackpressured() {
+				continue
+			}
+			if len(p.pendingBatches) > 0 && time.Now().Before(p.outageUntil) {
 				continue
 			}
 			snap := len(p.queue)
-			if snap > 0 || p.pendingBatch != nil {
-				drainSnapshot(snap, false, true)
+			if snap > 0 || len(p.pendingBatches) > 0 {
+				drainSnapshot(snap, false, true, true)
 			}
 		case ack := <-p.flushReq:
 			expirePendingIfAgedOut()
 			snap := len(p.queue)
-			drainSnapshot(snap, false, true)
-			if p.pendingBatch != nil {
-				if p.pendingBatch.lastErr != nil {
-					ack <- fmt.Errorf("trajectdb flush incomplete: pending batch retained: %w", p.pendingBatch.lastErr)
+			drainSnapshot(snap, false, true, false)
+			if len(p.pendingBatches) > 0 {
+				if p.pendingBatches[0].lastErr != nil {
+					ack <- fmt.Errorf("trajectdb flush incomplete: pending batch retained: %w", p.pendingBatches[0].lastErr)
 				} else {
 					ack <- errors.New("trajectdb flush incomplete: pending batch retained")
 				}
@@ -1142,26 +1405,26 @@ func (p *BatchSpanProcessor) run() {
 			close(ack)
 		case <-p.stopCh:
 			// Final bounded drain; every export inherits shutdownDeadline and rootCtx.
-			if ok, _ := flushPending(false); ok {
+			if ok, _ := flushPending(false, false); ok {
 				for {
 					batch := p.drainBatchUpTo(p.maxBatchSize)
 					if len(batch) == 0 {
 						break
 					}
-					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, false); !keepGoing {
+					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false); !keepGoing {
 						break
 					}
 				}
 			}
-			var leftover []queuedSpan
-			if p.pendingBatch != nil {
-				leftover = append(leftover, p.pendingBatch.items...)
-				p.pendingBatch = nil
+			var leftover []json.RawMessage
+			for _, pb := range p.pendingBatches {
+				leftover = append(leftover, pb.items...)
 			}
+			p.pendingBatches = nil
 			leftover = append(leftover, p.drainAllRemaining()...)
 			if len(leftover) > 0 {
 				p.failedSpans.Add(int64(len(leftover)))
-				p.notifyExportError(snapshotQueuedSpans(leftover), errors.New("trajectdb BatchSpanProcessor closed with unsent spans"))
+				p.notifyExportErrorRaw(leftover, errors.New("trajectdb BatchSpanProcessor closed with unsent spans"))
 			}
 			// Unblock any pending flush waiter.
 			select {
@@ -1370,12 +1633,48 @@ func ParseRetryAfter(value string, maxDelay time.Duration, now time.Time) (time.
 	return 0, false
 }
 
+func resolveAllowedRedirect(currentRawURL string, status int, location string) (string, bool) {
+	if status != http.StatusTemporaryRedirect && status != http.StatusPermanentRedirect {
+		return "", false
+	}
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return "", false
+	}
+	curURL, err := url.Parse(currentRawURL)
+	if err != nil {
+		return "", false
+	}
+	locURL, err := url.Parse(loc)
+	if err != nil {
+		return "", false
+	}
+	nextURL := curURL.ResolveReference(locURL)
+	if nextURL.User != nil {
+		return "", false
+	}
+	curScheme := strings.ToLower(curURL.Scheme)
+	nextScheme := strings.ToLower(nextURL.Scheme)
+	if nextScheme != "http" && nextScheme != "https" {
+		return "", false
+	}
+	if curScheme == "https" && nextScheme != "https" {
+		return "", false
+	}
+	curHost := curURL.Hostname()
+	nextHost := nextURL.Hostname()
+	if curHost == "" || nextHost == "" || !strings.EqualFold(curHost, nextHost) {
+		return "", false
+	}
+	return nextURL.String(), true
+}
+
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
 	return c.doRawWithIdempotencyKey(ctx, method, path, payload, "")
 }
 
 func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path string, payload []byte, explicitIdempKey string) ([]byte, error) {
-	url := c.baseURL + path
+	initialURL := c.baseURL + path
 	idempKey := explicitIdempKey
 	mutating := method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 	canRetryAfterSend := true
@@ -1389,6 +1688,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 	}
 	var lastErr error
 	outcomeAmbiguous := false
+	const maxRedirects = 10
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			if outcomeAmbiguous && idempKey != "" {
@@ -1396,55 +1696,84 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			}
 			return nil, err
 		}
-		var bodyReader io.Reader
-		if payload != nil {
-			bodyReader = bytes.NewReader(payload)
-		}
-		var wroteRequest atomic.Bool
-		trace := &httptrace.ClientTrace{
-			WroteHeaders: func() { wroteRequest.Store(true) },
-			WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
-		}
-		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, url, bodyReader)
-		if err != nil {
-			return nil, err
-		}
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if c.apiKey != "" {
-			req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		}
-		if idempKey != "" {
-			req.Header.Set("Idempotency-Key", idempKey)
-		}
+		currentURL := initialURL
+		var (
+			resp     *http.Response
+			data     []byte
+			reqErr   error
+			readErr  error
+			sent     bool
+			fatalReq bool
+		)
+		for redirects := 0; ; redirects++ {
+			var bodyReader io.Reader
+			if payload != nil {
+				bodyReader = bytes.NewReader(payload)
+			}
+			var wroteRequest atomic.Bool
+			trace := &httptrace.ClientTrace{
+				WroteHeaders: func() { wroteRequest.Store(true) },
+				WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, currentURL, bodyReader)
+			if err != nil {
+				reqErr = err
+				fatalReq = true
+				break
+			}
+			if payload != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if c.apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+c.apiKey)
+			}
+			if idempKey != "" {
+				req.Header.Set("Idempotency-Key", idempKey)
+			}
 
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			sent := wroteRequest.Load()
+			resp, reqErr = c.httpClient.Do(req)
+			sent = wroteRequest.Load()
+			if reqErr != nil {
+				break
+			}
+			data, readErr = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				break
+			}
+			if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && redirects < maxRedirects {
+				if nextURL, ok := resolveAllowedRedirect(currentURL, resp.StatusCode, resp.Header.Get("Location")); ok {
+					currentURL = nextURL
+					continue
+				}
+			}
+			break
+		}
+		if fatalReq {
+			return nil, reqErr
+		}
+		if reqErr != nil {
+			lastErr = reqErr
 			if sent && mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
-			mayRetry := ((!sent) || canRetryAfterSend) && isRetryableOutageErr(err)
+			mayRetry := ((!sent) || canRetryAfterSend) && isRetryableRequestTransportErr(reqErr)
 			if mayRetry && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
 				}
 			}
 			if outcomeAmbiguous && idempKey != "" {
-				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err}
+				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr}
 			}
-			return nil, err
+			return nil, reqErr
 		}
-		data, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			if mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
-			if canRetryAfterSend && isRetryableOutageErr(readErr) && attempt < c.maxRetries && ctx.Err() == nil {
+			if canRetryAfterSend && isRetryableRequestTransportErr(readErr) && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
 				}
@@ -1611,21 +1940,40 @@ func (c *Client) QueryArrowIPC(ctx context.Context, sql string) ([]byte, error) 
 	return c.doRaw(ctx, http.MethodPost, "/api/v1/flight/query", b)
 }
 
-func resolveParquetTargetPath(outPath string) (targetPath string, existingMode os.FileMode, exists bool, isRegular bool, err error) {
+func resolveParquetTargetPath(outPath string) (targetPath string, targetFi os.FileInfo, exists bool, isRegular bool, err error) {
+	if resolved, evalErr := filepath.EvalSymlinks(outPath); evalErr == nil {
+		fi, statErr := os.Stat(resolved)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return resolved, nil, false, true, nil
+			}
+			return "", nil, false, false, statErr
+		}
+		if fi.IsDir() {
+			return "", fi, true, false, fmt.Errorf("trajectdb parquet output path %s is a directory", resolved)
+		}
+		return resolved, fi, true, fi.Mode().IsRegular(), nil
+	} else if !errors.Is(evalErr, os.ErrNotExist) {
+		return "", nil, false, false, evalErr
+	}
+
 	curr := outPath
 	const maxSymlinkHops = 40
 	for range maxSymlinkHops {
 		fi, lstatErr := os.Lstat(curr)
 		if lstatErr != nil {
 			if errors.Is(lstatErr, os.ErrNotExist) {
-				return curr, 0, false, true, nil
+				if realDir, dirErr := filepath.EvalSymlinks(filepath.Dir(curr)); dirErr == nil {
+					curr = filepath.Join(realDir, filepath.Base(curr))
+				}
+				return curr, nil, false, true, nil
 			}
-			return "", 0, false, false, lstatErr
+			return "", nil, false, false, lstatErr
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			linkDest, rlErr := os.Readlink(curr)
 			if rlErr != nil {
-				return "", 0, false, false, rlErr
+				return "", nil, false, false, rlErr
 			}
 			if !filepath.IsAbs(linkDest) {
 				linkDest = filepath.Join(filepath.Dir(curr), linkDest)
@@ -1634,20 +1982,23 @@ func resolveParquetTargetPath(outPath string) (targetPath string, existingMode o
 			continue
 		}
 		if fi.IsDir() {
-			return "", 0, true, false, fmt.Errorf("trajectdb parquet output path %s is a directory", curr)
+			return "", fi, true, false, fmt.Errorf("trajectdb parquet output path %s is a directory", curr)
 		}
-		return curr, fi.Mode().Perm(), true, fi.Mode().IsRegular(), nil
+		return curr, fi, true, fi.Mode().IsRegular(), nil
 	}
-	return "", 0, false, false, fmt.Errorf("trajectdb parquet output path %s: too many levels of symbolic links", outPath)
+	return "", nil, false, false, fmt.Errorf("trajectdb parquet output path %s: too many levels of symbolic links", outPath)
 }
 
 func writeParquetAtomic(outPath string, raw []byte) error {
-	targetPath, existingMode, exists, isRegular, err := resolveParquetTargetPath(outPath)
+	targetPath, targetFi, exists, isRegular, err := resolveParquetTargetPath(outPath)
 	if err != nil {
 		return err
 	}
 	if exists && !isRegular {
-		return os.WriteFile(targetPath, raw, existingMode)
+		return os.WriteFile(targetPath, raw, targetFi.Mode().Perm())
+	}
+	if exists && targetOwnedByOtherUser(targetFi) {
+		return os.WriteFile(targetPath, raw, 0o644)
 	}
 	dir := filepath.Dir(targetPath)
 	var tmp *os.File
@@ -1670,7 +2021,7 @@ func writeParquetAtomic(outPath string, raw []byte) error {
 		}
 	}
 	if err != nil {
-		return err
+		return os.WriteFile(targetPath, raw, 0o644)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -1679,6 +2030,14 @@ func writeParquetAtomic(outPath string, raw []byte) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	if exists {
+		if tmpFi, statErr := tmp.Stat(); statErr == nil && fileOwnerDiffers(targetFi, tmpFi) {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			cleanup = false
+			return os.WriteFile(targetPath, raw, 0o644)
+		}
+	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return err
@@ -1691,18 +2050,23 @@ func writeParquetAtomic(outPath string, raw []byte) error {
 		return err
 	}
 	if exists {
-		if err := os.Chmod(tmpPath, existingMode); err != nil {
-			return err
+		if err := os.Chmod(tmpPath, targetFi.Mode().Perm()); err != nil {
+			_ = os.Remove(tmpPath)
+			cleanup = false
+			return os.WriteFile(targetPath, raw, 0o644)
 		}
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
+		_ = os.Remove(tmpPath)
+		cleanup = false
+		return os.WriteFile(targetPath, raw, 0o644)
 	}
 	cleanup = false
 	return nil
 }
 
 // ExportParquet exports a SQL/ATQL query result directly as Zstd-compressed Apache Parquet v2.
+// When writing outPath fails, the fetched Parquet bytes are still returned alongside the error.
 func (c *Client) ExportParquet(ctx context.Context, sql string, outPath string) ([]byte, error) {
 	b, err := json.Marshal(map[string]string{"sql": sql})
 	if err != nil {
@@ -1714,7 +2078,7 @@ func (c *Client) ExportParquet(ctx context.Context, sql string, outPath string) 
 	}
 	if outPath != "" {
 		if err := writeParquetAtomic(outPath, raw); err != nil {
-			return nil, err
+			return raw, err
 		}
 	}
 	return raw, nil

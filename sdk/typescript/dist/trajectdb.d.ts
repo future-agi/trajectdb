@@ -18,6 +18,11 @@ export interface BatchSpanProcessorOptions {
     onExportError?: (batch: SpanPayload[], error: unknown) => void;
 }
 export interface TrajectClientOptions {
+    /**
+     * TrajectDB server base URL (default `"http://127.0.0.1:4318"`).
+     * HTTP 307 and 308 redirects are followed only to the same host name and
+     * never from `https` to `http`; all other redirects are refused.
+     */
     baseUrl?: string;
     apiKey?: string;
     timeoutMs?: number;
@@ -415,6 +420,9 @@ export declare class BatchSpanProcessor {
     private readonly onDrop?;
     private readonly onExportError?;
     private readonly queue;
+    private enqueuedCount;
+    private finishedCount;
+    private readonly flushWaiters;
     private pendingBatch?;
     private outageAttempt;
     private outageUntilMs;
@@ -427,6 +435,9 @@ export declare class BatchSpanProcessor {
     droppedSpans: number;
     failedSpans: number;
     constructor(client: TrajectClient, opts?: BatchSpanProcessorOptions);
+    private markFinished;
+    private parseSpansForCallback;
+    private notifyExportErrorRaw;
     private expirePendingBatchIfAgedOut;
     get exported_spans(): number;
     get dropped_spans(): number;
@@ -446,10 +457,12 @@ export declare class TrajectClient {
     private readonly maxRetries;
     private readonly backoffBaseMs;
     private readonly backoffMaxMs;
-    private readonly httpAgent?;
-    private readonly httpsAgent?;
+    private readonly tlsOptions;
+    private httpAgent?;
+    private httpsAgent?;
     readonly batchProcessor?: BatchSpanProcessor;
     constructor(opts?: TrajectClientOptions);
+    private getAgentForProtocol;
     get failedSpans(): number;
     get droppedSpans(): number;
     enqueueSpan(span: SpanPayload): boolean;

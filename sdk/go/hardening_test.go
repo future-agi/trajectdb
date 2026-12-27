@@ -2,13 +2,16 @@ package trajectdb
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -832,4 +835,768 @@ func TestPendingBatchExpiresAtMaxBatchAgeAndUnblocksLaterSpans(t *testing.T) {
 	if received.Load() != 1 {
 		t.Fatalf("expected 1 recovered span delivered, got %d", received.Load())
 	}
+}
+
+type customJSONTraceID [16]byte
+
+func (id customJSONTraceID) MarshalJSON() ([]byte, error) {
+	return json.Marshal(fmt.Sprintf("%x", [16]byte(id)))
+}
+
+type customJSONSpanID [8]byte
+
+func (id customJSONSpanID) MarshalJSON() ([]byte, error) {
+	return json.Marshal(fmt.Sprintf("%x", [8]byte(id)))
+}
+
+type namedTraceID string
+type namedSpanID string
+
+func TestEnqueuePreservesNonStringIDsAndIdField(t *testing.T) {
+	var mu sync.Mutex
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body struct {
+			Spans []map[string]any `json:"spans"`
+		}
+		_ = unmarshalJSONLossless(raw, &body)
+		mu.Lock()
+		got = append(got, body.Spans...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ingested":1}`))
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(ClientConfig{
+		BaseURL:            srv.URL,
+		DisableRetries:     true,
+		BatchExport:        true,
+		BatchSize:          16,
+		BatchFlushInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.Close()
+
+	// 1. Custom MarshalJSON types (e.g. OpenTelemetry TraceID/SpanID or uuid.UUID)
+	var ctid customJSONTraceID
+	for i := range ctid {
+		ctid[i] = byte(i + 1)
+	}
+	var csid customJSONSpanID
+	for i := range csid {
+		csid[i] = byte(0xa0 + i)
+	}
+	wantCTID := fmt.Sprintf("%x", [16]byte(ctid))
+	wantCSID := fmt.Sprintf("%x", [8]byte(csid))
+
+	// 2. Named string types
+	ntid := namedTraceID("11223344556677889900aabbccddeeff")
+	nsid := namedSpanID("1122334455667788")
+
+	// 3. String pointers (non-nil preserved, nil replaced)
+	ptrTrace := "ffeeddccbbaa00998877665544332211"
+	ptrSpan := "8877665544332211"
+	var nilTrace *string
+
+	// 4. Span with `id` only (must NOT synthesize a random `span_id`)
+	idOnlyTrace := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	spans := []map[string]any{
+		{"name": "marshal_json", "trace_id": ctid, "span_id": csid},
+		{"name": "named_string", "trace_id": ntid, "span_id": nsid},
+		{"name": "pointer_set", "trace_id": &ptrTrace, "span_id": &ptrSpan},
+		{"name": "pointer_nil", "trace_id": nilTrace, "span_id": "   "},
+		{"name": "id_only", "trace_id": idOnlyTrace, "id": "custom-span-id-42"},
+	}
+	for _, sp := range spans {
+		if !cli.EnqueueSpan(sp) {
+			t.Fatalf("EnqueueSpan(%v) returned false", sp["name"])
+		}
+	}
+	if err := cli.BatchProcessor.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != len(spans) {
+		t.Fatalf("got %d spans, want %d", len(got), len(spans))
+	}
+	if got[0]["trace_id"] != wantCTID || got[0]["span_id"] != wantCSID {
+		t.Fatalf("MarshalJSON IDs replaced: got (%v, %v), want (%s, %s)", got[0]["trace_id"], got[0]["span_id"], wantCTID, wantCSID)
+	}
+	if got[1]["trace_id"] != string(ntid) || got[1]["span_id"] != string(nsid) {
+		t.Fatalf("named string IDs replaced: got (%v, %v), want (%s, %s)", got[1]["trace_id"], got[1]["span_id"], ntid, nsid)
+	}
+	if got[2]["trace_id"] != ptrTrace || got[2]["span_id"] != ptrSpan {
+		t.Fatalf("pointer IDs replaced: got (%v, %v), want (%s, %s)", got[2]["trace_id"], got[2]["span_id"], ptrTrace, ptrSpan)
+	}
+	if tid, ok := got[3]["trace_id"].(string); !ok || len(tid) != 32 {
+		t.Fatalf("nil trace_id pointer should be populated with 32-hex trace_id, got %#v", got[3]["trace_id"])
+	}
+	if sid, ok := got[3]["span_id"].(string); !ok || len(sid) != 16 {
+		t.Fatalf("blank span_id should be populated with 16-hex span_id, got %#v", got[3]["span_id"])
+	}
+	if got[4]["trace_id"] != idOnlyTrace || got[4]["id"] != "custom-span-id-42" {
+		t.Fatalf("id_only span altered: %#v", got[4])
+	}
+	if _, hasSpanID := got[4]["span_id"]; hasSpanID {
+		t.Fatalf("span with `id` must NOT have random `span_id` added: %#v", got[4])
+	}
+}
+
+type funcRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f funcRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDNSLookupRetriesAndWindowsPortableOutageClassification(t *testing.T) {
+	// 1. Unit checks for DNS, OpError (Windows-portable), TLS alert OpError, and idle conn error.
+	permDNS := &net.OpError{
+		Op:  "dial",
+		Net: "tcp",
+		Err: &net.DNSError{Err: "no such host", Name: "bad.invalid", IsNotFound: true},
+	}
+	tempDNS := &net.OpError{
+		Op:  "dial",
+		Net: "tcp",
+		Err: &net.DNSError{Err: "temporary failure", Name: "flaky.invalid", IsTemporary: true},
+	}
+	timeoutDNS := &net.OpError{
+		Op:  "dial",
+		Net: "tcp",
+		Err: &net.DNSError{Err: "i/o timeout", Name: "slow.invalid", IsTimeout: true},
+	}
+	if !isRetryableRequestTransportErr(permDNS) {
+		t.Fatalf("permanent DNSError must still be retried inside a request")
+	}
+	if isRetryableOutageErr(permDNS) {
+		t.Fatalf("permanent DNSError (no such host) must NOT be retained as an outage")
+	}
+	if !isRetryableOutageErr(tempDNS) {
+		t.Fatalf("temporary DNSError must be retained as an outage")
+	}
+	if !isRetryableOutageErr(timeoutDNS) {
+		t.Fatalf("timeout DNSError must be retained as an outage")
+	}
+
+	// Windows-portable *net.OpError with Op dial/read/write and non-POSIX inner error
+	for _, op := range []string{"dial", "read", "write"} {
+		opErr := &net.OpError{Op: op, Net: "tcp", Err: errors.New("wsaeconnreset")}
+		if !isRetryableOutageErr(opErr) {
+			t.Fatalf("*net.OpError{Op:%q} must be classified as retryable outage", op)
+		}
+	}
+	// TLS alerts wrapped in OpError have a different Op ("remote error") and tls.AlertError
+	tlsOpErr := &net.OpError{Op: "remote error", Net: "tcp", Err: tls.AlertError(40)}
+	if isRetryableOutageErr(tlsOpErr) {
+		t.Fatalf("TLS alert OpError must NOT be classified as retryable outage")
+	}
+	// Idle keep-alive close string
+	if !isRetryableOutageErr(errors.New("Post \"http://127.0.0.1\": http: server closed idle connection")) {
+		t.Fatalf("http: server closed idle connection must be classified as retryable outage")
+	}
+
+	// 2. Permanent DNS lookup error retries 4 times inside request, then fails immediately without retaining batch.
+	var permTries atomic.Int32
+	permCli, err := NewClient(ClientConfig{
+		BaseURL:            "http://nonexistent.invalid:4318",
+		MaxRetries:         3,
+		BackoffBase:        5 * time.Millisecond,
+		BackoffMax:         10 * time.Millisecond,
+		BatchExport:        true,
+		BatchSize:          4,
+		BatchFlushInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(permDNS): %v", err)
+	}
+	permCli.httpClient.Transport = funcRoundTripper(func(r *http.Request) (*http.Response, error) {
+		permTries.Add(1)
+		return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: permDNS}
+	})
+	defer permCli.Close()
+
+	permCli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "perm_dns"})
+	if err := permCli.BatchProcessor.Flush(context.Background()); err != nil {
+		t.Fatalf("permanent DNS error must not stay pending on Flush, got: %v", err)
+	}
+	if permTries.Load() != 4 {
+		t.Fatalf("permanent DNS error must try 4 times (1+3 retries), got %d", permTries.Load())
+	}
+	if permCli.FailedSpans() != 1 {
+		t.Fatalf("permanent DNS error must increment FailedSpans to 1, got %d", permCli.FailedSpans())
+	}
+
+	// 3. Temporary DNS lookup error retries inside request AND retains batch until DNS recovers.
+	var tempTries atomic.Int32
+	var dnsDown atomic.Bool
+	dnsDown.Store(true)
+	tempCli, err := NewClient(ClientConfig{
+		BaseURL:            "http://flaky.invalid:4318",
+		MaxRetries:         1,
+		BackoffBase:        5 * time.Millisecond,
+		BackoffMax:         10 * time.Millisecond,
+		BatchExport:        true,
+		BatchSize:          4,
+		BatchFlushInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(tempDNS): %v", err)
+	}
+	tempCli.httpClient.Transport = funcRoundTripper(func(r *http.Request) (*http.Response, error) {
+		tempTries.Add(1)
+		if dnsDown.Load() {
+			return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: tempDNS}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ingested":1}`)),
+			Request:    r,
+		}, nil
+	})
+	defer tempCli.Close()
+
+	tempCli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "temp_dns"})
+	if err := tempCli.BatchProcessor.Flush(context.Background()); err == nil {
+		t.Fatalf("temporary DNS error must retain batch and return error from Flush")
+	}
+	if tempTries.Load() != 2 || tempCli.FailedSpans() != 0 {
+		t.Fatalf("temporary DNS error: tries=%d failed=%d, want 2/0", tempTries.Load(), tempCli.FailedSpans())
+	}
+	dnsDown.Store(false)
+	if err := tempCli.BatchProcessor.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush after DNS recovery failed: %v", err)
+	}
+	if tempCli.BatchProcessor.ExportedSpans() != 1 {
+		t.Fatalf("expected 1 exported span after DNS recovery, got %d", tempCli.BatchProcessor.ExportedSpans())
+	}
+}
+
+func TestRedirect307And308SameHostPolicy(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth string
+	var gotIdemp string
+	var gotBody string
+	var gotMethod string
+
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotIdemp = r.Header.Get("Idempotency-Key")
+		gotBody = string(b)
+		gotMethod = r.Method
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"accepted":1}`))
+	}))
+	defer tlsTarget.Close()
+
+	// 1. HTTP -> HTTPS 307 and 308 on same host name (127.0.0.1) ARE followed, preserving POST body & headers.
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Location", tlsTarget.URL+r.URL.RequestURI())
+			w.WriteHeader(status)
+		}))
+		cli, err := NewClient(ClientConfig{
+			BaseURL:        redirector.URL,
+			APIKey:         "secret-key",
+			InsecureSkip:   true,
+			DisableRetries: true,
+		})
+		if err != nil {
+			redirector.Close()
+			t.Fatalf("NewClient(%d): %v", status, err)
+		}
+		res, err := cli.IngestSpan(context.Background(), map[string]any{"trace_id": NewTraceID(), "name": "redir_ok"})
+		cli.Close()
+		redirector.Close()
+		if err != nil || res["accepted"] != json.Number("1") {
+			t.Fatalf("HTTP %d same-host http->https redirect failed: res=%v err=%v", status, res, err)
+		}
+		mu.Lock()
+		if gotMethod != http.MethodPost || gotAuth != "Bearer secret-key" || gotIdemp == "" || !strings.Contains(gotBody, "redir_ok") {
+			t.Fatalf("HTTP %d redirect dropped request metadata: method=%q auth=%q idemp=%q body=%q", status, gotMethod, gotAuth, gotIdemp, gotBody)
+		}
+		mu.Unlock()
+	}
+
+	// 2. HTTPS -> HTTP 307 and 308 downgrade on same host MUST be refused.
+	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"accepted":1}`))
+	}))
+	defer plainTarget.Close()
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		httpsDowngrade := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Location", plainTarget.URL+r.URL.RequestURI())
+			w.WriteHeader(status)
+		}))
+		cli, err := NewClient(ClientConfig{
+			BaseURL:        httpsDowngrade.URL,
+			InsecureSkip:   true,
+			DisableRetries: true,
+		})
+		if err != nil {
+			httpsDowngrade.Close()
+			t.Fatalf("NewClient(downgrade %d): %v", status, err)
+		}
+		_, err = cli.IngestSpan(context.Background(), map[string]any{"trace_id": NewTraceID(), "name": "downgrade"})
+		cli.Close()
+		httpsDowngrade.Close()
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != status {
+			t.Fatalf("HTTPS->HTTP %d downgrade must be refused, got %v", status, err)
+		}
+	}
+
+	// 3. 307/308 to a different host name MUST be refused; 301/302 on same host MUST be refused.
+	for _, tc := range []struct {
+		name   string
+		status int
+		loc    string
+	}{
+		{"diff_host_307", http.StatusTemporaryRedirect, "https://other.example.test/api/v1/spans"},
+		{"diff_host_308", http.StatusPermanentRedirect, "https://other.example.test/api/v1/spans"},
+		{"same_host_301", http.StatusMovedPermanently, tlsTarget.URL + "/api/v1/spans"},
+		{"same_host_302", http.StatusFound, tlsTarget.URL + "/api/v1/spans"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Location", tc.loc)
+			w.WriteHeader(tc.status)
+		}))
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, InsecureSkip: true, DisableRetries: true})
+		if err != nil {
+			srv.Close()
+			t.Fatalf("NewClient(%s): %v", tc.name, err)
+		}
+		_, err = cli.IngestSpan(context.Background(), map[string]any{"trace_id": NewTraceID(), "name": tc.name})
+		cli.Close()
+		srv.Close()
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != tc.status {
+			t.Fatalf("%s must be refused with HTTP %d, got %v", tc.name, tc.status, err)
+		}
+	}
+}
+
+func TestGoSmallHardeningFixes(t *testing.T) {
+	// 1. EnqueueSpan(nil) returns false and does not store an empty span.
+	t.Run("EnqueueNilReturnsFalse", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ingested":1}`))
+		}))
+		defer srv.Close()
+
+		cli, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			DisableRetries:     true,
+			BatchExport:        true,
+			BatchFlushInterval: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		if cli.EnqueueSpan(nil) {
+			t.Fatalf("EnqueueSpan(nil) must return false")
+		}
+		if err := cli.BatchProcessor.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if calls.Load() != 0 || cli.BatchProcessor.ExportedSpans() != 0 {
+			t.Fatalf("EnqueueSpan(nil) must not export anything: calls=%d exported=%d", calls.Load(), cli.BatchProcessor.ExportedSpans())
+		}
+	})
+
+	// 2. Unmarshalable span passes a field-by-field copy to OnExportError (race-safe under mutation).
+	t.Run("UnmarshalableSpanCopiesMapFieldByField", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ingested":1}`))
+		}))
+		defer srv.Close()
+
+		cbDone := make(chan map[string]any, 1)
+		cli, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			DisableRetries:     true,
+			BatchExport:        true,
+			BatchFlushInterval: time.Minute,
+			OnExportError: func(batch []map[string]any, _ error) {
+				time.Sleep(20 * time.Millisecond)
+				if len(batch) == 1 {
+					cbDone <- batch[0]
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		nested := map[string]any{"k": "orig"}
+		bad := map[string]any{"name": "bad", "nested": nested, "ch": make(chan int)}
+		if cli.EnqueueSpan(bad) {
+			t.Fatalf("unmarshalable span must return false")
+		}
+		// Mutate caller's map immediately to detect aliasing under -race.
+		bad["name"] = "mutated"
+		nested["k"] = "mutated_nested"
+
+		select {
+		case got := <-cbDone:
+			if got["name"] != "bad" {
+				t.Fatalf("callback saw mutated top-level map: %v", got["name"])
+			}
+			if nm, ok := got["nested"].(map[string]any); !ok || nm["k"] != "orig" {
+				t.Fatalf("callback saw mutated nested map: %#v", got["nested"])
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for OnExportError")
+		}
+	})
+
+	// 3. OnExportError queue backpressure pauses normal drains until callback drains, so OnDrop fires; Flush/Close continue.
+	t.Run("OnExportErrorQueueBoundedTriggersOnDrop", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"fail"}`))
+		}))
+		defer srv.Close()
+
+		blockCb := make(chan struct{})
+		cbEntered := make(chan struct{}, 1)
+		var dropped atomic.Int32
+		cli, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			DisableRetries:     true,
+			BatchExport:        true,
+			BatchSize:          1,
+			MaxQueueSize:       2,
+			BatchFlushInterval: 50 * time.Millisecond,
+			OnDrop: func(_ map[string]any) {
+				dropped.Add(1)
+			},
+			OnExportError: func(_ []map[string]any, _ error) {
+				select {
+				case cbEntered <- struct{}{}:
+				default:
+				}
+				<-blockCb
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() {
+			select {
+			case <-blockCb:
+			default:
+				close(blockCb)
+			}
+			cli.Close()
+		}()
+
+		// Trigger first 2 failing exports so errQueuedSpans reaches MaxQueueSize (2).
+		cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "f1"})
+		select {
+		case <-cbEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("OnExportError never entered")
+		}
+		cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "f2"})
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && cli.FailedSpans() < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if cli.FailedSpans() < 2 {
+			t.Fatalf("expected 2 failed spans queued in callback, got %d", cli.FailedSpans())
+		}
+
+		// Now errQueue has MaxQueueSize (2) spans waiting: normal drains are skipped, so filling queue triggers OnDrop.
+		sawDrop := false
+		for i := 0; i < 6; i++ {
+			if !cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": fmt.Sprintf("fill-%d", i)}) {
+				sawDrop = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !sawDrop || dropped.Load() == 0 {
+			t.Fatalf("expected OnDrop when OnExportError queue reached MaxQueueSize: sawDrop=%v dropped=%d", sawDrop, dropped.Load())
+		}
+
+		// Flush still proceeds (does not hang because of backpressure) once callback is unblocked.
+		close(blockCb)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := cli.BatchProcessor.Flush(ctx); err != nil {
+			t.Fatalf("Flush after unblocking OnExportError failed: %v", err)
+		}
+	})
+
+	// 4. Kept batch that times out twice splits into halves with new idempotency keys.
+	t.Run("KeptBatchSplitsAfterTwoTimeoutsWithNewKeys", func(t *testing.T) {
+		var mu sync.Mutex
+		type reqRecord struct {
+			count int
+			key   string
+		}
+		var records []reqRecord
+		var exported atomic.Int32
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var body struct {
+				Spans []map[string]any `json:"spans"`
+			}
+			_ = json.Unmarshal(raw, &body)
+			mu.Lock()
+			records = append(records, reqRecord{count: len(body.Spans), key: r.Header.Get("Idempotency-Key")})
+			mu.Unlock()
+			if len(body.Spans) > 2 {
+				select {
+				case <-unblock:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			exported.Add(int32(len(body.Spans)))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ingested":2}`))
+		}))
+		defer func() {
+			close(unblock)
+			srv.Close()
+		}()
+
+		cli, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			Timeout:            60 * time.Millisecond,
+			MaxRetries:         1,
+			BackoffBase:        10 * time.Millisecond,
+			BackoffMax:         20 * time.Millisecond,
+			BatchExport:        true,
+			BatchSize:          4,
+			BatchFlushInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		for i := 0; i < 4; i++ {
+			if !cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": fmt.Sprintf("split-%d", i)}) {
+				t.Fatalf("enqueue %d failed", i)
+			}
+		}
+		// Wait briefly for batchReady to trigger first attempt, or drive deterministically via Flush.
+		// Flush #1 (or #2 if batchReady already fired timeout #1): keep flushing up to 4 times until success.
+		var flushErr error
+		for i := 0; i < 4; i++ {
+			flushErr = cli.BatchProcessor.Flush(context.Background())
+			if flushErr == nil {
+				break
+			}
+		}
+		if flushErr != nil {
+			t.Fatalf("expected split halves to succeed, last Flush err: %v", flushErr)
+		}
+		if exported.Load() != 4 || cli.BatchProcessor.ExportedSpans() != 4 {
+			t.Fatalf("expected all 4 spans exported after split: server=%d sdk=%d", exported.Load(), cli.BatchProcessor.ExportedSpans())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		origKeys := map[string]bool{}
+		splitKeys := map[string]bool{}
+		for _, rec := range records {
+			if rec.count == 4 {
+				origKeys[rec.key] = true
+			} else if rec.count == 2 {
+				splitKeys[rec.key] = true
+			}
+		}
+		if len(origKeys) != 1 {
+			t.Fatalf("expected 1 key for 4-span attempts before split, got %v", origKeys)
+		}
+		if len(splitKeys) != 2 {
+			t.Fatalf("expected 2 distinct keys for split 2-span halves, got %v", splitKeys)
+		}
+		for sk := range splitKeys {
+			if origKeys[sk] {
+				t.Fatalf("split half reused original idempotency key %q", sk)
+			}
+		}
+	})
+
+	// 5. Concurrent EnqueueSpan + Close never loses an accepted span.
+	t.Run("EnqueueBesideCloseNeverLosesAcceptedSpan", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ingested":1}`))
+		}))
+		defer srv.Close()
+
+		for iter := 0; iter < 5; iter++ {
+			cli, err := NewClient(ClientConfig{
+				BaseURL:            srv.URL,
+				DisableRetries:     true,
+				BatchExport:        true,
+				BatchSize:          8,
+				MaxQueueSize:       1000,
+				BatchFlushInterval: 50 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			var accepted atomic.Int64
+			var wg sync.WaitGroup
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := 0; i < 40; i++ {
+						if cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "race"}) {
+							accepted.Add(1)
+						}
+					}
+				}()
+			}
+			time.Sleep(time.Millisecond)
+			_ = cli.BatchProcessor.Shutdown(2 * time.Second)
+			wg.Wait()
+			cli.Close()
+			done := cli.BatchProcessor.ExportedSpans() + cli.FailedSpans()
+			if done != accepted.Load() {
+				t.Fatalf("iter %d lost spans beside Close: accepted=%d exported=%d failed=%d",
+					iter, accepted.Load(), cli.BatchProcessor.ExportedSpans(), cli.FailedSpans())
+			}
+		}
+	})
+
+	// 6. Flush when queue is empty at flush start must return promptly under steady traffic (0 != unlimited).
+	t.Run("FlushWithEmptyQueueSnapshotReturnsPromptlyUnderSteadyTraffic", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			time.Sleep(15 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ingested":1}`))
+		}))
+		defer srv.Close()
+
+		cli, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			DisableRetries:     true,
+			BatchExport:        true,
+			BatchSize:          1,
+			BatchFlushInterval: time.Hour,
+			MaxQueueSize:       1000,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		// Queue is empty at the exact moment Flush runs, while a producer immediately streams spans.
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cli.EnqueueSpan(map[string]any{"trace_id": NewTraceID(), "name": "stream"})
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		err = cli.BatchProcessor.Flush(ctx)
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("Flush with 0-snapshot under steady traffic timed out / failed: %v", err)
+		}
+	})
+
+	// 7. Parquet export: non-regular file (/dev/null), read-only dir fallback, and returning bytes on error.
+	t.Run("ParquetDirectFallbackAndBytesOnError", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permissions and /dev/null vary on Windows")
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("PAR1_FALLBACK_PAR1"))
+		}))
+		defer srv.Close()
+
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, DisableRetries: true})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		// Non-regular file (/dev/null) writes directly.
+		if b, err := cli.ExportParquet(context.Background(), "SELECT 1", "/dev/null"); err != nil || string(b) != "PAR1_FALLBACK_PAR1" {
+			t.Fatalf("ExportParquet(/dev/null) = (%q, %v)", string(b), err)
+		}
+
+		// Read-only parent directory with existing writable file falls back to direct write.
+		roDir := filepath.Join(t.TempDir(), "ro")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatalf("mkdir roDir: %v", err)
+		}
+		target := filepath.Join(roDir, "existing.parquet")
+		if err := os.WriteFile(target, []byte("OLD"), 0o644); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatalf("chmod roDir: %v", err)
+		}
+		defer func() { _ = os.Chmod(roDir, 0o755) }()
+		if os.Geteuid() != 0 {
+			if _, err := cli.ExportParquet(context.Background(), "SELECT 1", target); err != nil {
+				t.Fatalf("ExportParquet in read-only dir with writable file must fall back: %v", err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil || string(got) != "PAR1_FALLBACK_PAR1" {
+				t.Fatalf("fallback content = %q (err=%v)", string(got), err)
+			}
+		}
+
+		// Error writing to directory still returns fetched Parquet bytes.
+		dirPath := t.TempDir()
+		raw, err := cli.ExportParquet(context.Background(), "SELECT 1", dirPath)
+		if err == nil {
+			t.Fatalf("ExportParquet to directory must fail")
+		}
+		if string(raw) != "PAR1_FALLBACK_PAR1" {
+			t.Fatalf("ExportParquet must return fetched bytes on write error, got %q", string(raw))
+		}
+	})
 }

@@ -719,6 +719,443 @@ async function testRetryTimerKeepsShortLivedProcessAlive(): Promise<void> {
   }
 }
 
+async function testEnqueuePreservesCustomJsonIdsAndIdField(): Promise<void> {
+  const received: Array<Record<string, unknown>> = [];
+  const srv = await startServer(async (req, res) => {
+    const body = JSON.parse((await readBody(req)).toString("utf8")) as {
+      spans: Array<Record<string, unknown>>;
+    };
+    received.push(...body.spans);
+    const out = Buffer.from(`{"ingested":${body.spans.length}}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+
+  type NamedTraceId = string & { readonly __brand?: "TraceId" };
+  type NamedSpanId = string & { readonly __brand?: "SpanId" };
+
+  class CustomJsonId {
+    private readonly value: string;
+    constructor(value: string) {
+      this.value = value;
+    }
+    toJSON(): string {
+      return this.value;
+    }
+  }
+
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  try {
+    for (const [label, ClientCtor] of ctors) {
+      received.length = 0;
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchFlushMs: 60_000,
+      });
+      try {
+        const namedTrace = "11223344556677889900aabbccddeeff" as NamedTraceId;
+        const namedSpan = "1122334455667788" as NamedSpanId;
+        const boxedTrace = new String("aabbccddeeff00112233445566778899");
+        const boxedSpan = new String("0011223344556677");
+
+        // 1. Custom type with toJSON() (MarshalJSON equivalent)
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: new CustomJsonId("0102030405060708090a0b0c0d0e0f10") as unknown as string,
+            span_id: new CustomJsonId("a0a1a2a3a4a5a6a7") as unknown as string,
+            name: `tojson_${label}`,
+          }),
+          true
+        );
+        // 2. Named/branded string type
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: namedTrace,
+            span_id: namedSpan,
+            name: `named_${label}`,
+          }),
+          true
+        );
+        // 3. Boxed String wrapper (non-primitive string reference)
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: boxedTrace as unknown as string,
+            span_id: boxedSpan as unknown as string,
+            name: `boxed_${label}`,
+          }),
+          true
+        );
+        // 4. Span with `id` only (must NOT synthesize a random `span_id`)
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "c".repeat(32),
+            id: "span-via-id-only",
+            name: `id_only_${label}`,
+          }),
+          true
+        );
+        // 5. Null/blank trace_id and span_id still populated
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: null as unknown as string,
+            span_id: "   ",
+            name: `blank_${label}`,
+          }),
+          true
+        );
+
+        assert.equal(await client.batchProcessor!.flush(3_000), true);
+        assert.equal(received.length, 5);
+        assert.equal(received[0].trace_id, "0102030405060708090a0b0c0d0e0f10", `${label}: toJSON trace_id`);
+        assert.equal(received[0].span_id, "a0a1a2a3a4a5a6a7", `${label}: toJSON span_id`);
+        assert.equal(received[1].trace_id, namedTrace, `${label}: named trace_id`);
+        assert.equal(received[1].span_id, namedSpan, `${label}: named span_id`);
+        assert.equal(received[2].trace_id, "aabbccddeeff00112233445566778899", `${label}: boxed trace_id`);
+        assert.equal(received[2].span_id, "0011223344556677", `${label}: boxed span_id`);
+        assert.equal(received[3].id, "span-via-id-only", `${label}: id preserved`);
+        assert.equal("span_id" in received[3], false, `${label}: id-only span must not gain random span_id`);
+        assert.equal(typeof received[4].trace_id, "string");
+        assert.equal((received[4].trace_id as string).length, 32);
+        assert.equal(typeof received[4].span_id, "string");
+        assert.equal((received[4].span_id as string).length, 16);
+      } finally {
+        await client.closeAsync(1_000);
+      }
+    }
+  } finally {
+    await srv.close();
+  }
+}
+
+async function testDnsLookupRetriesAndRetention(): Promise<void> {
+  // 1. Permanent DNS lookup error (ENOTFOUND): retried 4 times inside request, NOT retained as outage.
+  let permAttempts = 0;
+  const makeDnsErr = (code: string): NodeJS.ErrnoException => {
+    const e = new Error(`getaddrinfo ${code} bad.invalid`) as NodeJS.ErrnoException;
+    e.code = code;
+    e.syscall = "getaddrinfo";
+    return e;
+  };
+
+  // Use a custom httpAgent lookup hook with a non-IP hostname so Node invokes `lookup`
+  // through the real http.request path without monkey-patching module exports.
+  type LookupCb = (
+    err: NodeJS.ErrnoException | null,
+    addr?: string | Array<{ address: string; family: number }>,
+    family?: number
+  ) => void;
+  const attachLookup = (
+    client: TrajectClient,
+    lookupFn: (opts: { all?: boolean } | undefined, cb: LookupCb) => void
+  ) => {
+    const agent = (client as unknown as { httpAgent: http.Agent }).httpAgent;
+    const origCreate = agent.createConnection.bind(agent);
+    (agent as unknown as { createConnection: (opts: Record<string, unknown>, cb?: unknown) => unknown }).createConnection = (
+      opts: Record<string, unknown>,
+      cb?: unknown
+    ) => {
+      const customOpts = {
+        ...opts,
+        lookup: (_host: string, lopts: unknown, done: LookupCb) => {
+          const cbFn = typeof lopts === "function" ? (lopts as LookupCb) : done;
+          const optObj = typeof lopts === "object" && lopts !== null ? (lopts as { all?: boolean }) : undefined;
+          lookupFn(optObj, cbFn);
+        },
+      };
+      return origCreate(customOpts as never, cb as never);
+    };
+  };
+
+  // Permanent ENOTFOUND: 4 attempts inside request (1 + 3 retries), then fails immediately (not pending).
+  const permClient = new TrajectClient({
+    baseUrl: "http://nonexistent.invalid:4318",
+    maxRetries: 3,
+    backoffBaseMs: 5,
+    backoffMaxMs: 10,
+    batchExport: true,
+    batchSize: 4,
+    batchFlushMs: 60_000,
+  });
+  attachLookup(permClient, (_opts, done) => {
+    permAttempts += 1;
+    done(makeDnsErr("ENOTFOUND"));
+  });
+  try {
+    permClient.enqueueSpan({ trace_id: "1".repeat(32), name: "perm_dns" });
+    const flushed = await permClient.batchProcessor!.flush(3_000);
+    assert.equal(flushed, true, "ENOTFOUND must not keep batch pending after retries");
+    assert.equal(permAttempts, 4, `ENOTFOUND must retry 4 times total, got ${permAttempts}`);
+    assert.equal(permClient.failedSpans, 1);
+  } finally {
+    await permClient.closeAsync(1_000);
+  }
+
+  // Temporary EAI_AGAIN: retried inside request AND retained as outage until DNS recovers.
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    const out = Buffer.from(`{"ingested":1}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+  let dnsDown = true;
+  let tempAttempts = 0;
+  const tempClient = new TrajectClient({
+    baseUrl: `http://flaky.invalid:${srv.port}`,
+    maxRetries: 1,
+    backoffBaseMs: 5,
+    backoffMaxMs: 10,
+    batchExport: true,
+    batchSize: 4,
+    batchFlushMs: 60_000,
+  });
+  attachLookup(tempClient, (opts, done) => {
+    tempAttempts += 1;
+    if (dnsDown) {
+      done(makeDnsErr("EAI_AGAIN"));
+      return;
+    }
+    if (opts?.all) {
+      done(null, [{ address: "127.0.0.1", family: 4 }]);
+    } else {
+      done(null, "127.0.0.1", 4);
+    }
+  });
+  try {
+    tempClient.enqueueSpan({ trace_id: "2".repeat(32), name: "temp_dns" });
+    const flushedDown = await tempClient.batchProcessor!.flush(2_000);
+    assert.equal(flushedDown, false, "EAI_AGAIN must retain pending batch");
+    assert.equal(tempAttempts, 2, `EAI_AGAIN with maxRetries=1 must try 2 times, got ${tempAttempts}`);
+    assert.equal(tempClient.failedSpans, 0);
+
+    dnsDown = false;
+    const flushedUp = await tempClient.batchProcessor!.flush(2_000);
+    assert.equal(flushedUp, true, "flush must succeed after EAI_AGAIN recovers");
+    assert.equal(tempClient.batchProcessor!.exportedSpans, 1);
+  } finally {
+    await tempClient.closeAsync(1_000);
+    await srv.close();
+  }
+}
+
+async function testRedirect307And308SameHostPolicy(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-redir-"));
+  try {
+    const certPair = generateSelfSignedCert(tmpDir);
+    let lastMethod = "";
+    let lastAuth = "";
+    let lastIdemp = "";
+    let lastBody = "";
+
+    if (certPair) {
+      const tlsServer = https.createServer(
+        { cert: certPair.certPem, key: certPair.keyPem },
+        async (req, res) => {
+          lastMethod = req.method ?? "";
+          lastAuth = String(req.headers["authorization"] ?? "");
+          lastIdemp = String(req.headers["idempotency-key"] ?? "");
+          lastBody = (await readBody(req)).toString("utf8");
+          const out = Buffer.from(`{"accepted":1}`);
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+          res.end(out);
+        }
+      );
+      await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve()));
+      const addr = tlsServer.address();
+      assert.ok(addr && typeof addr !== "string");
+      const tlsBase = `https://127.0.0.1:${addr.port}`;
+
+      try {
+        // 1. 307 and 308 HTTP -> HTTPS on same host name ARE followed with body + headers preserved.
+        for (const status of [307, 308]) {
+          const redir = await startServer(async (req, res) => {
+            await readBody(req);
+            res.writeHead(status, { Location: `${tlsBase}${req.url}` });
+            res.end();
+          });
+          const client: TrajectClient = new TrajectClient({
+            baseUrl: redir.url,
+            apiKey: "redir-secret",
+            caCertPem: certPair.certPem,
+            maxRetries: 0,
+          });
+          try {
+            const out: Record<string, unknown> = await client.ingestSpan({
+              trace_id: "a".repeat(32),
+              name: `ok_${status}`,
+            });
+            assert.equal(out.accepted, 1);
+            assert.equal(lastMethod, "POST");
+            assert.equal(lastAuth, "Bearer redir-secret");
+            assert.ok(lastIdemp.length > 0);
+            assert.ok(lastBody.includes(`ok_${status}`));
+          } finally {
+            client.close();
+            await redir.close();
+          }
+        }
+
+        // 2. HTTPS -> HTTP 307 and 308 downgrade on same host MUST be refused.
+        const plainTarget = await startServer(async (req, res) => {
+          await readBody(req);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(`{"accepted":1}`);
+        });
+        try {
+          for (const status of [307, 308]) {
+            const httpsDowngrade = https.createServer(
+              { cert: certPair.certPem, key: certPair.keyPem },
+              async (req, res) => {
+                await readBody(req);
+                res.writeHead(status, { Location: `${plainTarget.url}${req.url}` });
+                res.end();
+              }
+            );
+            await new Promise<void>((resolve) => httpsDowngrade.listen(0, "127.0.0.1", () => resolve()));
+            const dAddr = httpsDowngrade.address();
+            assert.ok(dAddr && typeof dAddr !== "string");
+            const client = new TrajectClient({
+              baseUrl: `https://127.0.0.1:${dAddr.port}`,
+              caCertPem: certPair.certPem,
+              maxRetries: 0,
+            });
+            try {
+              await assert.rejects(
+                () => client.ingestSpan({ trace_id: "b".repeat(32), name: "downgrade" }),
+                (err: unknown) => err instanceof TrajectHttpError && err.status === status
+              );
+            } finally {
+              client.close();
+              httpsDowngrade.closeAllConnections();
+              await new Promise<void>((resolve) => httpsDowngrade.close(() => resolve()));
+            }
+          }
+        } finally {
+          await plainTarget.close();
+        }
+      } finally {
+        tlsServer.closeAllConnections();
+        await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+      }
+    }
+
+    // 3. 301/302 on same host and 307/308 to different host MUST be refused.
+    for (const tc of [
+      { status: 301, loc: "http://127.0.0.1:4318/api/v1/spans" },
+      { status: 302, loc: "http://127.0.0.1:4318/api/v1/spans" },
+      { status: 307, loc: "https://other.example.test/api/v1/spans" },
+      { status: 308, loc: "https://other.example.test/api/v1/spans" },
+    ]) {
+      const srv = await startServer(async (req, res) => {
+        await readBody(req);
+        res.writeHead(tc.status, { Location: tc.loc });
+        res.end();
+      });
+      const client = new TrajectClient({ baseUrl: srv.url, maxRetries: 0 });
+      try {
+        await assert.rejects(
+          () => client.ingestSpan({ trace_id: "c".repeat(32), name: "refuse" }),
+          (err: unknown) => err instanceof TrajectHttpError && err.status === tc.status
+        );
+      } finally {
+        client.close();
+        await srv.close();
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testFlushTrueUnderSteadyTraffic(): Promise<void> {
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    await new Promise((r) => setTimeout(r, 15));
+    const out = Buffer.from(`{"ingested":1}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+  const client = new TrajectClient({
+    baseUrl: srv.url,
+    maxRetries: 0,
+    batchExport: true,
+    batchSize: 8,
+    batchFlushMs: 50,
+    maxQueueSize: 5_000,
+  });
+  let producer: ReturnType<typeof setInterval> | undefined;
+  try {
+    let seq = 0;
+    producer = setInterval(() => {
+      client.enqueueSpan({ trace_id: "7".repeat(32), name: `steady_${seq++}` });
+    }, 3);
+    await new Promise((r) => setTimeout(r, 40));
+    const ok = await client.batchProcessor!.flush(2_000);
+    assert.equal(ok, true, "flush() must return true under steady traffic once earlier spans are finished");
+  } finally {
+    if (producer) clearInterval(producer);
+    await client.closeAsync(2_000);
+    await srv.close();
+  }
+}
+
+async function testParquetDirectFallbackAndBytesOnError(): Promise<void> {
+  if (process.platform === "win32") {
+    return;
+  }
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    const body = Buffer.from("PAR1_TS_FALLBACK_PAR1");
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": body.length });
+    res.end(body);
+  });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-pq-fb-"));
+  const client = new TrajectClient({ baseUrl: srv.url, maxRetries: 0 });
+  const roDir = path.join(tmpDir, "ro");
+  try {
+    // 1. Non-regular file (/dev/null) writes directly.
+    const devNullBytes = await client.exportParquet("SELECT 1", "/dev/null");
+    assert.equal(devNullBytes.toString("utf8"), "PAR1_TS_FALLBACK_PAR1");
+
+    // 2. Read-only directory with existing writable file falls back to direct write.
+    fs.mkdirSync(roDir, { recursive: true });
+    const target = path.join(roDir, "existing.parquet");
+    fs.writeFileSync(target, "OLD", { mode: 0o644 });
+    fs.chmodSync(roDir, 0o555);
+    if (typeof process.geteuid !== "function" || process.geteuid() !== 0) {
+      await client.exportParquet("SELECT 1", target);
+      assert.equal(fs.readFileSync(target, "utf8"), "PAR1_TS_FALLBACK_PAR1");
+    }
+
+    // 3. Write error (target is a directory) attaches fetched bytes on error.data.
+    const errDir = path.join(tmpDir, "adir");
+    fs.mkdirSync(errDir, { recursive: true });
+    await assert.rejects(
+      () => client.exportParquet("SELECT 1", errDir),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        const data = (err as Error & { data?: Buffer }).data;
+        assert.ok(Buffer.isBuffer(data) && data.toString("utf8") === "PAR1_TS_FALLBACK_PAR1");
+        return true;
+      }
+    );
+  } finally {
+    try {
+      fs.chmodSync(roDir, 0o755);
+    } catch {
+      // ignore
+    }
+    client.close();
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -731,6 +1168,11 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testPendingBatchExpiresAtMaxBatchAgeAndUnblocksLaterSpans();
   await testPublicIdempotencyKeyOptionAndPemTyping();
   await testRetryTimerKeepsShortLivedProcessAlive();
+  await testEnqueuePreservesCustomJsonIdsAndIdField();
+  await testDnsLookupRetriesAndRetention();
+  await testRedirect307And308SameHostPolicy();
+  await testFlushTrueUnderSteadyTraffic();
+  await testParquetDirectFallbackAndBytesOnError();
 }
 
 const isMain =
