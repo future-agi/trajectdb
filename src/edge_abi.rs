@@ -108,7 +108,17 @@ fn string_to_c_ptr(s: String) -> *mut c_char {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Makes the next `alloc_raw` call on this thread report a failed allocation.
+    static FAIL_NEXT_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn alloc_raw(len: usize) -> *mut u8 {
+    #[cfg(test)]
+    if FAIL_NEXT_ALLOC.replace(false) {
+        return ptr::null_mut();
+    }
     if len == 0 {
         return ptr::null_mut();
     }
@@ -783,9 +793,9 @@ pub unsafe extern "C" fn traject_edge_save_bytes(
         let len = bytes.len();
         let buf = alloc_raw(len);
         if len > 0 && buf.is_null() {
-            return Err(DbError::Io(std::io::Error::other(
-                "out of memory allocating snapshot buffer",
-            )));
+            return Err(DbError::ResourceExhausted(
+                "out of memory allocating snapshot buffer".into(),
+            ));
         }
         if len > 0 {
             // SAFETY: `buf` was just allocated with `len` bytes and does not overlap `bytes`.
@@ -1089,9 +1099,9 @@ unsafe fn write_out_json_buf(
     let len = bytes.len();
     let buf = alloc_raw(len);
     if len > 0 && buf.is_null() {
-        return Err(DbError::Io(std::io::Error::other(
-            "out of memory allocating JSON response buffer",
-        )));
+        return Err(DbError::ResourceExhausted(
+            "out of memory allocating JSON response buffer".into(),
+        ));
     }
     if len > 0 {
         // SAFETY: `buf` is freshly allocated for `len` bytes and does not overlap `bytes`.
@@ -3623,6 +3633,47 @@ mod tests {
         let kv = call_op(h, r#"{"op":"kv_cache_stats"}"#);
         let cliffs = kv.get("cache_bust_cliffs").and_then(JsonValue::as_array).unwrap();
         assert_eq!(cliffs.len(), 3);
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+    }
+
+    #[test]
+    fn failed_output_allocation_names_the_cause() {
+        let h = traject_edge_open();
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let mut len = 7usize;
+        FAIL_NEXT_ALLOC.set(true);
+        // SAFETY: `h` is live and `len` is writable.
+        let buf = unsafe { traject_edge_save_bytes(h, &mut len) };
+        assert!(buf.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(
+            last_error_text(),
+            "Resource exhausted: out of memory allocating snapshot buffer"
+        );
+
+        let turn = r#"{"trace_id":"t","role":"user","content":"hi"}"#;
+        let (mut out, mut out_len) = (ptr::null_mut(), 0usize);
+        FAIL_NEXT_ALLOC.set(true);
+        // SAFETY: `h` is live, `turn` is readable for its length, and both out slots are writable.
+        let rc = unsafe {
+            tdb_edge_compaction_record_json(
+                h,
+                turn.as_ptr() as *const c_char,
+                turn.len(),
+                &mut out,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert!(out.is_null());
+        assert_eq!(
+            last_error_text(),
+            "Resource exhausted: out of memory allocating JSON response buffer"
+        );
         // SAFETY: `h` is live and closed once.
         unsafe { traject_edge_close(h) };
     }

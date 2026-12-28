@@ -335,7 +335,9 @@ impl DbError {
         JsonValue::Object(m)
     }
     /// Compact error formatting shared by edge/WASM paths without pulling `std::io::Error::fmt`
-    /// into `wasm32` binaries. Produces byte-for-byte identical strings to `Display for DbError`.
+    /// into `wasm32` binaries. The text equals `Display for DbError`, except that on `wasm32` an
+    /// `Io` error is only `I/O error`. Edge code that must name a cause there has to use a variant
+    /// that carries a string.
     #[inline(never)]
     pub(crate) fn format_edge_error(&self) -> String {
         let (prefix, detail) = match self {
