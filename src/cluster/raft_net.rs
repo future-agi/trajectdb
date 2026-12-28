@@ -27,6 +27,7 @@ use crate::codec::json::{self, JsonValue};
 use crate::crypto::crc32c::crc32c;
 use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig, TlsServerConfig};
 use crate::error::{DbError, Result};
+use crate::server::http::upload_time;
 
 pub(super) mod admission;
 
@@ -34,6 +35,8 @@ pub use admission::{AdmissionCounts, DEFAULT_MAX_CONNECTIONS_PER_ADDRESS};
 
 const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
+/// A frame whose sender was checked is dropped when nothing more arrives for this long.
+const FRAME_STALL: Duration = Duration::from_millis(1500);
 const LEADER_NOOP_CMD: &[u8] = br#"{"op":"noop"}"#;
 
 const MSG_REQUEST_VOTE_REQ: u8 = 1;
@@ -1272,20 +1275,23 @@ impl NetworkedRaftNode {
             }
             frame.extend_from_slice(&prefix);
         }
-        if !permit.verified() {
+        // A large frame, such as a snapshot, may need more time on a slow link. A small one keeps
+        // the short deadline.
+        if !permit.verified() || !permit.extend(upload_time(len)) {
             return Err(DbError::Timeout("Raft frame was not read in time".into()));
         }
+        let step = || Some(permit.deadline.min(Instant::now() + FRAME_STALL));
         // Grow with bytes received, never with an unconfirmed frame length.
         let mut scratch = [0u8; 16 * 1024];
         while frame.len() < 5 + len {
             let n = (5 + len - frame.len()).min(scratch.len());
             stream.read_exact_with_deadline_cancel(
-                &mut scratch[..n], Some(deadline), Some(&self.shutdown),
+                &mut scratch[..n], step(), Some(&self.shutdown),
             )?;
             frame.extend_from_slice(&scratch[..n]);
         }
         let mut checksum = [0u8; 4];
-        stream.read_exact_with_deadline_cancel(&mut checksum, Some(deadline), Some(&self.shutdown))?;
+        stream.read_exact_with_deadline_cancel(&mut checksum, step(), Some(&self.shutdown))?;
         if crc32c(&frame) != u32::from_le_bytes(checksum) {
             return Err(DbError::Corruption("Raft RPC CRC32C mismatch".into()));
         }
@@ -1877,6 +1883,51 @@ mod tests {
         assert!(counts.reclaimed > 0 && counts.denied > 0, "{counts:?}");
         node.stop();
         assert_eq!(node.admission_counts().reading, 0);
+    }
+
+    #[test]
+    fn a_slow_large_frame_is_read_to_its_end_after_the_sender_check() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        cfg.admission_budget = Duration::from_millis(300);
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let body = encode_install_snapshot_req(&InstallSnapshotReq {
+            term: 1,
+            leader_id: 2,
+            last_included_index: 1,
+            last_included_term: 1,
+            data: vec![b'x'; 1024 * 1024],
+        });
+        let mut checked = vec![MSG_INSTALL_SNAPSHOT_REQ];
+        checked.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        checked.extend_from_slice(&body);
+        let mut frame = FRAME_MAGIC.to_vec();
+        frame.extend_from_slice(&checked);
+        frame.extend_from_slice(&crc32c(&checked).to_le_bytes());
+
+        let mut peer = TcpStream::connect(&node.addr).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for piece in frame.chunks(frame.len() / 8) {
+            peer.write_all(piece).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        // The data is not a catalog, so the reply refuses the snapshot.
+        let (kind, reply) = read_frame(&mut MaybeTlsStream::Plain(peer)).expect("a reply");
+        assert_eq!(kind, MSG_INSTALL_SNAPSHOT_RESP);
+        assert!(!decode_install_snapshot_resp(&reply).unwrap().success);
+        assert_eq!(node.admission_counts().timed_out, 0);
+
+        // The same frame does not get that time while its sender is unknown.
+        let mut stranger = TcpStream::connect(&node.addr).unwrap();
+        stranger.write_all(&frame[..9 + 8]).unwrap();
+        let start = Instant::now();
+        while node.admission_counts().timed_out == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", node.admission_counts());
+            thread::sleep(Duration::from_millis(5));
+        }
+        node.stop();
     }
 
     /// The control-plane Raft runs the same `RaftNode` handlers as Multi-Raft, so its listener

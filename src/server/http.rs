@@ -6005,6 +6005,20 @@ pub(crate) fn read_http_request_from_reader_raw(
     read_http_request_checked(reader, first_line_timeout, is_keepalive_idle, |_| Ok(()))
 }
 
+/// Time in which `bytes` arrive on the slowest accepted link, up to 300 s.
+pub(crate) fn upload_time(bytes: usize) -> Duration {
+    Duration::from_secs((bytes / MIN_UPLOAD_BYTES_PER_SEC) as u64)
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
+/// Time a request body may take after its headers: 15 s to 300 s depending on its length, for
+/// large cross-region voice and video uploads. A chunked body gets 60 s.
+pub(crate) fn request_body_budget(content_length: Option<usize>) -> Duration {
+    content_length
+        .map_or(Duration::from_secs(60), |bytes| upload_time(bytes) + Duration::from_secs(15))
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
 /// Run the listener's access check on the normalized, merged headers before
 /// sending a provisional response or reading a request body.
 pub(crate) fn read_http_request_checked(
@@ -6187,12 +6201,7 @@ pub(crate) fn read_http_request_checked(
         let _ = reader.get_mut().flush();
     }
 
-    // Throughput-based body deadline (min 15s, up to 300s for large cross-region voice/video uploads!)
-    let body_secs = seen_content_length
-        .map(|cl| (cl / MIN_UPLOAD_BYTES_PER_SEC + 15) as u64)
-        .unwrap_or(60)
-        .clamp(15, MAX_BODY_DEADLINE_SECS);
-    let body_deadline = Instant::now() + Duration::from_secs(body_secs);
+    let body_deadline = Instant::now() + request_body_budget(seen_content_length);
 
     let mut body = Vec::new();
     if is_valid_chunked {

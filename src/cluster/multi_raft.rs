@@ -56,8 +56,8 @@ use crate::model::eval::EvalScore;
 use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
 use crate::model::span::{Span, SpanLwwKey};
 use crate::server::http::{
-    read_bounded_line, read_http_request_checked, write_http_response, HttpRequest,
-    HttpResponse,
+    read_bounded_line, read_http_request_checked, request_body_budget, write_http_response,
+    HttpRequest, HttpResponse,
 };
 
 mod lake_admission;
@@ -29825,7 +29825,9 @@ impl MultiRaftClusterNode {
                     ));
                 }
                 // On a listener without a token or client certificates, complete headers count.
-                if !permit.verified() {
+                // Only now may a large body on a slow link take longer than the headers.
+                let length = headers.get("content-length").and_then(|v| v.parse().ok());
+                if !permit.verified() || !permit.extend(request_body_budget(length)) {
                     return Err((503, String::new()));
                 }
                 Ok(())

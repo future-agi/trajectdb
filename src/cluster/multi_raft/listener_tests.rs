@@ -223,6 +223,56 @@ fn a_peer_is_served_while_unfinished_connections_fill_the_listener() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The time for the headers is scaled down, the time for the body is not.
+#[test]
+fn a_slow_append_is_read_to_its_end_after_the_access_check() {
+    let dir = temp_dir("listener_slow_append");
+    let mut cfg = node_cfg(&dir).with_peer_auth_token(TOKEN);
+    cfg.election_timeout_ms = 60_000;
+    cfg.admission_budget = Duration::from_millis(500);
+    let budget = cfg.admission_budget;
+    let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let peers = HashMap::from([(2, "127.0.0.1:1".to_string())]);
+    node.add_shard(0, peers, db.clone(), None).unwrap();
+
+    let append = AppendEntriesReq {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: Vec::new(),
+        leader_commit: 0,
+    };
+    let mut body = encode_append_entries_req_json(&append).to_canonical_string().into_bytes();
+    body.resize(1024 * 1024, b' ');
+    let head = format!(
+        "POST /raft/group/0/append_entries HTTP/1.1\r\n{RAFT_PEER_TOKEN_HEADER}: {TOKEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let start = Instant::now();
+    let mut peer = connect(&node, head.as_bytes());
+    for piece in body.chunks(body.len() / 8) {
+        thread::sleep(Duration::from_millis(150));
+        peer.write_all(piece).unwrap();
+    }
+    assert!(start.elapsed() > budget * 2);
+    let reply = read_reply(&mut peer);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains(r#""success":true"#), "{reply}");
+    assert_eq!(node.admission_counts().timed_out, 0);
+
+    // Headers that arrive as slowly do not get that time.
+    let stranger = connect(&node, b"POST /raft/group/0/append_entries HTTP/1.1\r\nX: ");
+    wait_until("the headers are late", || {
+        let _ = (&stranger).write_all(b"x");
+        node.admission_counts().timed_out == 1
+    });
+    node.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_connection_over_the_address_cap_gets_a_retryable_refusal() {
     let dir = temp_dir("listener_address_cap");

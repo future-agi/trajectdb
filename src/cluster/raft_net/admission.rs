@@ -1,6 +1,7 @@
 //! Bounded request readers shared by the catalog and shard listeners.
 //! An accepted socket waits in a bounded queue until a reader is free. Its deadline covers that
-//! wait, TLS and the request headers. Only complete requests are sent to the consensus pool.
+//! wait, TLS and the request headers. A request that passed the access check gets more time for
+//! its body. Only complete requests are sent to the consensus pool.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
@@ -62,7 +63,7 @@ pub struct AdmissionCounts {
     pub refused: u64,
     /// Unfinished or idle, and stopped so that a waiting connection could be read.
     pub reclaimed: u64,
-    /// Failed TLS, the access check or request parsing.
+    /// Failed TLS or the access check, or sent a malformed or unfinished request.
     pub denied: u64,
     /// Not complete in time.
     pub timed_out: u64,
@@ -263,6 +264,14 @@ impl Permit {
         // This connection left the unverified share, so another one may fit.
         self.owner.wake.notify_one();
         true
+    }
+
+    /// Give the rest of a request `body` from now on. Only for a request that passed the access
+    /// check: the time before it is the same for every connection.
+    pub(crate) fn extend(&mut self, body: Duration) -> bool {
+        let deadline = self.deadline.max(Instant::now() + body);
+        self.deadline = deadline;
+        self.slot(|slot| slot.deadline = deadline).is_some()
     }
 
     // A worker may finish reading just as the listener stops or expires a slot.
