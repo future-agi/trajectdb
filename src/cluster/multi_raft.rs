@@ -20348,14 +20348,33 @@ impl ShardRaftGroup {
 
         // SQL mutations use the custom-table namespace and owner policy of
         // the executed statement. Plain EXPLAIN does not execute its operand.
-        let inner = crate::query::executor::unwrap_explain_analyze(stmt);
-        let prepared = if matches!(inner, Statement::ExecutePrepared { .. }) {
+        let mut prepared = None;
+        for _ in 0..TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
+            let Some(Statement::ExecutePrepared { name, params }) =
+                unwrap_explain_analyze_stmt(prepared.as_ref().unwrap_or(stmt))
+            else {
+                break;
+            };
+            let Some((template, stored)) =
+                self.db.get_prepared_statement_with_dialect(active_role, name)?
+            else {
+                break;
+            };
+            let bound = crate::security::bind_prepared_params(&template, params)?;
+            let mode = if apply_level < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT {
+                crate::query::lexer::SqlDialect::Standard
+            } else {
+                stored
+            };
             let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
-            crate::query::executor::resolve_pre_check_statement(&self.db, inner, active_role, None)
-        } else {
-            None
-        };
-        let target = prepared.as_ref().unwrap_or(inner);
+            let Ok(next) =
+                crate::query::parser::parse_query_in_database(&bound, mode, active_database)
+            else {
+                break;
+            };
+            prepared = Some(next);
+        }
+        let target = crate::query::executor::unwrap_explain_analyze(prepared.as_ref().unwrap_or(stmt));
         if let Statement::DeleteFrom { database, table, .. }
         | Statement::UpdateTable { database, table, .. }
         | Statement::InsertInto { database, table, .. } = target
@@ -91801,6 +91820,15 @@ mod tests {
             "PREPARE delete_item AS DELETE FROM owned_items WHERE id = 1",
             Some("writer_b"),
         ).unwrap();
+        for (name, next) in [
+            ("step_1", "delete_item"),
+            ("step_2", "step_1"),
+            ("step_3", "step_2"),
+            ("step_4", "step_3"),
+        ] {
+            db.prepare_statement_as_role(name, &format!("EXECUTE {next}"), Some("writer_b"))
+                .unwrap();
+        }
         let group = ShardRaftGroup::open(ShardRaftConfig::new(
             0, 1, "127.0.0.1:0", HashMap::new(), dir.join("raft"), db.clone(),
         )).unwrap();
@@ -91812,6 +91840,7 @@ mod tests {
             "UPDATE default.owned_items SET n = 2 WHERE id = 1",
             "INSERT INTO owned_items (id, n) VALUES (1, 9)",
             "EXPLAIN ANALYZE DELETE FROM owned_items WHERE id = 1",
+            "EXECUTE step_4",
             "EXECUTE delete_item",
         ] {
             let body = format!(r#"{{"query":"{sql}"}}"#);
