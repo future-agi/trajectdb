@@ -1718,3 +1718,47 @@ print("PYARROW_FLIGHT_TX_OK")
         );
     }
 }
+
+#[test]
+fn prepared_registry_wire_sessions_release_and_isolate_templates() {
+    let dir = TempDirGuard::new("prepared_connections");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let pg = trajectdb::server::pgwire::spawn_pgwire_server(db.clone(), "127.0.0.1:0").unwrap();
+    {
+        let mut first = pg_connect(&pg.addr);
+        assert_eq!(pg_query(&mut first, "PREPARE work AS SELECT 42").0, None);
+        assert_eq!(pg_query(&mut first, "EXECUTE work").2[0][0], "42");
+        assert_eq!(pg_query(&mut first, "DEALLOCATE work").0, None);
+        assert!(pg_query(&mut first, "EXECUTE work").0.is_some());
+        assert_eq!(pg_query(&mut first, "PREPARE work AS SELECT 7").0, None);
+    }
+    let mut next = pg_connect(&pg.addr);
+    assert!(pg_query(&mut next, "EXECUTE work").0.is_some());
+    drop(next);
+    pg.stop();
+
+    let ch = trajectdb::server::clickhouse_tcp::spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
+    {
+        let mut first = ch_connect(&ch.addr_string());
+        ch_send_query(&mut first, "PREPARE work AS SELECT 7").unwrap();
+        ch_send_query(&mut first, "EXECUTE work").unwrap();
+    }
+    let mut next = ch_connect(&ch.addr_string());
+    assert!(ch_send_query(&mut next, "EXECUTE work").is_err());
+    drop(next);
+    ch.stop();
+
+    let http = trajectdb::server::http::spawn_server(db, "127.0.0.1:0", 2).unwrap();
+    for path in ["/", "/api/v1/query"] {
+        let query = |session: &str, sql: &str| {
+            let body = if path == "/" { sql.to_owned() } else { format!(r#"{{"query":"{sql}"}}"#) };
+            send_http(&http.addr, "POST", &format!("{path}?session_id={session}"), body.as_bytes())
+        };
+        assert_eq!(query("first", "PREPARE work AS SELECT 42").0, 200);
+        assert_eq!(query("first", "EXECUTE work").0, 200);
+        assert_ne!(query("second", "EXECUTE work").0, 200);
+        assert_eq!(query("first", "DEALLOCATE work").0, 200);
+        assert_ne!(query("first", "EXECUTE work").0, 200);
+    }
+    http.stop();
+}
