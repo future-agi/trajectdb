@@ -148331,13 +148331,24 @@ mod routed_replication_tests {
     fn ttl_delete_rules_stored_level2_compat_and_new_rule_timezone_validation() {
         let dir = temp_dir("ttl_stored_and_new_tz");
 
+        let ttl_only_bad_wheres = [
+            "toUnixTimestamp(txt, 'America/New_York') < 1766020000",
+            "dateDiff('day', ts, '2025-12-18 06:00:00', 'America/New_York') = 0",
+            "date_diff('day', ts, '2025-12-18 06:00:00', 'America/New_York') = 0",
+            "toRelativeDayNum(ts, 'America/New_York') = 20440",
+            "toString(ts, 'America/New_York') >= '2025-12-18'",
+            "toUnixTimestamp(ts, 'America/New_York') < 1766020000",
+            "toUnixTimestamp(txt, concat('America/', 'New_York')) < 1766020000",
+            "arrayExists(t -> toUnixTimestamp(t, 'America/New_York') < 1766020000, [txt])",
+        ];
+
         // 1. Direct (single-server) CREATE TABLE ... TTL and ALTER TABLE ... MODIFY TTL:
         //    written, calculated, and column-dependent non-UTC zones are all refused;
         //    no zone, NULL, constant UTC, and toStartOfWeek(..., 'GMT') are accepted.
         {
             let db = TrajectDb::open(DbConfig::new(dir.join("direct_ttl"))).unwrap();
             db.query(
-                "CREATE TABLE t_base (id Int64, ts DateTime, tz String, a String) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE t_base (id Int64, ts DateTime, tz String, txt String, a String) ENGINE = MergeTree ORDER BY id",
             )
             .unwrap();
 
@@ -148350,24 +148361,55 @@ mod routed_replication_tests {
                 "toDayOfWeek(ts, tz) = 1",
                 "toDayOfWeek(ts, concat(tz, '')) = 1",
                 "toDayOfWeek(ts, concat('America/', 'New_York')) = 1",
-            ] {
+            ]
+            .into_iter()
+            .chain(ttl_only_bad_wheres)
+            {
                 let create_sql = format!(
-                    "CREATE TABLE t_bad (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
+                    "CREATE TABLE t_bad (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
                 );
+                let create_err = db
+                    .query(&create_sql)
+                    .expect_err(&format!("direct CREATE TABLE TTL must refuse `{bad_where}`"));
                 assert!(
-                    db.query(&create_sql).is_err(),
-                    "direct CREATE TABLE TTL must refuse `{bad_where}`"
+                    matches!(create_err, DbError::InvalidArgument(_)),
+                    "expected InvalidArgument for direct CREATE TABLE `{bad_where}`, got {create_err:?}"
+                );
+                if ttl_only_bad_wheres.contains(&bad_where) {
+                    let msg = create_err.to_string();
+                    assert!(
+                        msg.contains("omit the timezone argument") && msg.contains("UTC"),
+                        "expected UTC/omit message for direct CREATE TABLE `{bad_where}`, got `{msg}`"
+                    );
+                }
+                assert!(
+                    db.query("SELECT count(*) FROM t_bad").is_err(),
+                    "refused direct CREATE TABLE `{bad_where}` must leave no table behind"
                 );
                 let modify_sql = format!(
                     "ALTER TABLE t_base MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
                 );
+                let modify_err = db
+                    .query(&modify_sql)
+                    .expect_err(&format!("direct MODIFY TTL must refuse `{bad_where}`"));
                 assert!(
-                    db.query(&modify_sql).is_err(),
-                    "direct MODIFY TTL must refuse `{bad_where}`"
+                    matches!(modify_err, DbError::InvalidArgument(_)),
+                    "expected InvalidArgument for direct MODIFY TTL `{bad_where}`, got {modify_err:?}"
+                );
+                if ttl_only_bad_wheres.contains(&bad_where) {
+                    let msg = modify_err.to_string();
+                    assert!(
+                        msg.contains("omit the timezone argument") && msg.contains("UTC"),
+                        "expected UTC/omit message for direct MODIFY TTL `{bad_where}`, got `{msg}`"
+                    );
+                }
+                assert!(
+                    db.custom_tables().describe_table("t_base").unwrap().ttl.is_none(),
+                    "refused direct MODIFY TTL `{bad_where}` must leave table TTL unset"
                 );
             }
 
-            for ok_where in [
+            for (i, ok_where) in [
                 "toHour(ts) = 3",
                 "toHour(ts, NULL) = 3",
                 "toHour(ts, 'UTC') = 3",
@@ -148376,7 +148418,22 @@ mod routed_replication_tests {
                 "toDayOfWeek(ts, 1) = 1",
                 "toDayOfWeek(ts, 'UTC') = 1",
                 "toStartOfWeek(ts, 0, 'GMT') >= 0",
-            ] {
+                "toUnixTimestamp(txt, 'UTC') < 1766020000",
+                "toUnixTimestamp('2025-12-18T00:00:00Z', 'America/New_York') > 0",
+                "dateDiff('day', ts, ts, NULL) = 0",
+                "date_diff('day', ts, ts, NULL) = 0",
+                "toRelativeDayNum(ts) = 20440",
+                "toString(ts) >= '2025-12-18'",
+                "arrayExists(t -> toUnixTimestamp(t) < 1766020000, [txt])",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let create_sql = format!(
+                    "CREATE TABLE t_ok_{i} (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {ok_where}"
+                );
+                db.query(&create_sql)
+                    .unwrap_or_else(|e| panic!("direct CREATE TABLE TTL must accept `{ok_where}`: {e}"));
                 let modify_sql = format!(
                     "ALTER TABLE t_base MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {ok_where}"
                 );
@@ -148386,11 +148443,11 @@ mod routed_replication_tests {
         }
 
         // 2. Level-3 replicated entry: CREATE TABLE ... TTL and MODIFY TTL with written,
-        //    calculated, and column-dependent zones are refused.
+        //    calculated, and column-dependent zones are refused (with no table or rule left behind).
         {
             let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("l3_ttl"))).unwrap());
             db.query(
-                "CREATE TABLE t_l3_mod (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE t_l3_mod (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id",
             )
             .unwrap();
 
@@ -148404,21 +148461,37 @@ mod routed_replication_tests {
             ))
             .unwrap();
 
-            let bad_stmts = [
-                "CREATE TABLE t_l3_lit (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3",
-                "CREATE TABLE t_l3_calc (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3",
-                "CREATE TABLE t_l3_col (id Int64, ts DateTime, tz String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3",
-                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3",
-                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3",
-                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3",
+            let mut bad_stmts: Vec<String> = vec![
+                "CREATE TABLE t_l3_lit (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3".into(),
+                "CREATE TABLE t_l3_calc (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3".into(),
+                "CREATE TABLE t_l3_col (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3".into(),
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3".into(),
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, concat('America/', 'New_York')) = 3".into(),
+                "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, tz) = 3".into(),
             ];
+            let mut created_bad_tables: Vec<String> = vec![
+                "t_l3_lit".into(),
+                "t_l3_calc".into(),
+                "t_l3_col".into(),
+            ];
+            for (i, bad_where) in ttl_only_bad_wheres.iter().enumerate() {
+                let tbl = format!("t_l3_tz_{i}");
+                bad_stmts.push(format!(
+                    "CREATE TABLE {tbl} (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
+                ));
+                created_bad_tables.push(tbl);
+                bad_stmts.push(format!(
+                    "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {bad_where}"
+                ));
+            }
+
             let entries: Vec<RaftLogEntry> = bad_stmts
                 .iter()
                 .enumerate()
                 .map(|(i, sql)| RaftLogEntry {
                     index: (i + 1) as u64,
                     term: 1,
-                    command: MultiRaftCmd::execute_ddl(1, (*sql).into(), None).to_log_bytes(3),
+                    command: MultiRaftCmd::execute_ddl(1, sql.clone(), None).to_log_bytes(3),
                 })
                 .collect();
             let ae = AppendEntriesReq {
@@ -148434,7 +148507,25 @@ mod routed_replication_tests {
             group.apply_committed().unwrap();
             assert!(!db.is_multi_raft_apply_halted());
 
-            for tbl in ["t_l3_lit", "t_l3_calc", "t_l3_col"] {
+            {
+                let rt = group.runtime.lock().unwrap();
+                for (i, sql) in bad_stmts.iter().enumerate().skip(6) {
+                    let idx = (i + 1) as u64;
+                    let err = rt.applied_errors.get(&idx).unwrap_or_else(|| {
+                        panic!("expected recorded apply refusal at index {idx} for `{sql}`")
+                    });
+                    assert!(
+                        matches!(
+                            err,
+                            AppliedEntryError::InvalidArgument(msg)
+                                if msg.contains("omit the timezone argument") && msg.contains("UTC")
+                        ),
+                        "expected InvalidArgument UTC/omit refusal at index {idx} for `{sql}`, got `{err:?}`"
+                    );
+                }
+            }
+
+            for tbl in &created_bad_tables {
                 assert!(
                     db.query(&format!("SELECT count(*) FROM {tbl}")).is_err(),
                     "level-3 CREATE TABLE {tbl} with invalid TTL zone must be refused"
@@ -148444,15 +148535,71 @@ mod routed_replication_tests {
                 db.custom_tables().describe_table("t_l3_mod").unwrap().ttl.is_none(),
                 "level-3 MODIFY TTL with invalid zone must leave table TTL unset"
             );
+
+            // Level-3 entries with accepted TTL rules succeed on both CREATE TABLE and MODIFY TTL.
+            let l3_ok_wheres = [
+                "toUnixTimestamp(txt, 'UTC') < 1766020000",
+                "toUnixTimestamp('2025-12-18T00:00:00Z', 'America/New_York') > 0",
+                "dateDiff('day', ts, ts, NULL) = 0",
+                "toString(ts) >= '2025-12-18'",
+            ];
+            let base_idx = bad_stmts.len() as u64;
+            let mut ok_stmts: Vec<String> = Vec::new();
+            for (i, ok_where) in l3_ok_wheres.iter().enumerate() {
+                ok_stmts.push(format!(
+                    "CREATE TABLE t_l3_ok_{i} (id Int64, ts DateTime, tz String, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE {ok_where}"
+                ));
+                ok_stmts.push(format!(
+                    "ALTER TABLE t_l3_mod MODIFY TTL ts + INTERVAL 1 DAY DELETE WHERE {ok_where}"
+                ));
+            }
+            let ok_entries: Vec<RaftLogEntry> = ok_stmts
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| RaftLogEntry {
+                    index: base_idx + (i + 1) as u64,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, sql.clone(), None).to_log_bytes(3),
+                })
+                .collect();
+            let ae_ok = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: base_idx,
+                prev_log_term: 1,
+                leader_commit: base_idx + ok_entries.len() as u64,
+                entries: ok_entries,
+            };
+            let (resp_ok, should_apply_ok) = group.handle_append_entries_deferred(&ae_ok).unwrap();
+            assert!(resp_ok.success && should_apply_ok);
+            group.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted());
+            for i in 0..l3_ok_wheres.len() {
+                assert_eq!(
+                    db.query(&format!("SELECT count(*) FROM t_l3_ok_{i}")).unwrap().rows,
+                    vec![vec![JsonValue::Int(0)]],
+                    "level-3 accepted CREATE TABLE t_l3_ok_{i} must exist"
+                );
+            }
+            assert!(
+                db.custom_tables().describe_table("t_l3_mod").unwrap().ttl.is_some(),
+                "level-3 accepted MODIFY TTL must persist rule"
+            );
             drop(group);
         }
 
-        // 3. A table created at level 2 with `TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3`:
-        //    after upgrade (level 3 / direct), catalog reopen, OPTIMIZE, VACUUM, RENAME COLUMN a,
-        //    and DROP COLUMN a all succeed, while dropping/renaming referenced column `ts` stays refused.
+        // 3. Tables created at level 2 with legacy timezone-arg TTL rules:
+        //    - `t_legacy_ttl` (`toHour(ts, 'America/New_York') = 3`): after upgrade (level 3 / direct),
+        //      catalog reopen, OPTIMIZE, VACUUM, RENAME COLUMN a, and DROP COLUMN a all succeed,
+        //      while dropping/renaming referenced column `ts` stays refused.
+        //    - `notes` (`toUnixTimestamp(txt, 'America/New_York') < 1766020000`): accepted at level 2;
+        //      after reopen, `SELECT toUnixTimestamp(ts, 'America/New_York') FROM notes` returns 1766016000,
+        //      `OPTIMIZE TABLE notes FINAL` succeeds and deletes the row (count 0, matching v1.13.2),
+        //      and repeating `CREATE TABLE IF NOT EXISTS notes ...` answers OK.
         //    Also verify a stored rule with `toStartOfWeek(ts, 0, 'GMT')` stays valid on OPTIMIZE.
         {
             let db_dir = dir.join("l2_stored_ttl");
+            let notes_create_sql = "CREATE TABLE notes (id Int64, ts DateTime, txt String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toUnixTimestamp(txt, 'America/New_York') < 1766020000";
             {
                 let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
                 let mut cfg = ShardRaftConfig::new(
@@ -148466,23 +148613,31 @@ mod routed_replication_tests {
                 cfg.apply_level_max_override = Some(2);
                 let group = ShardRaftGroup::open(cfg).unwrap();
 
-                let entry = RaftLogEntry {
-                    index: 1,
-                    term: 1,
-                    command: MultiRaftCmd::execute_ddl(
-                        1,
-                        "CREATE TABLE t_legacy_ttl (id Int64, ts DateTime, a String, b String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3".into(),
-                        None,
-                    )
-                    .to_log_bytes(2),
-                };
+                let entries = vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE TABLE t_legacy_ttl (id Int64, ts DateTime, a String, b String) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE toHour(ts, 'America/New_York') = 3".into(),
+                            None,
+                        )
+                        .to_log_bytes(2),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, notes_create_sql.into(), None)
+                            .to_log_bytes(2),
+                    },
+                ];
                 let ae = AppendEntriesReq {
                     term: 1,
                     leader_id: 1,
                     prev_log_index: 0,
                     prev_log_term: 0,
-                    entries: vec![entry],
-                    leader_commit: 1,
+                    leader_commit: entries.len() as u64,
+                    entries,
                 };
                 let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
                 assert!(resp.success && should_apply);
@@ -148495,6 +148650,10 @@ mod routed_replication_tests {
                     "INSERT INTO t_legacy_ttl VALUES (1, '2020-01-01 03:00:00', 'x', 'y'), (2, '2020-01-01 05:00:00', 'u', 'v')",
                 )
                 .unwrap();
+
+                // Insert row into `notes` (2025-12-18 00:00:00 UTC = 1766016000).
+                db.query("INSERT INTO notes VALUES (1, '2025-12-18 00:00:00', '2025-12-18 00:00:00')")
+                    .unwrap();
 
                 // Also create a table with a valid `toStartOfWeek(ts, 0, 'GMT')` TTL rule at level 3.
                 db.query(
@@ -148519,6 +148678,37 @@ mod routed_replication_tests {
                 vec![vec![JsonValue::Int(2)]],
                 "OPTIMIZE must expire only the matching hour-3 row"
             );
+
+            // Before OPTIMIZE on `notes`, SELECT toUnixTimestamp(ts, 'America/New_York') must still
+            // succeed and return 1766016000.
+            let notes_ts = db
+                .query("SELECT toUnixTimestamp(ts, 'America/New_York') FROM notes")
+                .unwrap_or_else(|e| panic!("SELECT toUnixTimestamp(ts, tz) on notes must succeed: {e}"))
+                .rows;
+            assert_eq!(
+                notes_ts,
+                vec![vec![JsonValue::Int(1_766_016_000)]],
+                "SELECT toUnixTimestamp(ts, 'America/New_York') FROM notes must return 1766016000"
+            );
+
+            // OPTIMIZE TABLE notes FINAL works and evaluates the stored rule in UTC -> count is 0.
+            db.query("OPTIMIZE TABLE notes FINAL")
+                .unwrap_or_else(|e| panic!("OPTIMIZE TABLE notes FINAL must succeed: {e}"));
+            let notes_count = db.query("SELECT count() FROM notes").unwrap().rows;
+            assert_eq!(
+                notes_count,
+                vec![vec![JsonValue::Int(0)]],
+                "OPTIMIZE on level-2 stored notes TTL must delete the row in UTC (count 0)"
+            );
+
+            // Repeating CREATE TABLE IF NOT EXISTS notes with the same legacy TTL answers OK.
+            let notes_ine_sql = notes_create_sql.replacen(
+                "CREATE TABLE notes",
+                "CREATE TABLE IF NOT EXISTS notes",
+                1,
+            );
+            db.query(&notes_ine_sql)
+                .unwrap_or_else(|e| panic!("CREATE TABLE IF NOT EXISTS notes must succeed: {e}"));
 
             db.query("VACUUM TABLE t_legacy_ttl")
                 .unwrap_or_else(|e| panic!("VACUUM TABLE on level-2 stored TTL table must succeed: {e}"));

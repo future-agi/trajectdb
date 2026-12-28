@@ -78719,9 +78719,10 @@ pub(crate) fn with_stored_ttl_allow_non_utc_tz<R>(f: impl FnOnce() -> R) -> R {
 /// non-UTC timezone refusal is active (direct DDL or apply level 3+), a temporal function's
 /// timezone argument must be omitted, `NULL`, or a UTC timezone name written as text (including
 /// casts to text types), unless the first argument makes the zone meaningless
-/// (`zone_cannot_matter`, in which case even a calculated zone is accepted). Computed,
-/// column-dependent, or non-UTC timezone arguments are otherwise refused so new delete rules
-/// cannot silently delete the wrong rows.
+/// (`zone_cannot_matter`, in which case even a calculated zone is accepted). For new TTL rules
+/// this also covers `toUnixTimestamp`, `dateDiff`/`date_diff`, `toRelativeDayNum`, and `toString`
+/// (`zone_cannot_matter` applies to `toUnixTimestamp`). Computed, column-dependent, or non-UTC
+/// timezone arguments are otherwise refused so new delete rules evaluate predictably in UTC.
 pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
     validate_temporal_fn_tz_args_in_expr(expr, true)
 }
@@ -79190,6 +79191,38 @@ fn validate_temporal_fn_tz_arg_static(
     Ok(())
 }
 
+fn validate_ttl_only_temporal_fn_tz_arg(
+    fn_name: &str,
+    fn_upper: &str,
+    args: &[Expr],
+) -> Result<()> {
+    let tz_idx = match fn_upper {
+        "DATEDIFF" | "DATE_DIFF" => 3,
+        "TOUNIXTIMESTAMP" | "TORELATIVEDAYNUM" | "TOSTRING" => 1,
+        _ => return Ok(()),
+    };
+    if args.len() > tz_idx + 1 {
+        return Err(DbError::InvalidArgument(format!(
+            "{fn_name} expects at most {} arguments, got {}",
+            tz_idx + 1,
+            args.len()
+        )));
+    }
+    if fn_upper == "TOUNIXTIMESTAMP" && args.first().is_some_and(zone_cannot_matter) {
+        return Ok(());
+    }
+    let Some(tz_arg) = args.get(tz_idx) else {
+        return Ok(());
+    };
+    match written_literal(tz_arg) {
+        Some(Literal::Null) => Ok(()),
+        Some(Literal::Str(tz)) if is_utc_timezone_name(tz) => Ok(()),
+        _ => Err(DbError::InvalidArgument(format!(
+            "{fn_name} timezone argument is not supported in TTL DELETE WHERE: omit the timezone argument because TTL rules evaluate in UTC"
+        ))),
+    }
+}
+
 fn validate_temporal_fn_tz_args_in_expr(expr: &Expr, reject_unknown_zone: bool) -> Result<()> {
     if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active()
         || stored_ttl_allow_non_utc_tz_active()
@@ -79208,6 +79241,8 @@ fn validate_temporal_fn_tz_args_in_expr(expr: &Expr, reject_unknown_zone: bool) 
             let up = name.to_ascii_uppercase();
             if temporal_fn_tz_arg_index(&up, args).is_some() {
                 validate_temporal_fn_tz_arg_static(name.as_str(), args, reject_unknown_zone)?;
+            } else if reject_unknown_zone {
+                validate_ttl_only_temporal_fn_tz_arg(name.as_str(), &up, args)?;
             }
         }
         Expr::Not(e)
@@ -178558,6 +178593,71 @@ SQL: {stmt}"));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_temporal_fn_tz_ttl_only_functions() {
+        let parse_where = |where_sql: &str| -> Expr {
+            let sql = format!("SELECT 1 FROM spans WHERE {where_sql}");
+            match crate::query::parser::parse_query(&sql).unwrap() {
+                Statement::Select(sel) => sel.where_clause.unwrap(),
+                other => panic!("expected SELECT, got {other:?}"),
+            }
+        };
+
+        // Refused for new TTL rules (`reject_unknown_zone = true`), while still accepted by
+        // regular query pre-scan (`reject_unknown_zone = false`) and stored-TTL compat.
+        for bad_where in [
+            "toUnixTimestamp(txt, 'America/New_York') < 1766020000",
+            "TOUNIXTIMESTAMP(ts, 'America/New_York') < 1766020000",
+            "toUnixTimestamp(txt, concat('America/', 'New_York')) < 1766020000",
+            "toUnixTimestamp(txt, tz) < 1766020000",
+            "arrayExists(t -> toUnixTimestamp(t, 'America/New_York') < 1766020000, [txt])",
+            "dateDiff('day', ts, '2025-12-18 06:00:00', 'America/New_York') = 0",
+            "date_diff('day', ts, '2025-12-18 06:00:00', 'America/New_York') = 0",
+            "dateDiff('day', ts, ts, concat('America/', 'New_York')) = 0",
+            "toRelativeDayNum(ts, 'America/New_York') = 20440",
+            "toRelativeDayNum(ts, concat('Etc/', 'UTC')) = 20440",
+            "toString(ts, 'America/New_York') >= '2025-12-18'",
+            "toString(ts, tz) >= '2025-12-18'",
+        ] {
+            let expr = parse_where(bad_where);
+            let err = validate_new_ttl_where_expr_tz(&expr)
+                .expect_err(&format!("new TTL check must refuse `{bad_where}`"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref msg) if msg.contains("omit the timezone argument") && msg.contains("UTC")),
+                "expected UTC/omit InvalidArgument for `{bad_where}`, got {err:?}"
+            );
+            validate_temporal_fn_tz_args_in_expr(&expr, false)
+                .unwrap_or_else(|e| panic!("non-TTL pre-scan must accept `{bad_where}`: {e}"));
+            with_stored_ttl_allow_non_utc_tz(|| validate_new_ttl_where_expr_tz(&expr))
+                .unwrap_or_else(|e| panic!("stored-TTL compat must accept `{bad_where}`: {e}"));
+        }
+
+        // Accepted for new TTL rules: omitted zone, NULL, written UTC literal (including text cast),
+        // and `toUnixTimestamp` whose first argument satisfies `zone_cannot_matter`.
+        for ok_where in [
+            "toUnixTimestamp(txt) < 1766020000",
+            "toUnixTimestamp(txt, NULL) < 1766020000",
+            "toUnixTimestamp(txt, 'UTC') < 1766020000",
+            "toUnixTimestamp(txt, CAST('Etc/UTC' AS String)) < 1766020000",
+            "toUnixTimestamp('2025-12-18T00:00:00Z', 'America/New_York') > 0",
+            "toUnixTimestamp(1766020000, 'America/New_York') > 0",
+            "toUnixTimestamp(now(), concat('America/', 'New_York')) > 0",
+            "dateDiff('day', ts, ts) = 0",
+            "dateDiff('day', ts, ts, NULL) = 0",
+            "date_diff('day', ts, ts, 'UTC') = 0",
+            "toRelativeDayNum(ts) = 20440",
+            "toRelativeDayNum(ts, NULL) = 20440",
+            "toRelativeDayNum(ts, 'GMT') = 20440",
+            "toString(ts) >= '2025-12-18'",
+            "toString(ts, NULL) >= '2025-12-18'",
+            "toString(ts, 'UTC') >= '2025-12-18'",
+        ] {
+            let expr = parse_where(ok_where);
+            validate_new_ttl_where_expr_tz(&expr)
+                .unwrap_or_else(|e| panic!("new TTL check must accept `{ok_where}`: {e}"));
+        }
     }
 
     #[test]
