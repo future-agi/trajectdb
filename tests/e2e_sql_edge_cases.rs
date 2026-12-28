@@ -805,3 +805,314 @@ mod security_audit_callers {
         });
     }
 }
+
+/// `ANALYZE COHORT_RETENTION | DRIFT | CORRELATION` and `DETECT CHANGEPOINTS` over `spans` hold 8
+/// to 16 bytes per value, so they run in a budget that has no room for one result row per span.
+mod analytics_statement_memory {
+    use std::collections::{BTreeMap, HashSet};
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::query::analytics::detect_cusum_changepoints;
+    use trajectdb::query::executor::{
+        QueryExecutionContext, execute_statement_with_ctx, global_plan_feedback,
+    };
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+    use trajectdb::{
+        DbConfig, DbError, QueryResult, RlsPolicy, RoleDef, Span, SpanId, TraceId, TrajectDb,
+    };
+
+    const SPANS: usize = 3_000;
+    const FLUSHED: usize = 2_600;
+    /// Below 256 bytes for each of the 3,000 spans, the least the statements charged before.
+    const SMALL: usize = 512 * 1024;
+    const ROOMY: usize = 256 * 1024 * 1024;
+
+    /// Later spans start earlier, so the stored order is not the start order. `share` spans in a
+    /// row have the same start time and different durations.
+    fn span(i: usize, share: usize) -> Span {
+        let ms = (10 + i % 7 + if i >= SPANS / 2 { 200 } else { 0 }) as u64;
+        let start_ns = 1_700_000_000_000_000_000 + (SPANS - i / share) as u64 * 1_000_000;
+        let project = if i.is_multiple_of(4) { "globex" } else { "acme" };
+        let mut attributes =
+            BTreeMap::from([("project_id".to_string(), JsonValue::String(project.into()))]);
+        if !i.is_multiple_of(3) {
+            attributes.insert("score".to_string(), JsonValue::Int((i % 13) as i64));
+        }
+        Span {
+            trace_id: TraceId((i as u128 + 1).to_be_bytes()),
+            span_id: SpanId((i as u64 + 1).to_be_bytes()),
+            name: "step".into(),
+            model: if i.is_multiple_of(2) { "a" } else { "b" }.into(),
+            user_id: format!("u{}", i % 50),
+            start_ns,
+            end_ns: start_ns + ms * 1_000_000,
+            input_tokens: (i % 100) as u64,
+            step_index: (i % 5) as u32,
+            cost_usd: ms as f64 / 1_000.0,
+            attributes,
+            ..Span::default()
+        }
+    }
+
+    /// One flushed segment plus unflushed spans.
+    fn with_spans(share: usize, test: impl FnOnce(&TrajectDb, &[Span])) {
+        let dir = std::env::temp_dir()
+            .join(format!("analytics-memory-{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let spans: Vec<Span> = (0..SPANS).map(|i| span(i, share)).collect();
+        db.ingest_spans(spans[..FLUSHED].to_vec()).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(spans[FLUSHED..].to_vec()).unwrap();
+        test(&db, &spans);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn run(
+        db: &TrajectDb,
+        sql: &str,
+        role: Option<&str>,
+        budget: usize,
+    ) -> Result<QueryResult, DbError> {
+        let qctx = QueryExecutionContext::new(None, budget, None);
+        let stmt = parse_query(sql).unwrap();
+        execute_statement_with_ctx(db, stmt, role, "analytics-memory", &qctx)
+    }
+
+    fn run_small(db: &TrajectDb, sql: &str, role: Option<&str>) -> QueryResult {
+        run(db, sql, role, SMALL).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    /// The rows without the two column names `ANALYZE CORRELATION` puts first.
+    fn numbers(res: &QueryResult) -> Vec<Vec<JsonValue>> {
+        let skip = if res.columns[0] == "col_x" { 2 } else { 0 };
+        res.rows.iter().map(|row| row[skip..].to_vec()).collect()
+    }
+
+    fn cusum(res: &QueryResult) -> JsonValue {
+        let detail = res.extra_json.as_ref().unwrap();
+        detail.get("cusum").unwrap().clone()
+    }
+
+    /// What `DETECT CHANGEPOINTS ... ORDER BY start_ns` must report for `value` of the kept spans.
+    fn expected_cusum(
+        spans: &[Span],
+        keep: impl Fn(&Span) -> bool,
+        value: impl Fn(&Span) -> f64,
+    ) -> JsonValue {
+        let mut kept: Vec<&Span> = spans.iter().filter(|s| keep(s)).collect();
+        kept.sort_by_key(|s| s.start_ns);
+        let values: Vec<f64> = kept.iter().map(|s| value(s)).collect();
+        detect_cusum_changepoints(&values, 0.5, 5.0).to_json()
+    }
+
+    #[test]
+    fn analytics_over_spans_fit_a_budget_too_small_for_whole_rows() {
+        // Three spans share each start time, also across the flushed and unflushed spans.
+        with_spans(3, |db, _| {
+            // A computed argument reads whole rows, so it gives the reference for ties as well.
+            for (sql, over_whole_rows) in [
+                (
+                    "DETECT CHANGEPOINTS FROM spans (duration_ms) ORDER BY start_ns MAD_WINDOW 9 MAD_Z 3",
+                    "DETECT CHANGEPOINTS FROM spans (duration_ms + 0) ORDER BY start_ns MAD_WINDOW 9 MAD_Z 3",
+                ),
+                (
+                    "DETECT CHANGEPOINTS FROM spans (input_tokens) ORDER BY cost_usd DESC",
+                    "DETECT CHANGEPOINTS FROM spans (input_tokens + 0) ORDER BY cost_usd DESC",
+                ),
+                (
+                    "DETECT CHANGEPOINTS FROM spans (duration_ms)",
+                    "DETECT CHANGEPOINTS FROM spans (duration_ms + 0)",
+                ),
+                (
+                    "ANALYZE DRIFT FROM spans (duration_ms, model = 'a' VS 'b')",
+                    "ANALYZE DRIFT FROM spans (duration_ms + 0, model = 'a' VS 'b')",
+                ),
+                (
+                    "ANALYZE DRIFT FROM spans (duration_ms, project_id = 'acme' VS 'globex')",
+                    "ANALYZE DRIFT FROM spans (duration_ms + 0, project_id = 'acme' VS 'globex')",
+                ),
+                (
+                    "ANALYZE CORRELATION FROM spans (duration_ms, cost_usd, input_tokens)",
+                    "ANALYZE CORRELATION FROM spans (duration_ms + 0, cost_usd, input_tokens)",
+                ),
+                (
+                    "ANALYZE COHORT_RETENTION FROM spans (user_id, step_index)",
+                    "ANALYZE COHORT_RETENTION FROM spans (user_id, step_index + 0)",
+                ),
+            ] {
+                let got = run_small(db, sql, None);
+                let whole = run(db, over_whole_rows, None, ROOMY).unwrap();
+                assert!(!got.rows.is_empty(), "{sql}");
+                assert_eq!(numbers(&got), numbers(&whole), "{sql}");
+            }
+
+            // The planner learns how many rows a filter keeps. Rows that are not returned count.
+            run_small(
+                db,
+                "ANALYZE DRIFT FROM spans (duration_ms, model = 'a' VS 'b') \
+                 WHERE cache_read_tokens < 987654321",
+                None,
+            );
+            let learned = global_plan_feedback().snapshot();
+            let (_, kept, _) = learned
+                .iter()
+                .find(|(key, _, _)| key.contains("987654321"))
+                .expect("the filter's selectivity is recorded");
+            assert!(*kept > 0.99, "all spans pass the filter, recorded {kept}");
+        });
+    }
+
+    #[test]
+    fn ordered_changepoints_follow_start_time_filters_and_deletes_in_a_small_budget() {
+        with_spans(1, |db, spans| {
+            let sql = "DETECT CHANGEPOINTS FROM spans (duration_ms) ORDER BY start_ns";
+            let got = run_small(db, sql, None);
+            assert_eq!(cusum(&got), expected_cusum(spans, |_| true, Span::duration_ms));
+
+            let filtered = run_small(db, &format!("{sql} WHERE user_id != 'u3'"), None);
+            assert_eq!(
+                cusum(&filtered),
+                expected_cusum(spans, |s| s.user_id != "u3", Span::duration_ms)
+            );
+
+            // A value some spans lack is skipped, not read as zero.
+            let score = |s: &Span| s.attributes.get("score").and_then(JsonValue::as_f64);
+            let partial = run(
+                db,
+                "DETECT CHANGEPOINTS FROM spans (attributes.score) ORDER BY start_ns",
+                None,
+                ROOMY,
+            )
+            .unwrap();
+            assert_eq!(
+                cusum(&partial),
+                expected_cusum(spans, |_| true, |s| score(s).unwrap_or(f64::NAN))
+            );
+
+            db.query("DELETE FROM spans WHERE model = 'a' AND step_index = 1")
+                .unwrap();
+            let left = run_small(db, sql, None);
+            assert_eq!(
+                cusum(&left),
+                expected_cusum(
+                    spans,
+                    |s| !(s.model == "a" && s.step_index == 1),
+                    Span::duration_ms
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn small_budget_changepoints_keep_row_security_and_the_limit() {
+        with_spans(1, |db, spans| {
+            db.create_role(RoleDef {
+                role_name: "acme_reader".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: None,
+                created_ns: 1,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: "acme_only".into(),
+                table_name: "spans".into(),
+                role_name: "acme_reader".into(),
+                filter_column: "project_id".into(),
+                filter_value: "acme".into(),
+                created_ns: 1,
+            })
+            .unwrap();
+            let sql = "DETECT CHANGEPOINTS FROM spans (duration_ms) ORDER BY start_ns";
+            let role = Some("acme_reader");
+            let got = run_small(db, sql, role);
+            let acme = JsonValue::String("acme".into());
+            assert_eq!(
+                cusum(&got),
+                expected_cusum(
+                    spans,
+                    |s| s.attributes.get("project_id") == Some(&acme),
+                    Span::duration_ms
+                )
+            );
+
+            // The numbers are still charged. A role with a policy does not learn how many.
+            match run(db, sql, role, 8 * 1024) {
+                Err(DbError::ResourceExhausted(msg)) => {
+                    assert_eq!(msg, "query exceeded max_query_memory_bytes budget");
+                }
+                other => panic!("2,250 spans do not fit in 8 KiB: {other:?}"),
+            }
+        });
+    }
+
+    /// A replicated log entry (`EXECUTE` of a prepared statement) charges whole rows as before,
+    /// so replicas of different builds accept or refuse it alike.
+    #[test]
+    fn replicated_analytics_statements_keep_the_whole_row_charge() {
+        with_spans(1, |db, _| {
+            for sql in [
+                "DETECT CHANGEPOINTS FROM spans (duration_ms) ORDER BY start_ns",
+                "ANALYZE DRIFT FROM spans (duration_ms, model = 'a' VS 'b')",
+            ] {
+                let direct = run_small(db, sql, None);
+                with_ct_int_expr_legacy_for_test(true, || {
+                    assert!(
+                        matches!(run(db, sql, None, SMALL), Err(DbError::ResourceExhausted(_))),
+                        "{sql}"
+                    );
+                    let applied = run(db, sql, None, ROOMY).unwrap();
+                    assert_eq!(applied.rows, direct.rows, "{sql}");
+                });
+            }
+        });
+    }
+
+    /// A time filter reads a small start time as epoch seconds, with or without ORDER BY.
+    #[test]
+    fn ordered_changepoints_keep_spans_that_start_in_epoch_seconds() {
+        let dir = std::env::temp_dir().join(format!("changepoints-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for (i, (start_ns, tokens)) in [
+            (1_780_300_800, 10),
+            (1_780_300_800_000, 20),
+            (1_780_300_801_000_000_000, 40),
+            (1_780_300_803_000_000_000, 80),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.ingest_span(Span {
+                trace_id: TraceId((i as u128 + 1).to_be_bytes()),
+                span_id: SpanId((i as u64 + 1).to_be_bytes()),
+                start_ns,
+                end_ns: start_ns + 1,
+                input_tokens: tokens,
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        for flushed in [false, true] {
+            if flushed {
+                db.flush().unwrap();
+            }
+            let points = |value: &str, filter: &str| {
+                let sql = format!("DETECT CHANGEPOINTS FROM spans ({value}) ORDER BY start_ns DRIFT 0 THRESHOLD 0.0001 WHERE {filter} >= '2026-06-01'");
+                db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+            };
+            for filter in ["start_time", "end_time"] {
+                let found = points("input_tokens", filter);
+                assert_eq!(found.len(), 3, "{filter}, flushed: {flushed}");
+                // The same statement with a computed argument takes the row path.
+                assert_eq!(found, points("input_tokens + 0", filter), "{filter}, flushed: {flushed}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

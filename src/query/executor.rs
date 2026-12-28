@@ -20312,22 +20312,23 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let mut entity_ids: Vec<u64> = Vec::with_capacity(src.rows.len());
-            let mut buckets: Vec<u8> = Vec::with_capacity(src.rows.len());
+            let mut entity_ids: Vec<u64> = Vec::new();
+            let mut buckets: Vec<u8> = Vec::new();
             let mut max_valid_bucket: usize = 0;
-            for row in &src.rows {
+            let mut keep = |row: &[JsonValue]| -> usize {
                 let (Some(ev), Some(bv)) = (row.first(), row.get(1)) else {
-                    continue;
+                    return 0;
                 };
-                if let (Some(eid), Some(b)) = (json_to_entity_u64(ev), json_to_bucket_u8(bv)) {
-                    if (b as usize) < 64 && (b as usize) > max_valid_bucket {
-                        max_valid_bucket = b as usize;
-                    }
-                    entity_ids.push(eid);
-                    buckets.push(b);
+                let (Some(eid), Some(b)) = (json_to_entity_u64(ev), json_to_bucket_u8(bv)) else {
+                    return 0;
+                };
+                if (b as usize) < 64 && (b as usize) > max_valid_bucket {
+                    max_valid_bucket = b as usize;
                 }
-            }
+                push_grown(&mut entity_ids, eid) + push_grown(&mut buckets, b)
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let rep = crate::query::analytics::compute_cohort_retention_u64(&entity_ids, &buckets);
             let mut rows = Vec::new();
             for birth in 0..64usize {
@@ -20411,31 +20412,34 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
             let mut baseline: Vec<f64> = Vec::new();
             let mut current: Vec<f64> = Vec::new();
-            for row in &src.rows {
+            let mut keep = |row: &[JsonValue]| -> usize {
                 let (Some(vv), Some(sv)) = (row.first(), row.get(1)) else {
-                    continue;
+                    return 0;
                 };
                 if matches!(sv, JsonValue::Null) {
-                    continue;
+                    return 0;
                 }
                 let tag = format_cell(sv);
                 let is_base = tag == baseline_value;
                 let is_curr = tag == current_value;
                 if !is_base && !is_curr {
-                    continue;
+                    return 0;
                 }
+                let mut grown = 0;
                 if let Some(x) = json_to_f64_opt(vv) {
                     if is_base {
-                        baseline.push(x);
+                        grown += push_grown(&mut baseline, x);
                     }
                     if is_curr {
-                        current.push(x);
+                        grown += push_grown(&mut current, x);
                     }
                 }
-            }
+                grown
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let rep = crate::query::analytics::compute_distribution_drift(&baseline, &current, bins);
             let row = vec![
                 JsonValue::Int(rep.baseline_count as i64),
@@ -20547,12 +20551,13 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let values: Vec<f64> = src
-                .rows
-                .iter()
-                .map(|r| r.first().and_then(json_to_f64_opt).unwrap_or(f64::NAN))
-                .collect();
+            let mut values: Vec<f64> = Vec::new();
+            let mut keep = |row: &[JsonValue]| -> usize {
+                let v = row.first().and_then(json_to_f64_opt).unwrap_or(f64::NAN);
+                push_grown(&mut values, v)
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let cusum =
                 crate::query::analytics::detect_cusum_changepoints(&values, drift_k, threshold_h);
             let mad_opt = if mad_window.is_some() || mad_z.is_some() {
@@ -20684,14 +20689,17 @@ fn execute_statement_inner_body(
                 offset: 0,
                 set_ops: Vec::new(),
             };
-            let src = run_analytics_select(db, sel, start, active_role, session_id, qctx)?;
-            let mut col_vecs: Vec<Vec<f64>> = vec![Vec::with_capacity(src.rows.len()); k];
-            for row in &src.rows {
+            let mut col_vecs: Vec<Vec<f64>> = vec![Vec::new(); k];
+            let mut keep = |row: &[JsonValue]| -> usize {
+                let mut grown = 0;
                 for (ci, vec) in col_vecs.iter_mut().enumerate() {
                     let v = row.get(ci).and_then(json_to_f64_opt).unwrap_or(f64::NAN);
-                    vec.push(v);
+                    grown += push_grown(vec, v);
                 }
-            }
+                grown
+            };
+            let src =
+                run_analytics_select(db, sel, start, active_role, session_id, qctx, &mut keep)?;
             let slices: Vec<&[f64]> = col_vecs.iter().map(Vec::as_slice).collect();
             let corr = crate::query::analytics::correlation_matrix_simd(&slices);
             let mut rows = Vec::with_capacity(k * (k - 1) / 2);
@@ -26174,6 +26182,95 @@ fn json_to_bucket_u8(v: &JsonValue) -> Option<u8> {
     }
 }
 
+/// Takes the rows of an analytics statement while the columnar `spans` scan reads them, so the
+/// statement holds the few numbers it computes on instead of a whole result row per span.
+struct AnalyticsSink<'a> {
+    /// Keeps what the statement needs of one row and returns the bytes its buffers grew by.
+    keep: &'a mut dyn FnMut(&[JsonValue]) -> usize,
+    /// Resolves offloaded attribute values, as the caller of the scan does in returned rows.
+    merkle: Option<crate::storage::merkle_dag::MerkleReadHandle>,
+    /// Rows taken from the scan. The scan's `QueryResult` does not list them.
+    streamed: u64,
+    /// `[value, ORDER BY column]` rows of an ordered statement, one word per number, until
+    /// [`Self::finish_sorted`] hands them to `keep` in order.
+    unsorted: Option<Vec<[u64; 2]>>,
+}
+
+impl AnalyticsSink<'_> {
+    fn push(&mut self, row: &mut [JsonValue], qctx: &QueryExecutionContext) -> Result<()> {
+        if let Some(handle) = &self.merkle {
+            for cell in row.iter_mut() {
+                crate::engine::hydrate_attr_value(cell, handle)?;
+            }
+        }
+        let row: &[JsonValue] = row;
+        let word = |cell: Option<&JsonValue>| match cell {
+            Some(JsonValue::Int(i)) => *i as u64,
+            Some(JsonValue::Float(f)) => f.to_bits(),
+            _ => 0,
+        };
+        let grown = match &mut self.unsorted {
+            Some(rows) => push_grown(rows, [word(row.first()), word(row.get(1))]),
+            None => (self.keep)(row),
+        };
+        self.streamed += 1;
+        // `reserve_memory` also checks for cancellation and the deadline.
+        if grown > 0 || self.streamed.is_multiple_of(1024) {
+            qctx.reserve_memory(grown)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts the rows with the comparator of [`sort_projected_rows`], which is stable, so ties
+    /// keep the scan order. `floats` tells for each of the two columns whether it is a `Float`
+    /// or an `Int` column.
+    fn finish_sorted(
+        &mut self,
+        stmt: &SelectStmt,
+        floats: [bool; 2],
+        ctx: &EvalContext,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        let Some(mut rows) = self.unsorted.take() else {
+            return Ok(());
+        };
+        let cell = |row: &[u64; 2], col: usize| {
+            if floats[col] {
+                JsonValue::Float(f64::from_bits(row[col]))
+            } else {
+                JsonValue::Int(row[col] as i64)
+            }
+        };
+        let temporal = compute_order_by_temporal_flags(&stmt.order_by, &stmt.projections, ctx);
+        rows.sort_by(|a, b| {
+            compare_order_by_key_slices(
+                &[cell(a, 1)],
+                &[cell(b, 1)],
+                &stmt.order_by,
+                &temporal,
+                &[None],
+            )
+        });
+        for (idx, row) in rows.iter().enumerate() {
+            let grown = (self.keep)(&[cell(row, 0), cell(row, 1)]);
+            if grown > 0 || idx.is_multiple_of(1024) {
+                qctx.reserve_memory(grown)?;
+            }
+        }
+        qctx.release_memory(rows.capacity().saturating_mul(std::mem::size_of::<[u64; 2]>()));
+        Ok(())
+    }
+}
+
+/// Appends `item` and returns the bytes the buffer grew by.
+fn push_grown<T>(buf: &mut Vec<T>, item: T) -> usize {
+    let before = buf.capacity();
+    buf.push(item);
+    (buf.capacity() - before).saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Runs the `SELECT` of an analytics statement and passes each row to `keep` in result order.
+/// The returned result has no rows.
 fn run_analytics_select(
     db: &TrajectDb,
     sel: SelectStmt,
@@ -26181,13 +26278,29 @@ fn run_analytics_select(
     active_role: Option<&str>,
     session_id: &str,
     qctx: &QueryExecutionContext,
+    keep: &mut dyn FnMut(&[JsonValue]) -> usize,
 ) -> Result<QueryResult> {
-    execute_select(db, sel, start, active_role, session_id, qctx).map_err(|e| match e {
-        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
-            DbError::PermissionDenied(msg)
-        }
-        other => other,
-    })
+    let mut sink = AnalyticsSink {
+        keep,
+        merkle: None,
+        streamed: 0,
+        unsorted: None,
+    };
+    // `EXECUTE` of a prepared statement can come from the replicated log. There the statement
+    // keeps the charge of earlier builds, so that it succeeds or fails alike on every replica.
+    let scan_sink = (!QueryExecutionContext::scan_budget_exempt()).then_some(&mut sink);
+    let mut res = execute_select_into(db, sel, start, active_role, session_id, qctx, scan_sink)
+        .map_err(|e| match e {
+            DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
+                DbError::PermissionDenied(msg)
+            }
+            other => other,
+        })?;
+    // Every path other than the columnar scan returns its rows, already charged.
+    for row in std::mem::take(&mut res.rows) {
+        (sink.keep)(row.as_slice());
+    }
+    Ok(res)
 }
 
 pub(crate) fn expr_is_dynamic_default(expr: &Expr) -> bool {
@@ -35343,6 +35456,19 @@ fn execute_select(
     session_id: &str,
     qctx: &QueryExecutionContext,
 ) -> Result<QueryResult> {
+    execute_select_into(db, stmt, start, active_role, session_id, qctx, None)
+}
+
+/// [`execute_select`] with an optional `sink` for the rows of the columnar `spans` scan.
+fn execute_select_into(
+    db: &TrajectDb,
+    stmt: SelectStmt,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    mut sink: Option<&mut AnalyticsSink<'_>>,
+) -> Result<QueryResult> {
     validate_select_functions(&stmt)?;
     validate_constant_regexes_in_select(&stmt)?;
     let is_agg_or_window = !stmt.group_by.is_empty()
@@ -35374,7 +35500,7 @@ fn execute_select(
         None
     };
     let ctes = CteMap::new();
-    let boxed = execute_select_with_ctes_depth(
+    let boxed = execute_select_with_ctes_depth_into(
         db,
         Box::new(stmt),
         &ctes,
@@ -35383,9 +35509,11 @@ fn execute_select(
         session_id,
         qctx,
         0,
+        sink.as_deref_mut(),
     )?;
     if let Some((tbl, sig, input_rows)) = feedback_target {
-        global_plan_feedback().record(&tbl, &sig, input_rows, boxed.rows.len() as u64);
+        let streamed = sink.map_or(0, |s| s.streamed);
+        global_plan_feedback().record(&tbl, &sig, input_rows, boxed.rows.len() as u64 + streamed);
     }
     Ok(*boxed)
 }
@@ -52834,6 +52962,34 @@ fn execute_select_with_ctes_depth(
     qctx: &QueryExecutionContext,
     depth: usize,
 ) -> Result<Box<QueryResult>> {
+    execute_select_with_ctes_depth_into(
+        db,
+        stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        None,
+    )
+}
+
+/// [`execute_select_with_ctes_depth`] with an optional `sink`. Only the outermost statement gets
+/// it: subqueries, CTEs and derived tables run through the function above.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_select_with_ctes_depth_into(
+    db: &TrajectDb,
+    stmt: Box<SelectStmt>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+    sink: Option<&mut AnalyticsSink<'_>>,
+) -> Result<Box<QueryResult>> {
     let saved_names: Option<Vec<String>> = if matches!(stmt.from, TableRef::Subquery(_))
         && !stmt.projections.iter().any(|p| match p {
             SelectItem::Wildcard => true,
@@ -52862,6 +53018,7 @@ fn execute_select_with_ctes_depth(
         session_id,
         qctx,
         depth,
+        sink,
     ) {
         Err(err @ DbError::ResourceExhausted(_)) if role_has_any_rls_policy(db, active_role) => {
             return Err(redact_rls_budget_err(err));
@@ -52889,6 +53046,7 @@ fn execute_select_with_ctes_depth_inner(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Box<QueryResult>> {
     qctx.check()?;
     let _ct_budget_guard = if crate::storage::custom_tables::current_ct_query_budget().is_none() {
@@ -53123,6 +53281,7 @@ fn execute_select_with_ctes_depth_inner(
             qctx,
             depth,
             skip_view,
+            None,
         )?;
         for (op, right_sel) in trailing_set_ops {
             let rres = execute_select_with_ctes_depth(
@@ -53149,6 +53308,7 @@ fn execute_select_with_ctes_depth_inner(
         qctx,
         depth,
         skip_view,
+        sink,
     )
 }
 
@@ -53164,6 +53324,7 @@ fn execute_select_leaf_boxed(
     qctx: &QueryExecutionContext,
     depth: usize,
     skip_view: bool,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Box<QueryResult>> {
     let mut redact_budget_errs = false;
     let res = execute_select_leaf_inner(
@@ -53177,6 +53338,7 @@ fn execute_select_leaf_boxed(
         depth,
         skip_view,
         &mut redact_budget_errs,
+        sink,
     );
     let res = if redact_budget_errs {
         res.map_err(redact_rls_budget_err)
@@ -53640,6 +53802,7 @@ fn execute_select_leaf_inner(
     depth: usize,
     skip_view: bool,
     redact_budget_errs: &mut bool,
+    mut sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<QueryResult> {
     qctx.check()?;
     // `attrs_string['k']` and the other span attribute subscripts read a custom source's own
@@ -55177,6 +55340,7 @@ fn execute_select_leaf_inner(
                 start,
                 qctx,
                 true,
+                None,
             )?
         {
             for row in &mut scan_res.rows {
@@ -55315,6 +55479,9 @@ fn execute_select_leaf_inner(
             });
         } else {
 
+        if let Some(s) = sink.as_deref_mut() {
+            s.merkle = Some(merkle_handle_fast.clone());
+        }
         // ZERO-BTREEMAP LATE-MATERIALIZED COLUMNAR SCAN + SEGMENT-ORDER TOP-K HEAP PUSHDOWN!
         // For paginated UI tables, attribute search, user search, regex & ILIKE queries:
         // 1. Sorts segments by ZoneMap min/max & prunes remaining segments once Top-K heap is unbeatable
@@ -55333,6 +55500,7 @@ fn execute_select_leaf_inner(
                 start,
                 qctx,
                 false,
+                sink,
             )?
         {
             for row in &mut scan_res.rows {
@@ -132534,6 +132702,7 @@ fn try_vectorized_span_scan(
     start: Instant,
     qctx: &QueryExecutionContext,
     raw_id_active: bool,
+    sink: Option<&mut AnalyticsSink<'_>>,
 ) -> Result<Option<QueryResult>> {
     use crate::model::span::{SpanKind, SpanStatus};
     use crate::query::simd::simd_bitmask_popcnt;
@@ -132577,7 +132746,36 @@ fn try_vectorized_span_scan(
         target_k: usize,
     }
 
-    let topk_spec: Option<TopKSpec> = if stmt.order_by.is_empty() {
+    let mut sink = sink.filter(|_| stmt.limit.is_none() && stmt.offset == 0);
+    // An ordered read without LIMIT belongs to the row path, which keeps every row whole. A sink
+    // can sort it here when a row is just the value and the ORDER BY column. The row path reads
+    // small start and end times as epoch seconds or milliseconds in a time filter, the columnar
+    // filter as nanoseconds, so a filter that can meet such a time stays there. The zone maps know
+    // the start times only.
+    let filters_plain_times = |filter: &Expr| {
+        let plain = crate::query::planner::is_plain_time_ns;
+        let (mut cols, mut wildcard) = (Vec::new(), false);
+        expr_collect_col_refs(filter, &mut cols, &mut wildcard);
+        !wildcard
+            && !cols.iter().any(|c| {
+                let bare = c.rsplit('.').next().unwrap_or(c);
+                bare.eq_ignore_ascii_case("end_time") || bare.eq_ignore_ascii_case("end_ns")
+            })
+            && matching_segs
+                .iter()
+                .all(|s| plain(s.zonemap.min_start_ns) && plain(s.zonemap.max_start_ns))
+            && memtable.iter().all(|sp| plain(sp.start_ns))
+    };
+    let sort_for_sink = sink.is_some()
+        && matches!(
+            (stmt.order_by.as_slice(), stmt.projections.as_slice()),
+            (
+                [OrderByItem { expr: Some(key), .. }],
+                [_, SelectItem::Expr { expr, .. }]
+            ) if key == expr
+        )
+        && stmt.where_clause.as_ref().is_none_or(filters_plain_times);
+    let topk_spec: Option<TopKSpec> = if stmt.order_by.is_empty() || sort_for_sink {
         None
     } else if stmt.order_by.len() == 1 || stmt.order_by.len() == 2 {
         let Some(lim) = stmt.limit else {
@@ -132784,6 +132982,30 @@ fn try_vectorized_span_scan(
             extra_json: None,
         }));
     }
+
+    let sort_floats: Option<[bool; 2]> = if sort_for_sink {
+        let is_float = |spec: &ScanOutCol| match spec {
+            ScanOutCol::DurationMs | ScanOutCol::CostUsd => Some(true),
+            ScanOutCol::StartNs
+            | ScanOutCol::EndNs
+            | ScanOutCol::DurationNs
+            | ScanOutCol::InputTokens
+            | ScanOutCol::OutputTokens
+            | ScanOutCol::CacheReadTokens
+            | ScanOutCol::TotalTokens
+            | ScanOutCol::StepIndex => Some(false),
+            _ => None,
+        };
+        let (Some(value), Some(key)) = (is_float(&out_specs[0]), is_float(&out_specs[1])) else {
+            return Ok(None);
+        };
+        if let Some(s) = sink.as_deref_mut() {
+            s.unsorted = Some(Vec::new());
+        }
+        Some([value, key])
+    } else {
+        None
+    };
 
     let materialize_proj_row = |proj: &ProjectedColumns,
                                 shredded: &HashMap<
@@ -133848,6 +134070,10 @@ fn try_vectorized_span_scan(
             read_shredded_attributes_with_defaults(seg, &all_out_attrs, None, true, ctx)?
         };
         for idx in winning_indices {
+            if let Some(s) = sink.as_deref_mut() {
+                s.push(&mut materialize_proj_row(&proj_out, &shredded_out, idx), qctx)?;
+                continue;
+            }
             qctx.reserve_memory(256)?;
             rows.push(materialize_proj_row(&proj_out, &shredded_out, idx));
         }
@@ -133863,6 +134089,10 @@ fn try_vectorized_span_scan(
             {
                 continue;
             }
+            if let Some(s) = sink.as_deref_mut() {
+                s.push(&mut materialize_span_row(sp), qctx)?;
+                continue;
+            }
             qctx.reserve_memory(256)?;
             rows.push(materialize_span_row(sp));
             if let Some(lim) = target_limit
@@ -133871,6 +134101,13 @@ fn try_vectorized_span_scan(
                 break;
             }
         }
+    }
+    if let (Some(s), Some(floats)) = (sink, sort_floats) {
+        // Like the row path, fail on an error the WHERE clause recorded.
+        if let Some(err) = ctx.take_eval_error() {
+            return Err(err);
+        }
+        s.finish_sorted(stmt, floats, ctx, qctx)?;
     }
 
     let final_rows: Vec<Vec<JsonValue>> = rows

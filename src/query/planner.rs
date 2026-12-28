@@ -825,6 +825,12 @@ fn lit_to_timestamp_ns(lit: &Literal) -> Option<u64> {
     }
 }
 
+/// Whether every evaluation path reads the stored start time `ns` as nanoseconds. It can read an
+/// earlier value (before 1973) as epoch seconds, milliseconds or microseconds.
+pub(crate) fn is_plain_time_ns(ns: u64) -> bool {
+    (100_000_000_000_000_000..=9_000_000_000_000_000_000).contains(&ns)
+}
+
 fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints) {
     if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
         && let Some(key) = crate::query::executor::extract_dotted_attr_col(col)
