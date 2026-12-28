@@ -97381,7 +97381,7 @@ mod tests {
             "all pre-ALTER in-memory rows must survive ALTER failure + RENAME + hard stop"
         );
         assert!(
-            db2.custom_tables()
+            !db2.custom_tables()
                 .describe_table("ct_ren_moved")
                 .unwrap()
                 .columns

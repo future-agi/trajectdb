@@ -15048,6 +15048,10 @@ impl StagedCustomTableRefresh {
     }
 }
 
+/// Raft step ordinals are numbered `statement * RAFT_STEPS_PER_STATEMENT + action` within a log
+/// entry (see `next_raft_apply_step`).
+const RAFT_STEPS_PER_STATEMENT: u32 = 1024;
+
 /// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame.
 ///
 /// Current builds number steps `statement * 1024 + action`, so every step they persist is at
@@ -15055,7 +15059,7 @@ impl StagedCustomTableRefresh {
 /// write call from 1; it cannot be compared with current ordinals, so it is read as `u32::MAX`
 /// and covers every write to this table in that entry.
 fn normalize_persisted_raft_step(raw_step: u32) -> u32 {
-    if raw_step > 0 && raw_step < 1024 {
+    if raw_step > 0 && raw_step < RAFT_STEPS_PER_STATEMENT {
         u32::MAX
     } else {
         raw_step
@@ -15538,6 +15542,11 @@ struct TableState {
     clean_deduped_level2: bool,
     applied_raft_indices: BTreeMap<u32, u64>,
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
+    /// Raft `(raft_index, step_ordinal)` of the last schema change per shard, saved in the same
+    /// catalog record as the schema. An `ALTER TABLE` entry that runs again after a restart
+    /// continues behind the actions it already saved. Node-local: not part of a snapshot, and not
+    /// an applied position of the table's rows.
+    schema_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
     update_seq_ranges: Vec<(u64, u64)>,
@@ -15621,6 +15630,7 @@ impl TableState {
             clean_deduped_level2: effective_clean && segments_empty,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
+            schema_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
             update_seq_ranges: Vec::new(),
@@ -15693,6 +15703,12 @@ impl TableState {
             .collect()
     }
 
+    /// Whether this table already ran the row change of this step.
+    ///
+    /// A schema change that a later action or statement of the same entry saved counts too: an
+    /// UPDATE or DELETE that matched no row saves no step, and its condition can match other rows
+    /// once a column is renamed or dropped. A schema change that runs again saves its own, lower
+    /// step first, so the row changes behind it run again as well.
     fn is_raft_step_applied(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
         if let Some(&(applied_idx, applied_step)) = self.applied_raft_steps.get(&shard_id)
             && (applied_idx, applied_step) >= (raft_index, step)
@@ -15700,6 +15716,28 @@ impl TableState {
             return true;
         }
         self.applied_raft_indices.get(&shard_id).copied().unwrap_or(0) > raft_index
+            || self
+                .schema_raft_steps
+                .get(&shard_id)
+                .is_some_and(|&(saved_idx, saved_step)| {
+                    saved_idx == raft_index && step <= saved_step
+                })
+    }
+
+    /// Whether the catalog record already holds the schema change of this step, or of a later
+    /// action of the same `ALTER TABLE` statement.
+    ///
+    /// The log index must be equal: a table can hold a higher index of an earlier log, and an
+    /// entry that never ran here must run. The statement must be equal too: a later statement of
+    /// a migration entry can undo an earlier one, which then runs again with the entry.
+    fn schema_raft_step_covered(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
+        self.schema_raft_steps
+            .get(&shard_id)
+            .is_some_and(|&(saved_idx, saved_step)| {
+                saved_idx == raft_index
+                    && step <= saved_step
+                    && step / RAFT_STEPS_PER_STATEMENT == saved_step / RAFT_STEPS_PER_STATEMENT
+            })
     }
 
     fn record_raft_step(&mut self, shard_id: u32, raft_index: u64, step: u32) {
@@ -16913,11 +16951,12 @@ impl CustomTableStore {
         // Fail closed on any catalog.json corruption or I/O error: never silently
         // quarantine the catalog and open with 0 tables. Use `symlink_metadata` so `EACCES`
         // propagates instead of being masked by `Path::exists()`.
-        let (mut entries, mut unavailable_entries) = if path_exists_checked(&catalog_path)? {
-            load_catalog_entries(&catalog_path, key_ring.as_ref(), &catalog_log)?
-        } else {
-            (Vec::new(), HashMap::new())
-        };
+        let (mut entries, mut unavailable_entries, mut saved_schema_steps) =
+            if path_exists_checked(&catalog_path)? {
+                load_catalog_entries(&catalog_path, key_ring.as_ref(), &catalog_log)?
+            } else {
+                (Vec::new(), HashMap::new(), HashMap::new())
+            };
         // A RENAME TABLE commits its catalog record before it moves the table's files. Finish
         // the moves a crash interrupted before any table loads its files (or hold the table
         // unavailable when both names have files, and keep the uncatalogued names of that rename
@@ -16938,6 +16977,7 @@ impl CustomTableStore {
                 )));
             }
             schema.ensure_col_ids();
+            let schema_raft_steps = saved_schema_steps.remove(&schema.name).unwrap_or_default();
             let table_dir = root_dir.join(&schema.name);
             let snap_path = root_dir.join(format!("{}.snap", schema.name));
             let wal_path = root_dir.join(format!("{}.wal", schema.name));
@@ -17060,13 +17100,8 @@ impl CustomTableStore {
                     "[trajectdb] ERROR: holding custom table '{}' unavailable: {reason}",
                     schema.name
                 );
-                let JsonValue::Object(mut item) = schema.to_json() else { unreachable!() };
-                item.insert(
-                    "flushed_through_seq".into(),
-                    JsonValue::Int(catalog_flushed_seq as i64),
-                );
-                unavailable_entries
-                    .insert(schema.name.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
+                let item = catalog_table_entry(&schema, catalog_flushed_seq, &schema_raft_steps);
+                unavailable_entries.insert(schema.name.to_ascii_lowercase(), (reason, item));
                 continue;
             }
             for (sid, (idx, step)) in wal_raft_steps {
@@ -17124,6 +17159,7 @@ impl CustomTableStore {
                 st.clean_deduped && (st.segments.is_empty() || manifest_clean_deduped_level2);
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
+            st.schema_raft_steps = schema_raft_steps;
             st.update_seq_ranges = update_seq_ranges;
             st.manifest_lacks_update_seq_tracking = manifest_lacks_update_seq_tracking;
             st.applied_raft_step_seqs = applied_raft_step_seqs;
@@ -36501,6 +36537,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if state.schema.columns.iter().any(|c| c.name == col.name) {
             if if_not_exists {
                 return Ok(());
@@ -36533,12 +36576,13 @@ impl CustomTableStore {
         // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
         state.schema.columns.insert(insert_idx, col);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -36568,6 +36612,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == col_name) else {
             if if_exists {
@@ -36639,6 +36690,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
             state.schema.dropped_col_ids.push(removed.col_id);
@@ -36661,7 +36713,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -36695,6 +36747,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == col_name) else {
             if if_exists {
                 return Ok(());
@@ -36718,6 +36777,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
@@ -36736,14 +36796,7 @@ impl CustomTableStore {
             state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
-            let new_col_type = &state.schema.columns[idx].col_type;
             for seg in &mut state.segments {
-                if let Some(entry) = seg.cols_by_id.get_mut(&col_id)
-                    && let Some(expected_hash) = entry.long_type_hash
-                {
-                    entry.col_type = resolve_ctseg_long_type(expected_hash, new_col_type)
-                        .unwrap_or(CustomColType::Dynamic);
-                }
                 seg.text_indexes.remove(&col_id);
                 for tidx in seg.text_indexes.values_mut() {
                     if tidx.minute_ts_col_id == Some(col_id) {
@@ -36761,7 +36814,18 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
+        if type_changed {
+            let new_col_type = &state.schema.columns[idx].col_type;
+            for seg in &mut state.segments {
+                if let Some(entry) = seg.cols_by_id.get_mut(&col_id)
+                    && let Some(expected_hash) = entry.long_type_hash
+                {
+                    entry.col_type = resolve_ctseg_long_type(expected_hash, new_col_type)
+                        .unwrap_or(CustomColType::Dynamic);
+                }
+            }
+        }
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -36793,6 +36857,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(idx) = state.schema.columns.iter().position(|c| c.name == old_name) else {
             if if_exists {
@@ -36828,6 +36899,7 @@ impl CustomTableStore {
 
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
+        let before = state.schema.clone();
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
             if let Some(new_expr) = rewrite_text_index_expr_col(&idx_def.expr, old_name, new_name) {
@@ -36888,7 +36960,7 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -37674,6 +37746,7 @@ impl CustomTableStore {
             st.clean_deduped_level2 = state.clean_deduped_level2;
             st.applied_raft_indices = state.applied_raft_indices.clone();
             st.applied_raft_steps = state.applied_raft_steps.clone();
+            st.schema_raft_steps = state.schema_raft_steps.clone();
             let rows = read_all_rows_evolved_locked(state, true, kr.as_ref())?;
             let committed = self
                 .replace_all_data_in_dir_locked(
@@ -37788,11 +37861,7 @@ impl CustomTableStore {
             self.table_dir(from).display(),
             self.table_dir(to).display()
         );
-        let JsonValue::Object(mut item) = st.schema.to_json() else { unreachable!() };
-        item.insert(
-            "flushed_through_seq".into(),
-            JsonValue::Int(st.flushed_through_seq as i64),
-        );
+        let item = catalog_table_entry(&st.schema, st.flushed_through_seq, &st.schema_raft_steps);
         self.held_rename_sources
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -37800,7 +37869,7 @@ impl CustomTableStore {
         self.corrupt_unavailable_tables
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(to.to_ascii_lowercase(), (reason.clone(), JsonValue::Object(item)));
+            .insert(to.to_ascii_lowercase(), (reason.clone(), item));
         eprintln!("[trajectdb] ERROR: table '{to}' is held unavailable: {reason}");
         DbError::Corruption(format!(
             "table '{to}' is unavailable: {reason}; restart the server to retry the moves"
@@ -40221,6 +40290,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if state.schema.indexes.iter().any(|idx| idx.name == index.name) {
             if if_not_exists {
                 return Ok(());
@@ -40230,9 +40306,10 @@ impl CustomTableStore {
                 index.name
             )));
         }
+        let before = state.schema.clone();
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40261,6 +40338,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let Some(pos) = state
             .schema
             .indexes
@@ -40274,7 +40358,10 @@ impl CustomTableStore {
                 "index '{index_name}' not found on table '{table}'"
             )));
         };
+        let before = state.schema.clone();
         let dropped = state.schema.indexes.remove(pos);
+        state.schema.schema_version = state.schema.schema_version.saturating_add(1);
+        self.persist_schema_change(state, before, raft_step)?;
         if let Some(dropped_spec) = text_index_spec_for_def(&dropped, &state.schema) {
             let remaining = schema_text_index_specs(&state.schema);
             if !remaining.iter().any(|s| s.col_id == dropped_spec.col_id) {
@@ -40290,8 +40377,6 @@ impl CustomTableStore {
                 }
             }
         }
-        state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40321,6 +40406,13 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
 
         let Some(target_idx) = state
             .schema
@@ -40357,7 +40449,8 @@ impl CustomTableStore {
                 }
             }
         }
-        self.persist_entry(state, None)?;
+        let before = state.schema.clone();
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40379,6 +40472,12 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        if let Some((shard_id, raft_index, step)) =
+            crate::cluster::multi_raft::next_raft_apply_step()
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
         if !state.schema.indexes.iter().any(|idx| idx.name == index_name) {
             if if_exists {
                 return Ok(());
@@ -40413,6 +40512,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if state
             .schema
             .projections
@@ -40427,9 +40533,10 @@ impl CustomTableStore {
                 projection.name
             )));
         }
+        let before = state.schema.clone();
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40458,6 +40565,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let Some(pos) = state
             .schema
             .projections
@@ -40471,9 +40585,10 @@ impl CustomTableStore {
                 "projection '{projection_name}' not found on table '{table}'"
             )));
         };
+        let before = state.schema.clone();
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40502,6 +40617,13 @@ impl CustomTableStore {
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
 
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         if !state
             .schema
             .projections
@@ -40516,7 +40638,8 @@ impl CustomTableStore {
             )));
         }
         self.flush_state_locked(table, state, false)?;
-        self.persist_entry(state, None)?;
+        let before = state.schema.clone();
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40538,6 +40661,12 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        if let Some((shard_id, raft_index, step)) =
+            crate::cluster::multi_raft::next_raft_apply_step()
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
         if !state
             .schema
             .projections
@@ -40592,10 +40721,19 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
         let _ = parse_ttl_for_dialect(trimmed, &state.schema, clickhouse)?;
+        let before = state.schema.clone();
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -40622,9 +40760,18 @@ impl CustomTableStore {
         state
             .schema
             .check_owner_access(caller_role, is_admin, caller_tenant)?;
+
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        if let Some((shard_id, raft_index, step)) = raft_step
+            && state.schema_raft_step_covered(shard_id, raft_index, step)
+        {
+            return Ok(());
+        }
+
+        let before = state.schema.clone();
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
-        self.persist_entry(state, None)?;
+        self.persist_schema_change(state, before, raft_step)?;
         drop(guard);
         drop(_publish_guard);
         drop(lease);
@@ -42795,6 +42942,29 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, previous, None)
     }
 
+    /// Write the catalog record of a schema change made to `state`, together with the Raft step
+    /// that made it, so both are saved or neither is. When the record cannot be written, `before`
+    /// (the schema ahead of the change) and the earlier steps are put back: dropping the edit
+    /// publishes `state` after an error too, and a retry must start from the saved schema.
+    fn persist_schema_change(
+        &self,
+        state: &mut TableState,
+        before: CustomTableSchema,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Result<()> {
+        let steps_before = state.schema_raft_steps.clone();
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            state.schema_raft_steps.insert(shard_id, (raft_index, step));
+        }
+        let saved = self.persist_entry(state, None);
+        if saved.is_err() {
+            state.schema = before;
+            state.schema_raft_steps = steps_before;
+            state.rebuild_col_types();
+        }
+        saved
+    }
+
     fn persist_rename_entry(
         &self,
         state: &TableState,
@@ -42849,8 +43019,8 @@ impl CustomTableStore {
         previous: Option<&str>,
         staging_id: Option<&str>,
     ) -> Result<()> {
-        let JsonValue::Object(mut item) = state.schema.to_json() else { unreachable!() };
-        item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
+        let item =
+            catalog_table_entry(&state.schema, state.flushed_through_seq, &state.schema_raft_steps);
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
         if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
@@ -42861,7 +43031,7 @@ impl CustomTableStore {
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
-            root.insert("tables".into(), JsonValue::Array(vec![JsonValue::Object(item)]));
+            root.insert("tables".into(), JsonValue::Array(vec![item]));
             return self.catalog_log.checkpoint(&path, root, b"ct:catalog:v1", kr.as_ref());
         }
         if let Some(prev) = previous {
@@ -42869,12 +43039,12 @@ impl CustomTableStore {
                 &state.schema.name,
                 prev,
                 staging_id,
-                JsonValue::Object(item),
+                item,
                 kr.as_ref(),
             )
         } else {
             self.catalog_log
-                .append(&state.schema.name, None, Some(JsonValue::Object(item)), kr.as_ref())
+                .append(&state.schema.name, None, Some(item), kr.as_ref())
         }
     }
 
@@ -42920,15 +43090,11 @@ impl CustomTableStore {
         sorted.sort_by(|a, b| a.schema.name.cmp(&b.schema.name));
         let mut entries = Vec::with_capacity(sorted.len());
         for st in sorted {
-            let mut obj = match st.schema.to_json() {
-                JsonValue::Object(m) => m,
-                _ => BTreeMap::new(),
-            };
-            obj.insert(
-                "flushed_through_seq".into(),
-                JsonValue::Int(st.flushed_through_seq as i64),
-            );
-            entries.push(JsonValue::Object(obj));
+            entries.push(catalog_table_entry(
+                &st.schema,
+                st.flushed_through_seq,
+                &st.schema_raft_steps,
+            ));
         }
         if let Ok(unavail) = self.corrupt_unavailable_tables.read() {
             let mut u_keys: Vec<&String> = unavail.keys().collect();
@@ -46696,12 +46862,62 @@ fn decode_catalog_root(
     })
 }
 
+/// Catalog entry of one table: its schema, the sequence flushed into its directory and, when
+/// Raft entries changed the schema, their steps (`TableState::schema_raft_steps`). Earlier
+/// releases ignore `schema_raft_steps` and leave it out of their next record.
+fn catalog_table_entry(
+    schema: &CustomTableSchema,
+    flushed_through_seq: u64,
+    schema_raft_steps: &BTreeMap<u32, (u64, u32)>,
+) -> JsonValue {
+    let JsonValue::Object(mut item) = schema.to_json() else { unreachable!() };
+    item.insert("flushed_through_seq".into(), JsonValue::Int(flushed_through_seq as i64));
+    if !schema_raft_steps.is_empty() {
+        let steps = schema_raft_steps
+            .iter()
+            .map(|(shard_id, &(raft_index, step))| {
+                let saved = vec![
+                    JsonValue::Int(raft_index as i64),
+                    JsonValue::Int(i64::from(step)),
+                ];
+                (shard_id.to_string(), JsonValue::Array(saved))
+            })
+            .collect();
+        item.insert("schema_raft_steps".into(), JsonValue::Object(steps));
+    }
+    JsonValue::Object(item)
+}
+
+/// Read `schema_raft_steps` of a catalog entry written by [`catalog_table_entry`]. A step that is
+/// not well formed is left out, so its log entry runs again as it does without a saved step.
+fn catalog_entry_schema_raft_steps(item: &JsonValue) -> BTreeMap<u32, (u64, u32)> {
+    let mut steps = BTreeMap::new();
+    if let Some(obj) = item.get("schema_raft_steps").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            if let (Ok(shard_id), Some([raft_index, step])) = (k.parse::<u32>(), val.as_array())
+                && let (Some(raft_index), Some(step)) = (raft_index.as_u64(), step.as_u64())
+                && let Ok(step) = u32::try_from(step)
+            {
+                steps.insert(shard_id, (raft_index, step));
+            }
+        }
+    }
+    steps
+}
+
+/// The tables the catalog lists, as open reads them: the schema and flushed sequence of each
+/// usable entry, the entries that must be held unavailable (by lower-case name), and the saved
+/// `schema_raft_steps` of the usable entries that have any (by table name).
 #[allow(clippy::type_complexity)]
 fn load_catalog_entries(
     catalog_path: &Path,
     key_ring: Option<&KeyRing>,
     log: &super::catalog_log::CatalogLog,
-) -> Result<(Vec<(CustomTableSchema, u64)>, HashMap<String, (String, JsonValue)>)> {
+) -> Result<(
+    Vec<(CustomTableSchema, u64)>,
+    HashMap<String, (String, JsonValue)>,
+    HashMap<String, BTreeMap<u32, (u64, u32)>>,
+)> {
     let raw_bytes = fs::read(catalog_path)?;
     let parsed = decode_catalog_root(catalog_path, &raw_bytes, key_ring)?;
     let arr = parsed
@@ -46715,6 +46931,7 @@ fn load_catalog_entries(
         })?;
     let mut list = Vec::new();
     let mut unavailable: HashMap<String, (String, JsonValue)> = HashMap::new();
+    let mut schema_raft_steps = HashMap::new();
     let entries = log.replay(&parsed, arr, key_ring)?;
     for (idx, item) in entries.iter().enumerate() {
         let schema = match CustomTableSchema::from_json(item) {
@@ -46757,9 +46974,13 @@ fn load_catalog_entries(
             .and_then(|x| x.as_u64())
             .unwrap_or(1)
             .max(1);
+        let steps = catalog_entry_schema_raft_steps(item);
+        if !steps.is_empty() {
+            schema_raft_steps.insert(schema.name.clone(), steps);
+        }
         list.push((schema, flushed_seq));
     }
-    Ok((list, unavailable))
+    Ok((list, unavailable, schema_raft_steps))
 }
 
 // =============================================================================
@@ -133442,7 +133663,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     let catalog_log = super::catalog_log::CatalogLog::new(&custom_root, "tables");
     if catalog_path.exists() {
         match load_catalog_entries(&catalog_path, key_ring, &catalog_log) {
-            Ok((list, unavailable)) => {
+            Ok((list, unavailable, _)) => {
                 for (mut schema, _) in list {
                     schema.ensure_col_ids();
                     schemas_by_table.insert(schema.name.clone(), schema);
@@ -149130,7 +149351,8 @@ fn tra283_table_view(store: &CustomTableStore) -> Vec<(String, String, u64)> {
 fn tra283_catalog_view(data_dir: &Path, kr: Option<&KeyRing>) -> (Vec<(String, u64)>, Vec<String>) {
     let root = data_dir.join("custom_tables");
     let log = super::catalog_log::CatalogLog::new(&root, "tables");
-    let (list, unavailable) = load_catalog_entries(&root.join("catalog.json"), kr, &log).unwrap();
+    let (list, unavailable, _) =
+        load_catalog_entries(&root.join("catalog.json"), kr, &log).unwrap();
     let mut tables: Vec<(String, u64)> = list
         .into_iter()
         .map(|(schema, seq)| (schema.to_json().to_canonical_string(), seq))
@@ -163513,6 +163735,500 @@ mod fdbp_storage_compact_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn column_names(db: &crate::TrajectDb, table: &str) -> Vec<String> {
+        let schema = db.custom_tables().describe_table(table).unwrap();
+        schema.columns.into_iter().map(|c| c.name).collect()
+    }
+
+    /// Keeps the catalog records of `t` from being written while it lives: a directory takes the
+    /// place of each file name the next records would get.
+    struct BlockedCatalogRecords(Vec<PathBuf>);
+
+    impl BlockedCatalogRecords {
+        fn of_t(data_dir: &Path) -> Self {
+            let digest = crate::Hash256(crate::crypto::blake3::hash(b"t")).to_hex();
+            let blockers = (1..=64u64)
+                .map(|seq| {
+                    data_dir
+                        .join("custom_tables")
+                        .join(format!("tables-{seq:020}-{digest}.ddl"))
+                })
+                .filter(|path| !path.exists())
+                .collect::<Vec<_>>();
+            for path in &blockers {
+                fs::create_dir(path).unwrap();
+            }
+            Self(blockers)
+        }
+    }
+
+    impl Drop for BlockedCatalogRecords {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+
+    /// An `ALTER TABLE` with several actions is one log entry. When the replica stops behind the
+    /// schema action, the entry runs again after the restart and continues with the UPDATE.
+    #[test]
+    fn alter_add_column_then_update_resumes_after_crash() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        type FirstAction = fn(&CustomTableStore) -> Result<()>;
+        let cases: [(&str, FirstAction, &str, &[&str]); 2] = [
+            (
+                "id Int64, v String",
+                |store| {
+                    let col = CustomColDef::new("c", CustomColType::Int64);
+                    store.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+                },
+                "ADD COLUMN c Int64",
+                &["id", "v", "c"],
+            ),
+            (
+                "id Int64, v String, old String",
+                |store| store.drop_column("t", "old", false, None, true, None),
+                "DROP COLUMN old",
+                &["id", "v"],
+            ),
+        ];
+        for level in 1..=APPLY_LEVEL_MAX {
+            for (columns, first_action, action, columns_after) in cases {
+                let dir = fdbp_tmp_dir("alter_resumes");
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    db.query(&format!(
+                        "CREATE TABLE t ({columns}) ENGINE = MergeTree ORDER BY id"
+                    ))
+                    .unwrap();
+                    db.query("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'a'), (3, 'a')")
+                        .unwrap();
+                    with_raft_apply_entry_for_test(0, 100, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        first_action(db.custom_tables()).unwrap();
+                    });
+                }
+
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let sql = format!("ALTER TABLE t {action}, UPDATE v = 'x' WHERE id > 0");
+                with_raft_apply_entry_for_test(0, 100, || {
+                    let _level = ApplyLevelScope::enter(level);
+                    db.query(&sql).unwrap_or_else(|e| panic!("level {level}, {sql}: {e}"));
+                });
+                let rows = db.query("SELECT id, v FROM t ORDER BY id").unwrap().rows;
+                let expected: Vec<Vec<JsonValue>> = (1..=3)
+                    .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                    .collect();
+                assert_eq!(rows, expected, "level {level}, {sql}");
+                assert_eq!(column_names(&db, "t"), columns_after, "level {level}, {sql}");
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Running a finished entry again changes nothing: a DELETE that matched no row does not
+    /// run against the renamed column, and a renamed column is not added a second time.
+    #[test]
+    fn replayed_delete_and_rename_keeps_rows_and_columns() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_replayed_rename");
+        let run_entries = |db: &TrajectDb| {
+            with_raft_apply_entry_for_test(0, 200, || {
+                db.query("ALTER TABLE t DELETE WHERE team IS NULL, RENAME COLUMN team TO squad")
+                    .unwrap();
+            });
+            with_raft_apply_entry_for_test(0, 210, || {
+                db.query("ALTER TABLE t2 ADD COLUMN a Int64, RENAME COLUMN a TO b").unwrap();
+            });
+        };
+        let check = |db: &TrajectDb, when: &str| {
+            let rows = db.query("SELECT id, squad FROM t ORDER BY id").unwrap().rows;
+            let expected: Vec<Vec<JsonValue>> = (1..=3)
+                .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                .collect();
+            assert_eq!(rows, expected, "{when}");
+            assert_eq!(column_names(db, "t"), ["id", "squad"], "{when}");
+            assert_eq!(column_names(db, "t2"), ["id", "b"], "{when}");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, team String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x')").unwrap();
+            db.query("CREATE TABLE t2 (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            run_entries(&db);
+            check(&db, "first run");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        run_entries(&db);
+        check(&db, "second run");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry with several statements can run again from the first one. A DELETE that matched no
+    /// row is not run behind the RENAME of a later statement, where its condition would match every
+    /// row.
+    #[test]
+    fn replayed_delete_before_a_rename_statement_keeps_rows() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_replayed_statements");
+        let run_entry = |db: &TrajectDb| {
+            with_raft_apply_entry_for_test(0, 220, || {
+                db.query("ALTER TABLE t DELETE WHERE team IS NULL").unwrap();
+                db.query("ALTER TABLE t RENAME COLUMN team TO squad").unwrap();
+            });
+        };
+        let check = |db: &TrajectDb, when: &str| {
+            let rows = db.query("SELECT id, squad FROM t ORDER BY id").unwrap().rows;
+            let expected: Vec<Vec<JsonValue>> = (1..=3)
+                .map(|id| vec![JsonValue::Int(id), JsonValue::String("x".into())])
+                .collect();
+            assert_eq!(rows, expected, "{when}");
+            assert_eq!(column_names(db, "t"), ["id", "squad"], "{when}");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, team String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x')").unwrap();
+            run_entry(&db);
+            check(&db, "first run");
+            assert!(
+                db.custom_tables().applied_raft_steps("t").is_empty(),
+                "a DELETE that matches no row saves no step of its own"
+            );
+            run_entry(&db);
+            check(&db, "second run in the same process");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        run_entry(&db);
+        check(&db, "run after a restart");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The saved steps only cover a second run of the same entry: a first run returns the same
+    /// result and errors with or without them.
+    #[test]
+    fn first_apply_of_alter_is_unchanged_by_saved_steps() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_first_apply");
+        let add_existing = |db: &TrajectDb| {
+            let err = with_raft_apply_entry_for_test(0, 300, || {
+                db.query("ALTER TABLE t ADD COLUMN id Int64, UPDATE v = 'y' WHERE id > 0")
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(&err, DbError::InvalidArgument(m) if m.contains("already exists")),
+                "{err}"
+            );
+            let rows = db.query("SELECT count() FROM t WHERE v = 'y'").unwrap().rows;
+            assert_eq!(rows, [[JsonValue::Int(0)]], "the UPDATE behind the error must not run");
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, v String, b Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 'a', 1), (2, 'a', 2), (3, 'a', 3)").unwrap();
+            add_existing(&db);
+            with_raft_apply_entry_for_test(0, 301, || {
+                db.query("ALTER TABLE t DROP COLUMN b").unwrap();
+            });
+            assert_eq!(column_names(&db, "t"), ["id", "v"]);
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            add_existing(&db);
+            // One action saves both settings under one step.
+            with_raft_apply_entry_for_test(0, 302, || {
+                db.query(
+                    "ALTER TABLE t MODIFY SETTING index_granularity = 4096, merge_with_ttl_timeout = 60",
+                )
+                .unwrap();
+            });
+            let settings = db.custom_tables().describe_table("t").unwrap().settings;
+            assert_eq!(settings.get("index_granularity").map(String::as_str), Some("4096"));
+            assert_eq!(settings.get("merge_with_ttl_timeout").map(String::as_str), Some("60"));
+            with_raft_apply_entry_for_test(0, 400, || {
+                db.query("INSERT INTO t (id, v) VALUES (4, 'a')").unwrap();
+            });
+        }
+        // The table holds index 400 of shard 0. A lower index belongs to another log.
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        with_raft_apply_entry_for_test(0, 5, || {
+            db.query("ALTER TABLE t ADD COLUMN z Int64").unwrap();
+        });
+        assert_eq!(column_names(&db, "t"), ["id", "v", "z"]);
+        let rows = db.query("SELECT count() FROM t").unwrap().rows;
+        assert_eq!(rows, [[JsonValue::Int(4)]]);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A migration entry can undo a statement with a later one and then run again from its first
+    /// statement: the undone ADD COLUMN must add the column again, and the INSERT behind it, which
+    /// failed on the first run, must insert its row.
+    #[test]
+    fn alter_undone_by_a_later_statement_of_the_entry_runs_again() {
+        use crate::cluster::multi_raft::{ScopedRaftApplyStatement, with_raft_apply_entry_for_test};
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = fdbp_tmp_dir("alter_undone_in_entry");
+        let saved_step = |db: &TrajectDb| {
+            let steps = &db.custom_tables().tables.get("t").unwrap().schema_raft_steps;
+            steps.get(&0).copied()
+        };
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            with_raft_apply_entry_for_test(0, 100, || {
+                db.query("ALTER TABLE t ADD COLUMN c Int64").unwrap();
+                assert_eq!(saved_step(&db), Some((100, RAFT_STEPS_PER_STATEMENT + 1)));
+                // Statement 2 fails before it changes the table; statement 3 undoes the ALTER.
+                drop(ScopedRaftApplyStatement::enter());
+                db.query("ALTER TABLE t DROP COLUMN c").unwrap();
+                assert_eq!(saved_step(&db), Some((100, 3 * RAFT_STEPS_PER_STATEMENT + 1)));
+            });
+            assert_eq!(column_names(&db, "t"), ["id"]);
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        with_raft_apply_entry_for_test(0, 100, || {
+            db.query("ALTER TABLE t ADD COLUMN c Int64").unwrap();
+            assert_eq!(saved_step(&db), Some((100, RAFT_STEPS_PER_STATEMENT + 1)));
+            db.query("INSERT INTO t (id, c) VALUES (1, 5)").unwrap();
+        });
+        assert_eq!(column_names(&db, "t"), ["id", "c"]);
+        let rows = db.query("SELECT id, c FROM t").unwrap().rows;
+        assert_eq!(rows, [[JsonValue::Int(1), JsonValue::Int(5)]]);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every schema action saves its step together with the schema: when the record cannot be
+    /// written, both stay as they were and the action can run again; once it is written, a second
+    /// run of the entry changes nothing, also after a restart.
+    #[test]
+    fn each_alter_action_saves_its_step_with_the_schema() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        type Action = fn(&CustomTableStore) -> Result<()>;
+        // Name, whether the action writes a catalog record, and the action.
+        let actions: [(&str, bool, Action); 14] = [
+            ("add column", true, |s| {
+                let col = CustomColDef::new("c", CustomColType::Int64);
+                s.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+            }),
+            ("modify column", true, |s| {
+                let ty = CustomColType::Int32;
+                s.modify_column("t", "c", ty, None, None, false, None, true, None)
+            }),
+            ("rename column", true, |s| {
+                s.rename_column("t", "c", "d", false, None, true, None)
+            }),
+            ("drop column", true, |s| s.drop_column("t", "d", false, None, true, None)),
+            ("add index", true, |s| {
+                let index = CustomIndexDef::new("idx", "v", "text", 1);
+                s.add_index("t", index, false, None, true, None)
+            }),
+            ("materialize index", true, |s| {
+                s.materialize_index("t", "idx", false, None, true, None)
+            }),
+            ("clear index", false, |s| s.clear_index("t", "idx", false, None, true, None)),
+            ("drop index", true, |s| s.drop_index("t", "idx", false, None, true, None)),
+            ("add projection", true, |s| {
+                let projection = CustomProjectionDef::new("prj", "SELECT id ORDER BY id");
+                s.add_projection("t", projection, false, None, true, None)
+            }),
+            ("materialize projection", true, |s| {
+                s.materialize_projection("t", "prj", false, None, true, None)
+            }),
+            ("clear projection", false, |s| {
+                s.clear_projection("t", "prj", false, None, true, None)
+            }),
+            ("drop projection", true, |s| {
+                s.drop_projection("t", "prj", false, None, true, None)
+            }),
+            ("modify ttl", true, |s| {
+                s.modify_ttl("t", "ts + INTERVAL 1 DAY DELETE", None, true, None)
+            }),
+            ("remove ttl", true, |s| s.remove_ttl("t", None, true, None)),
+        ];
+
+        let dir = fdbp_tmp_dir("alter_saved_steps");
+        let mut store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::String),
+                CustomColDef::new("ts", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("v".into(), JsonValue::String("alpha beta".into())),
+            ("ts".into(), JsonValue::Int(1)),
+        ]);
+        store.insert_rows("t", vec![row]).unwrap();
+        store.flush_table("t").unwrap();
+        let saved = |store: &CustomTableStore| {
+            let state = store.tables.get("t").unwrap();
+            (state.schema.clone(), state.schema_raft_steps.clone())
+        };
+        let indexed = |store: &CustomTableStore| store.table_text_indexed_segments("t").unwrap();
+
+        for (raft_index, (name, writes, action)) in (500u64..).zip(actions) {
+            let run = |store: &CustomTableStore| {
+                with_raft_apply_entry_for_test(0, raft_index, || action(store))
+            };
+            let before = saved(&store);
+            let indexed_before = indexed(&store);
+            if writes {
+                let blocked = BlockedCatalogRecords::of_t(&dir);
+                let res = run(&store);
+                drop(blocked);
+                assert!(matches!(res, Err(DbError::Io(_))), "{name}: {res:?}");
+                assert!(saved(&store) == before, "{name}: a failed save must change nothing");
+                assert!(indexed(&store) >= indexed_before, "{name}: text indexes must stay");
+            }
+
+            run(&store).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let after = saved(&store);
+            if writes {
+                let step = RAFT_STEPS_PER_STATEMENT + 1;
+                assert_eq!(after.1, BTreeMap::from([(0, (raft_index, step))]), "{name}");
+            } else {
+                assert!(after == before, "{name}: writes nothing");
+            }
+            let indexed_after = usize::from(matches!(name, "materialize index" | "clear index"));
+            assert_eq!(indexed(&store), indexed_after, "{name}");
+
+            drop(store);
+            store = CustomTableStore::open(&dir).unwrap();
+            assert!(saved(&store) == after, "{name}: the restart must load schema and step");
+            run(&store).unwrap_or_else(|e| panic!("{name}, second run: {e}"));
+            assert!(saved(&store) == after, "{name}: the second run must change nothing");
+            assert_eq!(indexed(&store), indexed_after, "{name}, second run");
+        }
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The saved step stays with the table when it is renamed (moved in place, or re-encoded under
+    /// a master key) and when a backup writes the whole catalog again.
+    #[test]
+    fn saved_alter_step_survives_rename_and_full_catalog_write() {
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        for kr in [None, Some(KeyRing::new(1, [43; 32]))] {
+            let tde = kr.is_some();
+            let dir = fdbp_tmp_dir("alter_step_rename");
+            let steps = |store: &CustomTableStore, table: &str| {
+                store.tables.get(table).unwrap().schema_raft_steps.clone()
+            };
+            let expected = BTreeMap::from([(3, (70, RAFT_STEPS_PER_STATEMENT + 1))]);
+
+            let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
+            let schema = CustomTableSchema::new(
+                "t",
+                vec![CustomColDef::new("id", CustomColType::Int64)],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            let row = CustomRow::from([("id".into(), JsonValue::Int(1))]);
+            store.insert_rows("t", vec![row]).unwrap();
+            with_raft_apply_entry_for_test(3, 70, || {
+                let col = CustomColDef::new("c", CustomColType::Int64);
+                store.add_column("t", col, AddColumnPosition::Last, false, None, true, None)
+            })
+            .unwrap();
+            assert_eq!(steps(&store, "t"), expected, "tde={tde}");
+
+            store.rename_table("t", "u", None, true, None).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: renamed");
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: renamed and reopened");
+
+            store.with_consistent_snapshot_lock(|| Ok(())).unwrap();
+            drop(store);
+            let store = CustomTableStore::open_with_keyring(&dir, kr).unwrap();
+            assert_eq!(steps(&store, "u"), expected, "tde={tde}: after the full write");
+            assert_eq!(store.scan_rows("u", false).unwrap().len(), 1);
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A MODIFY COLUMN whose catalog record cannot be written leaves the type of the stored
+    /// column as it was, also where a segment holds only the hash of a long type name.
+    #[test]
+    fn failed_modify_column_keeps_the_stored_long_type() {
+        let dir = fdbp_tmp_dir("modify_long_type_fails");
+        let long_enum =
+            CustomColType::Enum16((0..5_000i16).map(|i| (format!("lbl_{i:010}"), i)).collect());
+        assert!(long_enum.to_ch_type_str().len() > usize::from(u16::MAX));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("e", long_enum.clone()),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let row = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+        ]);
+        store.insert_rows("t", vec![row.clone()]).unwrap();
+        store.flush_table("t").unwrap();
+        // The type of column `e` in the schema, in the lookup by name and in the stored segment.
+        let types = |store: &CustomTableStore| {
+            let state = store.tables.get("t").unwrap();
+            let col = &state.schema.columns[1];
+            let entry = &state.segments[0].cols_by_id[&col.col_id];
+            assert!(entry.long_type_hash.is_some());
+            [col.col_type.clone(), state.col_types["e"].clone(), entry.col_type.clone()]
+        };
+        let modify = |store: &CustomTableStore| {
+            let ty = CustomColType::String;
+            store.modify_column("t", "e", ty, None, None, false, None, true, None)
+        };
+
+        let blocked = BlockedCatalogRecords::of_t(&dir);
+        let res = modify(&store);
+        drop(blocked);
+        assert!(matches!(res, Err(DbError::Io(_))), "{res:?}");
+        assert!(types(&store) == [long_enum.clone(), long_enum.clone(), long_enum]);
+        assert_eq!(store.scan_rows("t", false).unwrap(), [row]);
+
+        modify(&store).unwrap();
+        let changed = [CustomColType::String, CustomColType::String, CustomColType::Dynamic];
+        assert!(types(&store) == changed);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
