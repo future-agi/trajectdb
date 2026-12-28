@@ -11658,6 +11658,8 @@ struct PendingStreamInstall {
     /// Total number of spans staged across `data_chunks`, used to select bounded-memory
     /// bulk replay without holding span keys in RAM during chunk staging.
     staged_span_count: usize,
+    /// Spans with live rows in more than one staged chunk, tracked in bounded memory.
+    split_spans: snapshot_rows::SplitSpans,
     fencing_term: u64,
     fencing_leader_id: u64,
     apply_level: u32,
@@ -15127,6 +15129,7 @@ impl ShardRaftGroup {
                     data_chunks: Vec::new(),
                     tombstone_chunks: Vec::new(),
                     staged_span_count: 0,
+                    split_spans: snapshot_rows::SplitSpans::new(),
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
                     apply_level: chunk_apply_level,
@@ -15192,14 +15195,15 @@ impl ShardRaftGroup {
             session.staged_span_count = session
                 .staged_span_count
                 .saturating_add(chunk.spans.len());
+            session.split_spans.add_piece(&chunk.spans);
         }
         if !chunk.lww_tombstones.is_empty() {
             session.tombstone_chunks.push(chunk.chunk_seq);
         }
 
         // Every chunk of a stream carries the same activated features and shard apply level;
-        // the last one installs them. Per-row tracking is deferred until replay so staging
-        // holds only chunk sequence metadata in memory.
+        // the last one installs them. Other per-row tracking is deferred until replay so staging
+        // holds only chunk sequence metadata and the bounded `split_spans` in memory.
         session.apply_level = session.apply_level.max(chunk_apply_level);
         let carried_features = chunk.active_features.clone();
         session.max_format_version = session.max_format_version.max(chunk.snapshot_format_version);
@@ -15315,12 +15319,20 @@ impl ShardRaftGroup {
                 // stream that stopped early or was restarted at chunk 0 left local reads untouched.
                 let shared_store = self.db.is_shared_raft_store()?;
                 let (has_local_spans, has_local_keyed) = self.db.has_any_local_snapshot_rows()?;
+                // The direct replay further down imports chunk by chunk and cannot join rows.
                 let needs_reconcile = was_install_pending
                     || !rt.owned_traces.is_empty()
                     || !rt.tombstone_traces.is_empty()
                     || !rt.owned_keys.is_empty()
                     || has_local_spans
-                    || has_local_keyed;
+                    || has_local_keyed
+                    || !session.split_spans.is_empty();
+                if session.split_spans.is_incomplete() {
+                    eprintln!(
+                        "[trajectdb][multi-raft][shard={}] snapshot stream has too many spans to find every span sent in several pieces; a new span can lack its later rows until the next install",
+                        self.shard_id
+                    );
+                }
                 let bulk_span_replay =
                     session.staged_span_count > 4_096 || session.data_chunks.len() > 4;
 
@@ -15375,10 +15387,11 @@ impl ShardRaftGroup {
                     // hides nothing the leader has, so it is kept.
                     let cold_detached = self.db.has_pending_cold_segments()?;
 
-                    // Only track per-span keys for traces that already exist locally, keeping
-                    // reconciliation memory bounded to the existing local overlap. Each entry
-                    // counts the rows seen for that key. A span with one live row is compared at
-                    // once, one with several live rows after the first pass has counted them all.
+                    // Only track per-span keys for traces that already exist locally and for spans
+                    // sent in several pieces, keeping reconciliation memory bounded to the existing
+                    // local overlap. Each entry counts the rows seen for that key. A span with one
+                    // live row is compared at once, one with several live rows after the first pass
+                    // has counted them all.
                     let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
                     let mut seen_span_keys: HashMap<SpanLwwKey, snapshot_rows::RowCount> =
                         HashMap::new();
@@ -15388,8 +15401,11 @@ impl ShardRaftGroup {
                             self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
                         for sp in &part.spans {
                             seen_traces.insert(sp.trace_id);
-                            if local_span_traces.contains(&sp.trace_id) {
+                            let is_local = local_span_traces.contains(&sp.trace_id);
+                            if is_local {
                                 seen_span_traces.insert(sp.trace_id);
+                            }
+                            if is_local || session.split_spans.contains(sp) {
                                 let key = sp.lww_key();
                                 let count = seen_span_keys.entry(key.clone()).or_default();
                                 count.add(sp);
@@ -49318,9 +49334,16 @@ mod tests {
                         .success
                 );
                 let gc_delta = group.db.group_commit_stats().0 - gc_before;
+                // First parts are held until they take more than the join limit. Those are then
+                // written with their own chunks, and the last chunk writes all complete spans, in
+                // parts of 64 MiB.
+                let early_chunks =
+                    (snapshot_rows::max_open_join_bytes() / big_p.len()).div_ceil(20) as u64;
+                let last_chunk_parts = (count * big_p.len()).div_ceil(64 * 1024 * 1024) as u64;
+                assert_eq!((early_chunks, last_chunk_parts), (7, 4));
                 assert!(
-                    gc_delta > total_chunks as u64,
-                    "non_empty={non_empty_follower}: expected more group commits than chunks ({total_chunks}), got {gc_delta}"
+                    gc_delta >= early_chunks + last_chunk_parts,
+                    "non_empty={non_empty_follower}: the last chunk must be split, got {gc_delta} group commits"
                 );
                 assert_eq!(group.status()?.snapshot_index, 2);
 
@@ -52431,6 +52454,75 @@ mod tests {
             }
             check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
             let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// The live rows of one span can arrive in two pieces also for a trace the receiver does not
+    /// have. They are joined before the import, on an empty receiver as on one with other traces:
+    /// a later row at the same version is otherwise skipped as a repeat of the first one.
+    #[test]
+    fn streamed_install_joins_rows_of_new_traces_across_pieces() -> Result<()> {
+        let tid_split = "eaf92f3577b34da6a3ce929d0e0e5801";
+        let tid_same_piece = "eaf92f3577b34da6a3ce929d0e0e5802";
+        let tid_single = "eaf92f3577b34da6a3ce929d0e0e5803";
+        let row = |tid: &str, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"a5f067aa0ba90301","start_ns":1760000000000000000,{fields}}}"#
+            ))
+        };
+        let start = r#""name":"chat","user_id":"alice""#;
+        let end = r#""output":"4","user_id":"bob""#;
+        for apply_level in [1u32, 2, 3] {
+            for has_other_trace in [false, true] {
+                let label = format!("l{apply_level} has_other_trace={has_other_trace}");
+                let dir = temp_dir(&format!("stream_split_new_l{apply_level}_{has_other_trace}"));
+                let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                    for tid in [tid_split, tid_same_piece, tid_single] {
+                        let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                        assert_eq!(rows.len(), 1, "{label} {stage}: {tid}");
+                        let read = (
+                            rows[0].name.as_str(),
+                            rows[0].user_id.as_str(),
+                            rows[0].output_text.as_str(),
+                        );
+                        assert_eq!(read, ("chat", "bob", "4"), "{label} {stage}: {tid}");
+                    }
+                    Ok(())
+                };
+                let pieces = || -> Result<Vec<Vec<Span>>> {
+                    Ok(vec![
+                        vec![
+                            row(tid_split, start)?,
+                            row(tid_single, r#""name":"chat","user_id":"bob","output":"4""#)?,
+                        ],
+                        vec![
+                            row(tid_same_piece, start)?,
+                            row(tid_same_piece, end)?,
+                            row(tid_split, end)?,
+                        ],
+                    ])
+                };
+                {
+                    let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                    if has_other_trace {
+                        let other = row("eaf92f3577b34da6a3ce929d0e0e5804", start)?;
+                        db.ingest_spans(vec![other])?;
+                        db.flush()?;
+                    }
+                    let (manifest, chunks) = snapshot_pieces(5, apply_level, pieces()?);
+                    install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                    assert_eq!(follower.status()?.snapshot_index, 5, "{label}");
+                    check(&db, "live")?;
+                    let lsn = db.wal_last_lsn();
+                    let (manifest, chunks) = snapshot_pieces(6, apply_level, pieces()?);
+                    install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                    check(&db, "repeated")?;
+                    assert_eq!(db.wal_last_lsn(), lsn, "{label}: a repeated install writes nothing");
+                }
+                check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
         Ok(())
     }

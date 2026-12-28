@@ -121,6 +121,77 @@ impl SnapshotRowDiff {
     }
 }
 
+/// Most spans remembered while the pieces of a stream arrive (about 40 MiB).
+const MAX_REMEMBERED_SPANS: usize = 3_500_000;
+/// Most spans found in several pieces. Their rows are then counted under the full key.
+const MAX_SPLIT_SPANS: usize = 200_000;
+
+/// Finds the spans whose live rows arrive in more than one piece of a stream. Rows of one piece
+/// are joined by the import, but a row in a later piece would be skipped as a repeat. Holds only
+/// a hash of each key, so a match means that the rows have to be counted, not that they differ.
+pub(super) struct SplitSpans {
+    hasher: std::hash::RandomState,
+    seen: HashSet<u64>,
+    split: HashSet<u64>,
+    max_seen: usize,
+    max_split: usize,
+    incomplete: bool,
+}
+
+impl SplitSpans {
+    pub(super) fn new() -> Self {
+        Self::with_limits(MAX_REMEMBERED_SPANS, MAX_SPLIT_SPANS)
+    }
+
+    fn with_limits(max_seen: usize, max_split: usize) -> Self {
+        Self {
+            hasher: std::hash::RandomState::new(),
+            seen: HashSet::new(),
+            split: HashSet::new(),
+            max_seen,
+            max_split,
+            incomplete: false,
+        }
+    }
+
+    fn hash(&self, sp: &Span) -> u64 {
+        std::hash::BuildHasher::hash_one(&self.hasher, sp.lww_key())
+    }
+
+    pub(super) fn add_piece(&mut self, spans: &[Span]) {
+        let piece: HashSet<u64> = spans
+            .iter()
+            .filter(|sp| !sp.span_id.is_zero() && !sp.is_lww_deleted())
+            .map(|sp| self.hash(sp))
+            .collect();
+        for hash in piece {
+            let (set, limit) = if self.seen.contains(&hash) {
+                (&mut self.split, self.max_split)
+            } else {
+                (&mut self.seen, self.max_seen)
+            };
+            if set.len() < limit {
+                set.insert(hash);
+            } else if !set.contains(&hash) {
+                self.incomplete = true;
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.split.is_empty()
+    }
+
+    pub(super) fn contains(&self, sp: &Span) -> bool {
+        !self.split.is_empty() && self.split.contains(&self.hash(sp))
+    }
+
+    /// Whether the stream has more spans than are remembered, so some split spans are not known.
+    pub(super) fn is_incomplete(&self) -> bool {
+        self.incomplete
+    }
+}
+
 /// Rows a snapshot carries for one span key.
 #[derive(Clone, Copy, Default)]
 pub(super) struct RowCount {
@@ -319,6 +390,43 @@ mod tests {
             .collect();
         assert_eq!(versions, vec![2, 3, 1], "the delete is imported before the row above it");
         assert!(joiner.finish().unwrap().is_empty());
+    }
+
+    /// Only live rows of one span in different pieces count as split. Above the limits the rest is
+    /// reported as unknown instead of taking more memory.
+    #[test]
+    fn split_spans_are_found_within_their_limits() {
+        let (a, b, c) = (row(1, 1, ""), row(2, 1, ""), row(3, 1, ""));
+        let delete = row(3, 2, r#","is_deleted":true"#);
+        let without_id = Span { span_id: SpanId::ZERO, ..a.clone() };
+        let mut split = SplitSpans::new();
+        split.add_piece(&[a.clone(), b.clone(), b.clone(), c.clone(), without_id.clone()]);
+        assert!(split.is_empty(), "rows of one piece are joined by the import");
+        split.add_piece(&[a.clone(), delete, without_id.clone()]);
+        split.add_piece(std::slice::from_ref(&a));
+        assert!(!split.is_empty());
+        let found: Vec<bool> =
+            [&a, &b, &c, &without_id].into_iter().map(|sp| split.contains(sp)).collect();
+        assert_eq!(found, [true, false, false, false]);
+        assert!(!split.is_incomplete());
+
+        let mut few_seen = SplitSpans::with_limits(1, 8);
+        few_seen.add_piece(std::slice::from_ref(&a));
+        few_seen.add_piece(std::slice::from_ref(&a));
+        assert!(!few_seen.is_incomplete());
+        few_seen.add_piece(std::slice::from_ref(&b));
+        few_seen.add_piece(std::slice::from_ref(&b));
+        assert!(few_seen.is_incomplete() && few_seen.contains(&a) && !few_seen.contains(&b));
+
+        let mut few_split = SplitSpans::with_limits(8, 1);
+        for _ in 0..2 {
+            few_split.add_piece(std::slice::from_ref(&a));
+        }
+        assert!(!few_split.is_incomplete());
+        for _ in 0..2 {
+            few_split.add_piece(std::slice::from_ref(&b));
+        }
+        assert!(few_split.is_incomplete() && few_split.contains(&a) && !few_split.contains(&b));
     }
 
     /// Spans stored without an ID share one key, and joining them would leave only one of them.
