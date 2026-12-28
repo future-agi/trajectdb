@@ -45227,6 +45227,470 @@ fn stmt_has_unrewritable_derived_ref(stmt: &SelectStmt, dsubst: &DerivedSubst<'_
         })
 }
 
+/// Default maximum AST node budget for a single derived-table merge rewrite.
+pub const DEFAULT_DERIVED_MERGE_MAX_EXPR_NODES: usize = 4_096;
+/// Default maximum estimated AST byte budget for a single derived-table merge rewrite.
+pub const DEFAULT_DERIVED_MERGE_MAX_EXPR_BYTES: usize = 256 * 1024;
+
+static DERIVED_MERGE_MAX_NODES_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static DERIVED_MERGE_MAX_BYTES_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static DERIVED_MERGE_BUDGET_SKIPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Override the derived-table expression merge budget (`0` restores defaults).
+pub fn set_derived_merge_budget_for_test(max_nodes: usize, max_bytes: usize) {
+    DERIVED_MERGE_MAX_NODES_OVERRIDE.store(max_nodes, AtomicOrdering::Relaxed);
+    DERIVED_MERGE_MAX_BYTES_OVERRIDE.store(max_bytes, AtomicOrdering::Relaxed);
+}
+
+/// Number of derived-table merges skipped because the predicted rewritten AST exceeded budget.
+pub fn derived_merge_budget_skip_count() -> usize {
+    DERIVED_MERGE_BUDGET_SKIPS.load(AtomicOrdering::Relaxed)
+}
+
+fn effective_derived_merge_budget() -> (usize, usize) {
+    let nodes = match DERIVED_MERGE_MAX_NODES_OVERRIDE.load(AtomicOrdering::Relaxed) {
+        0 => DEFAULT_DERIVED_MERGE_MAX_EXPR_NODES,
+        n => n,
+    };
+    let bytes = match DERIVED_MERGE_MAX_BYTES_OVERRIDE.load(AtomicOrdering::Relaxed) {
+        0 => DEFAULT_DERIVED_MERGE_MAX_EXPR_BYTES,
+        b => b,
+    };
+    (nodes, bytes)
+}
+
+fn expr_ast_size_checked(
+    expr: &Expr,
+    max_nodes: usize,
+    max_bytes: usize,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<Option<(usize, usize)>> {
+    let mut stack: Vec<&Expr> = vec![expr];
+    let mut nodes: usize = 0;
+    let mut bytes: usize = 0;
+    while let Some(cur) = stack.pop() {
+        if (nodes & 63) == 0 && let Some(qc) = qctx {
+            qc.check()?;
+        }
+        let extra_bytes = match cur {
+            Expr::Column(c) => std::mem::size_of::<Expr>().saturating_add(c.len()),
+            Expr::Literal(lit) => estimate_literal_ast_bytes(lit),
+            Expr::JsonExtract { column, path, .. } => std::mem::size_of::<Expr>()
+                .saturating_add(column.len())
+                .saturating_add(path.len()),
+            Expr::Function { name, .. } => std::mem::size_of::<Expr>().saturating_add(name.len()),
+            Expr::Cast { target_type, .. } => {
+                std::mem::size_of::<Expr>().saturating_add(target_type.len())
+            }
+            Expr::InList { list, .. } | Expr::NotInList { list, .. } => list
+                .iter()
+                .map(estimate_literal_ast_bytes)
+                .fold(std::mem::size_of::<Expr>(), usize::saturating_add),
+            Expr::Lambda { params, .. } => params
+                .iter()
+                .map(|p| p.len().saturating_add(std::mem::size_of::<String>()))
+                .fold(std::mem::size_of::<Expr>(), usize::saturating_add),
+            _ => std::mem::size_of::<Expr>(),
+        };
+        let extra_nodes = match cur {
+            Expr::InList { list, .. } | Expr::NotInList { list, .. } => {
+                1usize.saturating_add(list.len())
+            }
+            _ => 1,
+        };
+        let Some(nn) = nodes.checked_add(extra_nodes) else {
+            return Ok(None);
+        };
+        let Some(nb) = bytes.checked_add(extra_bytes) else {
+            return Ok(None);
+        };
+        if nn > max_nodes || nb > max_bytes {
+            return Ok(None);
+        }
+        nodes = nn;
+        bytes = nb;
+        match cur {
+            Expr::Binary { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. }
+            | Expr::CountDistinct(e)
+            | Expr::InList { expr: e, .. }
+            | Expr::NotInList { expr: e, .. }
+            | Expr::InSubquery { expr: e, .. }
+            | Expr::NotInSubquery { expr: e, .. }
+            | Expr::Lambda { body: e, .. } => stack.push(e),
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(e);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(el) = else_expr {
+                    stack.push(el);
+                }
+                for (c, v) in branches {
+                    stack.push(v);
+                    stack.push(c);
+                }
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+            }
+            Expr::Function { args, .. } | Expr::Window { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some((nodes, bytes)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_substituted_expr_cost(
+    expr: &Expr,
+    subst_sizes: &HashMap<String, (usize, usize)>,
+    skip_aliases: Option<&HashMap<String, (usize, usize)>>,
+    total_nodes: &mut usize,
+    total_bytes: &mut usize,
+    max_nodes: usize,
+    max_bytes: usize,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<bool> {
+    let mut stack: Vec<&Expr> = vec![expr];
+    let mut steps: usize = 0;
+    while let Some(cur) = stack.pop() {
+        if (steps & 63) == 0 && let Some(qc) = qctx {
+            qc.check()?;
+        }
+        steps += 1;
+        let (add_n, add_b) = match cur {
+            Expr::Column(c) => {
+                let low = c.to_ascii_lowercase();
+                if let Some(skip) = skip_aliases
+                    && !c.contains('.')
+                    && let Some(&(an, ab)) = skip.get(&low)
+                {
+                    (an, ab)
+                } else if let Some(&(rn, rb)) = subst_sizes.get(&low) {
+                    (rn, rb)
+                } else {
+                    (1, std::mem::size_of::<Expr>().saturating_add(c.len()))
+                }
+            }
+            Expr::Literal(lit) => (1, estimate_literal_ast_bytes(lit)),
+            Expr::JsonExtract { column, path, .. } => (
+                1,
+                std::mem::size_of::<Expr>()
+                    .saturating_add(column.len())
+                    .saturating_add(path.len()),
+            ),
+            Expr::Function { name, args } => {
+                for a in args {
+                    stack.push(a);
+                }
+                (1, std::mem::size_of::<Expr>().saturating_add(name.len()))
+            }
+            Expr::Window { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                (1, std::mem::size_of::<Expr>())
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+                (1, std::mem::size_of::<Expr>())
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::IsNull { expr: e, .. }
+            | Expr::CountDistinct(e)
+            | Expr::InSubquery { expr: e, .. }
+            | Expr::NotInSubquery { expr: e, .. } => {
+                stack.push(e);
+                (1, std::mem::size_of::<Expr>())
+            }
+            Expr::Cast {
+                expr: e,
+                target_type,
+            } => {
+                stack.push(e);
+                (
+                    1,
+                    std::mem::size_of::<Expr>().saturating_add(target_type.len()),
+                )
+            }
+            Expr::InList { expr: e, list } | Expr::NotInList { expr: e, list } => {
+                stack.push(e);
+                let lb = list
+                    .iter()
+                    .map(estimate_literal_ast_bytes)
+                    .fold(std::mem::size_of::<Expr>(), usize::saturating_add);
+                (1usize.saturating_add(list.len()), lb)
+            }
+            Expr::Lambda { params, body } => {
+                stack.push(body);
+                let pb = params
+                    .iter()
+                    .map(|p| p.len().saturating_add(std::mem::size_of::<String>()))
+                    .fold(std::mem::size_of::<Expr>(), usize::saturating_add);
+                (1, pb)
+            }
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(e);
+                (1, std::mem::size_of::<Expr>())
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(el) = else_expr {
+                    stack.push(el);
+                }
+                for (c, v) in branches {
+                    stack.push(v);
+                    stack.push(c);
+                }
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                (1, std::mem::size_of::<Expr>())
+            }
+            _ => (1, std::mem::size_of::<Expr>()),
+        };
+        let Some(nn) = total_nodes.checked_add(add_n) else {
+            return Ok(false);
+        };
+        let Some(nb) = total_bytes.checked_add(add_b) else {
+            return Ok(false);
+        };
+        if nn > max_nodes || nb > max_bytes {
+            return Ok(false);
+        }
+        *total_nodes = nn;
+        *total_bytes = nb;
+    }
+    Ok(true)
+}
+
+/// Preflight checked AST node and byte cost for derived-table substitution across all outer
+/// clauses before any expression clone or statement mutation occurs.
+fn derived_merge_within_budget(
+    stmt: &SelectStmt,
+    inner: &SelectStmt,
+    dsubst: &DerivedSubst<'_>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<bool> {
+    if !is_direct_read_context()
+        && DERIVED_MERGE_MAX_NODES_OVERRIDE.load(AtomicOrdering::Relaxed) == 0
+        && DERIVED_MERGE_MAX_BYTES_OVERRIDE.load(AtomicOrdering::Relaxed) == 0
+    {
+        if let Some(qc) = qctx {
+            qc.check()?;
+        }
+        return Ok(true);
+    }
+    let (max_nodes, max_bytes) = effective_derived_merge_budget();
+    let mut subst_sizes: HashMap<String, (usize, usize)> =
+        HashMap::with_capacity(dsubst.subst.len());
+    for (k, v) in dsubst.subst.iter() {
+        let Some(sz) = expr_ast_size_checked(v, max_nodes, max_bytes, qctx)? else {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        };
+        subst_sizes.insert(k.clone(), sz);
+    }
+    let mut total_nodes: usize = 0;
+    let mut total_bytes: usize = 0;
+    if let Some(ref iw) = inner.where_clause {
+        let Some((in_n, in_b)) = expr_ast_size_checked(iw, max_nodes, max_bytes, qctx)? else {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        };
+        total_nodes = total_nodes.saturating_add(in_n);
+        total_bytes = total_bytes.saturating_add(in_b);
+        if total_nodes > max_nodes || total_bytes > max_bytes {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        }
+    }
+    let mut outer_alias_sizes: HashMap<String, (usize, usize)> = HashMap::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, alias } = p {
+            let before_n = total_nodes;
+            let before_b = total_bytes;
+            if !estimate_substituted_expr_cost(
+                expr,
+                &subst_sizes,
+                None,
+                &mut total_nodes,
+                &mut total_bytes,
+                max_nodes,
+                max_bytes,
+                qctx,
+            )? {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            }
+            let al_low = alias
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| default_expr_name(expr).to_ascii_lowercase());
+            let proj_n = total_nodes.saturating_sub(before_n).max(1);
+            let proj_b = total_bytes.saturating_sub(before_b).max(std::mem::size_of::<Expr>());
+            outer_alias_sizes.entry(al_low).or_insert((proj_n, proj_b));
+        }
+    }
+    if let Some(ref ow) = stmt.where_clause
+        && !estimate_substituted_expr_cost(
+            ow,
+            &subst_sizes,
+            None,
+            &mut total_nodes,
+            &mut total_bytes,
+            max_nodes,
+            max_bytes,
+            qctx,
+        )?
+    {
+        DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+        return Ok(false);
+    }
+    for g in &stmt.group_by {
+        let low = g.to_ascii_lowercase();
+        let (add_n, add_b) = if !g.contains('.') && let Some(&(an, ab)) = outer_alias_sizes.get(&low)
+        {
+            (an, ab)
+        } else if let Some(&(rn, rb)) = subst_sizes.get(&low) {
+            (rn, rb)
+        } else {
+            (1, std::mem::size_of::<Expr>().saturating_add(g.len()))
+        };
+        let Some(nn) = total_nodes.checked_add(add_n) else {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        };
+        let Some(nb) = total_bytes.checked_add(add_b) else {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        };
+        if nn > max_nodes || nb > max_bytes {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        }
+        total_nodes = nn;
+        total_bytes = nb;
+    }
+    for ge in &stmt.group_by_exprs {
+        if !estimate_substituted_expr_cost(
+            ge,
+            &subst_sizes,
+            Some(&outer_alias_sizes),
+            &mut total_nodes,
+            &mut total_bytes,
+            max_nodes,
+            max_bytes,
+            qctx,
+        )? {
+            DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(false);
+        }
+    }
+    if let Some(ref h) = stmt.having
+        && !estimate_substituted_expr_cost(
+            h,
+            &subst_sizes,
+            Some(&outer_alias_sizes),
+            &mut total_nodes,
+            &mut total_bytes,
+            max_nodes,
+            max_bytes,
+            qctx,
+        )?
+    {
+        DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+        return Ok(false);
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref oe) = ob.expr {
+            if !estimate_substituted_expr_cost(
+                oe,
+                &subst_sizes,
+                Some(&outer_alias_sizes),
+                &mut total_nodes,
+                &mut total_bytes,
+                max_nodes,
+                max_bytes,
+                qctx,
+            )? {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            }
+        } else if !ob.column.is_empty() {
+            let low = ob.column.to_ascii_lowercase();
+            let (add_n, add_b) = if !ob.column.contains('.')
+                && let Some(&(an, ab)) = outer_alias_sizes.get(&low)
+            {
+                (an, ab)
+            } else if let Some(&(rn, rb)) = subst_sizes.get(&low) {
+                (rn, rb)
+            } else {
+                (1, std::mem::size_of::<Expr>().saturating_add(ob.column.len()))
+            };
+            let Some(nn) = total_nodes.checked_add(add_n) else {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            };
+            let Some(nb) = total_bytes.checked_add(add_b) else {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            };
+            if nn > max_nodes || nb > max_bytes {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            }
+            total_nodes = nn;
+            total_bytes = nb;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = stmt.limit_by {
+        for lbe in lb_exprs {
+            if !estimate_substituted_expr_cost(
+                lbe,
+                &subst_sizes,
+                Some(&outer_alias_sizes),
+                &mut total_nodes,
+                &mut total_bytes,
+                max_nodes,
+                max_bytes,
+                qctx,
+            )? {
+                DERIVED_MERGE_BUDGET_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// How many levels of [`eval_expr`] calls `expr` takes, counted as
 /// [`validate_expr_functions_depth`] counts them and cut off at `cap`, which also bounds the
 /// recursion here.
@@ -45337,12 +45801,13 @@ fn try_merge_derived_from_subquery_noting(
     stmt: &mut SelectStmt,
     used_exact_dotted: &mut bool,
     skip_view: &mut bool,
-) -> bool {
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<bool> {
     let TableRef::Subquery(ref inner) = stmt.from else {
-        return false;
+        return Ok(false);
     };
     if keeps_replicated_rules() {
-        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view, qctx);
     }
     // A subquery evaluated inside an outer expression starts at that expression's depth.
     let limit = MAX_EVAL_DEPTH.saturating_sub(EVAL_EXPR_DEPTH.with(std::cell::Cell::get));
@@ -45352,19 +45817,24 @@ fn try_merge_derived_from_subquery_noting(
     // limit by this estimate; only the others need the exact answer.
     let estimate = 2 * select_level_eval_height(stmt, cap) + select_level_eval_height(inner, cap);
     if estimate <= limit {
-        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view, qctx);
     }
     let mut merged = stmt.clone();
     let (mut merged_dotted, mut merged_skip_view) = (*used_exact_dotted, *skip_view);
-    if !merge_derived_from_subquery(&mut merged, &mut merged_dotted, &mut merged_skip_view)
+    if !merge_derived_from_subquery(
+        &mut merged,
+        &mut merged_dotted,
+        &mut merged_skip_view,
+        qctx,
+    )?
         || select_level_eval_height(&merged, cap) > limit
     {
-        return false;
+        return Ok(false);
     }
     *stmt = merged;
     *used_exact_dotted = merged_dotted;
     *skip_view = merged_skip_view;
-    true
+    Ok(true)
 }
 
 /// Pass A — Derived-Table Merging:
@@ -45375,7 +45845,8 @@ fn merge_derived_from_subquery(
     stmt: &mut SelectStmt,
     used_exact_dotted: &mut bool,
     skip_view: &mut bool,
-) -> bool {
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<bool> {
     let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
@@ -45390,10 +45861,10 @@ fn merge_derived_from_subquery(
             SelectItem::Expr { expr, .. } => !legacy_apply && is_wildcard_expr(expr),
         })
     {
-        return false;
+        return Ok(false);
     }
     let TableRef::Subquery(ref inner) = stmt.from else {
-        return false;
+        return Ok(false);
     };
     if !inner.ctes.is_empty()
         || !inner.set_ops.is_empty()
@@ -45413,7 +45884,7 @@ fn merge_derived_from_subquery(
         || (!inner.order_by.is_empty() && stmt.order_by.is_empty())
         || inner.projections.is_empty()
     {
-        return false;
+        return Ok(false);
     }
     // Check that outer WHERE / HAVING / LIMIT BY / projections do not contain subqueries that
     // might reference derived table columns (substituting into nested subqueries requires
@@ -45434,7 +45905,7 @@ fn merge_derived_from_subquery(
             matches!(p, SelectItem::Expr { expr, .. } if expr_contains_subquery_or_volatile(expr))
         });
     if outer_has_subquery {
-        return false;
+        return Ok(false);
     }
 
     let exact_active = !crate::cluster::apply_level::legacy_derived_json_no_merge_active();
@@ -45470,7 +45941,7 @@ fn merge_derived_from_subquery(
     let mut inner_alias_overrides: HashSet<String> = HashSet::new();
     for p in &inner.projections {
         let SelectItem::Expr { expr, alias } = p else {
-            return false;
+            return Ok(false);
         };
         if (!legacy_apply && is_wildcard_expr(expr))
             || expr_contains_agg(expr)
@@ -45479,12 +45950,12 @@ fn merge_derived_from_subquery(
                 crate::cluster::apply_level::LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE,
             ) && expr_contains_row_multiplying_func(expr))
         {
-            return false;
+            return Ok(false);
         }
         let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
         let clow = cname.to_ascii_lowercase();
         if !seen_names.insert(clow.clone()) {
-            return false;
+            return Ok(false);
         }
         if let Some(al) = alias
             && !matches!(expr, Expr::Column(c) if !c.contains('.') && c.eq_ignore_ascii_case(al))
@@ -45586,7 +46057,7 @@ fn merge_derived_from_subquery(
             .as_ref()
             .is_some_and(|w| expr_references_any_bare_col_in(w, &inner_alias_overrides))
     {
-        return false;
+        return Ok(false);
     }
 
     let pre_outer_aliases: HashSet<String> = if exact_active {
@@ -45666,7 +46137,7 @@ fn merge_derived_from_subquery(
     let mut marked_dotted_projs: HashSet<usize> = HashSet::new();
     if exact_active {
         if stmt_has_unrewritable_derived_ref(stmt, &dsubst) {
-            return false;
+            return Ok(false);
         }
         let skip_dotted = !*used_exact_dotted
             && !stmt_has_unrewritable_derived_ref(stmt, &dsubst.without_dotted());
@@ -45681,9 +46152,13 @@ fn merge_derived_from_subquery(
                 &dsubst,
                 &marked_dotted_projs,
             ) {
-                return false;
+                return Ok(false);
             }
         }
+    }
+
+    if !derived_merge_within_budget(stmt, inner, &dsubst, qctx)? {
+        return Ok(false);
     }
 
     // Guard against ClickHouse horizontal SELECT alias shadowing after merge (e.g.
@@ -45703,7 +46178,7 @@ fn merge_derived_from_subquery(
             if !shadow_aliases.is_empty()
                 && expr_references_any_bare_col_in(&new_expr, &shadow_aliases)
             {
-                return false;
+                return Ok(false);
             }
             let out_alias = if let Some(al) = alias.as_ref() {
                 Some(al.to_ascii_lowercase())
@@ -45727,12 +46202,12 @@ fn merge_derived_from_subquery(
         if let Some(ref iw) = inner.where_clause
             && expr_references_any_bare_col_in(iw, &shadow_aliases)
         {
-            return false;
+            return Ok(false);
         }
         if let Some(ref ow) = stmt.where_clause {
             let rw_ow = substitute_expr_columns(ow, &dsubst, None);
             if expr_references_any_bare_col_in(&rw_ow, &shadow_aliases) {
-                return false;
+                return Ok(false);
             }
         }
     }
@@ -46134,12 +46609,13 @@ fn merge_derived_from_subquery(
     if rename_clash || dsubst_meta.new_attr_name.get() {
         *skip_view = true;
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
 fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mut bool) -> bool {
-    try_merge_derived_from_subquery_noting(stmt, used_exact_dotted, &mut false)
+    try_merge_derived_from_subquery_noting(stmt, used_exact_dotted, &mut false, None)
+        .unwrap_or(false)
 }
 
 /// Pass B — CNF Common-Conjunct Factoring:
@@ -54353,7 +54829,8 @@ fn execute_select_with_ctes_depth_inner(
             &mut stmt,
             &mut derived_used_exact_dotted,
             &mut skip_view,
-        )
+            Some(qctx),
+        )?
     {
         effective_depth += 1;
         if effective_depth > MAX_SELECT_DEPTH {
@@ -54412,7 +54889,8 @@ fn execute_select_with_ctes_depth_inner(
             &mut stmt,
             &mut derived_used_exact_dotted,
             &mut skip_view,
-        ) {
+            Some(qctx),
+        )? {
             effective_depth += 1;
             if effective_depth > MAX_SELECT_DEPTH {
                 return Err(DbError::InvalidArgument(format!(
