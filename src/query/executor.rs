@@ -57472,7 +57472,7 @@ fn execute_select_leaf_inner(
     let mut loaded_spans: Vec<Span> = Vec::new();
     let mut streamed_span_rows: Option<Vec<RowMap>> = None;
     let mut streamed_where_applied = false;
-    let mut preloaded_scores: Option<Vec<EvalScore>> = None;
+    let mut score_snapshot: Option<crate::storage::eval_lsm::EvalScoreSnapshot> = None;
 
     let mut merkle_handle_opt: Option<crate::storage::merkle_dag::MerkleReadHandle> = None;
     if attr_catalog_tenant_scoped && !span_rls_policies.is_empty() {
@@ -57500,7 +57500,7 @@ fn execute_select_leaf_inner(
                     | TableRef::Conversations
                     | TableRef::Users
             ) {
-                preloaded_scores = Some(g.eval_lsm.all_scores()?);
+                score_snapshot = Some(g.eval_lsm.snapshot_scores()?);
             }
             let mt = g.snapshot_all_memtable();
             drop(g);
@@ -57955,7 +57955,7 @@ fn execute_select_leaf_inner(
                         | TableRef::Users
                 ) && needs_scores_for_entity
                 {
-                    preloaded_scores = Some(g.eval_lsm.all_scores()?);
+                    score_snapshot = Some(g.eval_lsm.snapshot_scores()?);
                 }
                 // Release global `DbInner` read lock BEFORE disk/S3 row-group & Merkle-DAG hydration I/O!
                 drop(g);
@@ -58135,7 +58135,7 @@ fn execute_select_leaf_inner(
                 &stmt,
                 &matching_segs,
                 &memtable_snap,
-                preloaded_scores.as_deref(),
+                score_snapshot.as_ref(),
                 &span_rls_policies,
                 &rls_policies,
                 &table_name_lower,
@@ -60063,32 +60063,26 @@ fn execute_select_leaf_inner(
         }
     }
 
-    if let Some(ref br_name) = non_main_branch {
+    let entity_branch_target = if let Some(ref br_name) = non_main_branch {
         let br_scope = non_main_branch_scope
             .as_ref()
             .expect("branch scope resolved for non-main branch");
         let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
-        let view = db.branches.resolve_branch_view(
-            br_name,
-            &br_tenant,
-            &loaded_spans,
-            preloaded_scores.as_deref().unwrap_or(&[]),
-        )?;
+        let view = db
+            .branches
+            .resolve_branch_view(br_name, &br_tenant, &loaded_spans, &[])?;
         loaded_spans = view.spans;
         loaded_spans.sort_by_key(|a| (a.start_ns, a.step_index));
-        if preloaded_scores.is_some() {
-            preloaded_scores = Some(view.evals);
-        }
-    }
+        Some((br_name.clone(), br_tenant))
+    } else {
+        None
+    };
 
     // Rebalance ownership filter: when the coordinator sent an exclusion header, drop
-    // spans and preloaded scores whose canonical `trace_id` now routes to the new shard, so this
-    // source shard does not return rows for traces the new shard also holds.
+    // spans whose canonical `trace_id` now routes to the new shard, so this source shard does
+    // not return rows for traces the new shard also holds.
     if let Some(ref ex) = qctx.exclude_migrated_ring {
         loaded_spans.retain(|sp| !ex.should_exclude_span(sp));
-        if let Some(ref mut sc_list) = preloaded_scores {
-            sc_list.retain(|sc| !ex.should_exclude_trace_id(&sc.trace_id));
-        }
     }
 
     // Inherit `spans` / `*` tenant RLS policies automatically into ALL derived span rollup tables
@@ -60103,10 +60097,12 @@ fn execute_select_leaf_inner(
                 | TableRef::PromptCacheStats
                 | TableRef::ExperimentNamed { .. }
         );
+    let mut invisible_rollup_traces: HashSet<TraceId> = HashSet::new();
+    let mut allowed_rollup_span_keys: HashSet<(TraceId, SpanId)> = HashSet::new();
     if derived_span_rollup_rls {
-        let mut invisible_traces: HashSet<TraceId> = HashSet::new();
         let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
         for mut sp in loaded_spans {
+            qctx.check()?;
             if !legacy_traj_eval {
                 let defer_policy = span_policy_needs_payload
                     || deferred_policy_value_with_case_folding(&sp, &span_rls_policies, &span_extensions, !legacy_span_prefilter);
@@ -60121,28 +60117,82 @@ fn execute_select_leaf_inner(
             }
             let row = span_to_row(&sp);
             if row_satisfies_rls(&row, &span_rls_policies) {
+                allowed_rollup_span_keys.insert((sp.trace_id, sp.span_id));
                 kept.push(sp);
             } else {
-                invisible_traces.insert(sp.trace_id);
+                invisible_rollup_traces.insert(sp.trace_id);
             }
         }
         loaded_spans = kept;
-        if let Some(ref mut sc_list) = preloaded_scores {
-            let allowed_traces: HashSet<TraceId> =
-                loaded_spans.iter().map(|s| s.trace_id).collect();
-            let allowed_span_keys: HashSet<(TraceId, SpanId)> = loaded_spans
-                .iter()
-                .map(|s| (s.trace_id, s.span_id))
-                .collect();
-            sc_list.retain(|sc| match sc.span_id {
-                Some(sid) => allowed_span_keys.contains(&(sc.trace_id, sid)),
-                None => {
-                    allowed_traces.contains(&sc.trace_id)
-                        && !invisible_traces.contains(&sc.trace_id)
-                }
-            });
-        }
     }
+
+    let load_entity_scores_for_traces =
+        |snap_opt: Option<&crate::storage::eval_lsm::EvalScoreSnapshot>,
+         surviving_traces: &BTreeSet<TraceId>,
+         scratch: &mut QueryScratch<'_>|
+         -> Result<HashMap<TraceId, Vec<EvalScore>>> {
+            let mut by_trace: HashMap<TraceId, Vec<EvalScore>> = HashMap::new();
+            let Some(snap) = snap_opt else {
+                return Ok(by_trace);
+            };
+            if surviving_traces.is_empty() {
+                return Ok(by_trace);
+            }
+            let mut accept_score = |sc: EvalScore| -> Result<bool> {
+                qctx.check()?;
+                if qctx
+                    .exclude_migrated_ring
+                    .as_ref()
+                    .is_some_and(|ex| ex.should_exclude_trace_id(&sc.trace_id))
+                {
+                    return Ok(true);
+                }
+                if derived_span_rollup_rls {
+                    let visible = match sc.span_id {
+                        Some(sid) => allowed_rollup_span_keys.contains(&(sc.trace_id, sid)),
+                        None => {
+                            surviving_traces.contains(&sc.trace_id)
+                                && !invisible_rollup_traces.contains(&sc.trace_id)
+                        }
+                    };
+                    if !visible {
+                        return Ok(true);
+                    }
+                }
+                let bytes = crate::storage::eval_lsm::eval_score_mem_bytes(&sc).saturating_add(32);
+                scratch.reserve(bytes)?;
+                by_trace.entry(sc.trace_id).or_default().push(sc);
+                Ok(true)
+            };
+            if let Some((ref br_name, ref br_tenant)) = entity_branch_target {
+                let mut base_scores: Vec<EvalScore> = Vec::new();
+                let mut base_scratch = QueryScratch::new_scan(qctx);
+                snap.visit_scores_for_traces(
+                    surviving_traces,
+                    || qctx.check(),
+                    |sc| {
+                        qctx.check()?;
+                        base_scratch
+                            .reserve(crate::storage::eval_lsm::eval_score_mem_bytes(&sc))?;
+                        base_scores.push(sc);
+                        Ok(true)
+                    },
+                )?;
+                let view =
+                    db.branches
+                        .resolve_branch_view(br_name, br_tenant, &[], &base_scores)?;
+                drop(base_scores);
+                drop(base_scratch);
+                for sc in view.evals {
+                    if surviving_traces.contains(&sc.trace_id) {
+                        accept_score(sc)?;
+                    }
+                }
+            } else {
+                snap.visit_scores_for_traces(surviving_traces, || qctx.check(), accept_score)?;
+            }
+            Ok(by_trace)
+        };
 
     if !all_hints.trajectory_patterns.is_empty() {
         let missing: Vec<String> = all_hints
@@ -60381,11 +60431,6 @@ fn execute_select_leaf_inner(
                     TableRef::ExperimentNamed { id } => Some(id.as_str()),
                     _ => None,
                 };
-                let scores = preloaded_scores.unwrap_or_default();
-                let mut scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = HashMap::new();
-                for sc in scores {
-                    scores_by_trace.entry(sc.trace_id).or_default().push(sc);
-                }
                 let matching_exp_traces: Option<HashSet<TraceId>> = exp_filter.map(|ef| {
                     loaded_spans
                         .iter()
@@ -60397,15 +60442,22 @@ fn execute_select_leaf_inner(
                     rank.record_trace_spans(&loaded_spans, merkle_handle_opt.as_ref(), qctx)?;
                 }
                 let mut by_trace: BTreeMap<(TraceId, String), Vec<Span>> = BTreeMap::new();
+                let mut surviving_tids: BTreeSet<TraceId> = BTreeSet::new();
                 for sp in loaded_spans {
                     if let Some(ref set) = matching_exp_traces
                         && !set.contains(&sp.trace_id)
                     {
                         continue;
                     }
+                    surviving_tids.insert(sp.trace_id);
                     let disp = sp.display_trace_id().into_owned();
                     by_trace.entry((sp.trace_id, disp)).or_default().push(sp);
                 }
+                let scores_by_trace = load_entity_scores_for_traces(
+                    score_snapshot.as_ref(),
+                    &surviving_tids,
+                    &mut scan_scratch,
+                )?;
                 let cols = vec![
                     "trace_id".into(),
                     "user_id".into(),
@@ -60444,13 +60496,10 @@ fn execute_select_leaf_inner(
                 (cols, rows)
             }
             TableRef::Conversations => {
-                let scores = preloaded_scores.unwrap_or_default();
-                let mut scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = HashMap::new();
-                for sc in scores {
-                    scores_by_trace.entry(sc.trace_id).or_default().push(sc);
-                }
                 let mut by_conv: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+                let mut surviving_tids: BTreeSet<TraceId> = BTreeSet::new();
                 for sp in loaded_spans {
+                    surviving_tids.insert(sp.trace_id);
                     let cid = if !sp.conversation_id.is_empty() {
                         sp.conversation_id.clone()
                     } else if !sp.session_id.is_empty() {
@@ -60460,6 +60509,11 @@ fn execute_select_leaf_inner(
                     };
                     by_conv.entry(cid).or_default().push(sp);
                 }
+                let scores_by_trace = load_entity_scores_for_traces(
+                    score_snapshot.as_ref(),
+                    &surviving_tids,
+                    &mut scan_scratch,
+                )?;
                 let cols = vec![
                     "conversation_id".into(),
                     "user_id".into(),
@@ -60478,13 +60532,10 @@ fn execute_select_leaf_inner(
                 (cols, rows)
             }
             TableRef::Users => {
-                let scores = preloaded_scores.unwrap_or_default();
-                let mut scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = HashMap::new();
-                for sc in scores {
-                    scores_by_trace.entry(sc.trace_id).or_default().push(sc);
-                }
                 let mut by_user: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+                let mut surviving_tids: BTreeSet<TraceId> = BTreeSet::new();
                 for sp in loaded_spans {
+                    surviving_tids.insert(sp.trace_id);
                     let uid = if !sp.user_id.is_empty() {
                         sp.user_id.clone()
                     } else {
@@ -60492,6 +60543,11 @@ fn execute_select_leaf_inner(
                     };
                     by_user.entry(uid).or_default().push(sp);
                 }
+                let scores_by_trace = load_entity_scores_for_traces(
+                    score_snapshot.as_ref(),
+                    &surviving_tids,
+                    &mut scan_scratch,
+                )?;
                 let cols = vec![
                     "user_id".into(),
                     "conversation_count".into(),
@@ -138803,7 +138859,7 @@ fn try_vectorized_entity_rollup(
     stmt: &SelectStmt,
     matching_segs: &[Arc<ColumnarSegment>],
     memtable: &[Arc<Span>],
-    preloaded_scores: Option<&[EvalScore]>,
+    score_snapshot: Option<&crate::storage::eval_lsm::EvalScoreSnapshot>,
     span_rls_policies: &[RlsPolicy],
     rls_policies: &[RlsPolicy],
     table_name_lower: &str,
@@ -139180,13 +139236,31 @@ fn try_vectorized_entity_rollup(
         needed_attrs.push(ATTR_RAW_TRACE_ID.to_string());
     }
 
-    let need_scores = preloaded_scores.is_some();
-    let mut scores_by_trace: HashMap<TraceId, Vec<&EvalScore>> = HashMap::new();
-    if let Some(scs) = preloaded_scores {
-        for sc in scs {
-            scores_by_trace.entry(sc.trace_id).or_default().push(sc);
+    let need_scores = score_snapshot.is_some();
+    let load_rollup_scores = |surviving: &BTreeSet<TraceId>,
+                              scratch: &mut QueryScratch<'_>|
+     -> Result<HashMap<TraceId, Vec<EvalScore>>> {
+        let mut by_trace: HashMap<TraceId, Vec<EvalScore>> = HashMap::new();
+        let Some(snap) = score_snapshot else {
+            return Ok(by_trace);
+        };
+        if surviving.is_empty() {
+            return Ok(by_trace);
         }
-    }
+        snap.visit_scores_for_traces(
+            surviving,
+            || qctx.check(),
+            |sc| {
+                qctx.check()?;
+                scratch.reserve(
+                    crate::storage::eval_lsm::eval_score_mem_bytes(&sc).saturating_add(32),
+                )?;
+                by_trace.entry(sc.trace_id).or_default().push(sc);
+                Ok(true)
+            },
+        )?;
+        Ok(by_trace)
+    };
 
     let mut col_mask = ColMask::default();
     col_mask.add(ColMask::TRACE_ID);
@@ -139661,6 +139735,17 @@ fn try_vectorized_entity_rollup(
                 "error_count".into(),
                 "status".into(),
             ];
+            let mut rollup_score_scratch = QueryScratch::new_scan(qctx);
+            let scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = if need_scores {
+                let surviving: BTreeSet<TraceId> = traces
+                    .keys()
+                    .copied()
+                    .filter(|tid| !invisible_traces.contains(tid))
+                    .collect();
+                load_rollup_scores(&surviving, &mut rollup_score_scratch)?
+            } else {
+                HashMap::new()
+            };
             qctx.reserve_memory(
                 traces
                     .len()
@@ -140034,6 +140119,20 @@ fn try_vectorized_entity_rollup(
                 "error_count".into(),
                 "avg_score".into(),
             ];
+            let mut rollup_score_scratch = QueryScratch::new_scan(qctx);
+            let scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = if need_scores {
+                let mut surviving: BTreeSet<TraceId> = BTreeSet::new();
+                for acc in conv_map.values() {
+                    for tid in &acc.traces {
+                        if !invisible_traces.contains(tid) {
+                            surviving.insert(*tid);
+                        }
+                    }
+                }
+                load_rollup_scores(&surviving, &mut rollup_score_scratch)?
+            } else {
+                HashMap::new()
+            };
             qctx.reserve_memory(
                 conv_map
                     .len()
@@ -140442,6 +140541,20 @@ fn try_vectorized_entity_rollup(
                 "pass_rate".into(),
                 "avg_score".into(),
             ];
+            let mut rollup_score_scratch = QueryScratch::new_scan(qctx);
+            let scores_by_trace: HashMap<TraceId, Vec<EvalScore>> = if need_scores {
+                let mut surviving: BTreeSet<TraceId> = BTreeSet::new();
+                for acc in user_map.values() {
+                    for tid in &acc.traces {
+                        if !invisible_traces.contains(tid) {
+                            surviving.insert(*tid);
+                        }
+                    }
+                }
+                load_rollup_scores(&surviving, &mut rollup_score_scratch)?
+            } else {
+                HashMap::new()
+            };
             qctx.reserve_memory(
                 user_map
                     .len()
