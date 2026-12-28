@@ -414,3 +414,103 @@ fn group_by_extract_hour_keeps_far_dates_with_zero_offset() {
         );
     }
 }
+
+/// Open the database without the query result cache. Flushing one table stores no new rows, so with
+/// the cache a statement repeated after the flush is answered from the run before it.
+fn open_without_result_cache(dir: &TestDir) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.enable_query_cache = false;
+    TrajectDb::open(cfg).expect("open database without the query cache")
+}
+
+/// Table `t` with one JSON row whose keys differ only in letter case.
+fn create_table_with_case_variant_keys(db: &TrajectDb) {
+    db.query("CREATE TABLE t (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+        .expect("create t");
+    db.query(r#"INSERT INTO t VALUES (1, '{"Cost":10,"cost":3,"Status":"a","status":"b"}')"#)
+        .expect("insert into t");
+}
+
+/// Flush `t` and check that every key is stored as its own typed column, which is what the
+/// columnar aggregate path reads.
+fn flush_case_variant_keys(db: &TrajectDb) {
+    let store = db.custom_tables();
+    store.flush_table("t").expect("flush t");
+    for key in ["Cost", "cost", "Status", "status"] {
+        assert!(
+            store.resolve_json_subcol("t", "data", key).is_some(),
+            "data.{key} must be a typed column after the flush"
+        );
+    }
+}
+
+#[test]
+fn json_subcols_that_differ_only_in_case_stay_separate_after_flush() {
+    use trajectdb::storage::custom_tables::CustomFastAgg;
+
+    let dir = TestDir::new("json_key_case");
+    let db = open_without_result_cache(&dir);
+    create_table_with_case_variant_keys(&db);
+
+    let text = |s: &str| JsonValue::String(s.into());
+    let cases = [
+        (
+            "SELECT sum(data.Cost), sum(data.cost) FROM t",
+            vec![vec![JsonValue::Int(10), JsonValue::Int(3)]],
+        ),
+        (
+            "SELECT data.Status, data.status, count(*) FROM t GROUP BY data.Status, data.status",
+            vec![vec![text("a"), text("b"), JsonValue::Int(1)]],
+        ),
+        (
+            "SELECT count(*) FROM t WHERE data.Status = 'a' AND data.status = 'b'",
+            vec![vec![JsonValue::Int(1)]],
+        ),
+    ];
+    let check = |phase: &str| {
+        for (sql, expected) in &cases {
+            let res = db.query(sql);
+            let rows = res.unwrap_or_else(|e| panic!("{phase}: {sql}: {e}")).rows;
+            assert_eq!(&rows, expected, "{phase}: {sql}");
+        }
+    };
+    check("before the flush");
+    flush_case_variant_keys(&db);
+    check("after the flush");
+
+    // The row path gives the same answers, so also ask the columnar reader itself, for both keys
+    // together and for one key alone.
+    let store = db.custom_tables();
+    let sum_of = |key: &str| {
+        let sub = store.resolve_json_subcol("t", "data", key).expect("typed column");
+        CustomFastAgg::SumCol(sub.virtual_col_name)
+    };
+    for (aggs, sums) in [
+        (vec![sum_of("Cost"), sum_of("cost")], vec![JsonValue::Int(10), JsonValue::Int(3)]),
+        (vec![sum_of("Cost")], vec![JsonValue::Int(10)]),
+        (vec![sum_of("cost")], vec![JsonValue::Int(3)]),
+    ] {
+        let groups = store
+            .aggregate_columnar_fast_multi_topk("t", false, &[], &[], &aggs, None)
+            .expect("columnar sums");
+        assert_eq!(groups, Some(vec![(Vec::new(), sums)]), "columnar reader: {aggs:?}");
+    }
+}
+
+/// A replicated entry reads the sub-columns by the plain path, as every build of the same apply
+/// level does: both keys give the values of the first one.
+#[test]
+fn json_subcol_case_fix_is_off_in_replicated_apply() {
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+
+    let dir = TestDir::new("json_key_case_apply");
+    let db = dir.open();
+    create_table_with_case_variant_keys(&db);
+    flush_case_variant_keys(&db);
+
+    let res = with_ct_int_expr_legacy_for_test(true, || {
+        db.query("SELECT sum(data.Cost), sum(data.cost) FROM t")
+    })
+    .expect("sum both keys");
+    assert_eq!(res.rows, vec![vec![JsonValue::Int(10), JsonValue::Int(10)]]);
+}
