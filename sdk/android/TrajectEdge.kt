@@ -594,6 +594,10 @@ class TrajectEdge private constructor(
         )
     }
 
+    /**
+     * Prolly-Tree children or leaf entries for at most 256 distinct node hashes; split a longer
+     * list. A hash that is missing from `nodes` is not in this store.
+     */
     fun prollyChildrenJson(parentHashes: List<String>): String {
         val hashes = parentHashes.joinToString(",") { jsonStr(it) }
         return execJson("""{"op":"prolly_children_for_hashes","parent_hashes":[$hashes]}""")

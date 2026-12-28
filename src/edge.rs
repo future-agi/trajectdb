@@ -283,7 +283,7 @@ const MAX_SYNC_DELTA_ITEMS: usize = 100_000;
 const PROLLY_MIN_ENTRIES: usize = 4;
 const PROLLY_MAX_ENTRIES: usize = 64;
 const PROLLY_BOUNDARY_THRESHOLD: u16 = 4096; // 65536 / 16 (avg fanout ~16)
-const MAX_PROLLY_REQUEST_HASHES: usize = 256;
+pub(crate) const MAX_PROLLY_REQUEST_HASHES: usize = 256;
 const MAX_PROLLY_RESPONSE_ITEMS: usize = 16_384;
 
 const FASTCDC_THRESHOLD: usize = 4096;
@@ -9290,7 +9290,8 @@ impl TrajectEdgeDb {
     }
 
     /// Return bounded children (for internal nodes) or leaf entries (for leaf nodes) matching
-    /// `parent_hashes`. Unknown hashes are ignored and batch/response counts are strictly bounded.
+    /// `parent_hashes`. Unknown hashes are ignored and batch/response counts are strictly bounded:
+    /// only the first 256 distinct hashes are looked up, so split a longer list.
     pub fn prolly_children_for_hashes(&self, parent_hashes: &[[u8; 32]]) -> Vec<ProllyNodeDetail> {
         self.prolly_sync_tree().children_for_hashes(parent_hashes)
     }

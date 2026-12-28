@@ -26,8 +26,8 @@ use crate::edge::{
     j_str_arr, j_str_opt, j_str_req, j_strs, j_strict_opt_i64, j_strict_opt_usize, j_u64,
     lock_poisoned, parse_hash32, parse_messages_arr, parse_span_from_json,
     parse_span_meta_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
-    EdgeSearchHit, EdgeSpan, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
-    DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES,
+    EdgeSearchHit, EdgeSpan, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, Hash32Set, TrajectEdgeDb,
+    DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES, MAX_PROLLY_REQUEST_HASHES,
 };
 use crate::edge_compaction::EDGE_MAX_LEDGER_BYTES;
 use crate::error::{DbError, Result};
@@ -950,6 +950,7 @@ pub unsafe extern "C" fn traject_edge_prolly_summary_json(
 
 /// Return bounded Prolly-Tree children (internal nodes) or leaf entries for the requested
 /// JSON array (or `{"hashes":[...]}` / `{"parent_hashes":[...]}`) of 64-char hex node hashes.
+/// More than 256 distinct hashes are an error. A hash missing from `nodes` is not in this store.
 /// Free returned string with `traject_edge_free_str`.
 ///
 /// # Safety
@@ -1547,12 +1548,22 @@ fn prolly_children_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Result<
     if arr.len() > 4096 {
         return Err(too_large("prolly parent_hashes request exceeds safety limit"));
     }
-    let mut hashes = Vec::with_capacity(arr.len().min(256));
+    let mut seen = Hash32Set::new();
+    let mut hashes = Vec::new();
     for item in arr {
         let s = item
             .as_str()
             .ok_or_else(|| inv_arg("prolly hash entry must be a string"))?;
-        hashes.push(parse_hash32(s)?);
+        let hash = parse_hash32(s)?;
+        if seen.insert(hash) {
+            hashes.push(hash);
+        }
+    }
+    // The lookup stops at this number, and the reply could not show that hashes were skipped.
+    if hashes.len() > MAX_PROLLY_REQUEST_HASHES {
+        return Err(too_large(
+            "prolly request accepts at most 256 distinct node hashes; split the list",
+        ));
     }
     let details = db.prolly_children_for_hashes(&hashes);
     let mut m = BTreeMap::new();
@@ -3674,6 +3685,56 @@ mod tests {
             last_error_text(),
             "Resource exhausted: out of memory allocating JSON response buffer"
         );
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+    }
+
+    #[test]
+    fn prolly_children_refuses_more_than_256_distinct_hashes() {
+        let h = traject_edge_open();
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let summary = call_op(h, r#"{"op":"prolly_sync_summary"}"#);
+        let root = summary.get("root_hash").and_then(JsonValue::as_str).unwrap().to_string();
+        let direct = |hashes: &str| -> Option<JsonValue> {
+            // SAFETY: `h` is live and `hashes` is readable for its length.
+            let ptr = unsafe {
+                traject_edge_prolly_children_json(h, hashes.as_ptr() as *const c_char, hashes.len())
+            };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `ptr` is a non-null NUL-terminated string from the call above.
+            let out = json::parse(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap()).unwrap();
+            // SAFETY: `ptr` was returned by the call above and is freed once.
+            unsafe { traject_edge_free_str(ptr) };
+            Some(out)
+        };
+        let list = |hashes: &[String]| {
+            JsonValue::Array(hashes.iter().cloned().map(JsonValue::String).collect())
+                .to_canonical_string()
+        };
+        let mut hashes: Vec<String> = (0..256).map(|i| format!("{i:064x}")).collect();
+        let too_many = list(&[hashes.clone(), vec![root.clone()]].concat());
+        assert!(direct(&too_many).is_none());
+        assert!(last_error_text().contains("256"), "{}", last_error_text());
+        let err = call_op_err(
+            h,
+            &format!(r#"{{"op":"prolly_children_for_hashes","parent_hashes":{too_many}}}"#),
+        );
+        assert!(err.contains("256"), "{err}");
+
+        hashes[255] = root.clone();
+        let repeated = [hashes.clone(), hashes[212..].to_vec()].concat();
+        assert_eq!(repeated.len(), 300);
+        for accepted in [&hashes, &repeated] {
+            let reply = direct(&list(accepted)).expect("at most 256 distinct hashes");
+            let nodes = reply.get("nodes").and_then(JsonValue::as_array).unwrap();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].get("hash").and_then(JsonValue::as_str), Some(root.as_str()));
+        }
         // SAFETY: `h` is live and closed once.
         unsafe { traject_edge_close(h) };
     }

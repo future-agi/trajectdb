@@ -288,7 +288,7 @@ void traject_edge_close(TrajectEdgeHandle *handle);
  *   Restart with a fresh manifest if the sender or receiver changes independently.
  *   Replays skip identical spans. Conflicting IDs reject the page before writes.
  * - `"prolly_sync_summary"`               : `< 1 KiB` content-defined BLAKE3 Prolly-Tree root summary
- * - `"prolly_children_for_hashes"`        : Bounded Prolly-Tree internal children / leaf entries lookup
+ * - `"prolly_children_for_hashes"`        : Prolly-Tree internal children / leaf entries for at most 256 distinct hashes
  * - `"build_sync_delta_for_keys"`         : Emit a page of missing Prolly keys and Merkle ancestors
  * - `"compaction_record"` / `"compaction_rehydrate"` / `"compaction_analyze"` : Context-Compaction ledger & dropped-entity forensics
  * - `"compaction_prolly_summary"` / `"compaction_export_delta"` / `"compaction_apply_delta"` : Prolly-Tree compaction delta sync
@@ -321,6 +321,8 @@ char *traject_edge_prolly_summary_json(TrajectEdgeHandle *handle);
 /**
  * Return bounded Prolly-Tree children (internal nodes) or leaf entries for a JSON array
  * (`["<64-hex>", ...]`) or object (`{"hashes": [...]}` / `{"parent_hashes": [...]}`) of node hashes.
+ * A request may hold at most 256 distinct hashes; a longer list is an error. A hash that is missing
+ * from `nodes` is not in this store.
  * Free returned string with `traject_edge_free_str`. Returns NULL on error.
  */
 char *traject_edge_prolly_children_json(
