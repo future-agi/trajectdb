@@ -31294,11 +31294,28 @@ impl<'a> AddedDefaultCols<'a> {
     }
 }
 
+/// `organization_id` and `parent_id` are rewritten only in the fast statement, which has no
+/// alias. A prefix is then the table name; anything else (`tool_args.organization_id`) is a path
+/// into another column.
+fn unheld_ext_prefix_is_table(col: &str, name_low: &str) -> bool {
+    if !is_fast_unheld_span_ext(name_low) {
+        return true;
+    }
+    let Some((pfx, _)) = col.rsplit_once('.') else {
+        return true;
+    };
+    let low = pfx.to_ascii_lowercase();
+    is_spans_table_alias(implicit_alias(low.strip_prefix("default.").unwrap_or(&low)))
+}
+
 fn added_default_col_name<'a>(col: &str, defaults: &'a AddedDefaults) -> Option<&'a str> {
     if col.ends_with(".*") || extract_dotted_attr_col(col).is_some() {
         return None;
     }
     let bare = col.rsplit('.').next().unwrap_or(col).to_ascii_lowercase();
+    if !unheld_ext_prefix_is_table(col, &bare) {
+        return None;
+    }
     defaults.get_key_value(&bare).map(|(k, _)| k)
 }
 
@@ -31541,6 +31558,7 @@ fn replace_added_col_with_attr(expr: &Expr, col_low: &str) -> Expr {
             if !c.ends_with(".*")
                 && extract_dotted_attr_col(c).is_none()
                 && c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(col_low)
+                && unheld_ext_prefix_is_table(c, col_low)
             {
                 attr_json_extract_expr(col_low)
             } else {
@@ -62873,7 +62891,7 @@ fn execute_select_leaf_inner(
         if keep_right_spans_attrs_pfx {
             let right_span_exts = db.builtin_table_extensions("spans");
             let right_raw_mask = stmt_keyed_default_attr_map_mask(&stmt, &right_span_exts, &[]);
-            if right_raw_mask != 0 {
+            if right_raw_mask != 0 && jc.column_aliases.is_empty() {
                 for (bit, raw_key) in [
                     (1u8, SPAN_ROW_RAW_ATTRS_STRING),
                     (2u8, SPAN_ROW_RAW_ATTRS_NUMBER),
@@ -139006,7 +139024,7 @@ fn try_scan_spans_left_for_join(
                 out_mask.add(ColMask::DURATION_NS);
             } else if is_vec_core_str_col(&cl) || is_vec_core_num_col(&cl) {
                 out_mask.add_col_name(&cl);
-            } else if is_promoted_span_attr(&cl) || ctx.has_added_default(&cl) {
+            } else if is_promoted_span_attr(&cl) || (!c.contains('.') && ctx.has_added_default(&cl)) {
                 if !out_attrs.contains(&cl) {
                     out_attrs.push(cl);
                 }
@@ -139215,7 +139233,8 @@ fn try_scan_spans_left_for_join(
                             let raw = shredded
                                 .get(other)
                                 .and_then(|col| col.get_row(i as u32));
-                            if ctx.has_added_default(other)
+                            if extract_dotted_attr_col(c).is_none()
+                                && ctx.has_added_default(other)
                                 && let Some(ext) = span_extensions
                                     .iter()
                                     .find(|e| e.name.eq_ignore_ascii_case(other))
@@ -139454,8 +139473,8 @@ fn execute_grace_hash_join_rowmaps(
     let skip_bare_right = |col: &str| {
         right_spans_qual_only_dotted
             && r_alias_pfx.is_some()
-            && col.contains('.')
-            && extract_dotted_attr_col(col).is_some()
+            && (is_span_row_raw_attr_map_key(col)
+                || (col.contains('.') && extract_dotted_attr_col(col).is_some()))
     };
     let rebuild_left = |vals: &[JsonValue]| -> RowMap {
         let mut m = BTreeMap::new();
@@ -139810,7 +139829,9 @@ fn execute_join(
             && matches!(jc.table, TableRef::Spans)
             && r_alias_pfx.is_some();
     let skip_bare_right = |col: &str| {
-        right_spans_qual_only_dotted && col.contains('.') && extract_dotted_attr_col(col).is_some()
+        right_spans_qual_only_dotted
+            && (is_span_row_raw_attr_map_key(col)
+                || (col.contains('.') && extract_dotted_attr_col(col).is_some()))
     };
     let pad_unmatched_left = |mut l: RowMap| -> RowMap {
         for c in &right_pad_cols {

@@ -6707,3 +6707,1074 @@ fn right_side_spans_join_defaulted_attr_map_uses_stored_raw_key() {
         });
     }
 }
+
+
+#[test]
+fn tool_args_json_path_unheld_ext_col_does_not_alias_added_column() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+
+    let open_seeded = |tag: &str, flushed: bool| {
+        let dir = std::env::temp_dir().join(format!(
+            "subscripts-tool-args-ext-{tag}-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("ALTER TABLE spans ADD COLUMN organization_id String")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+            .unwrap();
+
+        let t1 = TraceId::new_random();
+        let t2 = TraceId::new_random();
+        let t3 = TraceId::new_random();
+        let sid1 = SpanId::new_random();
+        let sid2 = SpanId::new_random();
+        let sid3 = SpanId::new_random();
+
+        let mut s1 = Span {
+            trace_id: t1,
+            span_id: sid1,
+            name: "s_match".into(),
+            tool_args: r#"{"organization_id":"a","parent_id":"p_a","user":{"organization_id":"ua"}}"#
+                .into(),
+            start_ns: 1_790_600_000_000_000_000,
+            end_ns: 1_790_600_000_001_000_000,
+            ..Default::default()
+        };
+        s1.attributes
+            .insert("organization_id".into(), string("col_org_1"));
+        s1.attributes
+            .insert("parent_id".into(), string("col_par_1"));
+
+        let mut s2 = Span {
+            trace_id: t2,
+            span_id: sid2,
+            parent_span_id: Some(sid1),
+            name: "s_other".into(),
+            tool_args: r#"{"organization_id":"b","parent_id":"p_b","user":{"organization_id":"ub"}}"#
+                .into(),
+            start_ns: 1_790_600_001_000_000_000,
+            end_ns: 1_790_600_001_001_000_000,
+            ..Default::default()
+        };
+        s2.attributes
+            .insert("organization_id".into(), string("col_org_2"));
+        s2.attributes
+            .insert("parent_id".into(), string("col_par_2"));
+
+        let mut s3 = Span {
+            trace_id: t3,
+            span_id: sid3,
+            name: "s_null_path".into(),
+            tool_args: r#"{"other":"z"}"#.into(),
+            start_ns: 1_790_600_002_000_000_000,
+            end_ns: 1_790_600_002_001_000_000,
+            ..Default::default()
+        };
+        s3.attributes
+            .insert("organization_id".into(), string("col_org_3"));
+        s3.attributes
+            .insert("parent_id".into(), string("col_par_3"));
+
+        db.ingest_spans(vec![s1, s2, s3]).unwrap();
+        db.query("CREATE TABLE dst (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dst VALUES (1, -1)").unwrap();
+
+        if flushed {
+            db.flush().unwrap();
+            db.custom_tables().flush_table("dst").unwrap();
+        }
+        (dir, db, t3)
+    };
+
+    // 1. Direct SELECT queries before and after FLUSH.
+    for flushed in [false, true] {
+        let (dir, db, t3) = open_seeded("select", flushed);
+        let t3_hex = t3.to_hex();
+
+        // Equality (=)
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.organization_id = 'a'"),
+            vec![vec![Int(1)]],
+            "tool_args.organization_id = 'a' (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.parent_id = 'p_a'"),
+            vec![vec![Int(1)]],
+            "tool_args.parent_id = 'p_a' (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.user.organization_id = 'ua'"),
+            vec![vec![Int(1)]],
+            "tool_args.user.organization_id = 'ua' (flushed={flushed})"
+        );
+
+        // LIKE
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.organization_id LIKE '%a%'"),
+            vec![vec![Int(1)]],
+            "tool_args.organization_id LIKE (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.parent_id LIKE '%p_a%'"),
+            vec![vec![Int(1)]],
+            "tool_args.parent_id LIKE (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE tool_args.user.organization_id LIKE '%ua%'"),
+            vec![vec![Int(1)]],
+            "tool_args.user.organization_id LIKE (flushed={flushed})"
+        );
+
+        // GROUP BY
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT tool_args.organization_id, count() FROM spans WHERE tool_args.organization_id IS NOT NULL GROUP BY tool_args.organization_id ORDER BY tool_args.organization_id",
+            ),
+            vec![
+                vec![string("a"), Int(1)],
+                vec![string("b"), Int(1)],
+            ],
+            "GROUP BY tool_args.organization_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT tool_args.parent_id, count() FROM spans WHERE tool_args.parent_id IS NOT NULL GROUP BY tool_args.parent_id ORDER BY tool_args.parent_id",
+            ),
+            vec![
+                vec![string("p_a"), Int(1)],
+                vec![string("p_b"), Int(1)],
+            ],
+            "GROUP BY tool_args.parent_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT tool_args.user.organization_id, count() FROM spans WHERE tool_args.user.organization_id IS NOT NULL GROUP BY tool_args.user.organization_id ORDER BY tool_args.user.organization_id",
+            ),
+            vec![
+                vec![string("ua"), Int(1)],
+                vec![string("ub"), Int(1)],
+            ],
+            "GROUP BY tool_args.user.organization_id (flushed={flushed})"
+        );
+
+        // IS NULL ... GROUP BY trace_id
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT trace_id, count() FROM spans WHERE tool_args.organization_id IS NULL GROUP BY trace_id",
+            ),
+            vec![vec![string(&t3_hex), Int(1)]],
+            "tool_args.organization_id IS NULL GROUP BY trace_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT trace_id, count() FROM spans WHERE tool_args.parent_id IS NULL GROUP BY trace_id",
+            ),
+            vec![vec![string(&t3_hex), Int(1)]],
+            "tool_args.parent_id IS NULL GROUP BY trace_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT trace_id, count() FROM spans WHERE tool_args.user.organization_id IS NULL GROUP BY trace_id",
+            ),
+            vec![vec![string(&t3_hex), Int(1)]],
+            "tool_args.user.organization_id IS NULL GROUP BY trace_id (flushed={flushed})"
+        );
+
+        // Self-join with aliased JSON path
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT c.name FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.organization_id = 'b'",
+            ),
+            vec![vec![string("s_other")]],
+            "self-join c.tool_args.organization_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT c.name FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.parent_id = 'p_b'",
+            ),
+            vec![vec![string("s_other")]],
+            "self-join c.tool_args.parent_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT c.name FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.user.organization_id = 'ub'",
+            ),
+            vec![vec![string("s_other")]],
+            "self-join c.tool_args.user.organization_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT count() FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.organization_id = 'col_org_2'",
+            ),
+            vec![vec![Int(0)]],
+            "self-join c.tool_args.organization_id must not read added column (flushed={flushed})"
+        );
+
+        // Bare and table-qualified added columns still read the added column
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE organization_id = 'col_org_1'"),
+            vec![vec![Int(1)]],
+            "bare organization_id reads added column (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE spans.organization_id = 'col_org_1'"),
+            vec![vec![Int(1)]],
+            "spans.organization_id reads added column (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE default.spans.organization_id = 'col_org_1'"),
+            vec![vec![Int(1)]],
+            "default.spans.organization_id reads added column (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE organization_id = 'a'"),
+            vec![vec![Int(0)]],
+            "bare organization_id must not match tool_args JSON value (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE parent_id = 'col_par_1'"),
+            vec![vec![Int(1)]],
+            "bare parent_id reads added column (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(&db, "SELECT count() FROM spans WHERE spans.parent_id = 'col_par_1'"),
+            vec![vec![Int(1)]],
+            "spans.parent_id reads added column (flushed={flushed})"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Apply level 3 DELETE parity between one unflushed and one flushed store.
+    // Includes direct DELETE predicates, table/alias-qualified subqueries, and view-backed
+    // subqueries exercising bare `tool_args.*` paths (including LIKE and IS NULL ... GROUP BY).
+    let delete_cases: &[(&str, Option<&str>, &str, &[&str])] = &[
+        (
+            "direct_org_eq",
+            None,
+            "DELETE FROM spans WHERE tool_args.organization_id = 'a'",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "direct_org_like",
+            None,
+            "DELETE FROM spans WHERE tool_args.organization_id LIKE '%a%'",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "subq_spans_org_like",
+            None,
+            "DELETE FROM spans WHERE span_id IN (SELECT spans.span_id FROM spans WHERE spans.tool_args.organization_id LIKE '%a%')",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "view_org_like",
+            Some("CREATE VIEW v_del AS SELECT span_id FROM spans WHERE tool_args.organization_id LIKE '%a%'"),
+            "DELETE FROM spans WHERE span_id IN (SELECT v.span_id FROM v_del AS v)",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "view_org_is_null_group",
+            Some("CREATE VIEW v_del AS SELECT trace_id FROM spans WHERE tool_args.organization_id IS NULL GROUP BY trace_id"),
+            "DELETE FROM spans WHERE trace_id IN (SELECT v.trace_id FROM v_del AS v)",
+            &["s_match", "s_other"],
+        ),
+        (
+            "direct_parent_like",
+            None,
+            "DELETE FROM spans WHERE tool_args.parent_id LIKE '%p_a%'",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "view_parent_is_null_group",
+            Some("CREATE VIEW v_del AS SELECT trace_id FROM spans WHERE tool_args.parent_id IS NULL GROUP BY trace_id"),
+            "DELETE FROM spans WHERE trace_id IN (SELECT v.trace_id FROM v_del AS v)",
+            &["s_match", "s_other"],
+        ),
+        (
+            "self_join_org",
+            None,
+            "DELETE FROM spans WHERE span_id IN (SELECT c.span_id FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.organization_id = 'b')",
+            &["s_match", "s_null_path"],
+        ),
+        (
+            "direct_nested_user_org",
+            None,
+            "DELETE FROM spans WHERE tool_args.user.organization_id = 'ua'",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "view_nested_user_org",
+            Some("CREATE VIEW v_del AS SELECT span_id FROM spans WHERE tool_args.user.organization_id = 'ua'"),
+            "DELETE FROM spans WHERE span_id IN (SELECT v.span_id FROM v_del AS v)",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "added_col_bare",
+            None,
+            "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE organization_id = 'col_org_1')",
+            &["s_null_path", "s_other"],
+        ),
+        (
+            "added_col_table_qual",
+            None,
+            "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE spans.organization_id = 'col_org_1')",
+            &["s_null_path", "s_other"],
+        ),
+    ];
+
+    for &(label, view_sql, del_sql, expected_remaining) in delete_cases {
+        let run_del = |flushed: bool| -> Vec<Vec<JsonValue>> {
+            let (dir, db, _) = open_seeded(label, flushed);
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                if let Some(vsql) = view_sql {
+                    db.query(vsql).unwrap();
+                }
+                db.query(del_sql).unwrap();
+            }
+            let rem = rows(&db, "SELECT name FROM spans ORDER BY name");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            rem
+        };
+        let rem_mem = run_del(false);
+        let rem_fl = run_del(true);
+        let expected: Vec<Vec<JsonValue>> = expected_remaining
+            .iter()
+            .map(|n| vec![string(n)])
+            .collect();
+        assert_eq!(rem_mem, expected, "level-3 DELETE {label} unflushed");
+        assert_eq!(rem_fl, expected, "level-3 DELETE {label} flushed");
+        assert_eq!(rem_mem, rem_fl, "level-3 DELETE {label} parity");
+    }
+
+    // 3. Apply level 3 UPDATE parity between one unflushed and one flushed store.
+    let update_queries: &[(&str, Option<&str>, &str, i64)] = &[
+        (
+            "upd_org_group",
+            Some("CREATE VIEW v_upd AS SELECT count() AS c FROM (SELECT tool_args.organization_id FROM spans WHERE tool_args.organization_id IS NOT NULL GROUP BY tool_args.organization_id)"),
+            "UPDATE dst SET c = (SELECT v.c FROM v_upd AS v) WHERE id = 1",
+            2,
+        ),
+        (
+            "upd_parent_group",
+            Some("CREATE VIEW v_upd AS SELECT count() AS c FROM (SELECT tool_args.parent_id FROM spans WHERE tool_args.parent_id IS NOT NULL GROUP BY tool_args.parent_id)"),
+            "UPDATE dst SET c = (SELECT v.c FROM v_upd AS v) WHERE id = 1",
+            2,
+        ),
+        (
+            "upd_user_org_like",
+            Some("CREATE VIEW v_upd AS SELECT count() AS c FROM spans WHERE tool_args.user.organization_id LIKE '%ua%'"),
+            "UPDATE dst SET c = (SELECT v.c FROM v_upd AS v) WHERE id = 1",
+            1,
+        ),
+        (
+            "upd_bare_org_col",
+            None,
+            "UPDATE dst SET c = (SELECT count() FROM spans WHERE organization_id = 'col_org_1') WHERE id = 1",
+            1,
+        ),
+        (
+            "upd_self_join_parent",
+            None,
+            "UPDATE dst SET c = (SELECT count() FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id WHERE c.tool_args.parent_id = 'p_b') WHERE id = 1",
+            1,
+        ),
+    ];
+
+    for &(label, view_sql, upd_sql, expected_c) in update_queries {
+        let run_upd = |flushed: bool| -> i64 {
+            let (dir, db, _) = open_seeded(label, flushed);
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                if let Some(vsql) = view_sql {
+                    db.query(vsql).unwrap();
+                }
+                db.query(upd_sql).unwrap();
+            }
+            let val = rows(&db, "SELECT c FROM dst WHERE id = 1")[0][0]
+                .as_i64()
+                .unwrap();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            val
+        };
+        let v_mem = run_upd(false);
+        let v_fl = run_upd(true);
+        assert_eq!(v_mem, expected_c, "level-3 UPDATE {label} unflushed");
+        assert_eq!(v_fl, expected_c, "level-3 UPDATE {label} flushed");
+        assert_eq!(v_mem, v_fl, "level-3 UPDATE {label} parity");
+    }
+}
+
+#[test]
+fn right_side_spans_raw_map_preserves_left_attrs_and_column_aliases() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+    let open_seeded = |tag: &str, flushed: bool, spill: bool, with_version_span: bool| {
+        let dir = std::env::temp_dir().join(format!(
+            "subscripts-right-raw-map-{tag}-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        if spill {
+            cfg.query_spill_threshold_bytes = Some(1);
+        }
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query_as_role_clickhouse_dialect(
+            "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region', 'x')",
+            None,
+        )
+        .unwrap();
+
+        let tid_missing = TraceId::new_random();
+        let tid_stored = TraceId::new_random();
+        let tid_unmatched = TraceId::new_random();
+
+        let sp_missing = Span {
+            trace_id: tid_missing,
+            span_id: SpanId::new_random(),
+            name: "s_missing".into(),
+            start_ns: 1_790_700_000_000_000_000,
+            end_ns: 1_790_700_000_001_000_000,
+            ..Default::default()
+        };
+        let mut sp_stored = Span {
+            trace_id: tid_stored,
+            span_id: SpanId::new_random(),
+            name: "s_stored".into(),
+            start_ns: 1_790_700_001_000_000_000,
+            end_ns: 1_790_700_001_001_000_000,
+            ..Default::default()
+        };
+        sp_stored.attributes.insert(
+            "attrs_string".into(),
+            JsonValue::Object(BTreeMap::from([("region".into(), string("us"))])),
+        );
+
+        let mut spans_to_ingest = vec![sp_missing, sp_stored];
+        if with_version_span {
+            let mut sp_ver = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_ver".into(),
+                start_ns: 1_790_700_002_000_000_000,
+                end_ns: 1_790_700_002_001_000_000,
+                ..Default::default()
+            };
+            sp_ver.attributes.insert("_version".into(), Int(1));
+            spans_to_ingest.push(sp_ver);
+        }
+        db.ingest_spans(spans_to_ingest).unwrap();
+
+        db.query(
+            "CREATE TABLE ev (trace_id String, label String, attrs_string Map(String, String)) ENGINE = MergeTree ORDER BY trace_id",
+        )
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO ev VALUES ('{}', 'a_missing', map('region', 'eu')), ('{}', 'b_stored', map('region', 'eu')), ('{}', 'c_unmatched', map('region', 'eu'))",
+            tid_missing.to_hex(),
+            tid_stored.to_hex(),
+            tid_unmatched.to_hex()
+        ))
+        .unwrap();
+
+        db.query(
+            "CREATE TABLE ev_plain (trace_id String, label String) ENGINE = MergeTree ORDER BY trace_id",
+        )
+        .unwrap();
+        db.query(&format!(
+            "INSERT INTO ev_plain VALUES ('{}', 'a_missing'), ('{}', 'b_stored'), ('{}', 'c_unmatched')",
+            tid_missing.to_hex(),
+            tid_stored.to_hex(),
+            tid_unmatched.to_hex()
+        ))
+        .unwrap();
+
+        db.query("CREATE TABLE dst (id Int64, val String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dst VALUES (1, 'init')").unwrap();
+
+        if flushed {
+            db.flush().unwrap();
+            db.custom_tables().flush_table("ev").unwrap();
+            db.custom_tables().flush_table("ev_plain").unwrap();
+            db.custom_tables().flush_table("dst").unwrap();
+        }
+        (dir, db, tid_missing, tid_stored, tid_unmatched)
+    };
+
+    // 1. Point 2a: Left table `ev` has its own `attrs_string` (`region = 'eu'`).
+    // Exercise both hash-join/nested-loop (`spill = false`) and grace hash join (`spill = true`).
+    for spill in [false, true] {
+        for flushed in [false, true] {
+            let (dir, db, tid_missing, tid_stored, tid_unmatched) =
+                open_seeded("ev_left_map", flushed, spill, false);
+            let m_hex = tid_missing.to_hex();
+            let s_hex = tid_stored.to_hex();
+            let u_hex = tid_unmatched.to_hex();
+
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT ev.label, attrs_string.region FROM ev INNER JOIN spans AS sp ON sp.trace_id = ev.trace_id ORDER BY ev.label",
+                ),
+                vec![
+                    vec![string("a_missing"), string("eu")],
+                    vec![string("b_stored"), string("eu")],
+                ],
+                "INNER JOIN ev.attrs_string.region (flushed={flushed}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    &format!(
+                        "SELECT attrs_string.region FROM ev LEFT JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE ev.trace_id = '{m_hex}'"
+                    ),
+                ),
+                vec![vec![string("eu")]],
+                "LEFT JOIN with match missing right attrs_string (flushed={flushed}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    &format!(
+                        "SELECT attrs_string.region FROM ev LEFT JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE ev.trace_id = '{s_hex}'"
+                    ),
+                ),
+                vec![vec![string("eu")]],
+                "LEFT JOIN with match stored right attrs_string (flushed={flushed}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    &format!(
+                        "SELECT attrs_string.region FROM ev LEFT JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE ev.trace_id = '{u_hex}'"
+                    ),
+                ),
+                vec![vec![string("eu")]],
+                "LEFT JOIN without match (flushed={flushed}, spill={spill})"
+            );
+
+            // Right-side qualified sp.attrs_string.region still reads sp's raw stored value.
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT ev.label, sp.attrs_string.region FROM ev INNER JOIN spans AS sp ON sp.trace_id = ev.trace_id ORDER BY ev.label",
+                ),
+                vec![
+                    vec![string("a_missing"), JsonValue::Null],
+                    vec![string("b_stored"), string("us")],
+                ],
+                "qualified sp.attrs_string.region (flushed={flushed}, spill={spill})"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Level-3 UPDATE and DELETE parity across unflushed vs flushed stores for Point 2a.
+        let run_l3_ev = |flushed: bool| -> (String, String, Vec<Vec<JsonValue>>) {
+            let (dir, db, tid_missing, _, tid_unmatched) =
+                open_seeded("l3_ev", flushed, spill, false);
+            let m_hex = tid_missing.to_hex();
+            let u_hex = tid_unmatched.to_hex();
+            let (upd_inner, upd_left_unmatched, rem) = {
+                let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(&format!(
+                    "CREATE VIEW v_ev_inner AS SELECT attrs_string.region AS reg FROM ev INNER JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE ev.trace_id = '{m_hex}'"
+                ))
+                .unwrap();
+                db.query("UPDATE dst SET val = (SELECT v.reg FROM v_ev_inner AS v) WHERE id = 1")
+                    .unwrap();
+                let v1 = rows(&db, "SELECT val FROM dst WHERE id = 1")[0][0]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                db.query(&format!(
+                    "CREATE VIEW v_ev_left_unmatched AS SELECT attrs_string.region AS reg FROM ev LEFT JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE ev.trace_id = '{u_hex}'"
+                ))
+                .unwrap();
+                db.query(
+                    "UPDATE dst SET val = (SELECT v.reg FROM v_ev_left_unmatched AS v) WHERE id = 1",
+                )
+                .unwrap();
+                let v2 = rows(&db, "SELECT val FROM dst WHERE id = 1")[0][0]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                db.query(
+                    "CREATE VIEW v_ev_del AS SELECT ev.trace_id AS tid FROM ev LEFT JOIN spans AS sp ON sp.trace_id = ev.trace_id WHERE attrs_string.region = 'eu'",
+                )
+                .unwrap();
+                db.query("DELETE FROM ev WHERE trace_id IN (SELECT v.tid FROM v_ev_del AS v)")
+                    .unwrap();
+                let rem = rows(&db, "SELECT label FROM ev ORDER BY label");
+                (v1, v2, rem)
+            };
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            (upd_inner, upd_left_unmatched, rem)
+        };
+        let (in_mem, un_mem, rem_mem) = run_l3_ev(false);
+        let (in_fl, un_fl, rem_fl) = run_l3_ev(true);
+        assert_eq!(in_mem, "eu", "level-3 UPDATE INNER JOIN unflushed (spill={spill})");
+        assert_eq!(in_fl, "eu", "level-3 UPDATE INNER JOIN flushed (spill={spill})");
+        assert_eq!(un_mem, "eu", "level-3 UPDATE LEFT JOIN unmatched unflushed (spill={spill})");
+        assert_eq!(un_fl, "eu", "level-3 UPDATE LEFT JOIN unmatched flushed (spill={spill})");
+        assert!(rem_mem.is_empty(), "level-3 DELETE ev unflushed (spill={spill})");
+        assert_eq!(rem_mem, rem_fl, "level-3 DELETE ev parity (spill={spill})");
+    }
+
+    // 2. Point 2b: Left table without `attrs_string`: identical answers before and after a span
+    // with `_version` arrives, before and after FLUSH, and at level 3 inside UPDATE/DELETE.
+    for spill in [false, true] {
+        let mut baseline_inner: Option<Vec<Vec<JsonValue>>> = None;
+        let mut baseline_left: Option<Vec<Vec<JsonValue>>> = None;
+        let mut baseline_l3 = None;
+        for with_ver in [false, true] {
+            for flushed in [false, true] {
+                let (dir, db, _, _, _) =
+                    open_seeded("ev_plain_ver", flushed, spill, with_ver);
+                let inner_res = rows(
+                    &db,
+                    "SELECT ev_plain.label, attrs_string.region FROM ev_plain INNER JOIN spans AS sp ON sp.trace_id = ev_plain.trace_id ORDER BY ev_plain.label",
+                );
+                let left_res = rows(
+                    &db,
+                    "SELECT ev_plain.label, attrs_string.region FROM ev_plain LEFT JOIN spans AS sp ON sp.trace_id = ev_plain.trace_id ORDER BY ev_plain.label",
+                );
+                let inner_with_sp_map = rows(
+                    &db,
+                    "SELECT ev_plain.label, attrs_string.region FROM ev_plain INNER JOIN spans AS sp ON sp.trace_id = ev_plain.trace_id WHERE sp.attrs_string IS NOT NULL ORDER BY ev_plain.label",
+                );
+                assert_eq!(
+                    inner_with_sp_map,
+                    vec![
+                        vec![string("a_missing"), string("x")],
+                        vec![string("b_stored"), string("us")],
+                    ],
+                    "ev_plain INNER JOIN with sp.attrs_string projected (with_ver={with_ver}, flushed={flushed}, spill={spill})"
+                );
+                if let Some(ref base) = baseline_inner {
+                    assert_eq!(
+                        &inner_res, base,
+                        "ev_plain INNER JOIN attrs_string.region must match before/after _version and flush (with_ver={with_ver}, flushed={flushed}, spill={spill})"
+                    );
+                } else {
+                    baseline_inner = Some(inner_res);
+                }
+                if let Some(ref base) = baseline_left {
+                    assert_eq!(
+                        &left_res, base,
+                        "ev_plain LEFT JOIN attrs_string.region must match before/after _version and flush (with_ver={with_ver}, flushed={flushed}, spill={spill})"
+                    );
+                } else {
+                    baseline_left = Some(left_res);
+                }
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // Level-3 UPDATE & DELETE parity on unflushed vs flushed stores.
+            let run_l3_plain = |flushed: bool| {
+                let (dir, db, _, _, _) =
+                    open_seeded("l3_plain_ver", flushed, spill, with_ver);
+                let (upd_rows, rem_rows) = {
+                    let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    db.query(
+                        "CREATE VIEW v_plain_cnt AS SELECT count() AS cnt FROM ev_plain INNER JOIN spans AS sp ON sp.trace_id = ev_plain.trace_id WHERE attrs_string.region IS NOT NULL",
+                    )
+                    .unwrap();
+                    db.query(
+                        "UPDATE dst SET val = CAST((SELECT v.cnt FROM v_plain_cnt AS v) AS String) WHERE id = 1",
+                    )
+                    .unwrap();
+                    let u = rows(&db, "SELECT val FROM dst WHERE id = 1");
+
+                    db.query(
+                        "CREATE VIEW v_plain_del AS SELECT ev_plain.trace_id AS tid FROM ev_plain INNER JOIN spans AS sp ON sp.trace_id = ev_plain.trace_id WHERE attrs_string.region IS NOT NULL",
+                    )
+                    .unwrap();
+                    db.query(
+                        "DELETE FROM ev_plain WHERE trace_id IN (SELECT v.tid FROM v_plain_del AS v)",
+                    )
+                    .unwrap();
+                    let r = rows(&db, "SELECT label FROM ev_plain ORDER BY label");
+                    (u, r)
+                };
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+                (upd_rows, rem_rows)
+            };
+            let (u_mem, r_mem) = run_l3_plain(false);
+            let (u_fl, r_fl) = run_l3_plain(true);
+            assert_eq!(
+                u_mem, u_fl,
+                "level-3 UPDATE ev_plain parity (with_ver={with_ver}, spill={spill})"
+            );
+            assert_eq!(
+                r_mem, r_fl,
+                "level-3 DELETE ev_plain parity (with_ver={with_ver}, spill={spill})"
+            );
+            if let Some(ref base) = baseline_l3 {
+                assert_eq!(
+                    &(u_fl, r_fl), base,
+                    "level-3 ev_plain DML must match before/after _version (with_ver={with_ver}, spill={spill})"
+                );
+            } else {
+                baseline_l3 = Some((u_fl, r_fl));
+            }
+        }
+    }
+
+    // 3. Point 3: `JOIN spans AS s(<a name for every column>)` must preserve stored map values.
+    let run_col_aliases = |flushed: bool| {
+        let (dir, db, _, _, _) = open_seeded("col_aliases", flushed, false, false);
+        let span_cols = db.query("SELECT * FROM spans LIMIT 0").unwrap().columns;
+        let alias_list = span_cols
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| match col.as_str() {
+                "trace_id" => "t_id".to_string(),
+                "name" => "s_name".to_string(),
+                "attrs_string" => "attrs_string".to_string(),
+                _ => format!("c_{idx}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let sel_sql = format!(
+            "SELECT s.s_name, s.attrs_string.region FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE s.attrs_string IS NOT NULL ORDER BY s.s_name"
+        );
+        let sel_res = rows(&db, &sel_sql);
+
+        // Standalone DML outside cluster apply (where added-column fallback is enabled).
+        db.query(&format!(
+            "UPDATE dst SET val = (SELECT s.attrs_string.region FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL) WHERE id = 1"
+        ))
+        .unwrap();
+        let direct_upd = rows(&db, "SELECT val FROM dst WHERE id = 1");
+
+        // Level-3 apply DML parity between unflushed and flushed stores:
+        // - subscript `s.attrs_string['region']` reads stored 'us' on both stores,
+        // - dotted `s.attrs_string.region` agrees identically across both stores.
+        let (l3_sub_upd, l3_dot_upd, l3_del_rem) = {
+            let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            db.query("UPDATE dst SET val = 'reset' WHERE id = 1")
+                .unwrap();
+            db.query(&format!(
+                "UPDATE dst SET val = (SELECT toString(s.attrs_string) FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL) WHERE id = 1"
+            ))
+            .unwrap();
+            let sub_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
+
+            db.query(&format!(
+                "UPDATE dst SET val = coalesce((SELECT s.attrs_string.region FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL), 'none') WHERE id = 1"
+            ))
+            .unwrap();
+            let dot_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
+
+            db.query(&format!(
+                "DELETE FROM ev_plain WHERE trace_id IN (SELECT ev_plain.trace_id FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE s.attrs_string IS NOT NULL AND toString(s.attrs_string) LIKE '%us%')"
+            ))
+            .unwrap();
+            let r = rows(&db, "SELECT label FROM ev_plain ORDER BY label");
+            (sub_u, dot_u, r)
+        };
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        (sel_res, direct_upd, l3_sub_upd, l3_dot_upd, l3_del_rem)
+    };
+
+    let (sel_mem, dupd_mem, l3_sub_mem, l3_dot_mem, rem_mem) = run_col_aliases(false);
+    let (sel_fl, dupd_fl, l3_sub_fl, l3_dot_fl, rem_fl) = run_col_aliases(true);
+    assert_eq!(sel_mem, sel_fl, "column-alias JOIN SELECT parity");
+    assert_eq!(
+        sel_fl,
+        vec![
+            vec![string("s_missing"), string("x")],
+            vec![string("s_stored"), string("us")],
+        ],
+        "column-alias JOIN must not turn stored attrs_string value into NULL"
+    );
+    assert_eq!(dupd_mem, vec![vec![string("us")]], "standalone UPDATE column-alias JOIN unflushed");
+    assert_eq!(dupd_fl, vec![vec![string("us")]], "standalone UPDATE column-alias JOIN flushed");
+    assert_eq!(l3_sub_mem, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN unflushed");
+    assert_eq!(l3_sub_fl, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN flushed");
+    assert_eq!(l3_dot_mem, l3_dot_fl, "level-3 UPDATE dotted column-alias JOIN parity");
+    assert_eq!(
+        rem_mem,
+        vec![vec![string("a_missing")], vec![string("c_unmatched")]],
+        "level-3 DELETE column-alias JOIN unflushed"
+    );
+    assert_eq!(rem_mem, rem_fl, "level-3 DELETE column-alias JOIN parity");
+}
+
+#[test]
+fn left_side_spans_join_dotted_attr_does_not_receive_added_column_default() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    let open_seeded = |tag: &str, flushed: bool| {
+        let dir = std::env::temp_dir().join(format!(
+            "subscripts-left-join-added-def-{tag}-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+
+        let tid_missing = TraceId::new_random();
+        let tid_p2 = TraceId::new_random();
+
+        let sp_missing = Span {
+            trace_id: tid_missing,
+            span_id: SpanId::new_random(),
+            name: "s_missing".into(),
+            start_ns: 1_790_800_000_000_000_000,
+            end_ns: 1_790_800_000_001_000_000,
+            ..Default::default()
+        };
+        let mut sp_p2 = Span {
+            trace_id: tid_p2,
+            span_id: SpanId::new_random(),
+            name: "s_p2".into(),
+            start_ns: 1_790_800_001_000_000_000,
+            end_ns: 1_790_800_001_001_000_000,
+            ..Default::default()
+        };
+        sp_p2.attributes.insert("project_id".into(), string("p2"));
+
+        db.ingest_spans(vec![sp_missing, sp_p2]).unwrap();
+        db.put_scores(vec![
+            EvalScore {
+                score_id: "sc-lj-1".into(),
+                trace_id: tid_missing,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: String::new(),
+                created_ns: 1_790_800_000_000_000_000,
+                version_ns: 0,
+            },
+            EvalScore {
+                score_id: "sc-lj-2".into(),
+                trace_id: tid_p2,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: String::new(),
+                created_ns: 1_790_800_001_000_000_000,
+                version_ns: 0,
+            },
+        ])
+        .unwrap();
+
+        db.query("CREATE TABLE dst (id Int64, c Int64, val Nullable(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dst VALUES (1, -1, 'init')").unwrap();
+
+        if flushed {
+            db.flush().unwrap();
+            db.custom_tables().flush_table("dst").unwrap();
+        }
+        (dir, db)
+    };
+
+    // 1. Direct SELECT queries before and after FLUSH.
+    for flushed in [false, true] {
+        let (dir, db) = open_seeded("select", flushed);
+
+        // IS NULL on sp.attributes.project_id and sp.attrs_string.project_id
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attributes.project_id IS NULL",
+            ),
+            vec![vec![Int(1)]],
+            "sp.attributes.project_id IS NULL (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.project_id IS NULL",
+            ),
+            vec![vec![Int(1)]],
+            "sp.attrs_string.project_id IS NULL (flushed={flushed})"
+        );
+
+        // Projection: dotted attr is NULL for s_missing while added column sp.project_id gets 'p1'
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT sp.name, sp.attributes.project_id, sp.attrs_string.project_id, sp.project_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id ORDER BY sp.name",
+            ),
+            vec![
+                vec![string("s_missing"), JsonValue::Null, JsonValue::Null, string("p1")],
+                vec![string("s_p2"), string("p2"), string("p2"), string("p2")],
+            ],
+            "projection of dotted attr vs added column (flushed={flushed})"
+        );
+
+        // Join key: only (s_p2, s_p2) matches -> 1, not 2
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT count() FROM spans AS c JOIN spans AS p ON c.attributes.project_id = p.attributes.project_id",
+            ),
+            vec![vec![Int(1)]],
+            "self-join on c.attributes.project_id = p.attributes.project_id (flushed={flushed})"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT count() FROM spans AS c JOIN spans AS p ON c.attrs_string.project_id = p.attrs_string.project_id",
+            ),
+            vec![vec![Int(1)]],
+            "self-join on c.attrs_string.project_id = p.attrs_string.project_id (flushed={flushed})"
+        );
+
+        // Added column sp.project_id = 'p1' still finds s_missing
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT sp.name FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.project_id = 'p1'",
+            ),
+            vec![vec![string("s_missing")]],
+            "sp.project_id = 'p1' still finds defaulted span (flushed={flushed})"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Apply level 3 DELETE and UPDATE parity between one unflushed and one flushed store.
+    let delete_cases: &[(&str, &str, &[&str])] = &[
+        (
+            "del_attrs_is_null",
+            "DELETE FROM spans WHERE span_id IN (SELECT sp.span_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attributes.project_id IS NULL)",
+            &["s_p2"],
+        ),
+        (
+            "del_attrs_str_is_null",
+            "DELETE FROM spans WHERE span_id IN (SELECT sp.span_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.project_id IS NULL)",
+            &["s_p2"],
+        ),
+        (
+            "del_added_col_default",
+            "DELETE FROM spans WHERE span_id IN (SELECT sp.span_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.project_id = 'p1')",
+            &["s_p2"],
+        ),
+    ];
+
+    for &(label, del_sql, expected_remaining) in delete_cases {
+        let run_del = |flushed: bool| -> Vec<Vec<JsonValue>> {
+            let (dir, db) = open_seeded(label, flushed);
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(del_sql).unwrap();
+            }
+            let rem = rows(&db, "SELECT name FROM spans ORDER BY name");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            rem
+        };
+        let rem_mem = run_del(false);
+        let rem_fl = run_del(true);
+        let expected: Vec<Vec<JsonValue>> = expected_remaining
+            .iter()
+            .map(|n| vec![string(n)])
+            .collect();
+        assert_eq!(rem_mem, expected, "level-3 DELETE {label} unflushed");
+        assert_eq!(rem_fl, expected, "level-3 DELETE {label} flushed");
+        assert_eq!(rem_mem, rem_fl, "level-3 DELETE {label} parity");
+    }
+
+    let run_upd = |flushed: bool| -> (i64, i64, JsonValue, i64) {
+        let (dir, db) = open_seeded("l3_upd", flushed);
+        let res = {
+            let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            db.query(
+                "UPDATE dst SET c = (SELECT count() FROM spans AS c JOIN spans AS p ON c.attributes.project_id = p.attributes.project_id) WHERE id = 1",
+            )
+            .unwrap();
+            let join_attr = rows(&db, "SELECT c FROM dst WHERE id = 1")[0][0]
+                .as_i64()
+                .unwrap();
+
+            db.query(
+                "UPDATE dst SET c = (SELECT count() FROM spans AS c JOIN spans AS p ON c.attrs_string.project_id = p.attrs_string.project_id) WHERE id = 1",
+            )
+            .unwrap();
+            let join_str = rows(&db, "SELECT c FROM dst WHERE id = 1")[0][0]
+                .as_i64()
+                .unwrap();
+
+            db.query(
+                "UPDATE dst SET val = (SELECT sp.attributes.project_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.name = 's_missing') WHERE id = 1",
+            )
+            .unwrap();
+            let proj_val = rows(&db, "SELECT val FROM dst WHERE id = 1")[0][0].clone();
+
+            db.query(
+                "UPDATE dst SET c = (SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.project_id = 'p1') WHERE id = 1",
+            )
+            .unwrap();
+            let added_cnt = rows(&db, "SELECT c FROM dst WHERE id = 1")[0][0]
+                .as_i64()
+                .unwrap();
+
+            (join_attr, join_str, proj_val, added_cnt)
+        };
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    };
+
+    let res_mem = run_upd(false);
+    let res_fl = run_upd(true);
+    assert_eq!(res_mem, (1, 1, JsonValue::Null, 1), "level-3 UPDATE unflushed");
+    assert_eq!(res_fl, (1, 1, JsonValue::Null, 1), "level-3 UPDATE flushed");
+    assert_eq!(res_mem, res_fl, "level-3 UPDATE parity");
+}
