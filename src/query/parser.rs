@@ -172,6 +172,9 @@ fn parse_query_inner(
 
     let (tokens, double_quoted_positions) =
         tokenize_query_with_dialect_with_double_quotes(sql, dialect)?;
+    let read_query_mode = allow_view_ddl
+        && crate::query::executor::is_direct_read_context()
+        && is_top_level_read_sql(trimmed);
     let mut p = Parser {
         create_database,
         tokens,
@@ -182,6 +185,7 @@ fn parse_query_inner(
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -194,6 +198,28 @@ fn parse_query_inner(
         )));
     }
     Ok(stmt)
+}
+
+/// Returns `true` when `sql` starts with a top-level read query (`SELECT`, `WITH`,
+/// parenthesized `SELECT`/set-op, or `EXPLAIN ...` wrapping one of those).
+fn is_top_level_read_sql(sql: &str) -> bool {
+    let mut cur = skip_ws_and_comments(sql);
+    loop {
+        if let Some(rest) = eat_header_kw(cur, "EXPLAIN") {
+            let rest = eat_header_kw(rest, "ESTIMATE")
+                .or_else(|| eat_header_kw(rest, "ANALYZE"))
+                .or_else(|| eat_header_kw(rest, "PLAN"))
+                .or_else(|| eat_header_kw(rest, "PIPELINE"))
+                .or_else(|| eat_header_kw(rest, "SYNTAX"))
+                .or_else(|| eat_header_kw(rest, "AST"))
+                .unwrap_or(rest);
+            cur = skip_ws_and_comments(rest);
+            continue;
+        }
+        return cur.starts_with('(')
+            || eat_header_kw(cur, "SELECT").is_some()
+            || eat_header_kw(cur, "WITH").is_some();
+    }
 }
 
 /// Skip leading whitespace and SQL comments (`-- ...` and `/* ... */`) and return the remaining slice.
@@ -446,6 +472,9 @@ struct Parser<'a> {
     in_where_or_on: bool,
     position_not_in: HashSet<(usize, bool, usize)>,
     in_needle: bool,
+    /// True only when parsing top-level direct read SQL outside DML/DDL, stored views,
+    /// leader trials, and replicated apply.
+    read_query_mode: bool,
 }
 
 impl Parser<'_> {
@@ -8059,10 +8088,16 @@ impl Parser<'_> {
                         if matches!(self.peek(), Token::Star) {
                             self.advance();
                             args.push(Expr::Column("*".into()));
-                        } else if is_higher_order
+                        } else if is_higher_order && !self.read_query_mode
                             && let Some(lam) = self.try_parse_lambda()?
                         {
                             args.push(lam);
+                        } else if is_higher_order && self.read_query_mode && args.is_empty() {
+                            if let Some(lam) = self.try_parse_lambda_for_read_arg0()? {
+                                args.push(lam);
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
                         } else {
                             args.push(self.parse_expr()?);
                         }
@@ -8569,6 +8604,23 @@ impl Parser<'_> {
         Ok(Expr::Column(full_name))
     }
 
+    /// In top-level read queries, higher-order array/map functions accept a lambda only in
+    /// argument slot 0 and only when another data argument follows (`,` after the lambda body).
+    /// A lone argument or chained JSON arrow path (e.g. `arraySum(attributes->'scores')`)
+    /// rewinds and parses as JSON extraction via `parse_expr()`.
+    fn try_parse_lambda_for_read_arg0(&mut self) -> Result<Option<Expr>> {
+        let saved_pos = self.pos;
+        let saved_nodes = self.expr_nodes;
+        match self.try_parse_lambda() {
+            Ok(Some(lam)) if matches!(self.peek(), Token::Comma) => Ok(Some(lam)),
+            Ok(_) | Err(_) => {
+                self.pos = saved_pos;
+                self.expr_nodes = saved_nodes;
+                Ok(None)
+            }
+        }
+    }
+
     fn try_parse_lambda(&mut self) -> Result<Option<Expr>> {
         // Single-parameter lambda: `x -> expr` or `` `x` -> expr ``
         if let Token::Ident(param) | Token::QuotedIdent(param) = self.peek().clone()
@@ -9009,6 +9061,7 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9039,6 +9092,7 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9069,6 +9123,7 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         in_where_or_on: false,
         position_not_in: HashSet::new(),
         in_needle: false,
+        read_query_mode: false,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -11073,6 +11128,7 @@ mod first_arg_linear_and_needle_depth_tests {
             in_where_or_on: false,
             position_not_in: HashSet::new(),
             in_needle: false,
+            read_query_mode: false,
         };
         assert!(p.parse_expr().is_err());
         assert!(p
