@@ -69199,6 +69199,33 @@ fn compare_sql_pred_exprs_in_row_inner(
     suppress_range_err: bool,
     ctx: &EvalContext,
 ) -> Option<SqlPredCmp> {
+    compare_sql_pred_exprs_in_row_with_meta(
+        lv,
+        rv,
+        left,
+        right,
+        is_equality,
+        row,
+        suppress_range_err,
+        None,
+        None,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_sql_pred_exprs_in_row_with_meta<'a>(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_equality: bool,
+    row: Option<&RowMap>,
+    suppress_range_err: bool,
+    left_meta: Option<EffectiveTemporalMeta<'a>>,
+    right_meta: Option<EffectiveTemporalMeta<'a>>,
+    ctx: &'a EvalContext,
+) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
     }
@@ -69214,16 +69241,26 @@ fn compare_sql_pred_exprs_in_row_inner(
     }
     let left = crate::query::planner::without_mark(left);
     let right = crate::query::planner::without_mark(right);
-    let lt_ty = match row {
-        Some(r) => expr_effective_temporal_type(left, r, ctx),
-        None => expr_temporal_type(left, ctx),
+    let lt_ty = match left_meta {
+        Some(EffectiveTemporalMeta::ColType(ct)) => Some(ct),
+        Some(EffectiveTemporalMeta::RawNs | EffectiveTemporalMeta::None) => None,
+        None => match row {
+            Some(r) => expr_effective_temporal_type(left, r, ctx),
+            None => expr_temporal_type(left, ctx),
+        },
     };
-    let rt_ty = match row {
-        Some(r) => expr_effective_temporal_type(right, r, ctx),
-        None => expr_temporal_type(right, ctx),
+    let rt_ty = match right_meta {
+        Some(EffectiveTemporalMeta::ColType(ct)) => Some(ct),
+        Some(EffectiveTemporalMeta::RawNs | EffectiveTemporalMeta::None) => None,
+        None => match row {
+            Some(r) => expr_effective_temporal_type(right, r, ctx),
+            None => expr_temporal_type(right, ctx),
+        },
     };
-    let l_raw_ns = expr_is_already_unix_ns_in_ctx(left, ctx);
-    let r_raw_ns = expr_is_already_unix_ns_in_ctx(right, ctx);
+    let l_raw_ns = expr_is_already_unix_ns_in_ctx(left, ctx)
+        || matches!(left_meta, Some(EffectiveTemporalMeta::RawNs));
+    let r_raw_ns = expr_is_already_unix_ns_in_ctx(right, ctx)
+        || matches!(right_meta, Some(EffectiveTemporalMeta::RawNs));
     let is_ts = lt_ty.is_some()
         || rt_ty.is_some()
         || l_raw_ns
@@ -69300,18 +69337,308 @@ fn compare_sql_pred_exprs_in_row(
     )
 }
 
+static TEMPORAL_COND_EVAL_STEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Total expression evaluation steps executed through single-pass temporal conditionals
+/// (`COALESCE`, `IFNULL`, `IF`, `CASE`) for diagnostics and regression tests.
+pub fn temporal_cond_eval_step_count() -> usize {
+    TEMPORAL_COND_EVAL_STEPS.load(AtomicOrdering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EffectiveTemporalMeta<'a> {
+    None,
+    ColType(&'a CustomColType),
+    RawNs,
+}
+
 #[inline]
-fn normalize_hetero_temporal_int(
+fn normalize_hetero_temporal_int_with_meta(
     win_expr: &Expr,
     val: &JsonValue,
-    row: &RowMap,
-    ctx: &EvalContext,
+    meta: EffectiveTemporalMeta<'_>,
 ) -> Option<i64> {
-    if matches!(win_expr, Expr::Cast { .. }) {
-        return value_to_unix_ns_auto(val);
+    match meta {
+        EffectiveTemporalMeta::RawNs => match val {
+            JsonValue::Int(i) => Some(*i),
+            _ => value_to_unix_ns_auto(val),
+        },
+        EffectiveTemporalMeta::ColType(ct) => temporal_value_to_unix_ns_for_col(val, ct),
+        EffectiveTemporalMeta::None => {
+            if matches!(win_expr, Expr::Cast { .. }) {
+                value_to_unix_ns_auto(val)
+            } else {
+                None
+            }
+        }
     }
-    let ct = expr_effective_temporal_type(win_expr, row, ctx)?;
-    temporal_value_to_unix_ns_for_col(val, ct)
+}
+
+#[inline]
+fn static_temporal_meta<'a>(expr: &Expr, ctx: &'a EvalContext) -> EffectiveTemporalMeta<'a> {
+    if ctx.is_legacy_temporal_eval() {
+        return EffectiveTemporalMeta::None;
+    }
+    if expr_is_already_unix_ns_in_ctx(expr, ctx) {
+        return EffectiveTemporalMeta::RawNs;
+    }
+    match expr_temporal_type(expr, ctx) {
+        Some(ct) => EffectiveTemporalMeta::ColType(ct),
+        None => EffectiveTemporalMeta::None,
+    }
+}
+
+/// Evaluate `expr` in a single pass while carrying the winning branch's effective temporal
+/// provenance (`ColType` or `RawNs`) out of `COALESCE`, `IFNULL`, `IF`, `CASE`, and temporal
+/// `CAST` without ever re-evaluating candidate sub-expressions.
+fn eval_expr_with_temporal_meta<'a>(
+    expr: &Expr,
+    row: &RowMap,
+    ctx: &'a EvalContext,
+) -> (JsonValue, EffectiveTemporalMeta<'a>) {
+    TEMPORAL_COND_EVAL_STEPS.fetch_add(1, AtomicOrdering::Relaxed);
+    if !ctx.check_limits() {
+        return (JsonValue::Null, EffectiveTemporalMeta::None);
+    }
+    match expr {
+        Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
+            let mut chosen: Option<(&Expr, JsonValue, EffectiveTemporalMeta<'a>)> = None;
+            for a in args {
+                if !ctx.check_limits() {
+                    return (JsonValue::Null, EffectiveTemporalMeta::None);
+                }
+                let (v, meta) = eval_expr_with_temporal_meta(a, row, ctx);
+                if ctx.has_eval_error() {
+                    return (JsonValue::Null, EffectiveTemporalMeta::None);
+                }
+                if !matches!(v, JsonValue::Null) {
+                    chosen = Some((a, v, meta));
+                    break;
+                }
+            }
+            let Some((win_arg, val, win_meta)) = chosen else {
+                return (JsonValue::Null, EffectiveTemporalMeta::None);
+            };
+            if !ctx.is_legacy_temporal_eval()
+                && temporal_branches_are_heterogeneous(
+                    args.iter().map(|a| expr_temporal_type(a, ctx)),
+                )
+            {
+                if matches!(val, JsonValue::Int(_))
+                    && let Some(ns) = normalize_hetero_temporal_int_with_meta(win_arg, &val, win_meta)
+                {
+                    return (JsonValue::Int(ns), EffectiveTemporalMeta::RawNs);
+                }
+                return (val, win_meta);
+            }
+            (val, win_meta)
+        }
+        Expr::Function { name, args } if name == "IF" => {
+            if args.len() < 3 {
+                return (JsonValue::Null, EffectiveTemporalMeta::None);
+            }
+            let cond = eval_bool(&args[0], row, ctx);
+            if ctx.has_eval_error() || !ctx.check_limits() {
+                return (JsonValue::Null, EffectiveTemporalMeta::None);
+            }
+            let chosen = if cond { &args[1] } else { &args[2] };
+            let (val, win_meta) = eval_expr_with_temporal_meta(chosen, row, ctx);
+            if ctx.has_eval_error() {
+                return (JsonValue::Null, EffectiveTemporalMeta::None);
+            }
+            if !ctx.is_legacy_temporal_eval()
+                && temporal_branches_are_heterogeneous(
+                    [&args[1], &args[2]]
+                        .into_iter()
+                        .map(|a| expr_temporal_type(a, ctx)),
+                )
+            {
+                if matches!(val, JsonValue::Int(_))
+                    && let Some(ns) = normalize_hetero_temporal_int_with_meta(chosen, &val, win_meta)
+                {
+                    return (JsonValue::Int(ns), EffectiveTemporalMeta::RawNs);
+                }
+                return (val, win_meta);
+            }
+            (val, win_meta)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut chosen: Option<(&Expr, JsonValue, EffectiveTemporalMeta<'a>)> = None;
+            if let Some(op_expr) = operand {
+                let (op_val, op_meta) = eval_expr_with_temporal_meta(op_expr, row, ctx);
+                if ctx.has_eval_error() {
+                    return (JsonValue::Null, EffectiveTemporalMeta::None);
+                }
+                if !matches!(op_val, JsonValue::Null) {
+                    for (when_expr, then_expr) in branches {
+                        if !ctx.check_limits() {
+                            return (JsonValue::Null, EffectiveTemporalMeta::None);
+                        }
+                        let (w_val, w_meta) = eval_expr_with_temporal_meta(when_expr, row, ctx);
+                        if ctx.has_eval_error() {
+                            return (JsonValue::Null, EffectiveTemporalMeta::None);
+                        }
+                        if !matches!(w_val, JsonValue::Null)
+                            && matches!(
+                                compare_sql_pred_exprs_in_row_with_meta(
+                                    &op_val,
+                                    &w_val,
+                                    op_expr,
+                                    when_expr,
+                                    true,
+                                    Some(row),
+                                    false,
+                                    Some(op_meta),
+                                    Some(w_meta),
+                                    ctx,
+                                ),
+                                Some(SqlPredCmp::Ordered(Ordering::Equal))
+                            )
+                        {
+                            let (tv, tmeta) = eval_expr_with_temporal_meta(then_expr, row, ctx);
+                            chosen = Some((then_expr, tv, tmeta));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (cond, val_expr) in branches {
+                    if !ctx.check_limits() {
+                        return (JsonValue::Null, EffectiveTemporalMeta::None);
+                    }
+                    if eval_bool(cond, row, ctx) {
+                        let (tv, tmeta) = eval_expr_with_temporal_meta(val_expr, row, ctx);
+                        chosen = Some((val_expr, tv, tmeta));
+                        break;
+                    }
+                    if ctx.has_eval_error() {
+                        return (JsonValue::Null, EffectiveTemporalMeta::None);
+                    }
+                }
+            }
+            let (win_expr, val, win_meta) = match chosen {
+                Some(triple) => triple,
+                None => match else_expr.as_deref() {
+                    Some(e) => {
+                        let (ev, emeta) = eval_expr_with_temporal_meta(e, row, ctx);
+                        (e, ev, emeta)
+                    }
+                    None => return (JsonValue::Null, EffectiveTemporalMeta::None),
+                },
+            };
+            if ctx.has_eval_error() {
+                return (JsonValue::Null, EffectiveTemporalMeta::None);
+            }
+            if !ctx.is_legacy_temporal_eval()
+                && temporal_branches_are_heterogeneous(
+                    branches
+                        .iter()
+                        .map(|(_, e)| expr_temporal_type(e, ctx))
+                        .chain(std::iter::once(
+                            else_expr.as_deref().and_then(|e| expr_temporal_type(e, ctx)),
+                        )),
+                )
+            {
+                if matches!(val, JsonValue::Int(_))
+                    && let Some(ns) = normalize_hetero_temporal_int_with_meta(win_expr, &val, win_meta)
+                {
+                    return (JsonValue::Int(ns), EffectiveTemporalMeta::RawNs);
+                }
+                return (val, win_meta);
+            }
+            (val, win_meta)
+        }
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } => {
+            let (mut v, src_meta) = if !ctx.is_legacy_temporal_eval()
+                && cast_target_is_temporal(target_type)
+            {
+                eval_expr_with_temporal_meta(inner, row, ctx)
+            } else {
+                (eval_expr(inner, row, ctx), EffectiveTemporalMeta::None)
+            };
+            if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
+                && is_pg_catalog_cast_type(target_type)
+            {
+                let out = eval_pg_catalog_cast_value(
+                    v,
+                    target_type,
+                    ctx.db.as_ref(),
+                    ctx.active_role.as_deref(),
+                );
+                return (out, EffectiveTemporalMeta::None);
+            }
+            let mut preserve_raw_ns =
+                crate::cluster::apply_level::epoch_datetime_compare_active()
+                    && is_datetime_cast_target(target_type)
+                    && (ctx.comparison_sources.already_unix_ns_expr(inner)
+                        || matches!(src_meta, EffectiveTemporalMeta::RawNs));
+            if !ctx.is_legacy_temporal_eval()
+                && cast_target_is_temporal(target_type)
+                && matches!(v, JsonValue::Int(_) | JsonValue::Float(_))
+            {
+                match src_meta {
+                    EffectiveTemporalMeta::RawNs => {
+                        preserve_raw_ns = true;
+                    }
+                    EffectiveTemporalMeta::ColType(src_ct) => {
+                        let kind =
+                            crate::storage::custom_tables::CtTemporalKind::from_col_type(src_ct);
+                        let overflow_u_ns = match v {
+                            JsonValue::Int(raw_i) => kind.i64_to_ns_u64_exact(raw_i),
+                            JsonValue::Float(raw_f) if raw_f.is_finite() => {
+                                kind.f64_to_ns_u64(raw_f)
+                            }
+                            _ => None,
+                        };
+                        if is_datetime_cast_target(target_type)
+                            && let Some(u_ns) = overflow_u_ns
+                            && u_ns > i64::MAX as u64
+                        {
+                            return (
+                                JsonValue::String(u_ns.to_string()),
+                                EffectiveTemporalMeta::RawNs,
+                            );
+                        } else if let Some(ns) = temporal_value_to_unix_ns_for_col(&v, src_ct) {
+                            v = JsonValue::Int(ns);
+                            preserve_raw_ns = true;
+                        }
+                    }
+                    EffectiveTemporalMeta::None => {}
+                }
+            }
+            let is_text = matches!(v, JsonValue::String(_));
+            let out = match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
+                Ok(out) => out,
+                Err(err) => {
+                    if !(is_text
+                        && ctx.attr_maps.is_some()
+                        && expr_reads_attr_map(inner, Some(row), ctx.attr_maps.as_deref()))
+                    {
+                        ctx.record_eval_error(err);
+                    }
+                    JsonValue::Null
+                }
+            };
+            let out_meta = if !ctx.is_legacy_temporal_eval() && cast_target_is_temporal(target_type)
+            {
+                EffectiveTemporalMeta::RawNs
+            } else {
+                EffectiveTemporalMeta::None
+            };
+            (out, out_meta)
+        }
+        other => {
+            let v = eval_expr(other, row, ctx);
+            (v, static_temporal_meta(other, ctx))
+        }
+    }
 }
 
 #[inline]
@@ -71198,8 +71525,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             _ => {
                 // Strict SQL 3-valued NULL semantics: any comparison against NULL yields NULL!
-                let lv = eval_expr(left, row, ctx);
-                let rv = eval_expr(right, row, ctx);
+                let (lv, l_meta) = eval_expr_with_temporal_meta(left, row, ctx);
+                let (rv, r_meta) = eval_expr_with_temporal_meta(right, row, ctx);
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
@@ -71250,13 +71577,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 }
-                let Some(cmp) = compare_sql_pred_exprs_in_row(
+                let Some(cmp) = compare_sql_pred_exprs_in_row_with_meta(
                     &lv,
                     &rv,
                     left,
                     right,
                     matches!(op, BinOp::Eq | BinOp::Neq),
                     Some(row),
+                    false,
+                    Some(l_meta),
+                    Some(r_meta),
                     ctx,
                 ) else {
                     return JsonValue::Null;
@@ -71314,54 +71644,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             let hi = eval_expr(high, row, ctx);
             eval_between(&v, &lo, &hi, expr, low, high, *negated, Some(row), ctx)
         }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            let mut chosen: Option<(&Expr, JsonValue)> = None;
-            if let Some(op_expr) = operand {
-                let op_val = eval_expr(op_expr, row, ctx);
-                if !matches!(op_val, JsonValue::Null) {
-                    for (when_expr, then_expr) in branches {
-                        let w_val = eval_expr(when_expr, row, ctx);
-                        if !matches!(w_val, JsonValue::Null) && val_eq_sql(&op_val, &w_val, op_expr, when_expr, ctx) {
-                            chosen = Some((then_expr, eval_expr(then_expr, row, ctx)));
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (cond, val) in branches {
-                    if eval_bool(cond, row, ctx) {
-                        chosen = Some((val, eval_expr(val, row, ctx)));
-                        break;
-                    }
-                }
-            }
-            let (win_expr, val) = match chosen {
-                Some(pair) => pair,
-                None => match else_expr.as_deref() {
-                    Some(e) => (e, eval_expr(e, row, ctx)),
-                    None => return JsonValue::Null,
-                },
-            };
-            if !ctx.is_legacy_temporal_eval()
-                && matches!(val, JsonValue::Int(_))
-                && temporal_branches_are_heterogeneous(
-                    branches
-                        .iter()
-                        .map(|(_, e)| expr_temporal_type(e, ctx))
-                        .chain(std::iter::once(
-                            else_expr.as_deref().and_then(|e| expr_temporal_type(e, ctx)),
-                        )),
-                )
-                && let Some(ns) = normalize_hetero_temporal_int(win_expr, &val, row, ctx)
-            {
-                return JsonValue::Int(ns);
-            }
-            val
-        }
+        Expr::Case { .. } => eval_expr_with_temporal_meta(expr, row, ctx).0,
         Expr::UnaryNeg(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::UInt(u) if u == (i64::MAX as u64) + 1 => JsonValue::Int(i64::MIN),
@@ -71369,59 +71652,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Cast { expr, target_type } => {
-            let mut v = eval_expr(expr, row, ctx);
-            if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
-                && is_pg_catalog_cast_type(target_type)
-            {
-                eval_pg_catalog_cast_value(
-                    v,
-                    target_type,
-                    ctx.db.as_ref(),
-                    ctx.active_role.as_deref(),
-                )
-            } else {
-                let mut preserve_raw_ns =
-                    crate::cluster::apply_level::epoch_datetime_compare_active()
-                        && is_datetime_cast_target(target_type)
-                        && ctx.comparison_sources.already_unix_ns_expr(expr);
-                if !ctx.is_legacy_temporal_eval()
-                    && cast_target_is_temporal(target_type)
-                    && matches!(v, JsonValue::Int(_) | JsonValue::Float(_))
-                    && let Some(src_ct) = expr_effective_temporal_type(expr, row, ctx)
-                {
-                    let kind =
-                        crate::storage::custom_tables::CtTemporalKind::from_col_type(src_ct);
-                    let overflow_u_ns = match v {
-                        JsonValue::Int(raw_i) => kind.i64_to_ns_u64_exact(raw_i),
-                        JsonValue::Float(raw_f) if raw_f.is_finite() => kind.f64_to_ns_u64(raw_f),
-                        _ => None,
-                    };
-                    if is_datetime_cast_target(target_type)
-                        && let Some(u_ns) = overflow_u_ns
-                        && u_ns > i64::MAX as u64
-                    {
-                        return JsonValue::String(u_ns.to_string());
-                    } else if let Some(ns) = temporal_value_to_unix_ns_for_col(&v, src_ct) {
-                        v = JsonValue::Int(ns);
-                        preserve_raw_ns = true;
-                    }
-                }
-                let is_text = matches!(v, JsonValue::String(_));
-                match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
-                    Ok(out) => out,
-                    Err(err) => {
-                        if !(is_text
-                            && ctx.attr_maps.is_some()
-                            && expr_reads_attr_map(expr, Some(row), ctx.attr_maps.as_deref()))
-                        {
-                            ctx.record_eval_error(err);
-                        }
-                        JsonValue::Null
-                    }
-                }
-            }
-        }
+        Expr::Cast { .. } => eval_expr_with_temporal_meta(expr, row, ctx).0,
         Expr::Window { .. } => row.get(&window_key(expr)).cloned().unwrap_or(JsonValue::Null),
         Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
             let negated = matches!(expr, Expr::NotInSubquery { .. });
@@ -72169,25 +72400,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let nb = eval_expr(&args[3], row, ctx).as_i64().unwrap_or(10).clamp(1, 10_000);
                 JsonValue::Int(compute_width_bucket(v, lo, hi, nb))
             }
-            "COALESCE" | "IFNULL" => {
-                let Some((win_arg, val)) = args
-                    .iter()
-                    .map(|a| (a, eval_expr(a, row, ctx)))
-                    .find(|(_, v)| !matches!(v, JsonValue::Null))
-                else {
-                    return JsonValue::Null;
-                };
-                if !ctx.is_legacy_temporal_eval()
-                    && matches!(val, JsonValue::Int(_))
-                    && temporal_branches_are_heterogeneous(
-                        args.iter().map(|a| expr_temporal_type(a, ctx)),
-                    )
-                    && let Some(ns) = normalize_hetero_temporal_int(win_arg, &val, row, ctx)
-                {
-                    return JsonValue::Int(ns);
-                }
-                val
-            }
+            "COALESCE" | "IFNULL" => eval_expr_with_temporal_meta(expr, row, ctx).0,
             "NULLIF" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
@@ -72200,27 +72413,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     a
                 }
             }
-            "IF" => {
-                if args.len() < 3 {
-                    return JsonValue::Null;
-                }
-                let chosen = if eval_bool(&args[0], row, ctx) {
-                    &args[1]
-                } else {
-                    &args[2]
-                };
-                let val = eval_expr(chosen, row, ctx);
-                if !ctx.is_legacy_temporal_eval()
-                    && matches!(val, JsonValue::Int(_))
-                    && temporal_branches_are_heterogeneous(
-                        [&args[1], &args[2]].into_iter().map(|a| expr_temporal_type(a, ctx)),
-                    )
-                    && let Some(ns) = normalize_hetero_temporal_int(chosen, &val, row, ctx)
-                {
-                    return JsonValue::Int(ns);
-                }
-                val
-            }
+            "IF" => eval_expr_with_temporal_meta(expr, row, ctx).0,
             "MULTIIF" => {
                 if args.len() < 3 || args.len() % 2 == 0 {
                     return JsonValue::Null;
