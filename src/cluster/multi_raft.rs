@@ -52600,6 +52600,76 @@ mod tests {
         Ok(())
     }
 
+    /// A trace that has to go, because the snapshot lacks it or one of its spans, goes also when
+    /// the list of parts of a long attribute there cannot be read. The install would otherwise stop
+    /// at the same value on every retry, and so would the next start, which replays the purge.
+    #[test]
+    fn snapshot_install_purges_traces_with_an_unreadable_long_attribute() -> Result<()> {
+        let tid_partial = "def92f3577b34da6a3ce929d0e0e5b01";
+        let tid_gone = "def92f3577b34da6a3ce929d0e0e5b02";
+        let row = |tid: &str, span: u8, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"a8f067aa0ba903{span:02x}","start_ns":1760000000000000000,"_version":1,{fields}}}"#
+            ))
+        };
+        let long = |letter: &str| {
+            format!(r#""name":"local","attributes":{{"notes":"{}"}}"#, letter.repeat(300_000))
+        };
+        let sent = row(tid_partial, 1, r#""name":"kept""#)?;
+        for apply_level in [1u32, 2, 3] {
+            for streamed in [true, false] {
+                for flushed in [true, false] {
+                    let label = format!("l{apply_level} streamed={streamed} flushed={flushed}");
+                    let dir = temp_dir(&format!(
+                        "snapshot_purge_unreadable_l{apply_level}_{streamed}_{flushed}"
+                    ));
+                    let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let names = |tid: &str| -> Result<Vec<String>> {
+                            let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                            Ok(rows.into_iter().map(|sp| sp.name).collect())
+                        };
+                        assert_eq!(names(tid_partial)?, ["kept"], "{label} {stage}");
+                        assert!(names(tid_gone)?.is_empty(), "{label} {stage}");
+                        Ok(())
+                    };
+                    {
+                        let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                        db.ingest_spans(vec![
+                            sent.clone(),
+                            row(tid_partial, 2, &long("a"))?,
+                            row(tid_gone, 1, &long("b"))?,
+                        ])?;
+                        if flushed {
+                            db.flush()?;
+                        }
+                        follower
+                            .runtime
+                            .lock()
+                            .unwrap()
+                            .owned_traces
+                            .insert(TraceId::from_hex(tid_gone).unwrap());
+                        damage_stored_payloads(&dir.join("db"))?;
+                        db.inner.read().unwrap().merkle.clear_solid_block_cache();
+                        assert!(db.get_trace_spans_hydrated_by_str(tid_gone).is_err(), "{label}");
+                        let (manifest, chunks) =
+                            snapshot_pieces(5, apply_level, vec![vec![sent.clone()]]);
+                        if streamed {
+                            install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                        } else {
+                            install_single_payload_onto(&follower, &manifest, 3, &chunks, apply_level)?;
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, 5, "{label}");
+                        assert!(!db.is_multi_raft_apply_halted(), "{label}");
+                        check(&db, "live")?;
+                    }
+                    check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reads that fail for a passing reason during the comparison have no lasting effect: a value
     /// that a trace outside the snapshot shares with a compared row stays readable there, whichever
     /// reads fail. With one failure the comparison still sees the whole local row, so a row that

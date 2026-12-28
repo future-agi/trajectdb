@@ -675,6 +675,31 @@ pub(super) struct WalPurges {
     traces: HashMap<TraceId, u64>,
 }
 
+/// Keep only the address of each value whose list of parts is damaged. The parts are not known
+/// then, and the pack that holds the list cannot be swept. A purge that a snapshot install needs,
+/// or its WAL replay, must not stop there, because the install is what repairs the replica.
+fn drop_unreadable_manifests(merkle: &MerkleDagStore, roots: &mut MerkleRoots) {
+    let damaged = |err: &DbError| match err {
+        DbError::Corruption(_) | DbError::Codec(_) => true,
+        DbError::Io(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
+        ),
+        _ => false,
+    };
+    let MerkleRoots { manifests, chunks, .. } = roots;
+    manifests.retain(|&hash| match merkle.read_blob(hash) {
+        Err(err) if damaged(&err) => {
+            eprintln!(
+                "[trajectdb] snapshot install purges a trace with an unreadable long attribute value ({err}); its parts stay in the pack files"
+            );
+            chunks.insert(hash);
+            false
+        }
+        _ => true,
+    });
+}
+
 #[derive(Default)]
 struct PayloadPurge {
     roots: MerkleRoots,
@@ -1053,6 +1078,9 @@ impl MerklePurgeTarget<'_> {
         let edge_before = recovery.map(|r| r.cursor);
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
+        }
+        if !matches!(key_filter, PurgeKeyFilter::All) {
+            drop_unreadable_manifests(merkle, &mut purge.roots);
         }
         merkle.queue_purge(
             purge.roots,
