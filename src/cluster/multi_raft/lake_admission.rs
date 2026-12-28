@@ -1,11 +1,12 @@
 //! Resolve external reads at admission. Existing log entries keep their original meaning.
-use super::pending_catalog::{parse_as_applied, PendingCatalog, ViewBody};
+use super::pending_catalog::{bare_name, parse_as_applied, PendingCatalog, ViewBody};
 use super::*;
 use crate::cluster::geo_replication::{
-    collect_referenced_tables_from_select, collect_tables_from_expr,
+    collect_referenced_tables_from_select, collect_tables_from_expr, collect_tables_from_ref,
 };
 use crate::query::ast::{
-    AlterTableAction, Expr, Literal, SelectItem, SelectStmt, SetOpKind, Statement, TableRef,
+    AlterTableAction, ClickHouseColSpec, Expr, Literal, SelectItem, SelectStmt, SetOpKind,
+    Statement, TableRef,
 };
 use crate::query::executor;
 use crate::query::lexer::SqlDialect;
@@ -22,8 +23,19 @@ fn refuse() -> DbError {
     DbError::InvalidArgument(REFUSAL.into())
 }
 
+fn is_direct_uri(name: &str) -> bool {
+    matches!(name, "__external_parquet__" | "__external_iceberg__")
+}
+
+fn column_exprs(column: &ClickHouseColSpec) -> impl Iterator<Item = &Expr> {
+    [&column.default_expr, &column.materialized_expr, &column.alias_expr]
+        .into_iter()
+        .flatten()
+}
+
 /// Enumerate the tables actually read, including nested expressions. Targets alone are
 /// not sources. The common SQL visitor handles JOIN, CTE, window and set-operation scope.
+/// The list of statements is complete, so a new one does not compile until it has a place.
 pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
     let empty = HashSet::new();
     let mut out = BTreeSet::new();
@@ -42,11 +54,69 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
             out.extend(source_names(left));
             out.extend(source_names(right));
         }
-        Statement::Explain(s) | Statement::ExplainAnalyze(s) | Statement::ExplainEstimate(s) => {
+        // ESTIMATE can count the rows of its query. Plain EXPLAIN only plans.
+        Statement::ExplainAnalyze(s) | Statement::ExplainEstimate(s) => {
             return source_names(s);
         }
+        Statement::Explain(_) => {}
+        // Both run `SELECT * FROM` the named table or view.
+        Statement::AnalyzeTable { table_name: table, .. } | Statement::CopyTo { table, .. } => {
+            out.insert(bare_name(table));
+        }
+        Statement::AnalyzeCohortRetention {
+            table,
+            table_raw_name,
+            entity_expr,
+            bucket_expr,
+            where_clause,
+        }
+        | Statement::AnalyzeDrift {
+            table,
+            table_raw_name,
+            val_expr: entity_expr,
+            split_expr: bucket_expr,
+            where_clause,
+            ..
+        } => {
+            [entity_expr, bucket_expr]
+                .into_iter()
+                .chain(where_clause)
+                .for_each(&mut expr);
+            collect_tables_from_ref(table, table_raw_name.as_deref(), &empty, &mut out);
+        }
+        Statement::DetectChangepoints {
+            table,
+            table_raw_name,
+            val_expr,
+            order_by,
+            where_clause,
+            ..
+        } => {
+            std::iter::once(val_expr)
+                .chain(order_by.iter().filter_map(|k| k.expr.as_ref()))
+                .chain(where_clause)
+                .for_each(&mut expr);
+            collect_tables_from_ref(table, table_raw_name.as_deref(), &empty, &mut out);
+        }
+        Statement::AnalyzeCorrelation {
+            table,
+            table_raw_name,
+            columns,
+            where_clause,
+        } => {
+            columns
+                .iter()
+                .map(|(_, e)| e)
+                .chain(where_clause)
+                .for_each(&mut expr);
+            collect_tables_from_ref(table, table_raw_name.as_deref(), &empty, &mut out);
+        }
         Statement::DeleteFrom { where_clause, .. }
-        | Statement::PromoteDataset { where_clause, .. } => {
+        | Statement::PromoteDataset { where_clause, .. }
+        | Statement::ClusterFailures { where_clause, .. }
+        | Statement::DiffTrajectoryFailureCluster { where_clause, .. }
+        | Statement::AnalyzeKvCache { where_clause, .. }
+        | Statement::DetectAgentLoops { where_clause, .. } => {
             if let Some(e) = where_clause {
                 expr(e);
             }
@@ -71,15 +141,10 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
         Statement::CreateClickHouseMv { select, .. } => {
             collect_referenced_tables_from_select(select, &empty, &mut out);
         }
-        Statement::CreateCustomTable { columns, .. } => {
-            for c in columns {
-                for e in [&c.default_expr, &c.materialized_expr, &c.alias_expr]
-                    .into_iter()
-                    .flatten()
-                {
-                    expr(e);
-                }
-            }
+        // A dictionary loads from a custom table, never through the SQL name lookup.
+        Statement::CreateCustomTable { columns, .. }
+        | Statement::CreateDictionary { columns, .. } => {
+            columns.iter().flat_map(column_exprs).for_each(expr);
         }
         Statement::AlterTable { actions, .. } => {
             for a in actions {
@@ -95,16 +160,7 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
                     }
                     AlterTableAction::DeleteWhere { where_clause } => expr(where_clause),
                     AlterTableAction::AddColumn { column, .. } => {
-                        for e in [
-                            &column.default_expr,
-                            &column.materialized_expr,
-                            &column.alias_expr,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            expr(e);
-                        }
+                        column_exprs(column).for_each(&mut expr);
                     }
                     AlterTableAction::ModifyColumn {
                         default_expr,
@@ -119,11 +175,148 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
                             expr(e);
                         }
                     }
-                    _ => {}
+                    AlterTableAction::DropColumn { .. }
+                    | AlterTableAction::RenameColumn { .. }
+                    | AlterTableAction::ClearColumn { .. }
+                    | AlterTableAction::AddIndex { .. }
+                    | AlterTableAction::DropIndex { .. }
+                    | AlterTableAction::MaterializeIndex { .. }
+                    | AlterTableAction::ClearIndex { .. }
+                    | AlterTableAction::AddProjection { .. }
+                    | AlterTableAction::DropProjection { .. }
+                    | AlterTableAction::MaterializeProjection { .. }
+                    | AlterTableAction::ClearProjection { .. }
+                    | AlterTableAction::ModifyTtl { .. }
+                    | AlterTableAction::RemoveTtl
+                    | AlterTableAction::ModifySetting { .. }
+                    | AlterTableAction::ModifyComment { .. } => {}
                 }
             }
         }
-        _ => {}
+        // These carry SQL text or a stored name. `Sources` and the migration check resolve it.
+        Statement::PrepareStmt { .. }
+        | Statement::ExecutePrepared { .. }
+        | Statement::DeallocatePrepared { .. }
+        | Statement::CreateView { .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::RefreshMaterializedView { .. }
+        // These read only built-in storage, the catalog, or the table they change.
+        | Statement::BeginTx { .. }
+        | Statement::CommitTx { .. }
+        | Statement::RollbackTx { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::RollbackToSavepoint { .. }
+        | Statement::CreateTable { .. }
+        | Statement::RenameTable { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::ShowIndexes
+        | Statement::CreateRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::GrantRole { .. }
+        | Statement::RevokeRole { .. }
+        | Statement::ShowRoles
+        | Statement::SetRole { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::ShowPolicies
+        | Statement::CreateEncryptionKey { .. }
+        | Statement::RotateEncryptionKey { .. }
+        | Statement::ShredEncryptionKey { .. }
+        | Statement::ShowEncryptionKeys
+        | Statement::ShowEncryptionStatus
+        | Statement::CopyFrom { .. }
+        | Statement::Notify { .. }
+        | Statement::Listen { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::ShowTriggers
+        | Statement::RestorePitr { .. }
+        | Statement::ShowTree { .. }
+        | Statement::ShowLineage
+        | Statement::ShowTimeline { .. }
+        | Statement::ShowTables
+        | Statement::ShowViews
+        | Statement::ShowTiers
+        | Statement::ShowQueries { .. }
+        | Statement::DescribeTable { .. }
+        | Statement::DropMaterializedView { .. }
+        | Statement::DropDictionary { .. }
+        | Statement::ReloadDictionary { .. }
+        | Statement::ShowDictionaries
+        | Statement::ArchiveToTape { .. }
+        | Statement::RestoreFromTape { .. }
+        | Statement::ApplyRetention
+        | Statement::BackupTo { .. }
+        | Statement::DeleteUser { .. }
+        | Statement::PurgeTrace { .. }
+        | Statement::Vacuum
+        | Statement::VacuumTable { .. }
+        | Statement::OptimizeTable { .. }
+        | Statement::CheckTable { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::ShowDatabases
+        | Statement::UseDatabase { .. }
+        | Statement::ShowProcesses
+        | Statement::KillQuery { .. }
+        | Statement::SystemCmd(_)
+        | Statement::AnalyzeCache { .. }
+        | Statement::AnalyzeVoice { .. }
+        | Statement::SyncMultimodal { .. }
+        | Statement::DiffExperiments { .. }
+        | Statement::DiffTrajectories { .. }
+        | Statement::ScanMerklePii { .. }
+        | Statement::ScanMerklePatterns { .. }
+        | Statement::SearchMerkleBm25 { .. }
+        | Statement::DiscoverCausalForks { .. }
+        | Statement::SimulateKvRouting { .. }
+        | Statement::CreateExternalTable { .. }
+        | Statement::DropExternalTable { .. }
+        | Statement::ShowExternalTables
+        | Statement::Replay { .. }
+        | Statement::HybridSearch { .. }
+        | Statement::MineDpo { .. }
+        | Statement::MineGrpo { .. }
+        | Statement::RecallMemory { .. }
+        | Statement::ExportLeRobot { .. }
+        | Statement::RehydrateTrajectory { .. }
+        | Statement::AnalyzeCompaction { .. }
+        | Statement::ProveTrace { .. }
+        | Statement::ProveErasure { .. }
+        | Statement::VerifyProof { .. }
+        | Statement::ShowAttestationPublicKey
+        | Statement::SliceVideo { .. }
+        | Statement::UpdateTrainingPriority { .. }
+        | Statement::ShowTrainingStreamStats { .. }
+        | Statement::CreateBranch { .. }
+        | Statement::ShowBranches { .. }
+        | Statement::DiffBranch { .. }
+        | Statement::MergeBranch { .. }
+        | Statement::DropBranch { .. }
+        | Statement::CreateContinuousAlert { .. }
+        | Statement::ShowContinuousAlerts { .. }
+        | Statement::DropContinuousAlert { .. }
+        | Statement::ShowAlertHistory { .. }
+        | Statement::MineScenarios { .. }
+        | Statement::VerifyIntegrity
+        | Statement::VerifyCompliance
+        | Statement::CreateRollupView { .. }
+        | Statement::ShowRollupViews { .. }
+        | Statement::DropRollupView { .. }
+        | Statement::ShowStreamSources { .. }
+        | Statement::ShowCdcSinks { .. }
+        | Statement::SetGeoResidencyPolicy { .. }
+        | Statement::DropGeoResidencyPolicy { .. }
+        | Statement::ShowGeoResidencyPolicies
+        | Statement::ShowReplicationStatus
+        | Statement::Stats
+        | Statement::Flush
+        | Statement::Compact => {}
     }
     out
 }
@@ -153,7 +346,7 @@ impl<'a> Sources<'a> {
     }
 
     fn is_external(&mut self, name: &str) -> Result<bool> {
-        if matches!(name, "__external_parquet__" | "__external_iceberg__") {
+        if is_direct_uri(name) {
             return Ok(true);
         }
         if self.external.is_none() {
@@ -192,9 +385,7 @@ impl<'a> Sources<'a> {
                 // materialized before its parameters are supplied.
                 let template = replace_prepared_placeholders_with_zero(sql_template);
                 if let Ok(body) = parse_query_with_dialect(&template, dialect)
-                    && source_names(&body).iter().any(|n| {
-                        matches!(n.as_str(), "__external_parquet__" | "__external_iceberg__")
-                    })
+                    && source_names(&body).iter().any(|n| is_direct_uri(n))
                 {
                     return Err(refuse());
                 }
@@ -257,9 +448,14 @@ impl<'a> Sources<'a> {
             }
             _ => source_names(stmt),
         };
+        // From this level ANALYZE runs as its caller. A caller who is not a superuser is then
+        // denied a direct URI before any I/O, with the same recorded outcome on every replica.
+        let uri_denied = matches!(stmt, Statement::AnalyzeTable { .. })
+            && self.level >= crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE
+            && !self.db.is_role_superuser(self.role);
         let mut visited = HashSet::new();
         while let Some(name) = names.pop_first() {
-            if !visited.insert(name.clone()) {
+            if !visited.insert(name.clone()) || (uri_denied && is_direct_uri(&name)) {
                 continue;
             }
             if self.is_external(&name)? {
@@ -763,11 +959,20 @@ mod tests {
 
     /// Admission result of `req` for a superuser. `Ok(true)` when a source was frozen.
     fn admit(db: &TrajectDb, req: &HttpRequest, level: u32) -> Result<bool> {
+        admit_as(db, req, level, None)
+    }
+
+    fn admit_as(
+        db: &TrajectDb,
+        req: &HttpRequest,
+        level: u32,
+        role: Option<&str>,
+    ) -> Result<bool> {
         let principal = crate::engine::AuthenticatedPrincipal {
             actor: "admin".into(),
-            resolved_role: None,
+            resolved_role: role.map(str::to_owned),
             is_admin: true,
-            is_superuser: true,
+            is_superuser: db.is_role_superuser(role),
             can_write: true,
             tenant_scopes: Vec::new(),
             unscoped_single_tenant: true,
@@ -839,6 +1044,72 @@ mod tests {
             );
             assert!(matches!(admit(&db, &migration(&[local], &[read]), level), Ok(false)));
             assert!(ddl(&db, &create, None, level, Instant::now()).unwrap().is_none());
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_statement_that_reads_a_lake_source_is_found() {
+        let (dir, db) = open_db("lake_statements");
+        let uri = "parquet('missing.parquet')";
+        db.query(&format!("CREATE VIEW v AS SELECT * FROM {uri}")).unwrap();
+        let admin = crate::security::RoleDef {
+            role_name: "ops".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 0,
+        };
+        db.create_role(admin).unwrap();
+        let mut reads = vec![
+            format!("EXPLAIN ANALYZE SELECT * FROM {uri}"),
+            format!("EXPLAIN ESTIMATE SELECT * FROM {uri}"),
+            "COPY v TO 'rows.csv'".into(),
+            "COPY default.V TO 'rows.csv'".into(),
+        ];
+        for source in ["v", uri] {
+            reads.extend([
+                format!("ANALYZE COHORT_RETENTION FROM {source} (id, day)"),
+                format!("ANALYZE DRIFT FROM {source} (score, grp = 'a' VS 'b')"),
+                format!("ANALYZE CORRELATION FROM {source} (a, b)"),
+                format!("DETECT CHANGEPOINTS FROM {source} (score) ORDER BY day"),
+            ]);
+        }
+        for statement in [
+            "ANALYZE COHORT_RETENTION FROM spans (user_id, step_index)",
+            "ANALYZE DRIFT FROM spans (duration_ms, name = 'a' VS 'b')",
+            "ANALYZE CORRELATION FROM spans (duration_ms, step_index)",
+            "DETECT CHANGEPOINTS FROM spans (duration_ms)",
+            "ANALYZE KV_CACHE",
+            "DETECT AGENT_LOOPS",
+            "DIFF TRAJECTORY FAILURE_CLUSTER",
+            "CLUSTER FAILURES",
+            "PROMOTE TO DATASET 'golden'",
+        ] {
+            let local = format!("{statement} WHERE trace_id IN (SELECT 'a')");
+            for level in 1..=3 {
+                let result = admit(&db, &migration(&[&local], &[]), level);
+                assert!(matches!(result, Ok(false)), "{level} {local}: {result:?}");
+            }
+            reads.push(format!("{statement} WHERE trace_id IN (SELECT id FROM v)"));
+        }
+        for level in 1..=3 {
+            for sql in &reads {
+                let label = format!("{level} {sql}");
+                assert_refused(admit(&db, &migration(&[sql], &[]), level), &label);
+            }
+            let analyze = migration(&["ANALYZE TABLE v"], &[]);
+            assert_refused(admit(&db, &analyze, level), &format!("{level} ANALYZE"));
+            // Before level 3 the scan runs without the caller's role and reads the file.
+            let scoped = admit_as(&db, &analyze, level, Some("ops"));
+            if level < 3 {
+                assert_refused(scoped, &format!("{level} scoped ANALYZE"));
+            } else {
+                assert!(matches!(scoped, Ok(false)), "{scoped:?}");
+            }
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);
