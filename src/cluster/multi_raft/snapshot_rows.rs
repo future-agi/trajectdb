@@ -218,14 +218,38 @@ impl RowCount {
     }
 }
 
-/// Keys whose rows have to be joined, with the number of rows to wait for. Rows without a span ID
-/// are separate spans that only share the missing ID, so they are never joined.
-pub(super) fn rows_to_join(counts: &HashMap<SpanLwwKey, RowCount>) -> HashMap<SpanLwwKey, u32> {
+/// What the rows of one key have to be joined with.
+#[derive(Clone, Copy)]
+pub(super) struct PendingJoin {
+    /// Rows still to come.
+    rows: u32,
+    /// Version of the delete mark the snapshot carries for the key.
+    delete_mark: Option<u64>,
+}
+
+/// Keys whose rows have to be joined. Rows without a span ID are separate spans that only share
+/// the missing ID, so they are never joined.
+pub(super) fn rows_to_join(
+    counts: &HashMap<SpanLwwKey, RowCount>,
+) -> HashMap<SpanLwwKey, PendingJoin> {
     counts
         .iter()
         .filter(|(key, count)| count.is_several() && !key.span_id.is_zero())
-        .map(|(key, count)| (key.clone(), count.all))
+        .map(|(key, count)| (key.clone(), PendingJoin { rows: count.all, delete_mark: None }))
         .collect()
+}
+
+/// Note the snapshot's delete `marks` for the keys to join. A mark can have no stored row, and
+/// without it a joined span would show values that the leader hides.
+pub(super) fn add_delete_marks<'a>(
+    pending: &mut HashMap<SpanLwwKey, PendingJoin>,
+    marks: impl IntoIterator<Item = &'a (SpanLwwKey, u64)>,
+) {
+    for (key, version) in marks {
+        if let Some(join) = pending.get_mut(key) {
+            join.delete_mark = join.delete_mark.max(Some(*version));
+        }
+    }
 }
 
 /// A span joined from all of its snapshot rows.
@@ -246,8 +270,7 @@ impl JoinedRow {
 /// wins, a later row wins at the same version, and fields the winner omits come from older rows
 /// above the newest delete. Snapshots send rows in write order.
 pub(super) struct RowJoiner {
-    /// Keys to join, with the number of their rows still to come.
-    pending: HashMap<SpanLwwKey, u32>,
+    pending: HashMap<SpanLwwKey, PendingJoin>,
     open: HashMap<SpanLwwKey, (SpanLwwMerger, usize)>,
     open_bytes: usize,
     max_open_bytes: usize,
@@ -258,7 +281,7 @@ pub(super) struct RowJoiner {
 
 impl RowJoiner {
     pub(super) fn new(
-        pending: HashMap<SpanLwwKey, u32>,
+        pending: HashMap<SpanLwwKey, PendingJoin>,
         apply_level: u32,
         max_open_bytes: usize,
     ) -> Self {
@@ -267,7 +290,7 @@ impl RowJoiner {
             open: HashMap::new(),
             open_bytes: 0,
             max_open_bytes,
-            next_rank: 0,
+            next_rank: 1,
             apply_level,
             given_up: Vec::new(),
         }
@@ -283,17 +306,18 @@ impl RowJoiner {
         let mut others = Vec::with_capacity(spans.len());
         for sp in std::mem::take(spans) {
             let key = sp.lww_key();
-            let Some(left) = self.pending.get_mut(&key) else {
+            let Some(join) = self.pending.get_mut(&key) else {
                 others.push(sp);
                 continue;
             };
-            *left = left.saturating_sub(1);
-            let complete = *left == 0;
+            join.rows = join.rows.saturating_sub(1);
+            let complete = join.rows == 0;
+            let delete_mark = join.delete_mark;
             let bytes = crate::storage::relations::estimate_span_bytes(&sp);
             let (version, deleted, rank) = (sp.lww_version(), sp.is_lww_deleted(), self.next_rank);
             self.next_rank += 1;
             self.open_bytes = self.open_bytes.saturating_add(bytes);
-            let (merger, held_bytes) = match self.open.remove(&key) {
+            let (mut merger, held_bytes) = match self.open.remove(&key) {
                 Some((mut merger, held_bytes)) => {
                     merger.push(version, deleted, rank, sp);
                     (merger, held_bytes.saturating_add(bytes))
@@ -303,8 +327,13 @@ impl RowJoiner {
             if complete {
                 self.pending.remove(&key);
                 self.open_bytes = self.open_bytes.saturating_sub(held_bytes);
+                // The mark only keeps older values out. It ranks below a delete row of the same
+                // version and its placeholder is never imported: the mark arrives by itself.
+                if let Some(version) = delete_mark.filter(|&mark| mark < merger.best_ver()) {
+                    merger.push(version, true, 0, Span::default());
+                }
                 let (_, _, _, row, delete) = merger.finalize_with_barrier_delete();
-                joined.push(JoinedRow { delete, row });
+                joined.push(JoinedRow { delete: delete.filter(Span::is_lww_deleted), row });
                 continue;
             }
             self.open.insert(key, (merger, held_bytes));
@@ -390,6 +419,44 @@ mod tests {
             .collect();
         assert_eq!(versions, vec![2, 3, 1], "the delete is imported before the row above it");
         assert!(joiner.finish().unwrap().is_empty());
+    }
+
+    /// A delete mark without a stored row keeps the rows below it out of the joined span, and its
+    /// placeholder is not imported. A delete row of the same version is, and a mark at or above
+    /// the newest row changes nothing, because the mark itself then hides the span.
+    #[test]
+    fn a_delete_mark_separates_rows_like_a_stored_delete() {
+        let below = row(1, 1, r#","name":"old""#);
+        let delete = row(1, 2, r#","is_deleted":true"#);
+        let above = row(1, 3, r#","output":"new""#);
+        for (marks, with_delete_row, name, imported) in [
+            (vec![], false, "old", vec![3]),
+            (vec![2], false, "", vec![3]),
+            (vec![1, 2], true, "", vec![2, 3]),
+            (vec![3], false, "old", vec![3]),
+        ] {
+            let mut piece = vec![above.clone(), below.clone()];
+            if with_delete_row {
+                piece.push(delete.clone());
+            }
+            let mut counts: HashMap<SpanLwwKey, RowCount> = HashMap::new();
+            for sp in &piece {
+                counts.entry(sp.lww_key()).or_default().add(sp);
+            }
+            let mut pending = rows_to_join(&counts);
+            let marks: Vec<(SpanLwwKey, u64)> =
+                marks.into_iter().map(|version| (above.lww_key(), version)).collect();
+            add_delete_marks(&mut pending, &marks);
+            add_delete_marks(&mut pending, &[(row(9, 1, "").lww_key(), 7)]);
+            let mut joiner = RowJoiner::new(pending, 2, usize::MAX);
+            let mut joined = joiner.take_joined(&mut piece);
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0].row.name, name, "marks {marks:?}");
+            assert_eq!(joined[0].row.output_text, "new");
+            let versions: Vec<u64> =
+                joined.remove(0).into_rows().map(|sp| sp.lww_version()).collect();
+            assert_eq!(versions, imported, "marks {marks:?}");
+        }
     }
 
     /// Only live rows of one span in different pieces count as split. Above the limits the rest is

@@ -15454,6 +15454,21 @@ impl ShardRaftGroup {
                         snapshot_rows::rows_to_join(&seen_span_keys)
                     };
                     if !rows_to_join.is_empty() {
+                        if session.apply_level
+                            >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
+                        {
+                            for &seq in &session.tombstone_chunks {
+                                let (part, _) = self.read_staged_stream_chunk(
+                                    &staging_dir,
+                                    snap_applied_idx,
+                                    seq,
+                                )?;
+                                snapshot_rows::add_delete_marks(
+                                    &mut rows_to_join,
+                                    &part.lww_tombstones,
+                                );
+                            }
+                        }
                         let mut joiner = snapshot_rows::RowJoiner::new(
                             rows_to_join.clone(),
                             session.apply_level,
@@ -16401,11 +16416,12 @@ impl ShardRaftGroup {
                 }
             }
             // The import below takes the payload as one batch and joins such rows by itself.
-            let mut joiner = snapshot_rows::RowJoiner::new(
-                snapshot_rows::rows_to_join(&counts),
-                snap_apply_level,
-                usize::MAX,
-            );
+            let mut rows_to_join = snapshot_rows::rows_to_join(&counts);
+            if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+                snapshot_rows::add_delete_marks(&mut rows_to_join, &snap.lww_tombstones);
+            }
+            let mut joiner =
+                snapshot_rows::RowJoiner::new(rows_to_join, snap_apply_level, usize::MAX);
             let joined = joiner.take_joined(&mut several_rows);
             joiner.finish()?;
             compare_rows.extend(joined.iter().map(|j| &j.row));
@@ -52519,6 +52535,59 @@ mod tests {
                     install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
                     check(&db, "repeated")?;
                     assert_eq!(db.wal_last_lsn(), lsn, "{label}: a repeated install writes nothing");
+                }
+                check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// A snapshot can carry the delete mark of a span without a stored delete row. The mark still
+    /// separates the rows below it from the ones above when the rows of the span are joined, so
+    /// the receiver does not show values that the leader hides.
+    #[test]
+    fn streamed_install_joins_rows_only_above_the_delete_mark() -> Result<()> {
+        let tid = "ebf92f3577b34da6a3ce929d0e0e5901";
+        let row = |version: u64, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"a6f067aa0ba90301","start_ns":1760000000000000000,"_version":{version},{fields}}}"#
+            ))
+        };
+        let below = row(1, r#""name":"before","user_id":"alice""#)?;
+        let above = row(3, r#""output":"after""#)?;
+        for apply_level in [2u32, 3] {
+            for has_local_row in [false, true] {
+                let label = format!("l{apply_level} has_local_row={has_local_row}");
+                let dir = temp_dir(&format!("stream_join_mark_l{apply_level}_{has_local_row}"));
+                let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                    let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                    assert_eq!(rows.len(), 1, "{label} {stage}");
+                    let read = (
+                        rows[0].name.as_str(),
+                        rows[0].user_id.as_str(),
+                        rows[0].output_text.as_str(),
+                    );
+                    assert_eq!(read, ("", "", "after"), "{label} {stage}");
+                    Ok(())
+                };
+                {
+                    let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                    if has_local_row {
+                        db.ingest_spans(vec![below.clone()])?;
+                        db.flush()?;
+                    }
+                    let (manifest, mut chunks) = snapshot_pieces(
+                        5,
+                        apply_level,
+                        vec![vec![above.clone()], vec![below.clone()]],
+                    );
+                    let (_, last, bytes) = &mut chunks[1];
+                    last.lww_tombstones = vec![(below.lww_key(), 2)];
+                    *bytes = last.to_bytes_at_level(Some(apply_level));
+                    install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                    assert_eq!(follower.status()?.snapshot_index, 5, "{label}");
+                    check(&db, "live")?;
                 }
                 check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
                 let _ = fs::remove_dir_all(&dir);
