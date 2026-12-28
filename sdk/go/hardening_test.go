@@ -1896,3 +1896,88 @@ func TestRetriedDeleteReturning404AfterLostReplyIsAmbiguous(t *testing.T) {
 		t.Fatalf("expected definite HTTPError(404), got %T: %v", err, err)
 	}
 }
+
+func TestQuerySQLReadOnlyClassificationAndAmbiguity(t *testing.T) {
+	readOnlyCases := []string{
+		"SELECT 1",
+		"/* c */ -- line\n WITH x AS (SELECT 1 AS n) SELECT n FROM x",
+		"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 5) SELECT * FROM r",
+		"WITH x AS (SELECT 'INSERT' AS op) SELECT op FROM x",
+		"(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 LIMIT 5",
+		"MINE GRPO GROUPS FROM spans",
+		"RECALL MEMORY 'preferences'",
+		"HYBRID SEARCH 'agent loop'",
+		"STATS",
+		"EXPLAIN INSERT INTO t VALUES (1)",
+		"EXPLAIN ANALYZE SELECT 1",
+		"EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+		"EXPLAIN ANALYZE WITH x AS (SELECT 1) SELECT * FROM x",
+		"SELECT 1; ",
+	}
+	for _, sql := range readOnlyCases {
+		payload, _ := json.Marshal(map[string]string{"query": sql})
+		if !isReadOnlySQLPayload(payload) {
+			t.Fatalf("expected read-only SQL classification for %q", sql)
+		}
+	}
+
+	mutatingCases := []string{
+		"INSERT INTO t VALUES (1)",
+		"EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+		"EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
+		"EXPLAIN ANALYZE WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+		"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+		"WITH x AS (SELECT 1) UPDATE t SET a = 1",
+		"SELECT 1; INSERT INTO t VALUES (1)",
+		"ANALYZE TABLE spans",
+		"/* unterminated comment SELECT 1",
+	}
+	for _, sql := range mutatingCases {
+		payload, _ := json.Marshal(map[string]string{"query": sql})
+		if isReadOnlySQLPayload(payload) {
+			t.Fatalf("expected mutating SQL classification for %q", sql)
+		}
+	}
+
+	// End-to-end transport drop check: EXPLAIN ANALYZE INSERT -> AmbiguousWriteError;
+	// WITH ... SELECT and MINE GRPO GROUPS -> plain transport error (not AmbiguousWriteError).
+	dropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}))
+	defer dropSrv.Close()
+
+	cli, err := NewClient(ClientConfig{BaseURL: dropSrv.URL, MaxRetries: 0, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	_, err = cli.Query(context.Background(), "EXPLAIN ANALYZE INSERT INTO t VALUES (1)")
+	var amb *AmbiguousWriteError
+	if !errors.As(err, &amb) {
+		t.Fatalf("expected AmbiguousWriteError for EXPLAIN ANALYZE INSERT on lost reply, got %T: %v", err, err)
+	}
+
+	for _, roSQL := range []string{
+		"WITH x AS (SELECT 1 AS n) SELECT n FROM x",
+		"(SELECT 1)",
+		"MINE GRPO GROUPS FROM spans",
+		"EXPLAIN ANALYZE SELECT 1",
+	} {
+		_, err = cli.Query(context.Background(), roSQL)
+		if err == nil {
+			t.Fatalf("expected transport error for %q, got nil", roSQL)
+		}
+		var roAmb *AmbiguousWriteError
+		if errors.As(err, &roAmb) {
+			t.Fatalf("read-only query %q must not return AmbiguousWriteError: %v", roSQL, err)
+		}
+	}
+}

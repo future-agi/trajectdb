@@ -1540,49 +1540,348 @@ var readOnlyPostPaths = map[string]struct{}{
 }
 
 var idempotentMutatingPostPaths = map[string]struct{}{
-	"/v1/traces":                             {},
-	"/api/v1/spans":                          {},
-	"/api/v1/spans/batch":                    {},
-	"/api/v1/scores":                         {},
-	"/api/v1/annotations":                    {},
-	"/api/v1/memories":                       {},
-	"/api/v1/blobs":                          {},
-	"/api/v1/media":                          {},
-	"/api/v1/media/image":                    {},
-	"/api/v1/computer-use":                   {},
-	"/api/v1/voice/sessions":                 {},
-	"/api/v1/voice/turns":                    {},
-	"/api/v1/robotics/frames":                {},
-	"/api/v1/robotics/plans":                 {},
-	"/api/v1/robotics/mcap":                  {},
-	"/api/v1/robotics/video/ingest":          {},
-	"/api/v1/robotics/spatial/ingest":        {},
+	"/v1/traces":                              {},
+	"/api/v1/spans":                           {},
+	"/api/v1/spans/batch":                     {},
+	"/api/v1/scores":                          {},
+	"/api/v1/annotations":                     {},
+	"/api/v1/memories":                        {},
+	"/api/v1/blobs":                           {},
+	"/api/v1/media":                           {},
+	"/api/v1/media/image":                     {},
+	"/api/v1/computer-use":                    {},
+	"/api/v1/voice/sessions":                  {},
+	"/api/v1/voice/turns":                     {},
+	"/api/v1/robotics/frames":                 {},
+	"/api/v1/robotics/plans":                  {},
+	"/api/v1/robotics/mcap":                   {},
+	"/api/v1/robotics/video/ingest":           {},
+	"/api/v1/robotics/spatial/ingest":         {},
 	"/api/v1/robotics/flight-recorder/policy": {},
-	"/api/v1/training/per/priorities":        {},
-	"/api/v1/training/dlpack/export":         {},
-	"/api/v1/rl/generations":                 {},
-	"/api/v1/rl/signals":                     {},
-	"/api/v1/datasets":                       {},
-	"/api/v1/datasets/promote":               {},
-	"/api/v1/experiments":                    {},
-	"/api/v1/edge/sync":                      {},
-	"/api/v1/compaction/record":              {},
-	"/api/v1/branches":                       {},
-	"/api/v1/branches/merge":                 {},
-	"/api/v1/branches/drop":                  {},
-	"/api/v1/alerts":                         {},
-	"/api/v1/alerts/drop":                    {},
-	"/api/v1/streaming/rollups":              {},
-	"/api/v1/streaming/sources":              {},
-	"/api/v1/streaming/cdc-sinks":            {},
-	"/api/v1/cluster/geo/policies":           {},
-	"/api/v1/lake/external-tables":           {},
-	"/api/v1/vectors/build":                  {},
-	"/api/v1/admin/flush":                    {},
-	"/api/v1/admin/compact":                  {},
-	"/api/v1/admin/vacuum":                   {},
-	"/api/v1/admin/scrub":                    {},
-	"/mcp":                                   {},
+	"/api/v1/training/per/priorities":         {},
+	"/api/v1/training/dlpack/export":          {},
+	"/api/v1/rl/generations":                  {},
+	"/api/v1/rl/signals":                      {},
+	"/api/v1/datasets":                        {},
+	"/api/v1/datasets/promote":                {},
+	"/api/v1/experiments":                     {},
+	"/api/v1/edge/sync":                       {},
+	"/api/v1/compaction/record":               {},
+	"/api/v1/branches":                        {},
+	"/api/v1/branches/merge":                  {},
+	"/api/v1/branches/drop":                   {},
+	"/api/v1/alerts":                          {},
+	"/api/v1/alerts/drop":                     {},
+	"/api/v1/streaming/rollups":               {},
+	"/api/v1/streaming/sources":               {},
+	"/api/v1/streaming/cdc-sinks":             {},
+	"/api/v1/cluster/geo/policies":            {},
+	"/api/v1/lake/external-tables":            {},
+	"/api/v1/vectors/build":                   {},
+	"/api/v1/admin/flush":                     {},
+	"/api/v1/admin/compact":                   {},
+	"/api/v1/admin/vacuum":                    {},
+	"/api/v1/admin/scrub":                     {},
+	"/mcp":                                    {},
+}
+
+type sqlTokKind int
+
+const (
+	sqlTokWord sqlTokKind = iota
+	sqlTokLParen
+	sqlTokRParen
+	sqlTokSemi
+	sqlTokComma
+	sqlTokOther
+)
+
+type sqlTok struct {
+	kind sqlTokKind
+	val  string
+}
+
+var readOnlySQLStartWords = map[string]struct{}{
+	"SELECT":    {},
+	"SHOW":      {},
+	"DESCRIBE":  {},
+	"DESC":      {},
+	"STATS":     {},
+	"MINE":      {},
+	"RECALL":    {},
+	"HYBRID":    {},
+	"VERIFY":    {},
+	"PROVE":     {},
+	"DIFF":      {},
+	"CLUSTER":   {},
+	"DETECT":    {},
+	"SCAN":      {},
+	"SEARCH":    {},
+	"DISCOVER":  {},
+	"SIMULATE":  {},
+	"SYNC":      {},
+	"SLICE":     {},
+	"REHYDRATE": {},
+	"CHECK":     {},
+}
+
+var readOnlyAnalyzeTargets = map[string]struct{}{
+	"CACHE":       {},
+	"VOICE":       {},
+	"KV":          {},
+	"COHORT":      {},
+	"DRIFT":       {},
+	"CORRELATION": {},
+	"COMPACTION":  {},
+}
+
+func isSQLIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isSQLIdentPart(b byte) bool {
+	return isSQLIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func tokenizeSQL(sql string) ([]sqlTok, bool) {
+	var tokens []sqlTok
+	n := len(sql)
+	for i := 0; i < n; {
+		ch := sql[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			if nl := strings.IndexByte(sql[i+2:], '\n'); nl >= 0 {
+				i = i + 2 + nl + 1
+			} else {
+				i = n
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return nil, false
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
+			i++
+			closed := false
+			for i < n {
+				if sql[i] == quote {
+					if i+1 < n && sql[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: string(quote)})
+			continue
+		}
+		if ch == '$' {
+			j := i + 1
+			for j < n && isSQLIdentPart(sql[j]) {
+				j++
+			}
+			if j < n && sql[j] == '$' {
+				tag := sql[i : j+1]
+				end := strings.Index(sql[j+1:], tag)
+				if end < 0 {
+					return nil, false
+				}
+				i = j + 1 + end + len(tag)
+				tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "$"})
+				continue
+			}
+			i++
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "$"})
+			continue
+		}
+		switch ch {
+		case '(':
+			tokens = append(tokens, sqlTok{kind: sqlTokLParen, val: "("})
+			i++
+		case ')':
+			tokens = append(tokens, sqlTok{kind: sqlTokRParen, val: ")"})
+			i++
+		case ';':
+			tokens = append(tokens, sqlTok{kind: sqlTokSemi, val: ";"})
+			i++
+		case ',':
+			tokens = append(tokens, sqlTok{kind: sqlTokComma, val: ","})
+			i++
+		default:
+			if isSQLIdentStart(ch) {
+				j := i + 1
+				for j < n && isSQLIdentPart(sql[j]) {
+					j++
+				}
+				tokens = append(tokens, sqlTok{kind: sqlTokWord, val: strings.ToUpper(sql[i:j])})
+				i = j
+			} else {
+				j := i + 1
+				for j < n && sql[j] != ' ' && sql[j] != '\t' && sql[j] != '\n' && sql[j] != '\r' &&
+					!strings.ContainsRune("();,'\"`$-/", rune(sql[j])) {
+					j++
+				}
+				tokens = append(tokens, sqlTok{kind: sqlTokOther, val: sql[i:j]})
+				i = j
+			}
+		}
+	}
+	return tokens, true
+}
+
+func findMatchingSQLRParen(tokens []sqlTok, openIdx int) int {
+	depth := 0
+	for idx := openIdx; idx < len(tokens); idx++ {
+		if tokens[idx].kind == sqlTokLParen {
+			depth++
+		} else if tokens[idx].kind == sqlTokRParen {
+			depth--
+			if depth == 0 {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
+func isReadOnlySQLStmtTokens(tokens []sqlTok, depth int) bool {
+	if len(tokens) == 0 || depth > 16 {
+		return false
+	}
+	first := tokens[0]
+	if first.kind == sqlTokLParen {
+		closeIdx := findMatchingSQLRParen(tokens, 0)
+		if closeIdx < 0 {
+			return false
+		}
+		if !isReadOnlySQLStmtTokens(tokens[1:closeIdx], depth+1) {
+			return false
+		}
+		rest := tokens[closeIdx+1:]
+		if len(rest) == 0 {
+			return true
+		}
+		if rest[0].kind == sqlTokWord && (rest[0].val == "UNION" || rest[0].val == "INTERSECT" || rest[0].val == "EXCEPT") {
+			j := 1
+			if j < len(rest) && rest[j].kind == sqlTokWord && (rest[j].val == "ALL" || rest[j].val == "DISTINCT") {
+				j++
+			}
+			return isReadOnlySQLStmtTokens(rest[j:], depth+1)
+		}
+		return rest[0].kind == sqlTokWord && (rest[0].val == "ORDER" || rest[0].val == "LIMIT" || rest[0].val == "OFFSET" || rest[0].val == "FETCH")
+	}
+	if first.kind != sqlTokWord {
+		return false
+	}
+	if _, ok := readOnlySQLStartWords[first.val]; ok {
+		return true
+	}
+	if first.val == "ANALYZE" {
+		if len(tokens) < 2 || tokens[1].kind != sqlTokWord {
+			return false
+		}
+		_, ok := readOnlyAnalyzeTargets[tokens[1].val]
+		return ok
+	}
+	if first.val == "EXPLAIN" {
+		if len(tokens) < 2 {
+			return false
+		}
+		next := tokens[1]
+		if next.kind == sqlTokLParen {
+			closeIdx := findMatchingSQLRParen(tokens, 1)
+			if closeIdx < 0 {
+				return false
+			}
+			hasAnalyze := false
+			for _, t := range tokens[2:closeIdx] {
+				if t.kind == sqlTokWord && t.val == "ANALYZE" {
+					hasAnalyze = true
+					break
+				}
+			}
+			rest := tokens[closeIdx+1:]
+			if len(rest) == 0 {
+				return false
+			}
+			if hasAnalyze {
+				return isReadOnlySQLStmtTokens(rest, depth+1)
+			}
+			return true
+		}
+		if next.kind == sqlTokWord && next.val == "ANALYZE" {
+			return isReadOnlySQLStmtTokens(tokens[2:], depth+1)
+		}
+		return true
+	}
+	if first.val == "WITH" {
+		i := 1
+		n := len(tokens)
+		if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "RECURSIVE" {
+			i++
+		}
+		sawCTE := false
+		for i < n {
+			if tokens[i].kind != sqlTokWord && tokens[i].kind != sqlTokOther {
+				return false
+			}
+			i++
+			if i < n && tokens[i].kind == sqlTokLParen {
+				colEnd := findMatchingSQLRParen(tokens, i)
+				if colEnd < 0 {
+					return false
+				}
+				i = colEnd + 1
+			}
+			if i >= n || tokens[i].kind != sqlTokWord || tokens[i].val != "AS" {
+				return false
+			}
+			i++
+			if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "NOT" {
+				i++
+			}
+			if i < n && tokens[i].kind == sqlTokWord && tokens[i].val == "MATERIALIZED" {
+				i++
+			}
+			if i >= n || tokens[i].kind != sqlTokLParen {
+				return false
+			}
+			bodyEnd := findMatchingSQLRParen(tokens, i)
+			if bodyEnd < 0 {
+				return false
+			}
+			if !isReadOnlySQLStmtTokens(tokens[i+1:bodyEnd], depth+1) {
+				return false
+			}
+			sawCTE = true
+			i = bodyEnd + 1
+			if i < n && tokens[i].kind == sqlTokComma {
+				i++
+				continue
+			}
+			break
+		}
+		if !sawCTE || i >= n {
+			return false
+		}
+		return isReadOnlySQLStmtTokens(tokens[i:], depth+1)
+	}
+	return false
 }
 
 func isReadOnlySQLPayload(payload []byte) bool {
@@ -1600,32 +1899,48 @@ func isReadOnlySQLPayload(payload []byte) bool {
 	} else {
 		sql = string(payload)
 	}
-	s := strings.TrimSpace(sql)
-	for strings.HasPrefix(s, "--") || strings.HasPrefix(s, "/*") {
-		if strings.HasPrefix(s, "--") {
-			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-				s = strings.TrimSpace(s[idx+1:])
-			} else {
-				s = ""
+	tokens, ok := tokenizeSQL(sql)
+	if !ok || len(tokens) == 0 {
+		return false
+	}
+	var stmts [][]sqlTok
+	var cur []sqlTok
+	parenDepth := 0
+	for _, tok := range tokens {
+		switch tok.kind {
+		case sqlTokLParen:
+			parenDepth++
+			cur = append(cur, tok)
+		case sqlTokRParen:
+			if parenDepth > 0 {
+				parenDepth--
 			}
-		} else {
-			if idx := strings.Index(s, "*/"); idx >= 0 {
-				s = strings.TrimSpace(s[idx+2:])
+			cur = append(cur, tok)
+		case sqlTokSemi:
+			if parenDepth == 0 {
+				if len(cur) > 0 {
+					stmts = append(stmts, cur)
+					cur = nil
+				}
 			} else {
-				s = ""
+				cur = append(cur, tok)
 			}
+		default:
+			cur = append(cur, tok)
 		}
 	}
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
+	if len(cur) > 0 {
+		stmts = append(stmts, cur)
+	}
+	if len(stmts) == 0 {
 		return false
 	}
-	switch strings.ToUpper(fields[0]) {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN":
-		return true
-	default:
-		return false
+	for _, stmt := range stmts {
+		if !isReadOnlySQLStmtTokens(stmt, 0) {
+			return false
+		}
 	}
+	return true
 }
 
 func classifyPostRoute(path string, payload []byte) (mutating, serverDeduped, autoRetryable bool) {
