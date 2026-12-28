@@ -2291,3 +2291,230 @@ mod json_functions_on_custom_columns {
         }
     }
 }
+
+mod expression_depth_across_derived_tables {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::codec::json::JsonValue::{self, Int, Null};
+    use trajectdb::{DbConfig, DbError, Span, SpanId, TraceId, TrajectDb};
+
+    /// A store with the result cache off, a custom table `deep` and one span, both with a `name`.
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir = std::env::temp_dir().join(format!("depth-{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for sql in [
+            "CREATE TABLE deep (id UInt64, name String, n Int64, attrs_string Map(String, String)) \
+             ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO deep VALUES (1, 'x', 1, map('k', 'x')), (2, 'y', 2, map('k', 'y'))",
+        ] {
+            rows(&db, sql);
+        }
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "x".into(),
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
+        db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+    }
+
+    /// `column || 'c' || 'c' ...` with `n` operators, one nesting level each.
+    fn chain(column: &str, letter: char, n: usize) -> String {
+        format!("{column}{}", format!(" || '{letter}'").repeat(n))
+    }
+
+    /// The value of the chains `parts` one after the other on the name `name`.
+    fn value(name: &str, parts: &[(char, usize)]) -> JsonValue {
+        let tail: String = parts.iter().map(|(c, n)| c.to_string().repeat(*n)).collect();
+        JsonValue::String(format!("{name}{tail}"))
+    }
+
+    /// Two or three `SELECT` levels, each within the nesting limit, give the right result when
+    /// their expressions put together are deeper than it: in the projection, the filter, the
+    /// grouping and the ordering, on a custom table and on `spans`, before and after a flush.
+    #[test]
+    fn derived_table_expressions_deeper_than_the_limit_together_give_the_right_result() {
+        let inner = chain("name", 'a', 70);
+        let outer = chain("v", 'b', 70);
+        let ab = [('a', 70), ('b', 70)];
+        with_db(|db| {
+            for flushed in [false, true] {
+                if flushed {
+                    db.custom_tables().flush_table("deep").unwrap();
+                    db.flush().unwrap();
+                }
+                let check = |sql: String, expected: Vec<Vec<JsonValue>>| {
+                    assert_eq!(rows(db, &sql), expected, "{sql} flushed={flushed}");
+                };
+                check(
+                    format!("SELECT {outer} AS w FROM (SELECT {inner} AS v FROM deep) t ORDER BY w"),
+                    vec![vec![value("x", &ab)], vec![value("y", &ab)]],
+                );
+                check(
+                    format!("SELECT {outer} AS w FROM (SELECT {inner} AS v FROM spans) t"),
+                    vec![vec![value("x", &ab)]],
+                );
+                // Both sides of the limit: 128 levels in all still merge, 129 do not.
+                for n in [57, 58] {
+                    check(
+                        format!(
+                            "SELECT {} AS w FROM (SELECT {inner} AS v FROM deep) t ORDER BY w",
+                            chain("v", 'b', n)
+                        ),
+                        vec![
+                            vec![value("x", &[('a', 70), ('b', n)])],
+                            vec![value("y", &[('a', 70), ('b', n)])],
+                        ],
+                    );
+                }
+                check(
+                    format!(
+                        "SELECT {} AS w FROM (SELECT {} AS u FROM (SELECT {} AS v FROM deep) t) t2 ORDER BY w",
+                        chain("u", 'c', 60),
+                        chain("v", 'b', 60),
+                        chain("name", 'a', 60)
+                    ),
+                    vec![
+                        vec![value("x", &[('a', 60), ('b', 60), ('c', 60)])],
+                        vec![value("y", &[('a', 60), ('b', 60), ('c', 60)])],
+                    ],
+                );
+                let ones = " + 1".repeat(70);
+                check(
+                    format!("SELECT v{ones} AS w FROM (SELECT n{ones} AS v FROM deep) t ORDER BY w"),
+                    vec![vec![Int(141)], vec![Int(142)]],
+                );
+                let JsonValue::String(y) = value("y", &ab) else {
+                    unreachable!();
+                };
+                check(
+                    format!("SELECT id FROM (SELECT id, {inner} AS v FROM deep) t WHERE {outer} = '{y}'"),
+                    vec![vec![Int(2)]],
+                );
+                check(
+                    format!(
+                        "SELECT {outer} AS w, count() FROM (SELECT {inner} AS v FROM deep) t \
+                         GROUP BY {outer} ORDER BY w"
+                    ),
+                    vec![vec![value("x", &ab), Int(1)], vec![value("y", &ab), Int(1)]],
+                );
+                check(
+                    format!("SELECT id FROM (SELECT id, {inner} AS v FROM deep) t ORDER BY {outer} DESC"),
+                    vec![vec![Int(2)], vec![Int(1)]],
+                );
+                // The `AND` between the two filters is the level that goes over the limit.
+                check(
+                    format!(
+                        "SELECT count() FROM (SELECT id, name FROM deep \
+                         WHERE {} != 'x' AND id > 0) t WHERE id > 0",
+                        chain("name", 'a', 125)
+                    ),
+                    vec![vec![Int(2)]],
+                );
+                // Inside an outer expression there is less room than at the top.
+                let zs = [('a', 66), ('b', 60), ('z', 4)];
+                check(
+                    format!(
+                        "SELECT {} AS w FROM deep AS o ORDER BY o.id",
+                        chain(
+                            &format!(
+                                "(SELECT max({}) FROM (SELECT {} AS v, i.id AS id FROM deep AS i) t \
+                                 WHERE t.id = o.id)",
+                                chain("v", 'b', 60),
+                                chain("i.name", 'a', 66)
+                            ),
+                            'z',
+                            4
+                        )
+                    ),
+                    vec![vec![value("x", &zs)], vec![value("y", &zs)]],
+                );
+            }
+        });
+    }
+
+    /// An expression that still ends up deeper than the limit, because an alias or a map
+    /// subscript in it is replaced by a taller expression, fails the statement. It is not NULL.
+    #[test]
+    fn an_expression_over_the_depth_limit_is_an_error_and_not_null() {
+        with_db(|db| {
+            for flushed in [false, true] {
+                if flushed {
+                    db.custom_tables().flush_table("deep").unwrap();
+                }
+                for (fits, too_deep) in [
+                    (
+                        format!(
+                            "SELECT count() FROM deep WHERE {} != 'x'",
+                            chain("attrs_string['k']", 'a', 125)
+                        ),
+                        format!(
+                            "SELECT count() FROM deep WHERE {} != 'x'",
+                            chain("attrs_string['k']", 'a', 126)
+                        ),
+                    ),
+                    (
+                        format!(
+                            "SELECT {} AS v FROM deep WHERE v || 'b' || 'b' || 'b' LIKE 'x%'",
+                            chain("name", 'a', 120)
+                        ),
+                        format!(
+                            "SELECT {} AS v FROM deep WHERE v || 'b' || 'b' || 'b' LIKE 'x%'",
+                            chain("name", 'a', 126)
+                        ),
+                    ),
+                ] {
+                    assert_eq!(rows(db, &fits).len(), 1, "{fits} flushed={flushed}");
+                    let err = db.query(&too_deep).expect_err("NULL must not stand for a result");
+                    assert!(
+                        matches!(&err, DbError::InvalidArgument(msg)
+                            if msg.contains("maximum evaluation depth")),
+                        "{too_deep} flushed={flushed}: {err}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A statement applied from a replicated log keeps the merge and its `NULL` at every apply
+    /// level, so it changes the same rows on every replica. The direct statement finds the row.
+    #[test]
+    fn replicated_apply_keeps_the_null_of_an_expression_over_the_depth_limit() {
+        with_db(|db| {
+            let deep = format!(
+                "SELECT {} AS w FROM (SELECT {} AS v FROM deep) t",
+                chain("v", 'b', 70),
+                chain("name", 'a', 70)
+            );
+            let JsonValue::String(x) = value("x", &[('a', 70), ('b', 70)]) else {
+                unreachable!();
+            };
+            rows(db, "CREATE TABLE targets (id UInt64, w String) ENGINE = MergeTree ORDER BY id");
+            rows(db, &format!("INSERT INTO targets VALUES (1, '{x}'), (2, 'other')"));
+            let delete = format!("DELETE FROM targets WHERE w IN ({deep})");
+            for level in 1..=3u32 {
+                let _level = ApplyLevelScope::enter(level);
+                let applied = db
+                    .query_as_role_replicated_apply(&deep, None)
+                    .unwrap_or_else(|e| panic!("level {level}: {e}"));
+                assert_eq!(applied.rows, vec![vec![Null], vec![Null]], "level {level}");
+                db.query_as_role_replicated_apply(&delete, None)
+                    .unwrap_or_else(|e| panic!("level {level}: {e}"));
+            }
+            let ids = || rows(db, "SELECT id FROM targets ORDER BY id");
+            assert_eq!(ids(), vec![vec![Int(1)], vec![Int(2)]], "replicated DELETE matches nothing");
+            rows(db, &delete);
+            assert_eq!(ids(), vec![vec![Int(2)]], "direct DELETE");
+        });
+    }
+}

@@ -44294,11 +44294,151 @@ fn stmt_has_unrewritable_derived_ref(stmt: &SelectStmt, dsubst: &DerivedSubst<'_
         })
 }
 
+/// How many levels of [`eval_expr`] calls `expr` takes, counted as
+/// [`validate_expr_functions_depth`] counts them and cut off at `cap`, which also bounds the
+/// recursion here.
+fn expr_eval_height(expr: &Expr, cap: usize) -> usize {
+    let Some(below) = cap.checked_sub(1) else {
+        return 0;
+    };
+    let height = |e: &Expr| expr_eval_height(e, below);
+    let children = match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => 0,
+        // Binding may still turn a subscript into `arrayElement(<column>, '<key>')`.
+        Expr::JsonExtract { .. } => below.min(1),
+        Expr::Function { args, .. } => args.iter().map(height).max().unwrap_or(0),
+        Expr::Binary { left, right, .. } => height(left).max(height(right)),
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::CountDistinct(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => height(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => height(e).max(height(low)).max(height(high)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut tallest = operand.as_deref().map_or(0, height);
+            for (cond, value) in branches {
+                tallest = tallest.max(height(cond)).max(height(value));
+            }
+            tallest.max(else_expr.as_deref().map_or(0, height))
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => args
+            .iter()
+            .chain(partition_by_exprs)
+            .chain(order_by.iter().filter_map(|o| o.expr.as_ref()))
+            .map(height)
+            .max()
+            .unwrap_or(0),
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            height(e).max(select_eval_height(subquery, below))
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => select_eval_height(sub, below),
+    };
+    children + 1
+}
+
+/// The tallest [`expr_eval_height`] among the clauses of one `SELECT` level, without the
+/// derived tables, CTEs and set-operation arms next to it, which run as levels of their own.
+fn select_level_eval_height(stmt: &SelectStmt, cap: usize) -> usize {
+    stmt.projections
+        .iter()
+        .filter_map(|p| match p {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+        .chain(&stmt.where_clause)
+        .chain(&stmt.group_by_exprs)
+        .chain(&stmt.having)
+        .chain(stmt.order_by.iter().filter_map(|o| o.expr.as_ref()))
+        .chain(stmt.limit_by.iter().flat_map(|(_, exprs)| exprs))
+        .chain(stmt.joins.iter().filter_map(|j| j.on.as_ref()))
+        .chain(stmt.array_joins.iter().map(|a| &a.expr))
+        .map(|e| expr_eval_height(e, cap))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The tallest [`select_level_eval_height`] in a whole subquery.
+fn select_eval_height(stmt: &SelectStmt, cap: usize) -> usize {
+    let mut tallest = select_level_eval_height(stmt, cap);
+    for table in std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table)) {
+        if let TableRef::Subquery(sub) = table {
+            tallest = tallest.max(select_eval_height(sub, cap));
+        }
+    }
+    for cte in &stmt.ctes {
+        tallest = tallest.max(select_eval_height(&cte.query, cap));
+    }
+    for (_, arm) in &stmt.set_ops {
+        tallest = tallest.max(select_eval_height(arm, cap));
+    }
+    tallest
+}
+
+/// [`merge_derived_from_subquery`], refused when the merged statement would hold an expression
+/// nested deeper than [`eval_expr`] goes. The depth limit is checked for each `SELECT` level on
+/// its own, and a merge puts the expressions of the inner level inside those of the outer one.
+/// Without the merge the derived table runs first, and both levels stay within the limit. An
+/// entry applied from a replicated log merges as before, so that it applies the same way on
+/// every replica and binary version.
+fn try_merge_derived_from_subquery_noting(
+    stmt: &mut SelectStmt,
+    used_exact_dotted: &mut bool,
+    skip_view: &mut bool,
+) -> bool {
+    let TableRef::Subquery(ref inner) = stmt.from else {
+        return false;
+    };
+    if keeps_replicated_rules() {
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+    }
+    // A subquery evaluated inside an outer expression starts at that expression's depth.
+    let limit = MAX_EVAL_DEPTH.saturating_sub(EVAL_EXPR_DEPTH.with(std::cell::Cell::get));
+    let cap = limit + 1;
+    // At worst a merged expression stacks two outer ones (an alias in `GROUP BY` or `ORDER BY`
+    // replaced by its projection) and an inner one. Nearly every statement stays within the
+    // limit by this estimate; only the others need the exact answer.
+    let estimate = 2 * select_level_eval_height(stmt, cap) + select_level_eval_height(inner, cap);
+    if estimate <= limit {
+        return merge_derived_from_subquery(stmt, used_exact_dotted, skip_view);
+    }
+    let mut merged = stmt.clone();
+    let (mut merged_dotted, mut merged_skip_view) = (*used_exact_dotted, *skip_view);
+    if !merge_derived_from_subquery(&mut merged, &mut merged_dotted, &mut merged_skip_view)
+        || select_level_eval_height(&merged, cap) > limit
+    {
+        return false;
+    }
+    *stmt = merged;
+    *used_exact_dotted = merged_dotted;
+    *skip_view = merged_skip_view;
+    true
+}
+
 /// Pass A — Derived-Table Merging:
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
-fn try_merge_derived_from_subquery_noting(
+fn merge_derived_from_subquery(
     stmt: &mut SelectStmt,
     used_exact_dotted: &mut bool,
     skip_view: &mut bool,
@@ -68345,12 +68485,27 @@ fn eval_subscript(
     }
 }
 
+/// The value of an expression nested deeper than [`MAX_EVAL_DEPTH`]: `NULL`, with an error
+/// recorded so that the statement fails instead of using that `NULL`. An entry applied from a
+/// replicated log keeps the bare `NULL` that earlier versions applied. Out of line, so that it
+/// takes no room in the stack frame of the recursive [`eval_expr`].
+#[cold]
+#[inline(never)]
+fn eval_depth_exceeded(ctx: &EvalContext) -> JsonValue {
+    if !keeps_replicated_rules() {
+        ctx.record_eval_error(DbError::InvalidArgument(format!(
+            "expression exceeds maximum evaluation depth ({MAX_EVAL_DEPTH})"
+        )));
+    }
+    JsonValue::Null
+}
+
 fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
     if ctx.has_eval_error() {
         return JsonValue::Null;
     }
     let Some(_depth_guard) = EvalDepthGuard::enter() else {
-        return JsonValue::Null;
+        return eval_depth_exceeded(ctx);
     };
     match expr {
         Expr::Literal(l) => match l {
@@ -170723,6 +170878,17 @@ SQL: {stmt}"));
                     "1500-deep additive AST must trip MAX_EVAL_DEPTH guard"
                 );
                 assert_eq!(EVAL_EXPR_DEPTH.with(|d| d.get()), 0);
+                assert!(
+                    matches!(
+                        ctx.take_eval_error(),
+                        Some(DbError::InvalidArgument(msg)) if msg.contains("evaluation depth")
+                    ),
+                    "a tripped depth guard must be reported, not only return NULL"
+                );
+                crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+                    assert_eq!(eval_expr(&add_expr, &row, &ctx), JsonValue::Null);
+                    assert!(ctx.take_eval_error().is_none(), "replicated apply keeps the NULL");
+                });
 
                 EVAL_DEPTH_EXCEEDED.with(|f| f.set(false));
                 let _ = eval_expr(&and_expr, &row, &ctx);
@@ -176244,6 +176410,57 @@ SQL: {stmt}"));
         );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_merge_stops_at_the_evaluation_depth_limit() {
+        fn parse_select(sql: &str) -> SelectStmt {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected SELECT: {sql}");
+            };
+            sel
+        }
+        let nested = |outer: usize, inner: usize| {
+            parse_select(&format!(
+                "SELECT v{} AS w FROM (SELECT name{} AS v FROM spans) t",
+                " || 'b'".repeat(outer),
+                " || 'a'".repeat(inner)
+            ))
+        };
+        // 127 operators above one column are the 128 levels that `eval_expr` goes.
+        let mut fits = nested(57, 70);
+        assert!(try_merge_derived_from_subquery(&mut fits, &mut false));
+        assert_eq!(select_level_eval_height(&fits, usize::MAX), MAX_EVAL_DEPTH);
+
+        let mut deep = nested(58, 70);
+        let written = deep.clone();
+        assert!(!try_merge_derived_from_subquery(&mut deep, &mut false));
+        assert_eq!(deep, written, "a refused merge leaves the statement as written");
+
+        // Inside an outer expression the same statement has less room.
+        let mut inside = nested(57, 70);
+        {
+            let _outer = EvalDepthGuard::enter().unwrap();
+            assert!(!try_merge_derived_from_subquery(&mut inside, &mut false));
+        }
+        assert!(try_merge_derived_from_subquery(&mut inside, &mut false));
+
+        // The `AND` that joins the two WHERE clauses counts too.
+        let filtered = |inner: usize| {
+            parse_select(&format!(
+                "SELECT count() FROM (SELECT start_ns, name FROM spans \
+                 WHERE name{} != 'x' AND start_ns > 0) t WHERE start_ns > 0",
+                " || 'a'".repeat(inner)
+            ))
+        };
+        assert!(try_merge_derived_from_subquery(&mut filtered(124), &mut false));
+        assert!(!try_merge_derived_from_subquery(&mut filtered(125), &mut false));
+
+        // A replicated log entry merges as earlier versions did.
+        crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            assert!(try_merge_derived_from_subquery(&mut deep, &mut false));
+        });
+        assert!(matches!(deep.from, TableRef::Spans));
     }
 
     #[test]
