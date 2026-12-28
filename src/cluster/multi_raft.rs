@@ -10385,6 +10385,25 @@ fn run_before_append_test_hook() {}
 
 #[cfg(test)]
 std::thread_local! {
+    /// Runs once on the proposing thread at the end of a pass that asks for the read of an
+    /// external source.
+    static BEFORE_SOURCE_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the hook a test set in `BEFORE_SOURCE_READ_TEST_HOOK`, if any.
+#[cfg(test)]
+fn run_before_source_read_test_hook() {
+    if let Some(hook) = BEFORE_SOURCE_READ_TEST_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn run_before_source_read_test_hook() {}
+
+#[cfg(test)]
+std::thread_local! {
     /// Runs once on the proposing thread between the read of an external source and the next
     /// pass of the proposal.
     static AFTER_SOURCE_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -11967,7 +11986,8 @@ enum LocalProposeStep {
     TrialNeeded(LeaderTrialPlan),
     NeedsPromoteScan(Box<PromoteScanNeeded>),
     /// Read this external source without any shard lock, then propose again with its rows. The
-    /// numbers are the catalog epoch ([`ShardRaftGroup::catalog_epoch`]) of this pass.
+    /// numbers are the catalog epoch of this pass
+    /// ([`ShardRaftGroup::wait_catalog_changes_applied`]).
     NeedsSourceRead(Box<lake_admission::SourceRead>, (u64, u64)),
 }
 
@@ -20396,7 +20416,11 @@ impl ShardRaftGroup {
     /// While the leader's apply is halted, those entries cannot apply until the halt is
     /// resolved, so the write is refused at once, without the wait, and the refusal has no class
     /// ([`Self::leader_apply_halted_refusal`]).
-    fn wait_catalog_changes_applied(&self, timeout: Duration) -> Result<Option<u64>> {
+    ///
+    /// Returns the catalog epoch of a leader: its term and the last schema change in its log.
+    /// They stay the same as long as the catalog that a pre-check reads is the one that its
+    /// statement will meet at apply.
+    fn wait_catalog_changes_applied(&self, timeout: Duration) -> Result<Option<(u64, u64)>> {
         let deadline = Instant::now() + timeout;
         let mut rt = self
             .runtime
@@ -20407,7 +20431,7 @@ impl ShardRaftGroup {
                 return Ok(None);
             }
             if rt.persisted_applied_index >= rt.last_catalog_change_index {
-                return Ok(Some(rt.node.current_term));
+                return Ok(Some((rt.node.current_term, rt.last_catalog_change_index)));
             }
             if rt.apply_halted {
                 return Err(self.leader_apply_halted_refusal(&rt));
@@ -21645,16 +21669,6 @@ impl ShardRaftGroup {
         ))
     }
 
-    /// The term and the last schema change in this leader's log. They stay the same as long as
-    /// the catalog that a pre-check read is the one that its statement will meet at apply.
-    fn catalog_epoch(&self) -> Result<(u64, u64)> {
-        let rt = self
-            .runtime
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        Ok((rt.node.current_term, rt.last_catalog_change_index))
-    }
-
     /// Retryable refusal of a write whose external source was read with an earlier catalog. It
     /// has the schema-wait text, so [`ProposeRefusalClass::of_refusal`] marks it `unavailable`.
     fn lake_source_outdated_refusal(&self, last_change: u64) -> DbError {
@@ -22172,7 +22186,7 @@ impl ShardRaftGroup {
             ),
             _ => None,
         };
-        let catalog_wait_term = if effect != CatalogEffect::None {
+        let catalog_epoch = if effect != CatalogEffect::None {
             // Another proposal ordered before this one can hold `catalog_order` for its own whole
             // wait, so only what is left of `catalog_wait` remains for the schema changes. When
             // nothing is left, the check below runs once and refuses the write unless they have
@@ -22183,11 +22197,9 @@ impl ShardRaftGroup {
         } else {
             None
         };
+        let catalog_wait_term = catalog_epoch.map(|(term, _)| term);
         // Rows that were read with another catalog are not used, the source is read again.
-        let source_rows = match source_rows {
-            Some(rows) if rows.epoch == self.catalog_epoch()? => Some(rows),
-            _ => None,
-        };
+        let source_rows = source_rows.filter(|rows| Some(rows.epoch) == catalog_epoch);
         let mut source_read: Option<Box<lake_admission::SourceRead>> = None;
         let mut frozen_source_epoch: Option<(u64, u64)> = None;
         // Whether a span batch has input messages with `parts`, and the batch in the legacy
@@ -24267,7 +24279,12 @@ impl ShardRaftGroup {
         }
 
         if let Some(read) = source_read {
-            return Ok(LocalProposeStep::NeedsSourceRead(read, self.catalog_epoch()?));
+            run_before_source_read_test_hook();
+            // The epoch of the catalog that this pass waited for. After a new election the log can
+            // hold a schema change that is not applied here, which a later epoch would include.
+            // A pass that began without leadership has none, and no leader has term 0.
+            let epoch = catalog_epoch.unwrap_or_default();
+            return Ok(LocalProposeStep::NeedsSourceRead(read, epoch));
         }
 
         if let Some(plan) = trial_candidate {
@@ -141040,6 +141057,77 @@ mod routed_replication_tests {
             let before = last();
             assert!(propose("EXECUTE p(60)").is_err(), "level {level}");
             assert_eq!(last(), before);
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A leader can lose an election and win the next one while it plans the read. Its log then
+    /// holds a schema change that it has not applied, so the rows come from the old definition
+    /// and the source must be read again.
+    #[test]
+    fn external_source_is_read_again_after_a_new_election_in_the_first_pass() {
+        for level in 1..=3 {
+            let dir = temp_dir(&format!("lake_reelected_l{level}"));
+            let (db, group) =
+                open_single_leader_at_level(&dir, "n1", level, DbConfig::new(dir.join("db")));
+            let view = |name: &str, id: i64| {
+                let path = dir.join("lake_root").join(name);
+                write_test_parquet_i64(&path, "id", &[id]);
+                let uri = crate::storage::iceberg::local_file_uri(&path);
+                format!("CREATE OR REPLACE VIEW src AS SELECT id FROM parquet('{uri}')")
+            };
+            let propose = |sql: &str| {
+                let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
+                group.propose_cmd_local(cmd, None).unwrap().unwrap().0
+            };
+            propose("CREATE TABLE dst (id Int64) ENGINE = MergeTree ORDER BY id");
+            propose("INSERT INTO dst (id) VALUES (1), (2), (3)");
+            propose(&view("old.parquet", 1));
+
+            let waits_for_apply = |group: &ShardRaftGroup| {
+                let rt = group.runtime.lock().unwrap();
+                rt.persisted_applied_index < rt.last_catalog_change_index
+            };
+            let replace = MultiRaftCmd::execute_ddl(0, view("new.parquet", 2), None);
+            let elected = Arc::clone(&group);
+            BEFORE_SOURCE_READ_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let mut rt = elected.runtime.lock().unwrap();
+                    rt.node.step_down_quorum_lost();
+                    rt.node.start_election().unwrap();
+                    rt.node.propose(replace.to_log_bytes(level)).unwrap();
+                    rt.on_became_leader().unwrap();
+                }));
+            });
+            let applying = Arc::clone(&group);
+            AFTER_SOURCE_READ_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    assert!(waits_for_apply(&applying), "the read must use the old view");
+                    applying.apply_committed().unwrap();
+                    assert!(!waits_for_apply(&applying));
+                }));
+            });
+            let idx = propose("DELETE FROM dst WHERE id IN (SELECT s.id FROM src s)");
+            assert!(BEFORE_SOURCE_READ_TEST_HOOK.with(|hook| hook.borrow().is_none()));
+            assert!(AFTER_SOURCE_READ_TEST_HOOK.with(|hook| hook.borrow().is_none()));
+            {
+                let rt = group.runtime.lock().unwrap();
+                let entry = rt.node.log.iter().find(|e| e.index == idx).unwrap();
+                match MultiRaftCmd::from_bytes(&entry.command).unwrap() {
+                    MultiRaftCmd::ExecuteDdl { sql, .. } => assert_eq!(
+                        sql, "DELETE FROM dst WHERE id IN (SELECT arrayJoin([2]) AS v)",
+                        "level {level}"
+                    ),
+                    _ => panic!("expected ExecuteDdl at {idx}"),
+                }
+            }
+            assert_eq!(
+                db.query("SELECT id FROM dst ORDER BY id").unwrap().rows,
+                [1, 3].map(|id| vec![JsonValue::Int(id)]),
+                "level {level}"
+            );
             drop(group);
             drop(db);
             let _ = fs::remove_dir_all(&dir);
