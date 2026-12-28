@@ -64301,6 +64301,9 @@ fn bytes_contains_cs_rare(haystack: &[u8], needle: &[u8], r1: usize, r2: usize) 
 
 #[inline]
 fn bytes_contains_ci_ascii_rare(haystack: &[u8], needle: &[u8], r1: usize, r2: usize) -> bool {
+    if needle.len() >= 64 {
+        return crate::codec::like::contains_ascii_ci(haystack, needle);
+    }
     let nlen = needle.len();
     if nlen == 0 {
         return true;
@@ -64583,9 +64586,15 @@ fn ct_sql_like_dp_chars(t: &[char], p: &[char]) -> bool {
             prev[j] = prev[j - 1];
         }
     }
-    for &tc in t {
+    for (i, &tc) in t.iter().enumerate() {
+        if i.is_multiple_of(256) && crate::query::regex::abort_tick(1024) {
+            return false;
+        }
         curr[0] = false;
         for j in 1..=n {
+            if j.is_multiple_of(4096) && crate::query::regex::abort_tick(4096) {
+                return false;
+            }
             curr[j] = if p[j - 1] == '%' {
                 prev[j] || curr[j - 1]
             } else if p[j - 1] == '_' || p[j - 1] == tc {

@@ -4670,6 +4670,12 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
         Expr::Binary { left, op, right } => {
             validate_constant_regexes_in_expr(left)?;
             validate_constant_regexes_in_expr(right)?;
+            if matches!(op, BinOp::Like | BinOp::ILike | BinOp::NotLike | BinOp::NotILike)
+                && let Expr::Literal(Literal::Str(pat)) = right.as_ref()
+                && !matches!(left.as_ref(), Expr::Literal(_))
+            {
+                validate_like_pattern(pat)?;
+            }
             if matches!(
                 op,
                 BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex
@@ -4682,6 +4688,15 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
         Expr::Function { name, args } => {
             for a in args {
                 validate_constant_regexes_in_expr(a)?;
+            }
+            if matches!(
+                name.as_str(),
+                "NOTLIKE" | "NOTILIKE" | "__LIKE_ESCAPE__" | "__ILIKE_ESCAPE__"
+                | "__NOT_LIKE_ESCAPE__" | "__NOT_ILIKE_ESCAPE__"
+            ) && let Some(Expr::Literal(Literal::Str(pat))) = args.get(1)
+                && !matches!(args.first(), Some(Expr::Literal(_)))
+            {
+                validate_like_pattern(pat)?;
             }
             if matches!(name.as_str(), "REGEXP_LIKE" | "MATCH")
                 && let Some(Expr::Literal(Literal::Str(pat))) = args.get(1)
@@ -68915,12 +68930,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let case_sensitive = matches!(op, BinOp::Like | BinOp::NotLike);
                 let negated = matches!(op, BinOp::NotLike | BinOp::NotILike);
                 let esc = ctx.like_escape_char();
-                let hit = if case_sensitive {
-                    sql_like_cs_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                } else {
-                    sql_like_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                };
-                JsonValue::Bool(if negated { !hit } else { hit })
+                eval_like_checked(&format_cell(&lv), &format_cell(&rv), !case_sensitive, negated, esc, ctx)
             }
             BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
                 let lv = eval_expr(left, row, ctx);
@@ -73407,12 +73417,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let esc = ctx.like_escape_char();
-                let hit = if name == "NOTLIKE" {
-                    sql_like_cs_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                } else {
-                    sql_like_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                };
-                JsonValue::Bool(!hit)
+                eval_like_checked(&format_cell(&lv), &format_cell(&rv), name == "NOTILIKE", true, esc, ctx)
             }
             "__LIKE_ESCAPE__"
             | "__ILIKE_ESCAPE__"
@@ -73446,12 +73451,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     name.as_str(),
                     "__NOT_LIKE_ESCAPE__" | "__NOT_ILIKE_ESCAPE__"
                 );
-                let matched = if ci {
-                    sql_like_with_escape(&s, &p, esc_char)
-                } else {
-                    sql_like_cs_with_escape(&s, &p, esc_char)
-                };
-                JsonValue::Bool(if neg { !matched } else { matched })
+                eval_like_checked(&s, &p, ci, neg, esc_char, ctx)
             }
             "COUNTSUBSTRINGS" | "COUNTSUBSTRINGSCASEINSENSITIVE" => {
                 if args.len() < 2 {
@@ -81904,6 +81904,45 @@ fn row_matches_fuzzy(
     fuzzy_tokens_match(&doc_toks, &q_toks, max_dist_opt)
 }
 
+// Limit compiled pattern storage before either a pushdown or a row expression builds it.
+const MAX_LIKE_BYTES: usize = 256 * 1024;
+
+fn validate_like_pattern(pattern: &str) -> Result<()> {
+    if pattern.len() > MAX_LIKE_BYTES && !crate::cluster::apply_level::skip_eval_budget_active() {
+        return Err(DbError::ResourceExhausted(format!(
+            "LIKE pattern exceeds {MAX_LIKE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn eval_like_checked(
+    text: &str,
+    pattern: &str,
+    ci: bool,
+    negated: bool,
+    escape: Option<char>,
+    ctx: &EvalContext,
+) -> JsonValue {
+    if !ctx.check_limits() {
+        return JsonValue::Null;
+    }
+    if let Err(err) = validate_like_pattern(pattern) {
+        ctx.record_eval_error(err);
+        return JsonValue::Null;
+    }
+    let guard = regex_abort_scope(ctx);
+    let hit = if ci {
+        sql_like_with_escape(text, pattern, escape)
+    } else {
+        sql_like_cs_with_escape(text, pattern, escape)
+    };
+    if regex_abort_tripped(ctx, &guard) || !ctx.check_limits() {
+        return JsonValue::Null;
+    }
+    JsonValue::Bool(hit ^ negated)
+}
+
 /// Exact case-sensitive O(|pattern|)-space SQL `LIKE` matching with optional escape character
 /// (`Some('\\')` under ClickHouse dialect so `\%`, `\_`, `\\` match literals).
 /// Escaped patterns use the shared matcher in `codec::like`.
@@ -81940,35 +81979,12 @@ fn sql_like_cs(text: &str, pattern: &str) -> bool {
             };
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let n = p.len();
-    let mut prev = vec![false; n + 1];
-    let mut curr = vec![false; n + 1];
-    prev[0] = true;
-    for j in 1..=n {
-        if p[j - 1] == '%' {
-            prev[j] = prev[j - 1];
-        }
-    }
-    for tc in text.chars() {
-        curr[0] = false;
-        for j in 1..=n {
-            curr[j] = if p[j - 1] == '%' {
-                prev[j] || curr[j - 1]
-            } else if p[j - 1] == '_' || p[j - 1] == tc {
-                prev[j - 1]
-            } else {
-                false
-            };
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[n]
+    crate::codec::like::sql_like_match_with_escape(text, pattern, false, None)
 }
 
 /// O(|pattern|)-space case-insensitive SQL `ILIKE` matching (prevents quadratic OOM on long texts!).
 fn sql_like(text: &str, pattern: &str) -> bool {
-    // Zero-allocation ASCII fast-path for 99% of UI queries (`%needle%`, `prefix%`, `%suffix`, exact).
+    // Exact, prefix and suffix comparisons need no folded copy of either input.
     if text.is_ascii() && pattern.is_ascii() {
         let tb = text.as_bytes();
         let pb = pattern.as_bytes();
@@ -81996,18 +82012,7 @@ fn sql_like(text: &str, pattern: &str) -> bool {
                 if tb.len() < needle.len() {
                     return false;
                 }
-                let first_lo = needle[0].to_ascii_lowercase();
-                let first_hi = needle[0].to_ascii_uppercase();
-                let nlen = needle.len();
-                for i in 0..=(tb.len() - nlen) {
-                    let b = tb[i];
-                    if (b == first_lo || b == first_hi)
-                        && tb[i..i + nlen].eq_ignore_ascii_case(needle)
-                    {
-                        return true;
-                    }
-                }
-                return false;
+                return crate::codec::like::contains_ascii_ci(tb, needle);
             }
         }
     }
@@ -86180,12 +86185,11 @@ fn eval_agg_expr(
                         let cs = matches!(op, BinOp::Like | BinOp::NotLike);
                         let neg = matches!(op, BinOp::NotLike | BinOp::NotILike);
                         let esc = ctx.like_escape_char();
-                        let hit = if cs {
-                            sql_like_cs_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                        } else {
-                            sql_like_with_escape(&format_cell(&lv), &format_cell(&rv), esc)
-                        };
-                        JsonValue::Bool(if neg { !hit } else { hit })
+                        let value = eval_like_checked(&format_cell(&lv), &format_cell(&rv), !cs, neg, esc, ctx);
+                        if let Some(err) = ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        value
                     }
                 }
                 BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
@@ -150545,12 +150549,9 @@ fn eval_quantified_comparison(
                 }
                 BinOp::Like | BinOp::ILike => {
                     let esc = ctx.like_escape_char();
-                    let hit = if matches!(op, BinOp::Like) {
-                        sql_like_cs_with_escape(&format_cell(lhs), &format_cell(elem), esc)
-                    } else {
-                        sql_like_with_escape(&format_cell(lhs), &format_cell(elem), esc)
-                    };
-                    JsonValue::Bool(hit)
+                    eval_like_checked(
+                        &format_cell(lhs), &format_cell(elem), matches!(op, BinOp::ILike), false, esc, ctx,
+                    )
                 }
                 BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex => {
                     let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
@@ -168757,6 +168758,50 @@ SQL: {stmt}"));
                 }
             }
         }
+    }
+
+    #[test]
+    fn sql_pattern_like_guard_reaches_column_and_attribute_matchers() {
+        use crate::codec::columnar::DecodedStringCol;
+        use crate::storage::attr_store::DecodedAttrColumn;
+        let text = "a".repeat(4096);
+        let pattern = "%a_".repeat(1024);
+        let col = DecodedStringCol::Direct(vec![text.clone()]);
+        let attr = DecodedAttrColumn::from_map(HashMap::from([(0, JsonValue::String(text))]));
+        for use_attr in [false, true] {
+            let hook = crate::query::regex::install_abort(None, Arc::new(AtomicBool::new(true)));
+            let mut mask = [0u64];
+            if use_attr {
+                attr.eval_str_like_pattern_mask(&pattern, true, false, None, 1, &mut mask);
+            } else {
+                col.eval_like_pattern_mask_with_escape(&pattern, false, false, None, None, &mut mask);
+            }
+            assert!(hook.tripped());
+        }
+        assert!(sql_like("aabaabAba", "%AABABA%"));
+        assert!(!sql_like(&"a".repeat(100_000), &format!("%{}b%", "A".repeat(4096))));
+    }
+
+    #[test]
+    fn sql_pattern_like_runtime_limit_preserves_null_and_short_circuit() {
+        let pattern = Expr::Column("pat".into());
+        let row = RowMap::from([("pat".into(), JsonValue::String("_".repeat(MAX_LIKE_BYTES + 1)))]);
+        let ctx = EvalContext::default();
+        let make_like = |lhs| Expr::Binary {
+            left: Box::new(Expr::Literal(lhs)),
+            op: BinOp::NotILike,
+            right: Box::new(pattern.clone()),
+        };
+        let skipped = Expr::Binary {
+            left: Box::new(Expr::Literal(Literal::Bool(true))),
+            op: BinOp::Or,
+            right: Box::new(make_like(Literal::Str("value".into()))),
+        };
+        assert_eq!(eval_expr(&skipped, &row, &ctx), JsonValue::Bool(true));
+        assert_eq!(eval_expr(&make_like(Literal::Null), &row, &ctx), JsonValue::Null);
+        assert!(ctx.take_eval_error().is_none());
+        assert_eq!(eval_expr(&make_like(Literal::Str("value".into())), &row, &ctx), JsonValue::Null);
+        assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
     }
 
     #[test]

@@ -473,3 +473,56 @@ fn shuffle_join_preserves_like_escape_dialect() {
         srv.stop();
     }
 }
+
+#[test]
+fn sql_pattern_like_limits_cover_constants_and_running_queries() {
+    use std::time::Instant;
+    use trajectdb::error::DbError;
+
+    let dir = DirGuard(temp_dir("like_limits"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.max_query_ms = Some(2_000);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let oversized = "_".repeat(256 * 1024 + 1);
+    for sql in [
+        format!("SELECT 'x' LIKE '{oversized}'"),
+        format!("SELECT count() FROM spans WHERE name NOT ILIKE '{oversized}'"),
+        format!("SELECT count() FROM spans WHERE attributes->'k' LIKE '{oversized}' ESCAPE '#'"),
+    ] {
+        assert!(matches!(db.query(&sql), Err(DbError::ResourceExhausted(_))));
+    }
+    db.ingest_span(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "pattern_limits".into(),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_001_000_000,
+        output_text: "a".repeat(1_000_000),
+        ..Span::default()
+    }).unwrap();
+    db.flush().unwrap();
+    let pat = "%_".repeat(125_000);
+    let started = Instant::now();
+    let res = db.query(&format!("SELECT output_text LIKE '{pat}' FROM spans"));
+    assert!(matches!(res, Err(DbError::Timeout(_))), "{res:?}");
+    assert!(started.elapsed() < Duration::from_secs(8));
+
+    std::thread::scope(|scope| {
+        let bg = scope.spawn(|| db.query(&format!("SELECT output_text ILIKE '{pat}' FROM spans")));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) && !bg.is_finished() {
+            let processes = db.query("SHOW PROCESSLIST").unwrap();
+            if let Some(id) = processes.rows.iter().find_map(|row| {
+                let sql = row.get(2)?.as_str()?;
+                sql.contains("output_text ILIKE").then(|| row.first()?.as_str())?
+            }) {
+                db.query(&format!("KILL QUERY '{id}'")).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let res = bg.join().unwrap();
+        assert!(matches!(res, Err(DbError::QueryCancelled(_))), "{res:?}");
+    });
+}

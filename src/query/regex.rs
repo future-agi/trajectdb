@@ -228,6 +228,7 @@ mod abort_hook {
     }
 }
 
+pub(crate) use abort_hook::tick as abort_tick;
 pub use abort_hook::{
     AbortGuard, current_abort_hook, install_abort, install_abort_shared, is_cancelled, is_tripped,
     suspend_abort,
