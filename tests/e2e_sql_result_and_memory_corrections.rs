@@ -65,6 +65,10 @@ fn cell(db: &TrajectDb, sql: &str) -> JsonValue {
     rows(db, sql)[0][0].clone()
 }
 
+fn text(s: &str) -> JsonValue {
+    JsonValue::String(s.into())
+}
+
 fn span(n: u64) -> Span {
     Span {
         trace_id: TraceId::new_random(),
@@ -226,6 +230,34 @@ fn string_group_by_charges_each_group_once() {
         rows(&db, "SELECT session_id, uniq(trace_id) FROM spans GROUP BY session_id").len(),
         16_100
     );
+}
+
+#[test]
+fn ranked_text_applies_row_policy_attributes_in_any_case() {
+    let (_dir, db) = open("bm25_policy");
+    let mut own = Span { output_text: "timeout in tool".into(), ..span(1) };
+    own.attributes.insert("Customer_Id".into(), text("acme"));
+    let mut other = Span { output_text: "timeout elsewhere".into(), ..span(2) };
+    other.attributes.insert("Customer_Id".into(), text("globex"));
+    let own_id = own.span_id.to_hex();
+    db.ingest_spans(vec![own, other]).unwrap();
+    run(&db, "CREATE ROLE support");
+    run(&db, "GRANT SELECT ON spans TO support");
+    run(&db, "CREATE POLICY p ON spans FOR support USING (customer_id = 'acme')");
+    for sql in [
+        "SELECT span_id FROM spans",
+        "SELECT span_id FROM spans ORDER BY BM25_SCORE('timeout') DESC LIMIT 10",
+    ] {
+        assert_eq!(
+            db.query_as_role(sql, Some("support")).unwrap().rows,
+            vec![vec![text(&own_id)]],
+            "{sql}"
+        );
+    }
+    // In a log entry the ranked query keeps the exact match of the attribute name.
+    let _entry = ApplyLevelScope::enter(3);
+    let ranked = "SELECT span_id FROM spans ORDER BY BM25_SCORE('timeout') DESC LIMIT 10";
+    assert!(db.query_as_role(ranked, Some("support")).unwrap().rows.is_empty());
 }
 
 #[test]

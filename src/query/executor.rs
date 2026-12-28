@@ -157359,9 +157359,14 @@ fn try_execute_cbo_hybrid_search(
         plan.hints.project_id.clone()
     };
 
+    // A replicated log entry matches the attribute name of a policy exactly, as when it was
+    // written; it then sees fewer rows, never more.
+    let exact_policy_names = log_entry_keeps_earlier_sql();
     let eval_row_passes = |row: &RowMap, ctx: &EvalContext| -> bool {
-        if !caller_is_admin
-            && !rls_policies.iter().all(|pol| {
+        let policies_hold = if caller_is_admin {
+            true
+        } else if exact_policy_names {
+            rls_policies.iter().all(|pol| {
                 row.get(&pol.filter_column)
                     .or_else(|| {
                         row.get("attributes")
@@ -157369,7 +157374,10 @@ fn try_execute_cbo_hybrid_search(
                     })
                     .is_some_and(|v| rls_value_matches(v, &pol.filter_value))
             })
-        {
+        } else {
+            row_satisfies_rls(row, rls_policies)
+        };
+        if !policies_hold {
             return false;
         }
         match &stmt.where_clause {
