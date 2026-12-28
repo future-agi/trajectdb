@@ -71767,20 +71767,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if ctx.has_eval_error() || !ctx.check_limits() {
                     return JsonValue::Null;
                 }
-                let expected_len = arrs[0].len();
-                if !crate::storage::custom_tables::ct_int_expr_legacy()
-                    && let Some((idx, bad)) = arrs
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find(|(_, a)| a.len() != expected_len)
-                {
-                    ctx.record_eval_error(DbError::InvalidArgument(format!(
-                        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function arrayZip has different array size ({} != {})",
-                        idx + 1,
-                        bad.len(),
-                        expected_len,
-                    )));
+                if !array_sizes_match("arrayZip", 1, &arrs, ctx) {
                     return JsonValue::Array(Vec::new());
                 }
                 let min_len = arrs.iter().map(|a| a.len()).min().unwrap_or(0);
@@ -74087,6 +74074,92 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
     JsonValue::Object(out)
 }
 
+/// `true` while this thread works on a statement of the replicated log: it applies the entry,
+/// checks it before the leader proposes it, or runs a part of either as a pool worker. Also `true`
+/// for a migration statement. The replicas of a shard can run different builds, so a rule that
+/// changes a value, a text or an error that such a statement can store stays off here.
+pub(crate) fn keeps_replicated_rules() -> bool {
+    crate::storage::custom_tables::ct_int_expr_legacy()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some()
+}
+
+/// The function name as ClickHouse writes it, for messages.
+fn array_higher_order_display_name(func: &str) -> &str {
+    match func {
+        "ARRAYMAP" => "arrayMap",
+        "ARRAYEXISTS" => "arrayExists",
+        "ARRAYALL" => "arrayAll",
+        "ARRAYFILTER" => "arrayFilter",
+        "ARRAYFIRST" => "arrayFirst",
+        "ARRAYFIRSTINDEX" => "arrayFirstIndex",
+        "ARRAYLAST" => "arrayLast",
+        "ARRAYLASTINDEX" => "arrayLastIndex",
+        "ARRAYCOUNT" => "arrayCount",
+        "ARRAYSUM" => "arraySum",
+        "ARRAYMIN" => "arrayMin",
+        "ARRAYMAX" => "arrayMax",
+        "ARRAYAVG" => "arrayAvg",
+        "ARRAYSORT" => "arraySort",
+        "ARRAYREVERSESORT" => "arrayReverseSort",
+        "ARRAYSPLIT" => "arraySplit",
+        "ARRAYFOLD" => "arrayFold",
+        other => other,
+    }
+}
+
+/// Refuse arrays of different lengths, as ClickHouse does for functions that walk several arrays
+/// side by side. `first_arg` is the 1-based position of `arrs[0]` in the call. Returns `false`
+/// after recording the error. Replicated apply keeps the earlier rule, which stops at the
+/// shortest array.
+fn array_sizes_match(func: &str, first_arg: usize, arrs: &[Vec<JsonValue>], ctx: &EvalContext) -> bool {
+    let Some(expected) = arrs.first().map(Vec::len) else {
+        return true;
+    };
+    let Some((idx, bad)) = arrs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| a.len() != expected)
+    else {
+        return true;
+    };
+    if keeps_replicated_rules() {
+        return true;
+    }
+    ctx.record_eval_error(DbError::InvalidArgument(format!(
+        "SIZES_OF_ARRAYS_DONT_MATCH: The argument {} of function {func} has different array size ({} != {expected})",
+        first_arg + idx,
+        bad.len(),
+    )));
+    false
+}
+
+/// Evaluate the array arguments of a lambda function, the first of them at 1-based position
+/// `first_arg`, and check that they have one length. A NULL argument has no length: it counts as
+/// an empty array, and the call has no elements to visit. Returns `None` after an error.
+fn eval_lambda_arrays(
+    func: &str,
+    first_arg: usize,
+    arr_exprs: &[Expr],
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Option<Vec<Vec<JsonValue>>> {
+    let mut any_null = false;
+    let arrays: Vec<Vec<JsonValue>> = arr_exprs
+        .iter()
+        .map(|a| {
+            let v = eval_expr(a, row, ctx);
+            any_null |= matches!(v, JsonValue::Null);
+            json_to_array_elements(&v)
+        })
+        .collect();
+    if ctx.has_eval_error() {
+        return None;
+    }
+    let func = array_higher_order_display_name(func);
+    (any_null || array_sizes_match(func, first_arg, &arrays, ctx)).then_some(arrays)
+}
+
 fn eval_array_higher_order(
     func: &str,
     args: &[Expr],
@@ -74128,18 +74201,15 @@ fn eval_array_higher_order(
         }
         let arr_exprs = &args[1..args.len() - 1];
         let args_mark = eval_thread_charged();
-        let arrays: Vec<Vec<JsonValue>> = arr_exprs
-            .iter()
-            .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
-            .collect();
+        let arrays = eval_lambda_arrays(func, 2, arr_exprs, row, ctx);
         let _release_args = EvalMemReleaseGuard::new(
             ctx,
             eval_thread_charged().saturating_sub(args_mark),
         );
-        if ctx.has_eval_error() {
+        let Some(arrays) = arrays else {
             ctx.release_eval_memory(acc_charged);
             return JsonValue::Null;
-        }
+        };
         let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
         let mut acc = init_val;
         for i in 0..len {
@@ -74198,17 +74268,15 @@ fn eval_array_higher_order(
         return empty_default();
     }
     let args_mark = eval_thread_charged();
-    let arrays: Vec<Vec<JsonValue>> = arr_args
-        .iter()
-        .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
-        .collect();
+    let first_arr_arg = 1 + usize::from(lambda_opt.is_some());
+    let arrays = eval_lambda_arrays(func, first_arr_arg, arr_args, row, ctx);
     let _release_args = EvalMemReleaseGuard::new(
         ctx,
         eval_thread_charged().saturating_sub(args_mark),
     );
-    if ctx.has_eval_error() {
+    let Some(arrays) = arrays else {
         return empty_default();
-    }
+    };
     let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
     let eval_at = |i: usize| -> JsonValue {
         if let Some((params, body)) = lambda_opt {

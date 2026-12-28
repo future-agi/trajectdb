@@ -1111,7 +1111,7 @@ fn test_pillar9_iceberg_v2_rest_catalog_and_external_parquet_iceberg_sql_join_se
     assert!(db
         .query_as_role("SELECT * FROM ext_pq", Some("role_ice_a"))
         .is_err());
-    // P0-5 Regression Guard: `i64::MIN % -1` and `ABS(i64::MIN)` NEVER panic!
+    // Regression guard: `i64::MIN % -1` and `ABS(i64::MIN)` NEVER panic!
     let min_mod = db
         .query("SELECT (-9223372036854775807 - 1) % -1, ABS(-9223372036854775807 - 1)")
         .unwrap();
