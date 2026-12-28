@@ -8392,6 +8392,26 @@ const LIVE_VIEW_PREFIX: &str = "/*__VIEW__*/";
 pub(crate) const CH_DIALECT_VIEW_PREFIX: &str = "/*__CH__*/";
 const MAX_LIVE_VIEW_DEPTH: usize = 8;
 
+/// Diagnostic counter of live-view SQL parses inside `validate_live_view_acyclic`
+/// (verifies memoized dependency walks parse each unique view definition once).
+static LIVE_VIEW_DEPENDENCY_PARSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn live_view_dependency_parse_count() -> usize {
+    LIVE_VIEW_DEPENDENCY_PARSES.load(AtomicOrdering::Relaxed)
+}
+
+fn check_active_query_exec_ctx() -> Result<()> {
+    ACTIVE_QUERY_EXEC_CTX.with(|cell| {
+        if let Some(qctx) = cell.borrow().as_ref() {
+            qctx.check()
+        } else {
+            Ok(())
+        }
+    })
+}
+
 pub(crate) fn strip_view_dialect_prefix(sql: &str) -> (&str, bool) {
     if let Some(rest) = sql.strip_prefix(CH_DIALECT_VIEW_PREFIX) {
         (rest, true)
@@ -9305,62 +9325,148 @@ fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -
         }
     }
 
-    let mut base_path: Vec<String> = ACTIVE_LIVE_VIEWS.with(|st| st.borrow().clone());
+    let base_active: Vec<String> = ACTIVE_LIVE_VIEWS.with(|st| st.borrow().clone());
     let root_low = root_name.to_ascii_lowercase();
-    if base_path.iter().any(|v| v == &root_low) {
+    if base_active.iter().any(|v| v == &root_low) {
         return Err(DbError::InvalidArgument(format!(
             "cyclic view definition detected involving view '{root_name}'"
         )));
     }
-    base_path.push(root_low);
-    if base_path.len() > MAX_LIVE_VIEW_DEPTH {
+    let root_depth = base_active.len() + 1;
+    if root_depth > MAX_LIVE_VIEW_DEPTH {
         return Err(DbError::InvalidArgument(format!(
             "view '{root_name}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
         )));
     }
 
-    let mut work: Vec<(String, Vec<String>)> = vec![(root_sql.to_string(), base_path)];
-    while let Some((sql, path)) = work.pop() {
-        let (parsed, _) = parse_view_sql_with_dialect(&sql)?;
-        let Statement::Select(sel) = parsed else {
-            continue;
-        };
-        let mut refs = Vec::new();
-        collect_select_table_refs(&sel, &HashSet::new(), &mut refs);
-        if refs.is_empty() {
-            continue;
+    struct LiveViewDfsState {
+        active: HashSet<String>,
+        completed: HashMap<String, (usize, String)>,
+        catalog_cache: HashMap<String, Option<String>>,
+    }
+
+    fn dfs_validate(
+        db: &TrajectDb,
+        view_name: &str,
+        view_low: &str,
+        view_sql: &str,
+        cur_depth: usize,
+        state: &mut LiveViewDfsState,
+    ) -> Result<(usize, String)> {
+        check_active_query_exec_ctx()?;
+        if cur_depth > MAX_LIVE_VIEW_DEPTH {
+            return Err(DbError::InvalidArgument(format!(
+                "view '{view_name}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+            )));
         }
-        let mut next_views: Vec<(String, String)> = Vec::new();
-        {
+        if let Some((sub_depth, deepest)) = state.completed.get(view_low) {
+            if cur_depth.saturating_sub(1).saturating_add(*sub_depth) > MAX_LIVE_VIEW_DEPTH {
+                return Err(DbError::InvalidArgument(format!(
+                    "view '{deepest}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+                )));
+            }
+            return Ok((*sub_depth, deepest.clone()));
+        }
+
+        LIVE_VIEW_DEPENDENCY_PARSES.fetch_add(1, AtomicOrdering::Relaxed);
+        let (parsed, _) = parse_view_sql_with_dialect(view_sql)?;
+        let mut refs = Vec::new();
+        match &parsed {
+            Statement::Select(sel) => collect_select_table_refs(sel, &HashSet::new(), &mut refs),
+            Statement::SetOp { .. } => {
+                let mut st_stack: Vec<&Statement> = vec![&parsed];
+                while let Some(st) = st_stack.pop() {
+                    match st {
+                        Statement::Select(sel) => {
+                            collect_select_table_refs(sel, &HashSet::new(), &mut refs)
+                        }
+                        Statement::SetOp { left, right, .. } => {
+                            st_stack.push(right);
+                            st_stack.push(left);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut unique_refs: Vec<(String, String)> = Vec::new();
+        let mut seen_direct: HashSet<String> = HashSet::new();
+        for rname in refs {
+            let rlow = rname.to_ascii_lowercase();
+            if seen_direct.insert(rlow.clone()) {
+                unique_refs.push((rname, rlow));
+            }
+        }
+
+        let missing: Vec<&str> = unique_refs
+            .iter()
+            .filter(|(_, rlow)| !state.catalog_cache.contains_key(rlow))
+            .map(|(_, rlow)| rlow.as_str())
+            .collect();
+        if !missing.is_empty() {
             let guard = db
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            for rname in refs {
-                let rlow = rname.to_ascii_lowercase();
-                if let Some(mv) = guard.eval_lsm.get_materialized_view(&rlow)?
-                    && let Some(dep_sql) = mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX)
-                {
-                    if path.iter().any(|v| v == &rlow) {
-                        return Err(DbError::InvalidArgument(format!(
-                            "cyclic view definition detected involving view '{rname}'"
-                        )));
+            for rlow in missing {
+                let dep_opt = guard
+                    .eval_lsm
+                    .get_materialized_view(rlow)?
+                    .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string));
+                state.catalog_cache.insert(rlow.to_string(), dep_opt);
+            }
+        }
+
+        let mut next_views: Vec<(String, String, String)> = Vec::new();
+        for (rname, rlow) in unique_refs {
+            if let Some(Some(dep_sql)) = state.catalog_cache.get(&rlow) {
+                if state.active.contains(&rlow) || rlow == view_low {
+                    return Err(DbError::InvalidArgument(format!(
+                        "cyclic view definition detected involving view '{rname}'"
+                    )));
+                }
+                if cur_depth >= MAX_LIVE_VIEW_DEPTH {
+                    return Err(DbError::InvalidArgument(format!(
+                        "view '{rname}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+                    )));
+                }
+                next_views.push((rname, rlow, dep_sql.clone()));
+            }
+        }
+
+        state.active.insert(view_low.to_string());
+        let mut best_sub_depth = 1usize;
+        let mut deepest_name = view_name.to_string();
+        for (rname, rlow, dep_sql) in next_views {
+            match dfs_validate(db, &rname, &rlow, &dep_sql, cur_depth + 1, state) {
+                Ok((child_depth, child_deepest)) => {
+                    let cand = 1usize.saturating_add(child_depth);
+                    if cand > best_sub_depth {
+                        best_sub_depth = cand;
+                        deepest_name = child_deepest;
                     }
-                    if path.len() >= MAX_LIVE_VIEW_DEPTH {
-                        return Err(DbError::InvalidArgument(format!(
-                            "view '{rname}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
-                        )));
-                    }
-                    next_views.push((rlow, dep_sql.to_string()));
+                }
+                Err(err) => {
+                    state.active.remove(view_low);
+                    return Err(err);
                 }
             }
         }
-        for (rlow, dep_sql) in next_views {
-            let mut next_path = path.clone();
-            next_path.push(rlow);
-            work.push((dep_sql, next_path));
-        }
+        state.active.remove(view_low);
+        state
+            .completed
+            .insert(view_low.to_string(), (best_sub_depth, deepest_name.clone()));
+        Ok((best_sub_depth, deepest_name))
     }
+
+    let mut state = LiveViewDfsState {
+        active: base_active.into_iter().collect(),
+        completed: HashMap::new(),
+        catalog_cache: HashMap::new(),
+    };
+    let _ = dfs_validate(db, root_name, &root_low, root_sql, root_depth, &mut state)?;
     Ok(())
 }
 
@@ -34966,10 +35072,53 @@ fn remap_sort_types_with_aliases(
     remapped
 }
 
-/// Infer lowercased output column names of `stmt` whose defining expression already evaluates to
-/// Unix nanoseconds (`CAST(... AS DateTime/DateTime64/Timestamp)`, `toDateTime*`, `toStartOf*`,
-/// `toDate`, `toMonday`, `DATE_TRUNC`, `TIME_BUCKET`, aggregates/conditionals over them, or
-/// columns propagated from an upstream CTE/derived-table/view `AlreadyUnixNs` column).
+type LiveViewSortMemoEntry = (HashMap<String, CustomColType>, HashMap<String, SortExprType>);
+
+struct ScopedLiveViewSchemaMemo {
+    ns_active: HashSet<String>,
+    ns_cache: HashMap<(String, String), (Vec<String>, HashSet<String>)>,
+    sub_active: HashSet<String>,
+    sub_cache: HashMap<(String, String), HashMap<String, CustomColType>>,
+    sort_active: HashSet<String>,
+    sort_cache: HashMap<(String, String), LiveViewSortMemoEntry>,
+}
+
+thread_local! {
+    static LIVE_VIEW_SCHEMA_MEMO: std::cell::RefCell<Option<ScopedLiveViewSchemaMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_live_view_schema_memo<R>(f: impl FnOnce() -> R) -> R {
+    let installed = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+        let mut b = cell.borrow_mut();
+        if b.is_none() {
+            *b = Some(ScopedLiveViewSchemaMemo {
+                ns_active: HashSet::new(),
+                ns_cache: HashMap::new(),
+                sub_active: HashSet::new(),
+                sub_cache: HashMap::new(),
+                sort_active: HashSet::new(),
+                sort_cache: HashMap::new(),
+            });
+            true
+        } else {
+            false
+        }
+    });
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if self.0 {
+                LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+    }
+    let _reset = Reset(installed);
+    f()
+}
+
 fn infer_select_already_ns_cols(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -35038,21 +35187,52 @@ fn infer_select_already_ns_cols(
                     let raw_sql = raw_sql.to_string();
                     let vcols = mv.columns.clone();
                     drop(guard);
-                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
-                    {
-                        let inner = infer_inner_ns(db, &vsel, ctes, local_cte_ns, depth + 1);
-                        if !vcols.is_empty() {
-                            let pnames = proj_output_names(&vsel);
-                            if pnames.len() == vcols.len() {
-                                orig_cols = vcols.clone();
-                                tbl_ns = remap_already_ns_with_aliases(&inner, &pnames, &vcols);
-                            } else {
-                                orig_cols = pnames;
-                                tbl_ns = inner;
+                    let cache_key = (low.clone(), raw_sql.clone());
+                    let cached = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|m| m.ns_cache.get(&cache_key).cloned())
+                    });
+                    if let Some((c_cols, c_ns)) = cached {
+                        orig_cols = c_cols;
+                        tbl_ns = c_ns;
+                    } else {
+                        let entered = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                            cell.borrow_mut()
+                                .as_mut()
+                                .is_none_or(|m| m.ns_active.insert(low.clone()))
+                        });
+                        if entered {
+                            if check_active_query_exec_ctx().is_ok()
+                                && let Ok((Statement::Select(vsel), _)) =
+                                    parse_view_sql_with_dialect(&raw_sql)
+                            {
+                                let inner = infer_inner_ns(db, &vsel, ctes, &HashMap::new(), depth + 1);
+                                if !vcols.is_empty() {
+                                    let pnames = proj_output_names(&vsel);
+                                    if pnames.len() == vcols.len() {
+                                        orig_cols = vcols.clone();
+                                        tbl_ns = remap_already_ns_with_aliases(&inner, &pnames, &vcols);
+                                    } else {
+                                        orig_cols = pnames;
+                                        tbl_ns = inner;
+                                    }
+                                } else {
+                                    orig_cols = proj_output_names(&vsel);
+                                    tbl_ns = inner;
+                                }
+                                LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                    if let Some(m) = cell.borrow_mut().as_mut() {
+                                        m.ns_cache
+                                            .insert(cache_key, (orig_cols.clone(), tbl_ns.clone()));
+                                    }
+                                });
                             }
-                        } else {
-                            orig_cols = proj_output_names(&vsel);
-                            tbl_ns = inner;
+                            LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                if let Some(m) = cell.borrow_mut().as_mut() {
+                                    m.ns_active.remove(&low);
+                                }
+                            });
                         }
                     }
                 }
@@ -35174,7 +35354,7 @@ fn infer_select_already_ns_cols(
         out
     }
 
-    infer_inner_ns(db, stmt, ctes, &HashMap::new(), depth)
+    with_live_view_schema_memo(|| infer_inner_ns(db, stmt, ctes, &HashMap::new(), depth))
 }
 fn infer_select_subscript_types(
     db: &TrajectDb,
@@ -35236,29 +35416,58 @@ fn infer_select_subscript_types(
                     let raw_sql = raw_sql.to_string();
                     let vcols = mv.columns.clone();
                     drop(guard);
-                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
-                    {
-                        let inner = infer_inner(db, &vsel, ctes, local_cte_types, depth + 1);
-                        if !vcols.is_empty() {
-                            let proj_names: Vec<String> = vsel
-                                .projections
-                                .iter()
-                                .filter_map(|p| match p {
-                                    SelectItem::Expr { expr, alias } => Some(
-                                        alias
-                                            .clone()
-                                            .unwrap_or_else(|| default_expr_name(expr)),
-                                    ),
-                                    SelectItem::Wildcard => None,
-                                })
-                                .collect();
-                            if proj_names.len() == vcols.len() {
-                                tbl_types = remap_col_types_with_aliases(&inner, &proj_names, &vcols);
-                            } else {
-                                tbl_types = inner;
+                    let cache_key = (low.clone(), raw_sql.clone());
+                    let cached = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|m| m.sub_cache.get(&cache_key).cloned())
+                    });
+                    if let Some(c_types) = cached {
+                        tbl_types = c_types;
+                    } else {
+                        let entered = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                            cell.borrow_mut()
+                                .as_mut()
+                                .is_none_or(|m| m.sub_active.insert(low.clone()))
+                        });
+                        if entered {
+                            if check_active_query_exec_ctx().is_ok()
+                                && let Ok((Statement::Select(vsel), _)) =
+                                    parse_view_sql_with_dialect(&raw_sql)
+                            {
+                                let inner = infer_inner(db, &vsel, ctes, &HashMap::new(), depth + 1);
+                                if !vcols.is_empty() {
+                                    let proj_names: Vec<String> = vsel
+                                        .projections
+                                        .iter()
+                                        .filter_map(|p| match p {
+                                            SelectItem::Expr { expr, alias } => Some(
+                                                alias
+                                                    .clone()
+                                                    .unwrap_or_else(|| default_expr_name(expr)),
+                                            ),
+                                            SelectItem::Wildcard => None,
+                                        })
+                                        .collect();
+                                    if proj_names.len() == vcols.len() {
+                                        tbl_types = remap_col_types_with_aliases(&inner, &proj_names, &vcols);
+                                    } else {
+                                        tbl_types = inner;
+                                    }
+                                } else {
+                                    tbl_types = inner;
+                                }
+                                LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                    if let Some(m) = cell.borrow_mut().as_mut() {
+                                        m.sub_cache.insert(cache_key, tbl_types.clone());
+                                    }
+                                });
                             }
-                        } else {
-                            tbl_types = inner;
+                            LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                if let Some(m) = cell.borrow_mut().as_mut() {
+                                    m.sub_active.remove(&low);
+                                }
+                            });
                         }
                     }
                 }
@@ -35355,7 +35564,7 @@ fn infer_select_subscript_types(
         out
     }
 
-    infer_inner(db, stmt, ctes, &HashMap::new(), depth)
+    with_live_view_schema_memo(|| infer_inner(db, stmt, ctes, &HashMap::new(), depth))
 }
 
 /// One `FROM` or `JOIN` source of a statement for map-subscript binding: the lowercase names a
@@ -84180,41 +84389,74 @@ fn infer_select_sort_types(
                     let raw_sql = raw_sql.to_string();
                     let vcols = mv.columns.clone();
                     drop(guard);
-                    if let Ok((Statement::Select(vsel), _)) = parse_view_sql_with_dialect(&raw_sql)
-                    {
-                        let inner_col = infer_select_subscript_types(db, &vsel, ctes, depth + 1);
-                        let inner_sort = infer_inner(db, &vsel, ctes, local_cte_types, depth + 1).1;
-                        if !vcols.is_empty() {
-                            let proj_names: Vec<String> = vsel
-                                .projections
-                                .iter()
-                                .filter_map(|p| match p {
-                                    SelectItem::Expr { expr, alias } => Some(
-                                        alias
-                                            .clone()
-                                            .unwrap_or_else(|| default_expr_name(expr)),
-                                    ),
-                                    SelectItem::Wildcard => None,
-                                })
-                                .collect();
-                            if proj_names.len() == vcols.len() {
-                                tbl_col = remap_col_types_with_aliases(
-                                    &inner_col,
-                                    &proj_names,
-                                    &vcols,
-                                );
-                                tbl_sort = remap_sort_types_with_aliases(
-                                    &inner_sort,
-                                    &proj_names,
-                                    &vcols,
-                                );
-                            } else {
-                                tbl_col = inner_col;
-                                tbl_sort = inner_sort;
+                    let cache_key = (low.clone(), raw_sql.clone());
+                    let cached = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|m| m.sort_cache.get(&cache_key).cloned())
+                    });
+                    if let Some((c_col, c_sort)) = cached {
+                        tbl_col = c_col;
+                        tbl_sort = c_sort;
+                    } else {
+                        let entered = LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                            cell.borrow_mut()
+                                .as_mut()
+                                .is_none_or(|m| m.sort_active.insert(low.clone()))
+                        });
+                        if entered {
+                            if check_active_query_exec_ctx().is_ok()
+                                && let Ok((Statement::Select(vsel), _)) =
+                                    parse_view_sql_with_dialect(&raw_sql)
+                            {
+                                let inner_col =
+                                    infer_select_subscript_types(db, &vsel, ctes, depth + 1);
+                                let inner_sort =
+                                    infer_inner(db, &vsel, ctes, &HashMap::new(), depth + 1).1;
+                                if !vcols.is_empty() {
+                                    let proj_names: Vec<String> = vsel
+                                        .projections
+                                        .iter()
+                                        .filter_map(|p| match p {
+                                            SelectItem::Expr { expr, alias } => Some(
+                                                alias
+                                                    .clone()
+                                                    .unwrap_or_else(|| default_expr_name(expr)),
+                                            ),
+                                            SelectItem::Wildcard => None,
+                                        })
+                                        .collect();
+                                    if proj_names.len() == vcols.len() {
+                                        tbl_col = remap_col_types_with_aliases(
+                                            &inner_col,
+                                            &proj_names,
+                                            &vcols,
+                                        );
+                                        tbl_sort = remap_sort_types_with_aliases(
+                                            &inner_sort,
+                                            &proj_names,
+                                            &vcols,
+                                        );
+                                    } else {
+                                        tbl_col = inner_col;
+                                        tbl_sort = inner_sort;
+                                    }
+                                } else {
+                                    tbl_col = inner_col;
+                                    tbl_sort = inner_sort;
+                                }
+                                LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                    if let Some(m) = cell.borrow_mut().as_mut() {
+                                        m.sort_cache
+                                            .insert(cache_key, (tbl_col.clone(), tbl_sort.clone()));
+                                    }
+                                });
                             }
-                        } else {
-                            tbl_col = inner_col;
-                            tbl_sort = inner_sort;
+                            LIVE_VIEW_SCHEMA_MEMO.with(|cell| {
+                                if let Some(m) = cell.borrow_mut().as_mut() {
+                                    m.sort_active.remove(&low);
+                                }
+                            });
                         }
                     }
                 }
@@ -84422,7 +84664,7 @@ fn infer_select_sort_types(
         (pos, out_map)
     }
 
-    infer_inner(db, stmt, ctes, &HashMap::new(), depth)
+    with_live_view_schema_memo(|| infer_inner(db, stmt, ctes, &HashMap::new(), depth))
 }
 
 fn infer_setop_branch_types(
