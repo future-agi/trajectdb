@@ -15555,11 +15555,19 @@ impl ShardRaftGroup {
                     // Spans sent in several live rows: join the rows as a read would, compare the
                     // joined span, and import it below as one row. Imported one by one, a second
                     // row at the same version would be skipped as a repeat of the first.
-                    let mut rows_to_join = if cold_detached {
-                        HashMap::new()
-                    } else {
-                        snapshot_rows::rows_to_join(&seen_span_keys)
-                    };
+                    let mut rows_to_join = snapshot_rows::rows_to_join(&seen_span_keys);
+                    if cold_detached {
+                        if let Some(first) = rows_to_join.keys().next() {
+                            eprintln!(
+                                "[trajectdb][multi-raft][shard={}] snapshot rows of {} span(s) are not joined while cold segments are detached, for example {}/{}; a span can lack its later rows or show values from before a delete until an install with the cold store attached",
+                                self.shard_id,
+                                rows_to_join.len(),
+                                first.trace_id.to_hex(),
+                                first.span_id.to_hex(),
+                            );
+                        }
+                        rows_to_join.clear();
+                    }
                     if !rows_to_join.is_empty() {
                         if session.apply_level
                             >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
