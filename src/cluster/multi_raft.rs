@@ -59,6 +59,8 @@ use crate::server::http::{
     HttpResponse,
 };
 
+mod lake_admission;
+
 const SNAPSHOT_FORMAT_TAG: &str = "trajectdb_multi_raft_snap_v1";
 /// Snapshot payload version written by this build. Version 3 marks payloads whose keyed
 /// namespaces carry deletes (dropped roles, API keys, RLS policies, views). Version 2 was also
@@ -22100,7 +22102,11 @@ impl ShardRaftGroup {
                 if materialized != *sql {
                     *sql = materialized;
                 }
-                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest) {
+                if let Some(frozen) = lake_admission::ddl(
+                    &self.db, sql, caller_role.as_deref(), kms_level, propose_deadline,
+                )? {
+                    *sql = frozen;
+                } else if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest) {
                     let sql_texts =
                         vec![(sql.clone(), crate::query::lexer::SqlDialect::Standard)];
                     let has_work = {
@@ -23591,7 +23597,33 @@ impl ShardRaftGroup {
                     }
                     pending_lww_spans = Some(extracted);
                 }
-                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest)
+                // Inspect the final request before any trial. The source read itself is the
+                // trial for frozen membership queries, so no re-entry can fetch it again.
+                let mut lake_frozen = false;
+                if !texts.is_empty()
+                    && materialized_builtin_insert_body.is_none()
+                    && deferred_http_write_precheck_err.is_none()
+                {
+                    let mut final_req = auth_req.clone();
+                    final_req.query.clone_from(query);
+                    final_req.body = base64_decode(body_b64)?;
+                    match lake_admission::http(
+                        &self.db, &final_req, &verified, effective_level, propose_deadline,
+                    ) {
+                        Ok(Some(body)) => {
+                            *body_b64 = base64_encode(&body);
+                            lake_frozen = true;
+                            pre_check_apply_level = Some(effective_level);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            deferred_http_write_precheck_err = Some(err);
+                            pre_check_apply_level = Some(effective_level);
+                        }
+                    }
+                }
+                if !lake_frozen
+                    && matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest)
                     && deferred_http_write_precheck_err.is_none()
                     && auth_req.path.trim_end_matches('/') != "/mcp"
                 {
@@ -23935,6 +23967,16 @@ impl ShardRaftGroup {
                     stamp_level,
                 )? {
                     pre_check_apply_level = Some(stamp_level);
+                }
+                // A different SQL split or source at the new level requires rebuilding
+                // the command from its original bytes, outside the append fence.
+                if lake_admission::http(
+                    &self.db, &req_copy, &principal_copy, stamp_level, propose_deadline,
+                )?.is_some() {
+                    *apply_level_changed = true;
+                    return Err(DbError::ResourceExhausted(
+                        "apply level changed during source materialization, retry write".into(),
+                    ));
                 }
                 let (new_erasure, new_unverified, new_compaction, new_touches_enum) = self
                     .pre_check_replicated_migration_http_write(
@@ -169573,23 +169615,47 @@ mod shared_refusal_tests {
         );
         let commit_before = cluster.node(li).shard_status(0).unwrap().commit_index;
 
-        // Submit rollback on a helper thread: #447 raises the router proposal floor to 120 s for
-        // rollback statements carrying a subquery, which exceeds this test's 60 s auto-repair
-        // grace window if awaited synchronously while the halted leader waits to commit.
-        let router_for_rb = Arc::clone(&cluster.router);
-        let rb_bytes = rb_body.into_bytes();
-        let rb_handle = thread::spawn(move || {
-            router_for_rb.propose_local_http_write_quorum(
-                0,
-                "POST".into(),
-                "/api/v1/admin/migrations/rollback".into(),
-                String::new(),
-                &rb_bytes,
-                sr_admin_headers(),
-                None,
-                Duration::from_millis(800),
-            )
-        });
+        let leader = cluster.group(li);
+        let before = leader.runtime.lock().unwrap().node.last_log_index();
+        let refused = cluster.try_propose_http(
+            "POST", "/api/v1/admin/migrations/rollback", "", rb_body.as_bytes(),
+            sr_admin_headers(), Duration::from_secs(10),
+        );
+        assert!(refused.is_err(), "new rollback must resolve its source on the leader");
+        assert_eq!(leader.runtime.lock().unwrap().node.last_log_index(), before);
+        assert!(cluster.db(li).migrations().get_applied("v_rb_lake_root").unwrap().is_some());
+        cluster.assert_no_stop_no_copy();
+
+        // Simulate a rollback committed by an earlier leader. Its logged statement
+        // must still follow the existing apply-level behavior on every replica.
+        let legacy_index = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let term = rt.node.current_term;
+            let bytes = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: term,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                body_b64: base64_encode(rb_body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(ReplicatedPrincipal {
+                    actor: "admin_super".into(),
+                    resolved_role: Some("admin_super".into()),
+                    is_admin: true,
+                    is_superuser: true,
+                    can_write: true,
+                    tenant_scopes: Vec::new(),
+                    unscoped_single_tenant: false,
+                    auth_method: "api_key".into(),
+                }),
+            }.to_log_bytes(rt.effective_apply_level());
+            let idx = rt.node.propose(bytes).unwrap();
+            rt.locally_proposed_entries.insert(idx, term);
+            idx
+        };
+        cluster.node(li).manager().wake_peers();
+        cluster.node(li).manager().notify_applier();
 
         let dl = Instant::now() + Duration::from_secs(15);
         let rb_idx = loop {
@@ -169654,14 +169720,55 @@ mod shared_refusal_tests {
             ],
             "halted leader without lake root must not have deleted Paris"
         );
-        // Stop the cluster so the leader-trial rollback RPC returns immediately, and confirm it
-        // never succeeded with a recorded 500 receipt.
-        drop(cluster);
-        let res = rb_handle.join().unwrap();
-        assert!(
-            res.is_err(),
-            "leader without lake root must stop instead of recording 500 on rollback: {res:?}"
+        assert_eq!(rb_idx, legacy_index);
+    }
+
+    #[test]
+    fn external_membership_is_frozen_before_http_replication() {
+        let cluster = SrCluster::spawn("lake_membership", [None, None, None], None, 60_000);
+        for sql in [
+            "CREATE TABLE lake_dst (id Int64) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO lake_dst (id) VALUES (1), (2), (3)",
+        ] {
+            let receipt = cluster.propose_sql_http(sql, sr_admin_headers());
+            assert_eq!(receipt.http_status, Some(200));
+            cluster.wait_all_applied(receipt.index, Duration::from_secs(10));
+        }
+        let li = cluster.leader_idx();
+        let root = cluster.dir.join("lake_root");
+        let path = root.join("source.parquet");
+        write_test_parquet_i64(&path, "id", &[1, 1, 3]);
+        let uri = crate::storage::iceberg::local_file_uri(&path);
+        for i in 0..3 {
+            use crate::storage::external_lake::ExternalAccessPolicy;
+            let policy = if i == li {
+                ExternalAccessPolicy::with_local_root(&root)
+            } else {
+                ExternalAccessPolicy::fail_closed()
+            };
+            cluster.db(i).set_external_access_policy(policy).unwrap();
+        }
+        let sql = format!(
+            "DELETE FROM lake_dst WHERE id IN (SELECT p.id FROM parquet('{uri}') p)"
         );
+        let receipt = cluster.propose_sql_http(&sql, sr_admin_headers());
+        assert_eq!(receipt.http_status, Some(200));
+        fs::remove_file(&path).unwrap();
+        cluster.wait_all_applied(receipt.index, Duration::from_secs(10));
+        for i in 0..3 {
+            let group = cluster.group(i);
+            let rt = group.runtime.lock().unwrap();
+            let entry = rt.node.log.iter().find(|e| e.index == receipt.index).unwrap();
+            let parsed = json::parse(std::str::from_utf8(&entry.command).unwrap()).unwrap();
+            let encoded = parsed.get("body_b64").and_then(JsonValue::as_str).unwrap();
+            let body = String::from_utf8(base64_decode(encoded).unwrap()).unwrap();
+            assert!(!body.contains("parquet") && !body.contains(&uri), "{body}");
+            drop(rt);
+            assert_eq!(
+                cluster.db(i).query("SELECT id FROM lake_dst ORDER BY id").unwrap().rows,
+                vec![vec![JsonValue::Int(2)]],
+            );
+        }
     }
 
     fn rb_json_body(version: &str, sqls: &[&str]) -> Vec<u8> {
