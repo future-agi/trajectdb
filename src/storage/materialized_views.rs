@@ -6460,6 +6460,11 @@ impl MaterializedViewCatalog {
         } else {
             Vec::new()
         };
+        let unsettled = if read_only {
+            Vec::new()
+        } else {
+            populate::recover_interrupted_populate_dirs(&data_dir, &states_dir, &defs, active_kr)?
+        };
 
         let mut mvs = HashMap::new();
         for def in defs {
@@ -6591,6 +6596,12 @@ impl MaterializedViewCatalog {
                     }
                 }
             }
+            if unsettled.iter().any(|(view, _)| *view == loaded.def.name) {
+                eprintln!(
+                    "[trajectdb] WARN: materialized view '{}' was in use after an interrupted CREATE ... POPULATE, so its groups may not fit its definition; rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                    loaded.def.name
+                );
+            }
             if !read_only {
                 let _ = cleanup_mv_seen_sst_files(
                     &states_dir,
@@ -6648,6 +6659,9 @@ impl MaterializedViewCatalog {
         // after all version checks and WAL replay have succeeded.
         if migrate {
             catalog.flush()?;
+        }
+        for (_, folder) in &unsettled {
+            populate::remove_staging(folder);
         }
         Ok(catalog)
     }
