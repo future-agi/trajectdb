@@ -98670,7 +98670,7 @@ impl VjAcc {
                 if let Some(s) = s_opt
                     && cur.as_deref().is_none_or(|c| s < c)
                 {
-                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
+                    budget.replace_text(cur.as_deref(), s)?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -98685,7 +98685,7 @@ impl VjAcc {
                 if let Some(s) = s_opt
                     && cur.as_deref().is_none_or(|c| s > c)
                 {
-                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
+                    budget.replace_text(cur.as_deref(), s)?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -98934,7 +98934,7 @@ impl VjAcc {
                 if let Some(s) = tables[col.rel].cols[col.col].str_at(rows[col.rel])
                     && cur.as_deref().is_none_or(|c| s < c)
                 {
-                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
+                    budget.replace_text(cur.as_deref(), s)?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -98942,7 +98942,7 @@ impl VjAcc {
                 if let Some(s) = tables[col.rel].cols[col.col].str_at(rows[col.rel])
                     && cur.as_deref().is_none_or(|c| s > c)
                 {
-                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
+                    budget.replace_text(cur.as_deref(), s)?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -101146,6 +101146,20 @@ impl<'a> VjBudget<'a> {
             if self.ctx.max_memory_bytes > 0 {
                 self.held.fetch_add(bytes, AtomicOrdering::Relaxed);
             }
+        }
+        Ok(())
+    }
+
+    /// Charge an accumulator that keeps one text for the text it holds next.
+    #[inline]
+    fn replace_text(&self, old: Option<&str>, new: &str) -> Result<()> {
+        let old = old.map_or(0, str::len);
+        if new.len() >= old {
+            return self.reserve(new.len() - old);
+        }
+        if !self.exempt && self.ctx.max_memory_bytes > 0 {
+            self.held.fetch_sub(old - new.len(), AtomicOrdering::Relaxed);
+            self.ctx.release_memory(old - new.len());
         }
         Ok(())
     }
@@ -109139,6 +109153,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             let join_legacy = join_exact_int_agg_legacy();
             let parent_budget = crate::storage::custom_tables::current_ct_query_budget();
             let parent_check = active_query_check_to_pin();
+            // Pattern filters pushed into the loads check this hook, not the query context.
+            let regex_hook = crate::query::regex::current_abort_hook();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
                 std::thread::scope(|s| {
@@ -109148,8 +109164,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                             let load_fn = &load_dim_table;
                             let budget_pin = parent_budget.clone();
                             let check_pin = parent_check.clone();
+                            let regex_pin = regex_hook.clone();
                             s.spawn(move || {
                                 let _budget = crate::storage::custom_tables::enter_ct_query_budget(budget_pin);
+                                let _regex_guard = regex_pin.map(|(deadline, cancel, tripped)| {
+                                    crate::query::regex::install_abort_shared(deadline, cancel, tripped)
+                                });
                                 let _epoch_guard =
                                     crate::cluster::apply_level::LegacyEpochCompareScope::enter(
                                         legacy_epoch,
@@ -114000,7 +114020,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             lr: usize,
             rtbl: &CtTypedColumnarTable,
             rr: Option<usize>,
-        ) {
+            budget: &VjBudget<'_>,
+        ) -> Result<()> {
             match (self, spec) {
                 (Self::Count(c), LjAggSpec::CountStar) => *c += 1,
                 (Self::Count(c), LjAggSpec::CountCol(col)) => {
@@ -114198,6 +114219,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     if let Some(s) = s_opt
                         && cur.as_deref().is_none_or(|c| s < c)
                     {
+                        budget.replace_text(cur.as_deref(), s)?;
                         *cur = Some(s.to_string());
                     }
                 }
@@ -114212,11 +114234,13 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     if let Some(s) = s_opt
                         && cur.as_deref().is_none_or(|c| s > c)
                     {
+                        budget.replace_text(cur.as_deref(), s)?;
                         *cur = Some(s.to_string());
                     }
                 }
                 _ => {}
             }
+            Ok(())
         }
 
         fn merge(&mut self, other: Self) {
@@ -114954,7 +114978,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 match &mut state {
                     LjWorkerState::Ungrouped(accs) => {
                         for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
-                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr);
+                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr, &budget)?;
                         }
                     }
                     LjWorkerState::Grouped(map) => {
@@ -115004,7 +115028,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                                 .or_insert_with(|| agg_specs_ref.iter().map(LjAcc::new_for).collect())
                         };
                         for (acc, spec) in accs.iter_mut().zip(agg_specs_ref) {
-                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr);
+                            acc.add_row(spec, &tile, lr, right_tbl_ref, rr, &budget)?;
                         }
                     }
                 }
@@ -181938,6 +181962,122 @@ SQL: {stmt}"));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Two filtered dimensions load on threads of their own. Their patterns can see that the
+    /// query has ended only through the hook of the caller.
+    #[test]
+    fn vectorized_join_dimension_loaders_stop_with_the_pattern_hook() {
+        let (dir, db) = open_unhooked_test_db("vectorized_join_abort");
+        for sql in [
+            "CREATE TABLE fact (k1 Int64, k2 Int64) ENGINE = MergeTree ORDER BY k1",
+            "CREATE TABLE d1 (k Int64, w Int64, s String) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE d2 (k Int64, w Int64, s String) ENGINE = MergeTree ORDER BY k",
+        ] {
+            db.query(sql).unwrap();
+        }
+        let int = |name: &str, v: i64| (name.to_string(), JsonValue::Int(v));
+        let facts = (0..256).map(|i| RowMap::from([int("k1", i % 32), int("k2", i % 32)]));
+        db.custom_tables().insert_rows("fact", facts.collect()).unwrap();
+        for dim in ["d1", "d2"] {
+            let rows = (0..32).map(|i| {
+                let text = JsonValue::String(format!("{}{i}by", "a".repeat(4096)));
+                RowMap::from([int("k", i), int("w", 1), ("s".to_string(), text)])
+            });
+            db.custom_tables().insert_rows(dim, rows.collect()).unwrap();
+        }
+        for table in ["fact", "d1", "d2"] {
+            db.custom_tables().flush_table(table).unwrap();
+        }
+        let sql = "SELECT count(*), sum(a.w) FROM fact f INNER JOIN d1 a ON f.k1 = a.k \
+                   INNER JOIN d2 b ON f.k2 = b.k WHERE a.s LIKE '%a_b%y' AND b.s LIKE '%a_b%y'";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected select");
+        };
+        let run = || {
+            let qc = QueryExecutionContext::new(None, 64 << 20, None);
+            try_execute_vectorized_ctseg_join_agg(
+                &db, &stmt, "fact", &CteMap::new(), None, true, None, true, &[], &[],
+                &EvalContext::default(), &qc, &mut None, Instant::now(),
+            )
+        };
+        let rows = run().unwrap().expect("expected a vectorized join").rows;
+        assert_eq!(rows, vec![vec![JsonValue::Int(80), JsonValue::Int(80)]]);
+        for cancelled in [false, true] {
+            let tripped = Arc::new(AtomicBool::new(false));
+            let hook = crate::query::regex::install_abort_shared(
+                None,
+                Arc::new(AtomicBool::new(cancelled)),
+                Arc::clone(&tripped),
+            );
+            let _ = run();
+            drop(hook);
+            assert_eq!(tripped.load(AtomicOrdering::Relaxed), cancelled);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vectorized_join_governs_left_join_string_extrema() {
+        let (dir, db) = open_unhooked_test_db("left_join_extrema");
+        db.query("CREATE TABLE l (k Int64, g Int64, s String) ENGINE = MergeTree ORDER BY k").unwrap();
+        db.query("CREATE TABLE r (k Int64, w Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+        let text = |i: i64| format!("{i:03}{}", "x".repeat(16 << 10));
+        let rows = (0..32).map(|i| {
+            RowMap::from([
+                ("k".into(), JsonValue::Int(i)),
+                ("g".into(), JsonValue::Int(i)),
+                ("s".into(), JsonValue::String(text(i))),
+            ])
+        });
+        db.custom_tables().insert_rows("l", rows.collect()).unwrap();
+        db.query("INSERT INTO r VALUES (1, 10), (2, 20)").unwrap();
+        for table in ["l", "r"] {
+            db.custom_tables().flush_table(table).unwrap();
+        }
+        let sql = "SELECT x.g, min(x.s), max(x.s), sum(y.w) FROM l x LEFT JOIN r y ON x.k = y.k \
+                   GROUP BY x.g ORDER BY x.g";
+        let run = |limit: usize| {
+            let qc = QueryExecutionContext::new(None, limit, None);
+            qc.reserve_memory(17).unwrap();
+            let before = TL_CT_LEFT_JOIN_AGG_HITS.with(std::cell::Cell::get);
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let result = execute_statement_with_ctx(&db, stmt, None, "", &qc);
+            assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+            let vectorized = TL_CT_LEFT_JOIN_AGG_HITS.with(std::cell::Cell::get) > before;
+            assert_eq!(vectorized, result.is_ok(), "expected the vectorized left join");
+            result
+        };
+        let rows = run(8 << 20).unwrap().rows;
+        assert_eq!(rows.len(), 32);
+        assert_eq!(rows[2][1..], [
+            JsonValue::String(text(2)), JsonValue::String(text(2)), JsonValue::Int(20),
+        ]);
+        // The result alone takes 1 MiB. The two texts that each group holds take as much again.
+        assert!(matches!(run(1800 << 10), Err(DbError::ResourceExhausted(_))));
+
+        // An accumulator is charged for the one text it holds, not for all it has held.
+        let qc = QueryExecutionContext::new(None, 1000, None);
+        qc.reserve_memory(17).unwrap();
+        {
+            let budget = VjBudget::new(&qc);
+            let mut held: Option<String> = None;
+            for n in 0..64 {
+                let next = "t".repeat(if n % 2 == 0 { 900 } else { 10 });
+                budget.replace_text(held.as_deref(), &next).unwrap();
+                assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17 + next.len());
+                held = Some(next);
+            }
+            assert!(budget.replace_text(held.as_deref(), &"t".repeat(984)).is_err());
+        }
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+        let unlimited = QueryExecutionContext::new(None, 0, None);
+        VjBudget::new(&unlimited).replace_text(Some("long text"), "short").unwrap();
+        assert_eq!(unlimited.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn db_inner_no_nested_read_custom_join_count_star_with_role() {
         let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt");

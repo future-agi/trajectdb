@@ -32691,10 +32691,15 @@ impl CustomTableStore {
                         crate::query::executor::array_temporal_norm_legacy_to_pin();
                     let qcheck_opt = crate::query::executor::active_query_check_to_pin();
                     let budget_pin = current_ct_query_budget();
+                    // LIKE filters check this hook, not the query budget.
+                    let regex_pin = crate::query::regex::current_abort_hook();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
                                 let _budget = enter_ct_query_budget(budget_pin);
+                                let _regex_guard = regex_pin.map(|(deadline, cancel, tripped)| {
+                                    crate::query::regex::install_abort_shared(deadline, cancel, tripped)
+                                });
                                 let _epoch_guard =
                                     crate::cluster::apply_level::LegacyEpochCompareScope::enter(
                                         legacy_epoch,
@@ -153687,6 +153692,65 @@ mod maintenance_io_concurrency_tests {
             drop(store);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Side B of a self join on a remote segment filters on a thread of its own. A pattern there
+    /// has to stop with the query, which it can only see through the hook of the caller.
+    #[test]
+    fn remote_self_join_side_b_stops_with_the_pattern_hook() {
+        use crate::storage::object_store::InMemoryObjectStore;
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_remote_self_join_abort_{}", generate_table_uuid()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        let columns = ["k", "svc_a", "svc_b"].map(|c| CustomColDef::new(c, CustomColType::String));
+        let engine = CustomTableEngine::MergeTree;
+        let schema = CustomTableSchema::new("sj_abort", columns.to_vec(), engine, vec!["k".into()]);
+        store.create_table(schema, false).unwrap();
+        let rows = (0..64).map(|i| {
+            CustomRow::from([
+                ("k".to_string(), JsonValue::String(format!("k{i}"))),
+                ("svc_a".to_string(), JsonValue::String("alpha".into())),
+                ("svc_b".to_string(), JsonValue::String(format!("{}{i}by", "a".repeat(4096)))),
+            ])
+        });
+        store.insert_rows("sj_abort", rows.collect()).unwrap();
+        store.flush_table("sj_abort").unwrap();
+        let remote: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        {
+            let lease = store.tables.lease("sj_abort", false).unwrap();
+            let mut state = lease.edit("sj_abort").unwrap();
+            let CtsegSource::Local(path) = state.segments[0].source.clone() else {
+                panic!("expected a local segment");
+            };
+            let object_key = "ct/sj_abort/seg_1.ctseg".to_string();
+            remote.put(&object_key, &fs::read(path).unwrap()).unwrap();
+            state.segments[0].source = CtsegSource::Remote { store: remote, object_key };
+        }
+        // Side A has no pattern, so only the worker can notice the cancelled query.
+        let a_preds = [CtColPred::EqStr("svc_a".into(), "alpha".into())];
+        let b_preds = [CtColPred::Like {
+            col: "svc_b".into(),
+            pattern: "%a_b%y".into(),
+            case_insensitive: false,
+            negated: false,
+        }];
+        let join = || {
+            store.execute_self_join_distinct_str_keys("sj_abort", false, &a_preds, &b_preds, "k", true)
+        };
+        assert_eq!(join().unwrap(), Some(10), "one digit between the letters");
+        for cancelled in [false, true] {
+            let tripped = Arc::new(AtomicBool::new(false));
+            let hook = crate::query::regex::install_abort_shared(
+                None,
+                Arc::new(AtomicBool::new(cancelled)),
+                Arc::clone(&tripped),
+            );
+            let _ = join();
+            drop(hook);
+            assert_eq!(tripped.load(AtomicOrdering::Relaxed), cancelled);
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
