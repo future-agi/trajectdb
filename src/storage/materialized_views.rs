@@ -61,6 +61,10 @@ const MV_WAL_DELTA_V2_MAGIC: &[u8; 4] = b"MWD2";
 /// Default number of incremental WAL batches between full atomic `.bin` checkpoints (P0 #13).
 pub const DEFAULT_MV_CHECKPOINT_EVERY: usize = 64;
 
+/// Value of `batches_since_checkpoint` when the groups in memory hold a change that no file
+/// holds, so that the next batch writes a whole checkpoint.
+const CHECKPOINT_OWED: usize = usize::MAX / 2;
+
 /// Hot in-memory LWW seen-span buffer threshold per MV before spilling/merging into a sorted,
 /// CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`). Entries are NEVER silently evicted:
 /// complete LWW tracking state is preserved unboundedly across RAM and disk.
@@ -4452,6 +4456,15 @@ struct LoadedMv {
     /// Distinct from `coverage_valid` so raw-span retention can disable transparent rewrites
     /// while preserving historical aggregate direct reads.
     state_corrupt: bool,
+    /// Set when a state or log file of this view was damaged and earlier releases went on with
+    /// what was left. Direct statements then refuse to read the view. Replicas must agree on
+    /// what a committed Multi-Raft entry reads, so nothing else looks at this field: entries,
+    /// ingest and snapshots go by `coverage_valid` and `state_corrupt` alone, as before. The
+    /// state file also sets those two for such a view, so that an earlier release refuses it.
+    file_damage: Option<FileDamage>,
+    /// Highest `write_seq` of the source table at this open, set for [`FileDamage::CatchUp`].
+    /// Never persisted.
+    catch_up_target: Option<u64>,
     /// Diagnostic reason when this view definition contains an expression or filter that the
     /// per-row MV evaluator cannot compute (e.g. a view created on an earlier release before
     /// creation-time validation). Reported at open, in `SHOW` / `system.tables`, and on read.
@@ -4609,6 +4622,35 @@ fn adjust_live_group_count(counter: &mut u64, was: bool, now: bool) {
     }
 }
 
+/// How a view whose state or log file was damaged can become exact again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDamage {
+    /// Only `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` repairs the view.
+    Rebuild,
+    /// The view reads a custom table, and its groups are exact up to its cursor. It is exact
+    /// again when this open finds every later row in the table.
+    CatchUp,
+}
+
+impl FileDamage {
+    fn as_str(self) -> &'static str {
+        match self {
+            FileDamage::Rebuild => "rebuild",
+            FileDamage::CatchUp => "catch_up",
+        }
+    }
+
+    /// The `file_damage` value of a state file, which also keeps the two marks that the file
+    /// overrides.
+    fn to_json(self, mv: &LoadedMv) -> JsonValue {
+        JsonValue::Object(BTreeMap::from([
+            ("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid)),
+            ("repair".into(), JsonValue::String(self.as_str().into())),
+            ("state_corrupt".into(), JsonValue::Bool(mv.state_corrupt)),
+        ]))
+    }
+}
+
 impl LoadedMv {
     fn new(def: MaterializedViewDef) -> Self {
         let uncond_count_idx = def.aggregates.iter().position(|a| {
@@ -4647,6 +4689,8 @@ impl LoadedMv {
             has_retraction: false,
             coverage_valid: true,
             state_corrupt: false,
+            file_damage: None,
+            catch_up_target: None,
             unsupported_eval_reason,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
@@ -4703,6 +4747,52 @@ impl LoadedMv {
         self.upgrade_snapshot = true;
     }
 
+    /// Record damage that earlier releases did not act on, and let a writable open checkpoint
+    /// that durably. A view that needs a rebuild keeps needing it.
+    fn mark_files_damaged(&mut self, damage: FileDamage) {
+        if self.file_damage != Some(FileDamage::Rebuild) {
+            self.file_damage = Some(damage);
+        }
+        self.upgrade_snapshot = true;
+    }
+
+    /// `true` when the statement on this thread must not read the view because part of its
+    /// state is lost.
+    fn refuses_reads(&self) -> bool {
+        self.state_corrupt
+            || (self.file_damage.is_some()
+                && crate::cluster::apply_level::forwarded_apply_level().is_none())
+    }
+
+    /// The cursor is about to move past rows this view never read, so finding every row after
+    /// it no longer proves that the groups are exact.
+    fn give_up_catch_up(&mut self) -> bool {
+        let pending = self.file_damage == Some(FileDamage::CatchUp);
+        if pending {
+            self.file_damage = Some(FileDamage::Rebuild);
+        }
+        pending
+    }
+
+    /// Settle [`FileDamage::CatchUp`]. When the cursor stands exactly at the highest
+    /// `write_seq` of the table without a gap, every row was counted once and the view is
+    /// exact. An updated, deleted or merged row leaves a gap. Returns `false` when there was
+    /// nothing to settle.
+    fn settle_catch_up(&mut self) -> bool {
+        if self.file_damage != Some(FileDamage::CatchUp) {
+            return false;
+        }
+        if self.catch_up_target.is_some()
+            && self.applied_custom_seq == self.catch_up_target
+            && self.applied_custom_ranges.is_empty()
+        {
+            self.file_damage = None;
+        } else {
+            self.file_damage = Some(FileDamage::Rebuild);
+        }
+        true
+    }
+
     fn is_raft_step_applied(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
         if let Some(&(applied_idx, applied_step)) = self.applied_raft_steps.get(&shard_id)
             && (applied_idx, applied_step) >= (raft_index, step)
@@ -4728,11 +4818,13 @@ impl LoadedMv {
     }
 
     pub(super) fn init_custom_seq(&mut self, seq: u64) {
+        self.give_up_catch_up();
         self.applied_custom_seq = Some(seq);
         self.applied_custom_ranges.clear();
     }
 
     pub(super) fn init_custom_cursor(&mut self, seq: u64, table_uuid: Option<String>) {
+        self.give_up_catch_up();
         self.applied_custom_seq = Some(seq);
         self.applied_custom_ranges.clear();
         self.applied_custom_table_uuid = table_uuid.filter(|s| !s.is_empty());
@@ -5819,6 +5911,8 @@ impl LoadedMv {
     ) -> Vec<u8> {
         use std::fmt::Write as _;
 
+        let coverage_valid = self.coverage_valid && self.file_damage.is_none();
+        let state_corrupt = self.state_corrupt || self.file_damage.is_some();
         let payload = if !canonical_mode && self.needs_tagged_non_finite_state_encoding() {
             let groups_arr: Vec<JsonValue> = self
                 .groups
@@ -5832,9 +5926,12 @@ impl LoadedMv {
                 JsonValue::Int(self.wal_seq as i64),
             );
             root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
-            root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
-            if self.state_corrupt {
+            root.insert("coverage_valid".into(), JsonValue::Bool(coverage_valid));
+            if state_corrupt {
                 root.insert("state_corrupt".into(), JsonValue::Bool(true));
+            }
+            if let Some(damage) = self.file_damage {
+                root.insert("file_damage".into(), damage.to_json(self));
             }
             if self.def.source_table == MvSourceTable::Spans {
                 root.insert("erasure_aware".into(), JsonValue::Bool(true));
@@ -5965,10 +6062,14 @@ impl LoadedMv {
             push_key(&mut payload_str, "checkpoint_wal_seq");
             let _ = write!(payload_str, "{}", self.wal_seq as i64);
             push_key(&mut payload_str, "coverage_valid");
-            payload_str.push_str(if self.coverage_valid { "true" } else { "false" });
+            payload_str.push_str(if coverage_valid { "true" } else { "false" });
             if self.def.source_table == MvSourceTable::Spans {
                 push_key(&mut payload_str, "erasure_aware");
                 payload_str.push_str("true");
+            }
+            if let Some(damage) = self.file_damage {
+                push_key(&mut payload_str, "file_damage");
+                damage.to_json(self).write_compact(&mut payload_str);
             }
             push_key(&mut payload_str, "groups");
             payload_str.push('[');
@@ -6000,7 +6101,7 @@ impl LoadedMv {
                 "{}",
                 runs.last().map_or(0i64, |r| r.seq as i64)
             );
-            if self.state_corrupt {
+            if state_corrupt {
                 push_key(&mut payload_str, "state_corrupt");
                 payload_str.push_str("true");
             }
@@ -6071,7 +6172,8 @@ impl LoadedMv {
                 )));
             }
         };
-        if data.len() != hdr_len + payload_len {
+        // A damaged length can be any number, so do not add to it.
+        if data.len() - hdr_len != payload_len {
             return Err(DbError::Corruption(format!(
                 "MV '{}' state payload length mismatch",
                 self.def.name
@@ -6139,16 +6241,26 @@ impl LoadedMv {
             .unwrap_or(false);
         self.legacy_span_checkpoint = self.def.source_table == MvSourceTable::Spans
             && parsed.get("erasure_aware").and_then(JsonValue::as_bool) != Some(true);
+        let damage = parsed.get("file_damage");
+        self.file_damage = damage.map(|d| {
+            if d.get("repair").and_then(JsonValue::as_str) == Some(FileDamage::CatchUp.as_str()) {
+                FileDamage::CatchUp
+            } else {
+                FileDamage::Rebuild
+            }
+        });
+        // For a view with damaged files the outer marks are for earlier releases.
+        let marks = damage.unwrap_or(&parsed);
         self.coverage_valid = if legacy_capped_seen {
             false
         } else {
-            parsed
+            marks
                 .get("coverage_valid")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(true)
         };
         self.state_corrupt = legacy_capped_seen
-            || parsed
+            || marks
                 .get("state_corrupt")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
@@ -6481,14 +6593,16 @@ impl MaterializedViewCatalog {
             let mut quarantined_on_open = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
-            if loaded.def.source_table == MvSourceTable::Spans
-                && !state_path.try_exists()?
-                && wal_path.try_exists()?
-            {
-                // Every writer creates the checkpoint before the log, so a span view log
-                // without one (for example after an interrupted quarantine) lacks earlier
-                // groups and identity history. A view with neither file is simply empty.
-                loaded.mark_state_incomplete();
+            let is_span_view = loaded.def.source_table == MvSourceTable::Spans;
+            if !state_path.try_exists()? && wal_path.try_exists()? {
+                // Every writer creates the checkpoint before the log, so a log without one
+                // (for example after an interrupted quarantine) lacks earlier groups and
+                // identity history. A view with neither file is simply empty.
+                if is_span_view {
+                    loaded.mark_state_incomplete();
+                } else {
+                    loaded.mark_files_damaged(FileDamage::Rebuild);
+                }
             }
             if state_path.exists() {
                 match load_mv_state_file(&state_path, &mut loaded, active_kr) {
@@ -6555,12 +6669,19 @@ impl MaterializedViewCatalog {
                     MvLoadOutcome::FailClosed(err) => return Err(err),
                     MvLoadOutcome::LegacyCorrupt(err) if read_only => return Err(err),
                     MvLoadOutcome::LegacyCorrupt(err) => {
+                        // Until the marked checkpoint is written below, a log without a
+                        // checkpoint is what tells the next open about the loss.
+                        if !wal_path.try_exists()? {
+                            init_mv_wal_file(&wal_path)?;
+                        }
                         quarantine_corrupt_file(
                             &state_path,
                             &format!("MV '{}' snapshot: {err}", loaded.def.name),
                         );
-                        if loaded.def.source_table == MvSourceTable::Spans {
+                        if is_span_view {
                             loaded.mark_state_incomplete();
+                        } else {
+                            loaded.mark_files_damaged(FileDamage::Rebuild);
                         }
                     }
                 }
@@ -6582,21 +6703,65 @@ impl MaterializedViewCatalog {
                     active_kr,
                     read_only,
                 ) {
-                    MvLoadOutcome::Loaded(()) => {}
-                    MvLoadOutcome::FailClosed(err) => return Err(err),
-                    MvLoadOutcome::LegacyCorrupt(err) if read_only => return Err(err),
-                    MvLoadOutcome::LegacyCorrupt(err) => {
-                        quarantine_corrupt_file(
-                            &wal_path,
-                            &format!("MV '{}' WAL: {err}", loaded.def.name),
-                        );
-                        if loaded.def.source_table == MvSourceTable::Spans {
+                    MvWalReplay::Complete => {}
+                    MvWalReplay::FailClosed(err) => return Err(err),
+                    MvWalReplay::Damaged { err, part } => {
+                        let whole_log = matches!(part, MvWalPart::Header | MvWalPart::Content);
+                        if read_only && whole_log {
+                            return Err(err);
+                        }
+                        if is_span_view && whole_log {
                             loaded.mark_state_incomplete();
+                        } else if matches!(loaded.def.source_table, MvSourceTable::Custom(_))
+                            && matches!(part, MvWalPart::Header | MvWalPart::Frame)
+                        {
+                            loaded.mark_files_damaged(FileDamage::CatchUp);
+                        } else {
+                            loaded.mark_files_damaged(FileDamage::Rebuild);
+                        }
+                        if read_only {
+                            eprintln!(
+                                "[trajectdb] WARN: MV '{}' refuses reads in this read-only open: {err}",
+                                loaded.def.name
+                            );
+                        } else {
+                            // The mark, the groups and the identity history from the log must
+                            // be durable before the log goes: this open can still fail.
+                            loaded.wal_seq = loaded
+                                .wal_seq
+                                .max(loaded.seen_store.sst_seq().saturating_add(1));
+                            let name = loaded.def.name.clone();
+                            let obsolete = loaded.seen_store.spill(
+                                &states_dir,
+                                &name,
+                                loaded.wal_seq,
+                                active_kr,
+                            )?;
+                            loaded.checkpoint_wal_seq = loaded.wal_seq;
+                            let bytes = loaded.encode_state_with_runs(
+                                &loaded.seen_store.runs,
+                                crate::cluster::apply_level::canonicalize_non_finite_floats_active(),
+                            );
+                            let disk_bytes = if let Some(kr) = active_kr {
+                                kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                            } else {
+                                bytes
+                            };
+                            atomic_write_bytes(&state_path, &disk_bytes)?;
+                            quarantine_corrupt_file(
+                                &wal_path,
+                                &format!("MV '{}' WAL: {err}", loaded.def.name),
+                            );
+                            init_mv_wal_file(&wal_path)?;
+                            for path in obsolete {
+                                remove_file_if_exists(&path)?;
+                            }
                         }
                     }
                 }
             }
             if unsettled.iter().any(|(view, _)| *view == loaded.def.name) {
+                loaded.mark_files_damaged(FileDamage::Rebuild);
                 eprintln!(
                     "[trajectdb] WARN: materialized view '{}' was in use after an interrupted CREATE ... POPULATE, so its groups may not fit its definition; rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
                     loaded.def.name
@@ -7202,6 +7367,7 @@ impl MaterializedViewCatalog {
             !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         for mv in guard.views.values() {
             if !mv.coverage_valid
+                || mv.refuses_reads()
                 || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
                 || mv.def.source_table != MvSourceTable::Spans
                 || mv.def.where_filter.is_some()
@@ -7290,6 +7456,7 @@ impl MaterializedViewCatalog {
             !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         if self.span_rebuild_pending()
             || !mv.coverage_valid
+            || mv.refuses_reads()
             || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
             || mv.def.source_table != MvSourceTable::Spans
             || mv.def.where_filter.is_some()
@@ -7989,11 +8156,12 @@ impl MaterializedViewCatalog {
                 if populate {
                     // Groups that lost identity history would count a backfilled span
                     // twice. CREATE OR REPLACE ... POPULATE builds a fresh view instead.
-                    return Err(DbError::InvalidArgument(format!(
-                        "materialized view '{name}' has corrupted or incomplete state and cannot be backfilled in place; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
-                    )));
+                    return Err(backfill_refused(name));
                 }
                 return Ok(0);
+            }
+            if populate && mv.refuses_reads() {
+                return Err(backfill_refused(name));
             }
             mv.seen_store
                 .lookup_for_mv(spans, mv.def.seen_lookup_combinations())
@@ -8116,7 +8284,14 @@ impl MaterializedViewCatalog {
     ) -> Result<usize> {
         let lookup = {
             let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard.views[name].seen_store.lookup_keys(keys)
+            let mv = &guard.views[name];
+            if populate
+                && (mv.state_corrupt || mv.file_damage.is_some())
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+            {
+                return Err(backfill_refused(name));
+            }
+            mv.seen_store.lookup_keys(keys)
         };
         let prefetched_seen = lookup.read(kr).map_err(|(_, err)| err)?;
         let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -8140,7 +8315,7 @@ impl MaterializedViewCatalog {
                 matched += 1;
             }
         }
-        if matched == 0 {
+        if matched == 0 && mv.batches_since_checkpoint < CHECKPOINT_OWED {
             return Ok(0);
         }
         let frame_seq = mv.wal_seq;
@@ -8250,7 +8425,7 @@ impl MaterializedViewCatalog {
                     matched += 1;
                 }
             }
-            if matched > 0 {
+            if matched > 0 || mv.batches_since_checkpoint >= CHECKPOINT_OWED {
                 total_updates += matched;
                 let frame_seq = mv.wal_seq;
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
@@ -8520,6 +8695,9 @@ impl MaterializedViewCatalog {
     /// table's current `max_seq` so post-upgrade inserts track from `max_seq` forward without
     /// replaying pre-upgrade rows on reopen. When `persist` is true, durably records the adopted
     /// cursor so even a crash on the very first post-upgrade insert recovers cleanly.
+    ///
+    /// Also starts [`FileDamage::CatchUp`] at an open: remembers `max_seq` as the number the
+    /// cursor must reach, and settles a view that has nothing left to read.
     pub(crate) fn adopt_legacy_custom_seq(
         &self,
         table_name: &str,
@@ -8532,6 +8710,7 @@ impl MaterializedViewCatalog {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut dirty: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        let mut settled: Vec<(String, Vec<u8>)> = Vec::new();
         {
             let mut guard = self
                 .mvs
@@ -8544,6 +8723,26 @@ impl MaterializedViewCatalog {
             let canonical_mode = self.canonical_non_finite_mode();
             let empty_groups = HashSet::new();
             for name in names {
+                if let Some(mv) = views.get_mut(name)
+                    && mv.file_damage == Some(FileDamage::CatchUp)
+                {
+                    mv.catch_up_target = Some(max_seq);
+                    // The cursor only says something about the table instance it was taken from.
+                    let same_table = mv.applied_custom_table_uuid.is_some()
+                        && mv.applied_custom_table_uuid.as_deref()
+                            == table_uuid.filter(|s| !s.is_empty());
+                    let changed = if !same_table {
+                        mv.give_up_catch_up()
+                    } else {
+                        mv.applied_custom_seq >= Some(max_seq) && mv.settle_catch_up()
+                    };
+                    if changed && persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        settled.push((mv.def.name.clone(), mv.encode_state_bin(canonical_mode)));
+                    }
+                }
                 if let Some(mv) = views.get_mut(name)
                     && mv.applied_custom_seq.is_none()
                 {
@@ -8560,6 +8759,10 @@ impl MaterializedViewCatalog {
                     }
                 }
             }
+        }
+        for (name, payload) in settled {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
         }
         for (name, frame_seq, payload) in dirty {
             self.append_mv_wal_delta(&name, frame_seq, &payload, true)?;
@@ -8832,6 +9035,7 @@ impl MaterializedViewCatalog {
                 if let Some(cur) = mv.applied_custom_seq
                     && cur < flushed_max_seq
                 {
+                    mv.give_up_catch_up();
                     mv.record_custom_seq_range(1, flushed_max_seq);
                     if persist {
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
@@ -9011,6 +9215,10 @@ impl MaterializedViewCatalog {
     /// bridging any `ALTER TABLE ... UPDATE` sequence ranges, syncing the base table's durably
     /// applied Multi-Raft steps so subsequent Raft replay does not double-count reconciled
     /// batches, and persisting reconciled MV deltas when `persist` is true.
+    ///
+    /// A call without `rows` ends the reconciliation of an open: every row of the table was
+    /// passed before. It settles [`FileDamage::CatchUp`], before the update ranges can hide a
+    /// gap in the cursor.
     pub(crate) fn reconcile_custom_table_rows(
         &self,
         table_name: &str,
@@ -9019,7 +9227,17 @@ impl MaterializedViewCatalog {
         table_raft_steps: &BTreeMap<u32, (u64, u32)>,
         persist: bool,
     ) -> Result<usize> {
-        if rows.is_empty() && update_seq_ranges.is_empty() && table_raft_steps.is_empty() {
+        if rows.is_empty()
+            && update_seq_ranges.is_empty()
+            && table_raft_steps.is_empty()
+            && !self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .views
+                .values()
+                .any(|mv| mv.file_damage == Some(FileDamage::CatchUp))
+        {
             return Ok(0);
         }
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -9045,6 +9263,7 @@ impl MaterializedViewCatalog {
             prev_raft_steps: BTreeMap<u32, (u64, u32)>,
             prev_custom_seq: Option<u64>,
             prev_custom_ranges: Vec<(u64, u64)>,
+            catch_up_settled: bool,
         }
         let mut dirty: Vec<PendingReconcile> = Vec::new();
         let mut total_reconciled = 0usize;
@@ -9098,6 +9317,7 @@ impl MaterializedViewCatalog {
                 }
                 mv.record_custom_seq_range(run_start, run_end);
             }
+            let catch_up_settled = rows.is_empty() && mv.settle_catch_up();
             for &(s, e) in update_seq_ranges {
                 mv.record_custom_seq_range(s, e);
             }
@@ -9110,7 +9330,7 @@ impl MaterializedViewCatalog {
             }
             let cursor_changed = mv.applied_custom_seq != prev_custom_seq
                 || mv.applied_custom_ranges != prev_custom_ranges;
-            if matched > 0 || raft_steps_advanced || cursor_changed {
+            if matched > 0 || raft_steps_advanced || cursor_changed || catch_up_settled {
                 total_reconciled += matched;
                 if persist {
                     let frame_seq = mv.wal_seq;
@@ -9118,7 +9338,11 @@ impl MaterializedViewCatalog {
                     mv.batches_since_checkpoint += 1;
                     mv.persisted_custom_seq = mv.applied_custom_seq;
                     mv.unmatched_batches_since_cursor_persist = 0;
-                    let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                    // A log frame does not carry the outcome of a catch-up. With the update
+                    // ranges in the log and the old checkpoint, the next open would take the
+                    // bridged cursor for a complete one.
+                    let needs_checkpoint =
+                        catch_up_settled || mv.batches_since_checkpoint >= checkpoint_every;
                     let payload = if needs_checkpoint {
                         mv.checkpoint_wal_seq = mv.wal_seq;
                         mv.batches_since_checkpoint = 0;
@@ -9139,6 +9363,7 @@ impl MaterializedViewCatalog {
                         prev_raft_steps,
                         prev_custom_seq,
                         prev_custom_ranges,
+                        catch_up_settled,
                     });
                 }
             }
@@ -9172,6 +9397,9 @@ impl MaterializedViewCatalog {
                             mv.applied_raft_steps = pending.prev_raft_steps;
                             mv.applied_custom_seq = pending.prev_custom_seq;
                             mv.applied_custom_ranges = pending.prev_custom_ranges;
+                            if pending.catch_up_settled {
+                                mv.file_damage = Some(FileDamage::CatchUp);
+                            }
                         }
                     }
                 }
@@ -9252,6 +9480,11 @@ impl MaterializedViewCatalog {
                 DbError::NotFound(format!("materialized view '{mv_name}' not found"))
             })?;
             let mv = guard.views.get_mut(&resolved).expect("resolved key exists");
+            if (mv.state_corrupt || mv.file_damage.is_some())
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+            {
+                return Err(backfill_refused(&resolved));
+            }
             mv.coverage_valid = true;
             let mut matched = 0usize;
             for row in rows {
@@ -9567,7 +9800,7 @@ impl MaterializedViewCatalog {
                 "cross-tenant read denied for materialized view '{mv_or_target_name}'"
             )));
         }
-        if mv.state_corrupt {
+        if mv.refuses_reads() {
             return Err(DbError::InvalidArgument(format!(
                 "materialized view '{}' has corrupted or incomplete state and cannot be queried directly; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
                 mv.def.name
@@ -9732,6 +9965,13 @@ impl MaterializedViewCatalog {
                 header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
                 if mv.state_corrupt {
                     header.insert("state_corrupt".into(), JsonValue::Bool(true));
+                }
+                // The receiver would have to refuse reads inside entries that this replica
+                // answers, so the damage itself stays out of the snapshot.
+                if mv.file_damage.is_some() {
+                    eprintln!(
+                        "[trajectdb] WARN: MV '{name}' goes into a snapshot although its files were damaged here; rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
+                    );
                 }
                 let groups: Vec<JsonValue> = mv
                     .groups
@@ -9928,7 +10168,20 @@ impl MaterializedViewCatalog {
         } else {
             plain_payload.to_vec()
         };
-        append_mv_wal_frame_opts(&self.wal_path(mv_name), wal_seq, &disk_payload, sync_wal)?;
+        if let Err(e) =
+            append_mv_wal_frame_opts(&self.wal_path(mv_name), wal_seq, &disk_payload, sync_wal)
+        {
+            // The groups in memory may hold a change that no frame holds now. A later frame
+            // must not hide that, so the next change writes a whole checkpoint.
+            if let Ok(mut guard) = self.mvs.write()
+                && let Some(mv) = guard.views.get_mut(mv_name)
+            {
+                mv.batches_since_checkpoint = CHECKPOINT_OWED;
+                mv.wal_groups_since_checkpoint =
+                    mv.wal_groups_since_checkpoint.max(mv.groups.len());
+            }
+            return Err(e);
+        }
         if sync_wal {
             self.mark_wal_clean(mv_name)?;
         } else {
@@ -9968,6 +10221,12 @@ fn mv_wal_aad(mv_name: &str, wal_seq: u64) -> Vec<u8> {
     format!("trajectdb:mv:wal:{mv_name}:{wal_seq}").into_bytes()
 }
 
+fn backfill_refused(mv_name: &str) -> DbError {
+    DbError::InvalidArgument(format!(
+        "materialized view '{mv_name}' has corrupted or incomplete state and cannot be backfilled in place; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE"
+    ))
+}
+
 enum MvLoadOutcome<T> {
     Loaded(T),
     FailClosed(DbError),
@@ -9995,6 +10254,26 @@ fn group_visible_to_tenant(
     def.tenant_scope
         .as_deref()
         .is_some_and(|mt| mt.eq_ignore_ascii_case(ct))
+}
+
+/// Part of a view log that [`replay_mv_wal_file`] found damaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MvWalPart {
+    /// The file header. No frame was applied.
+    Header,
+    /// A frame. Every frame before it was applied and none after it.
+    Frame,
+    /// The content of an intact frame, which may have been applied in part.
+    Content,
+    /// Zeros in place of a frame. Frames behind them were applied, so the cursor may stand
+    /// past rows that are missing.
+    Gap,
+}
+
+enum MvWalReplay {
+    Complete,
+    FailClosed(DbError),
+    Damaged { err: DbError, part: MvWalPart },
 }
 
 fn find_mv_key(mvs: &MvRegistry, name_or_target: &str) -> Option<String> {
@@ -10123,6 +10402,19 @@ fn init_mv_wal_file(path: &Path) -> Result<()> {
     atomic_write_bytes(path, &buf)
 }
 
+/// Longest payload that a frame running past the end of the log may claim and still count as
+/// a torn append. A frame that is complete may be longer.
+const MAX_MV_WAL_FRAME_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Make the next append write this many bytes of its frame and then fail.
+    static FAIL_MV_WAL_APPEND_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Append one frame. After an error the file has its old length again, so that a later frame
+/// never follows a partial one.
 fn append_mv_wal_frame_opts(
     path: &Path,
     wal_seq: u64,
@@ -10143,12 +10435,118 @@ fn append_mv_wal_frame_opts(
     frame.extend_from_slice(&checksum.to_le_bytes());
     frame.extend_from_slice(payload);
 
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(&frame)?;
-    if sync_wal {
-        f.sync_data()?;
+    // Windows cannot shorten a file through a handle that may only append.
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let old_len = f.seek(SeekFrom::End(0))?;
+    #[cfg(test)]
+    let cut = FAIL_MV_WAL_APPEND_AFTER.with(std::cell::Cell::take);
+    #[cfg(not(test))]
+    let cut: Option<usize> = None;
+    let written = match cut {
+        Some(n) => f
+            .write_all(&frame[..n.min(frame.len())])
+            .and_then(|()| Err(std::io::ErrorKind::StorageFull.into())),
+        None => f.write_all(&frame),
+    };
+    if let Err(e) = written.and_then(|()| if sync_wal { f.sync_data() } else { Ok(()) }) {
+        if let Err(cut_err) = f.set_len(old_len).and_then(|()| f.sync_data()) {
+            eprintln!(
+                "[trajectdb] WARN: could not remove a failed append from MV WAL '{}': {cut_err}",
+                path.display()
+            );
+        }
+        return Err(e.into());
     }
     Ok(())
+}
+
+/// Whether a complete frame with a sequence above `prev_seq` starts somewhere after the first
+/// byte of `tail`. Then the bytes at its start are damage inside the log and not a torn append.
+fn has_later_valid_mv_wal_frame(tail: &[u8], prev_seq: Option<u64>) -> bool {
+    let word = |at: usize| u32::from_le_bytes(tail[at..at + 4].try_into().unwrap());
+    // Checksums of candidates may overlap. The limit keeps the scan linear.
+    let mut crc_budget = tail.len().saturating_mul(4);
+    for off in 1..tail.len().saturating_sub(16) {
+        let seq = u64::from_le_bytes(tail[off..off + 8].try_into().unwrap());
+        let len = word(off + 8) as usize;
+        let start = off + 16;
+        if prev_seq.is_some_and(|prev| seq <= prev) || len == 0 || len > tail.len() - start {
+            continue;
+        }
+        let payload = &tail[start..start + len];
+        let plausible = payload.starts_with(b"{")
+            || payload.starts_with(json::INTERNAL_STORAGE_PREFIX.as_bytes())
+            || payload.starts_with(MV_WAL_DELTA_V2_MAGIC)
+            || is_aead_envelope(payload);
+        if !plausible {
+            continue;
+        }
+        // Out of budget: take it for damage, which never drops a frame without a word.
+        if len > crc_budget || crc32c(payload) == word(off + 12) {
+            return true;
+        }
+        crc_budget -= len;
+    }
+    false
+}
+
+/// The log from `offset` up to `file_len`, the length it had when the replay started. A writer
+/// may append while a read-only open reads.
+fn read_mv_wal(f: &mut fs::File, offset: u64, file_len: u64) -> std::io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    f.take(file_len.saturating_sub(offset)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Length of `bytes` without the zeros at its end.
+fn used_len(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1)
+}
+
+/// What the bytes of a view log are, from an offset where a valid frame should start.
+enum MvWalTail {
+    /// An append that a crash cut short.
+    Torn,
+    Damaged(String),
+}
+
+/// Classify the log from `offset` on, where no valid frame starts. `payload_len` is the length
+/// its frame header claims, or `None` when not even the header is complete.
+fn classify_mv_wal_tail(
+    f: &mut fs::File,
+    offset: u64,
+    file_len: u64,
+    payload_len: Option<usize>,
+    prev_seq: Option<u64>,
+) -> std::io::Result<MvWalTail> {
+    let Some(payload_len) = payload_len else {
+        return Ok(MvWalTail::Torn);
+    };
+    let frame_end = offset + 16 + payload_len as u64;
+    let tail = read_mv_wal(f, offset, file_len)?;
+    let used = used_len(&tail) as u64;
+    let cut_header = payload_len == 0 && used <= 16;
+    let cut_payload = payload_len > 0 && frame_end <= file_len && offset + used < frame_end;
+    if used == 0 || cut_header || cut_payload {
+        // The file grew before the data reached the disk: from inside this frame on, there
+        // are only zeros.
+        return Ok(MvWalTail::Torn);
+    }
+    if payload_len > 0 && frame_end < file_len {
+        return Ok(MvWalTail::Damaged("a wrong checksum before the end of the log".into()));
+    }
+    if payload_len == 0 || (frame_end > file_len && payload_len > MAX_MV_WAL_FRAME_PAYLOAD_BYTES) {
+        return Ok(MvWalTail::Damaged(format!("an impossible payload length {payload_len}")));
+    }
+    if has_later_valid_mv_wal_frame(&tail, prev_seq) {
+        return Ok(MvWalTail::Damaged("a valid frame follows".into()));
+    }
+    Ok(MvWalTail::Torn)
 }
 
 fn replay_mv_wal_file(
@@ -10157,113 +10555,163 @@ fn replay_mv_wal_file(
     mv: &mut LoadedMv,
     active_kr: Option<&KeyRing>,
     read_only: bool,
-) -> MvLoadOutcome<()> {
+) -> MvWalReplay {
+    // With a master key any damage stops the open.
+    let damaged = |err: DbError, part: MvWalPart| {
+        if active_kr.is_some() {
+            MvWalReplay::FailClosed(err)
+        } else {
+            MvWalReplay::Damaged { err, part }
+        }
+    };
     let mut f = match OpenOptions::new().read(true).write(!read_only).open(path) {
         Ok(f) => f,
-        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+        Err(e) => return MvWalReplay::FailClosed(DbError::Io(e)),
     };
     let file_len = match f.metadata() {
         Ok(m) => m.len(),
-        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+        Err(e) => return MvWalReplay::FailClosed(DbError::Io(e)),
     };
     if file_len < MV_WAL_HEADER_LEN as u64 {
         if active_kr.is_some() {
-            return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+            return MvWalReplay::FailClosed(DbError::Corruption(format!(
                 "MV WAL '{}' truncated header while KMS KeyRing is configured",
                 path.display()
             )));
         }
         if read_only {
-            return MvLoadOutcome::Loaded(());
+            return MvWalReplay::Complete;
         }
         return match init_mv_wal_file(path) {
-            Ok(()) => MvLoadOutcome::Loaded(()),
-            Err(e) => MvLoadOutcome::LegacyCorrupt(e),
+            Ok(()) => MvWalReplay::Complete,
+            Err(e) => damaged(e, MvWalPart::Header),
         };
     }
     let mut hdr = [0u8; MV_WAL_HEADER_LEN];
     if let Err(e) = f.read_exact(&mut hdr) {
-        return MvLoadOutcome::FailClosed(DbError::Io(e));
+        return MvWalReplay::FailClosed(DbError::Io(e));
     }
     if &hdr[0..4] != MV_WAL_MAGIC {
         let err = DbError::Corruption(format!("MV WAL '{}' invalid magic", path.display()));
-        return if active_kr.is_some() {
-            MvLoadOutcome::FailClosed(err)
-        } else {
-            MvLoadOutcome::LegacyCorrupt(err)
-        };
+        return damaged(err, MvWalPart::Header);
     }
     let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     if ver > MV_WAL_VERSION {
-        return MvLoadOutcome::FailClosed(DbError::Storage(format!(
+        return MvWalReplay::FailClosed(DbError::Storage(format!(
             "MV WAL '{}' version {ver} was written by a newer TrajectDB", path.display()
         )));
     }
     if ver != MV_WAL_VERSION {
         let err = DbError::Corruption(format!("unsupported MV WAL version {ver}"));
-        return if active_kr.is_some() {
-            MvLoadOutcome::FailClosed(err)
-        } else {
-            MvLoadOutcome::LegacyCorrupt(err)
-        };
+        return damaged(err, MvWalPart::Header);
     }
 
     let mut valid_offset = MV_WAL_HEADER_LEN as u64;
-    loop {
+    let mut last_seq: Option<u64> = None;
+    // Zeros since the last frame, and the first zeros that stand for a missing frame.
+    let mut zeros_at: Option<u64> = None;
+    let mut gap_at: Option<u64> = None;
+    let mut data_end: Option<u64> = None;
+    while valid_offset < file_len {
         let mut fhdr = [0u8; 16];
-        match f.read_exact(&mut fhdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if !read_only && valid_offset < file_len
-                    && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data())
-                {
-                    return MvLoadOutcome::FailClosed(DbError::Io(ioe));
-                }
-                break;
-            }
-            Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+        let header_complete = valid_offset + 16 <= file_len;
+        if header_complete && let Err(e) = f.read_exact(&mut fhdr) {
+            return MvWalReplay::FailClosed(DbError::Io(e));
         }
         let frame_seq = u64::from_le_bytes([
             fhdr[0], fhdr[1], fhdr[2], fhdr[3], fhdr[4], fhdr[5], fhdr[6], fhdr[7],
         ]);
         let payload_len = u32::from_le_bytes([fhdr[8], fhdr[9], fhdr[10], fhdr[11]]) as usize;
         let expected_crc = u32::from_le_bytes([fhdr[12], fhdr[13], fhdr[14], fhdr[15]]);
-        if valid_offset + 16 + payload_len as u64 > file_len {
-            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
-                return MvLoadOutcome::FailClosed(DbError::Io(ioe));
+        let mut payload = None;
+        if header_complete && valid_offset + 16 + payload_len as u64 <= file_len {
+            let mut bytes = vec![0u8; payload_len];
+            if let Err(e) = f.read_exact(&mut bytes) {
+                return MvWalReplay::FailClosed(DbError::Io(e));
             }
-            break;
+            if crc32c(&bytes) != expected_crc {
+                if active_kr.is_some() || is_aead_envelope(&bytes) {
+                    return MvWalReplay::FailClosed(DbError::Corruption(format!(
+                        "MV '{}' WAL frame {frame_seq} CRC32C mismatch (possible tamper)",
+                        mv.def.name
+                    )));
+                }
+            } else if payload_len > 0 || active_kr.is_some() {
+                payload = Some(bytes);
+            }
         }
-        let mut payload = vec![0u8; payload_len];
-        if let Err(e) = f.read_exact(&mut payload) {
-            return MvLoadOutcome::FailClosed(DbError::Io(e));
-        }
-        if crc32c(&payload) != expected_crc {
-            if active_kr.is_some() || is_aead_envelope(&payload) {
-                return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
-                    "MV '{}' WAL frame {frame_seq} CRC32C mismatch (possible tamper)",
+        let Some(payload) = payload else {
+            // An empty payload passes the checksum 0. Without a master key such a frame was
+            // always taken as it is.
+            let empty_frame = header_complete && payload_len == 0 && expected_crc == 0;
+            if empty_frame
+                && frame_seq >= checkpoint_wal_seq
+                && mv.def.source_table == MvSourceTable::Spans
+            {
+                let err = DbError::Corruption(format!(
+                    "MV '{}' WAL frame at offset {valid_offset} has no content",
                     mv.def.name
-                )));
+                ));
+                return damaged(err, MvWalPart::Content);
             }
-            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
-                return MvLoadOutcome::FailClosed(DbError::Io(ioe));
+            if empty_frame && frame_seq < checkpoint_wal_seq {
+                let end = match data_end {
+                    Some(end) => end,
+                    None => match read_mv_wal(&mut f, valid_offset, file_len) {
+                        Ok(rest) => *data_end.insert(valid_offset + used_len(&rest) as u64),
+                        Err(e) => return MvWalReplay::FailClosed(DbError::Io(e)),
+                    },
+                };
+                if valid_offset < end {
+                    // Its number is in the checkpoint, so it was skipped, and whatever
+                    // follows was read.
+                    zeros_at.get_or_insert(valid_offset);
+                    valid_offset += 16;
+                    if let Err(e) = f.seek(SeekFrom::Start(valid_offset)) {
+                        return MvWalReplay::FailClosed(DbError::Io(e));
+                    }
+                    continue;
+                }
+            }
+            let claimed = header_complete.then_some(payload_len);
+            match classify_mv_wal_tail(&mut f, valid_offset, file_len, claimed, last_seq) {
+                Ok(MvWalTail::Torn) => {}
+                Ok(MvWalTail::Damaged(what)) => {
+                    let err = DbError::Corruption(format!(
+                        "MV '{}' WAL frame at offset {valid_offset} of {file_len} is damaged: {what}",
+                        mv.def.name
+                    ));
+                    let part = if gap_at.is_some() { MvWalPart::Gap } else { MvWalPart::Frame };
+                    return damaged(err, part);
+                }
+                Err(e) => return MvWalReplay::FailClosed(DbError::Io(e)),
+            }
+            if !read_only {
+                eprintln!(
+                    "[trajectdb] MV '{}' WAL: cut {} bytes of an unfinished append at offset {valid_offset}",
+                    mv.def.name,
+                    file_len - valid_offset
+                );
+                if let Err(e) = f.set_len(valid_offset).and_then(|()| f.sync_data()) {
+                    return MvWalReplay::FailClosed(DbError::Io(e));
+                }
             }
             break;
-        }
+        };
         let is_env = is_aead_envelope(&payload);
         let plain = if is_env {
             let Some(kr) = active_kr else {
-                return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                return MvWalReplay::FailClosed(DbError::Corruption(format!(
                     "MV '{}' WAL frame {frame_seq} is AEAD-encrypted but no KMS KeyRing was provided",
                     mv.def.name
                 )));
             };
             match kr.decrypt(&mv_wal_aad(&mv.def.name, frame_seq), &payload) {
                 Ok(p) => p,
-                Err(e) => return MvLoadOutcome::FailClosed(e),
+                Err(e) => return MvWalReplay::FailClosed(e),
             }
         } else if active_kr.is_some() {
-            return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+            return MvWalReplay::FailClosed(DbError::Corruption(format!(
                 "plaintext MV '{}' WAL frame {frame_seq} rejected while KMS KeyRing is configured",
                 mv.def.name
             )));
@@ -10273,23 +10721,35 @@ fn replay_mv_wal_file(
         mv.upgrade_snapshot |= plain.starts_with(MV_WAL_DELTA_V2_MAGIC);
         if frame_seq >= checkpoint_wal_seq {
             if let Err(e) = mv.apply_wal_delta_payload(&plain) {
-                return if is_env || active_kr.is_some() {
-                    MvLoadOutcome::FailClosed(e)
-                } else {
-                    MvLoadOutcome::LegacyCorrupt(e)
-                };
+                return damaged(e, MvWalPart::Content);
             }
             if frame_seq >= mv.wal_seq {
                 mv.wal_seq = frame_seq.saturating_add(1);
             }
             mv.batches_since_checkpoint += 1;
         }
+        if let Some(offset) = zeros_at.take()
+            && frame_seq
+                > last_seq.map_or(0, |seq| seq.saturating_add(1)).max(checkpoint_wal_seq)
+        {
+            // A frame number is missing. Without a missing one, the zeros are the rest of an
+            // unfinished append that an earlier release left in place.
+            gap_at.get_or_insert(offset);
+        }
+        last_seq = Some(frame_seq);
         valid_offset += 16 + payload_len as u64;
         if let Err(e) = f.seek(SeekFrom::Start(valid_offset)) {
-            return MvLoadOutcome::FailClosed(DbError::Io(e));
+            return MvWalReplay::FailClosed(DbError::Io(e));
         }
     }
-    MvLoadOutcome::Loaded(())
+    if let Some(offset) = gap_at {
+        let err = DbError::Corruption(format!(
+            "MV '{}' WAL holds zeros in place of a frame at offset {offset} of {file_len}",
+            mv.def.name
+        ));
+        return damaged(err, MvWalPart::Gap);
+    }
+    MvWalReplay::Complete
 }
 
 fn json_value_matches_scope(val: &JsonValue, expected: &str) -> bool {
@@ -12418,7 +12878,890 @@ fn update_aggregate_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::apply_level::{with_forwarded_apply_level, ApplyLevelScope};
     use crate::model::span::{SpanKind, SpanStatus};
+
+    struct DamageDir(PathBuf);
+
+    impl DamageDir {
+        fn new(tag: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "tdb_mv_damage_{tag}_{}",
+                SpanId::new_random().to_hex()
+            )))
+        }
+
+        fn open(&self) -> MaterializedViewCatalog {
+            MaterializedViewCatalog::open(&self.0).unwrap()
+        }
+
+        fn file(&self, view: &str, ext: &str) -> PathBuf {
+            self.0.join("mv_states").join(format!("{view}.{ext}"))
+        }
+
+        fn flip_last_byte(&self, view: &str, ext: &str) {
+            let mut raw = fs::read(self.file(view, ext)).unwrap();
+            *raw.last_mut().unwrap() ^= 0xFF;
+            fs::write(self.file(view, ext), raw).unwrap();
+        }
+    }
+
+    impl Drop for DamageDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn count_by(name: &str, source: MvSourceTable, key: &str) -> MaterializedViewDef {
+        MaterializedViewDef::new(
+            name,
+            source,
+            None,
+            vec![MvGroupKey::Column(key.into())],
+            None,
+            vec![
+                MvAggregateSpec::new("c", MvAggregateFunc::Count, ""),
+                MvAggregateSpec::new("s", MvAggregateFunc::Sum, "v"),
+            ],
+        )
+    }
+
+    const SPAN_VIEW: &str = "mv_corrupt_spans";
+    const SCORE_VIEW: &str = "mv_corrupt_scores";
+    const EVENT_VIEW: &str = "mv_corrupt_custom";
+    const ALL_VIEWS: [&str; 3] = [SPAN_VIEW, SCORE_VIEW, EVENT_VIEW];
+
+    fn create_all_views(cat: &MaterializedViewCatalog) {
+        for def in [
+            count_by(SPAN_VIEW, MvSourceTable::Spans, "model"),
+            count_by(SCORE_VIEW, MvSourceTable::Scores, "name"),
+            count_by(EVENT_VIEW, MvSourceTable::Custom("events".into()), "kind"),
+        ] {
+            cat.create_mv(def, false).unwrap();
+        }
+    }
+
+    /// Feed one row with group `group` to each view. `seq` is the write number of the row in
+    /// the custom table.
+    fn feed_all_views(cat: &MaterializedViewCatalog, seq: u64, group: &str) {
+        cat.on_spans_ingested(&[Span {
+            trace_id: TraceId([seq as u8; 16]),
+            span_id: SpanId([seq as u8; 8]),
+            model: group.into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        cat.on_scores_ingested(&[EvalScore {
+            score_id: format!("s{seq}"),
+            trace_id: TraceId([seq as u8; 16]),
+            span_id: None,
+            name: group.into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_000,
+            version_ns: 1_000,
+        }])
+        .unwrap();
+        feed_events(cat, seq, group);
+    }
+
+    const EVENTS_UUID: &str = "events-uuid";
+
+    fn event(group: &str) -> CustomRow {
+        CustomRow::from([
+            ("kind".to_string(), JsonValue::String(group.into())),
+            ("v".to_string(), JsonValue::Int(1)),
+        ])
+    }
+
+    fn feed_events(cat: &MaterializedViewCatalog, seq: u64, group: &str) {
+        cat.on_custom_rows_ingested_with_seq(
+            "events",
+            &[event(group)],
+            Some((seq, seq)),
+            Some(EVENTS_UUID),
+        )
+        .unwrap();
+    }
+
+    /// The groups of a view with their counts, as a statement on this thread reads them.
+    fn read_counts(cat: &MaterializedViewCatalog, view: &str) -> Result<Vec<(String, u64)>> {
+        let mut rows: Vec<(String, u64)> = cat
+            .query_mv_rows(view)?
+            .iter()
+            .map(|row| {
+                let group = row.group_keys.values().next().and_then(JsonValue::as_str).unwrap();
+                let AggregateState::Count(count) = &row.states["c"] else {
+                    panic!("c is a count");
+                };
+                (group.to_string(), count.finalize())
+            })
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    fn assert_refused(cat: &MaterializedViewCatalog, view: &str, phase: &str) {
+        match read_counts(cat, view) {
+            Err(DbError::InvalidArgument(msg)) if msg.contains("corrupted or incomplete state") => {}
+            other => panic!("{phase}, {view}: {other:?}"),
+        }
+    }
+
+    fn damage_of(cat: &MaterializedViewCatalog, view: &str) -> (bool, Option<FileDamage>) {
+        let guard = cat.mvs.read().unwrap();
+        let mv = &guard.views[view];
+        (mv.refuses_reads(), mv.file_damage)
+    }
+
+    fn quarantined(dir: &DamageDir, view: &str, ext: &str) -> usize {
+        let prefix = format!("{view}.{ext}.corrupt.");
+        fs::read_dir(dir.0.join("mv_states"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
+    #[test]
+    fn legacy_corrupt_snapshot_quarantines_wal_and_marks_state_corrupt_for_all_sources_across_restarts()
+    {
+        // With "no log" the state file was damaged after a checkpoint and the log is missing.
+        for log in ["log", "no log"] {
+            let dir = DamageDir::new("state");
+            {
+                let cat = dir.open();
+                create_all_views(&cat);
+                feed_all_views(&cat, 1, "one");
+                cat.flush().unwrap();
+                feed_all_views(&cat, 2, "two");
+            }
+            for view in ALL_VIEWS {
+                dir.flip_last_byte(view, "bin");
+                if log == "no log" {
+                    fs::remove_file(dir.file(view, "wal")).unwrap();
+                }
+            }
+            for open in 1..=3 {
+                let cat = dir.open();
+                for view in ALL_VIEWS {
+                    let phase = format!("{log}, open {open}");
+                    assert_refused(&cat, view, &phase);
+                    let expected = (view != SPAN_VIEW).then_some(FileDamage::Rebuild);
+                    assert_eq!(damage_of(&cat, view), (true, expected), "{phase}, {view}");
+                    assert_eq!(quarantined(&dir, view, "bin"), 1, "{phase}, {view}");
+                }
+                if open == 2 {
+                    feed_all_views(&cat, 3, "three");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_damaged_length_in_a_state_file_is_refused() {
+        let mv = LoadedMv::new(count_by("m", MvSourceTable::Scores, "name"));
+        let bytes = mv.encode_state_with_runs(&[], false);
+        for len in [0, 1, u64::from(u32::MAX), u64::MAX - 28, u64::MAX] {
+            let mut damaged = bytes.clone();
+            damaged[16..24].copy_from_slice(&len.to_le_bytes());
+            let err = LoadedMv::new(mv.def.clone()).load_state_bin(&damaged).unwrap_err();
+            assert!(matches!(err, DbError::Corruption(_)), "{len}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn log_without_a_checkpoint_marks_every_kind_of_view() {
+        let dir = DamageDir::new("no_state");
+        {
+            let cat = dir.open();
+            create_all_views(&cat);
+            feed_all_views(&cat, 1, "one");
+        }
+        for view in ALL_VIEWS {
+            fs::remove_file(dir.file(view, "bin")).unwrap();
+        }
+        for open in 1..=2 {
+            let cat = dir.open();
+            for view in ALL_VIEWS {
+                assert_refused(&cat, view, &format!("open {open}"));
+            }
+        }
+    }
+
+    #[test]
+    fn mv_wal_failed_append_removes_the_partial_frame() {
+        let dir = DamageDir::new("append");
+        let cat = dir.open();
+        create_all_views(&cat);
+        feed_events(&cat, 1, "one");
+        let path = dir.file(EVENT_VIEW, "wal");
+        let intact = fs::read(&path).unwrap();
+        for written in [0, 1, 16, 40, usize::MAX] {
+            FAIL_MV_WAL_APPEND_AFTER.with(|c| c.set(Some(written)));
+            cat.on_custom_rows_ingested_with_seq(
+                "events",
+                &[event("lost")],
+                Some((2, 2)),
+                Some(EVENTS_UUID),
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(&path).unwrap(), intact, "{written} bytes written");
+        }
+        feed_events(&cat, 2, "two");
+        drop(cat);
+        let cat = dir.open();
+        assert_eq!(
+            read_counts(&cat, EVENT_VIEW).unwrap(),
+            [("one".to_string(), 1), ("two".to_string(), 1)]
+        );
+    }
+
+    /// The groups in memory keep a score whose frame could not be written. The next change must
+    /// store it, because its own frame would only hold its own group.
+    #[test]
+    fn a_change_after_a_failed_append_stores_the_whole_view() {
+        let dir = DamageDir::new("append_score");
+        let cat = dir.open();
+        create_all_views(&cat);
+        feed_all_views(&cat, 1, "one");
+        FAIL_MV_WAL_APPEND_AFTER.with(|c| c.set(Some(10)));
+        let score = |id: &str, name: &str| {
+            let raw = format!(
+                r#"{{"score_id":"{id}","trace_id":"{}","name":"{name}","value":1,"version_ns":1000}}"#,
+                TraceId([9; 16]).to_hex()
+            );
+            EvalScore::from_json(&json::parse(&raw).unwrap()).unwrap()
+        };
+        cat.on_scores_ingested(&[score("s2", "two")]).unwrap_err();
+        // A score that changes nothing in the view stores the lost one already.
+        cat.on_scores_ingested(&[score("s2", "two")]).unwrap();
+        let count = |cat: &MaterializedViewCatalog| read_counts(cat, SCORE_VIEW).unwrap().len();
+        let copy = DamageDir::new("append_copy");
+        fs::create_dir_all(copy.0.join("mv_states")).unwrap();
+        fs::copy(dir.0.join("mv_catalog.json"), copy.0.join("mv_catalog.json")).unwrap();
+        for file in fs::read_dir(dir.0.join("mv_states")).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), copy.0.join("mv_states").join(file.file_name())).unwrap();
+        }
+        assert_eq!((count(&cat), count(&copy.open())), (2, 2));
+        cat.on_scores_ingested(&[score("s3", "three")]).unwrap();
+        cat.on_scores_ingested(&[score("s4", "three")]).unwrap();
+        let expected =
+            [("one".to_string(), 1), ("three".to_string(), 2), ("two".to_string(), 1)];
+        assert_eq!(read_counts(&cat, SCORE_VIEW).unwrap(), expected);
+        assert_eq!(cat.mvs.read().unwrap().views[SCORE_VIEW].batches_since_checkpoint, 2);
+        drop(cat);
+        assert_eq!(read_counts(&dir.open(), SCORE_VIEW).unwrap(), expected);
+    }
+
+    /// The last append was cut inside its header, behind the frame number. Earlier releases
+    /// refused a view on spans then, inside entries as well.
+    #[test]
+    fn a_header_cut_behind_its_number_is_read_as_before() {
+        for kept in [1, 8] {
+            let dir = DamageDir::new("cut_header");
+            {
+                let cat = dir.open();
+                create_all_views(&cat);
+                for seq in 1..=3 {
+                    feed_all_views(&cat, seq, &format!("g{seq}"));
+                }
+            }
+            for view in ALL_VIEWS {
+                let mut raw = fs::read(dir.file(view, "wal")).unwrap();
+                let last = frame_offsets(&raw)[2];
+                raw[last + kept..].fill(0);
+                fs::write(dir.file(view, "wal"), raw).unwrap();
+            }
+            for open in 1..=2 {
+                let cat = dir.open();
+                let phase = format!("{kept} bytes, open {open}");
+                for view in [SCORE_VIEW, EVENT_VIEW] {
+                    assert_eq!(damage_of(&cat, view), (false, None), "{phase}, {view}");
+                    let expected = [("g1".to_string(), 1), ("g2".to_string(), 1)];
+                    assert_eq!(read_counts(&cat, view).unwrap(), expected, "{phase}, {view}");
+                }
+                assert_eq!(damage_of(&cat, SPAN_VIEW), (true, None), "{phase}");
+                let _level = ApplyLevelScope::enter(3);
+                assert_refused(&cat, SPAN_VIEW, &phase);
+            }
+        }
+    }
+
+    /// A crash between a checkpoint and the new log leaves frames that the checkpoint holds.
+    #[test]
+    fn zeros_among_frames_of_the_checkpoint_are_no_damage() {
+        let dir = DamageDir::new("old_frames");
+        let log = {
+            let cat = dir.open();
+            create_all_views(&cat);
+            for seq in 1..=3 {
+                feed_events(&cat, seq, "one");
+            }
+            let log = fs::read(dir.file(EVENT_VIEW, "wal")).unwrap();
+            cat.flush().unwrap();
+            log
+        };
+        let at = frame_offsets(&log);
+        let raw = [&log[..at[0]], &[0; 32], &log[at[1]..]].concat();
+        fs::write(dir.file(EVENT_VIEW, "wal"), raw).unwrap();
+        let cat = dir.open();
+        assert_eq!(damage_of(&cat, EVENT_VIEW), (false, None));
+        assert_eq!(read_counts(&cat, EVENT_VIEW).unwrap(), [("one".to_string(), 3)]);
+    }
+
+    /// A read-only open takes no lock, so the log can grow while it reads. What came after the
+    /// start does not count.
+    #[test]
+    fn a_growing_log_is_read_up_to_its_first_length() {
+        let dir = DamageDir::new("growing");
+        let cat = dir.open();
+        create_all_views(&cat);
+        for seq in 1..=3 {
+            feed_events(&cat, seq, "one");
+        }
+        let path = dir.file(EVENT_VIEW, "wal");
+        let raw = fs::read(&path).unwrap();
+        let at = frame_offsets(&raw);
+        let len = u32::from_le_bytes(raw[at[1] + 8..at[1] + 12].try_into().unwrap()) as usize;
+        let mut file = fs::File::open(&path).unwrap();
+        let mut classify = |seen: usize| {
+            classify_mv_wal_tail(&mut file, at[1] as u64, seen as u64, Some(len), Some(1)).unwrap()
+        };
+        assert!(matches!(classify(at[1] + 40), MvWalTail::Torn));
+        assert!(matches!(classify(raw.len()), MvWalTail::Damaged(_)));
+    }
+
+    fn frame_offsets(raw: &[u8]) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        let mut at = MV_WAL_HEADER_LEN;
+        while at + 16 <= raw.len() {
+            offsets.push(at);
+            at += 16 + u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+        }
+        offsets
+    }
+
+    /// Which changes to a log are damage and which are an append that a crash cut short.
+    #[test]
+    fn mv_wal_damaged_first_frame_with_torn_last_frame_is_damage() {
+        type Edit = fn(&mut Vec<u8>, &[usize]);
+        fn set_len(raw: &mut [u8], frame: usize, len: u32) {
+            raw[frame + 8..frame + 12].copy_from_slice(&len.to_le_bytes());
+        }
+        // Name, change, and the number of frames that stay usable. `true` marks damage.
+        let cases: [(&str, Edit, usize, bool); 16] = [
+            ("zeros from inside the middle frame on", |raw, at| {
+                let middle = at[1] + 30;
+                raw[middle..].fill(0);
+            }, 1, false),
+            ("zeros between frames without a missing number", |raw, at| {
+                raw.splice(at[1]..at[1], [0; 32]);
+            }, 3, false),
+            ("zeros in place of the first header", |raw, at| raw[at[0]..at[0] + 16].fill(0), 0, true),
+            ("unchanged", |_, _| {}, 3, false),
+            ("first payload, last frame torn", |raw, at| {
+                raw[at[0] + 16] ^= 0xFF;
+                raw.truncate(raw.len() - 3);
+            }, 0, true),
+            ("middle payload", |raw, at| raw[at[1] + 20] ^= 1, 1, true),
+            ("middle checksum", |raw, at| raw[at[1] + 12] ^= 1, 1, true),
+            ("middle length 0", |raw, at| set_len(raw, at[1], 0), 1, true),
+            ("middle length past the end", |raw, at| set_len(raw, at[1], 1 << 20), 1, true),
+            ("last length impossible", |raw, at| set_len(raw, at[2], u32::MAX), 2, true),
+            ("last length 0", |raw, at| set_len(raw, at[2], 0), 2, true),
+            ("last length past the end", |raw, at| set_len(raw, at[2], 1 << 20), 2, false),
+            ("last payload", |raw, at| raw[at[2] + 20] ^= 1, 2, false),
+            ("last frame cut", |raw, _| raw.truncate(raw.len() - 1), 2, false),
+            ("last header cut", |raw, at| raw.truncate(at[2] + 15), 2, false),
+            ("zeros behind the last frame", |raw, _| raw.extend([0; 5_000]), 3, false),
+        ];
+        let key_ring = KeyRing::new(1, [7; 32]);
+        for (name, edit, usable, is_damage) in cases {
+            for encrypted in [false, true] {
+                let kr = encrypted.then(|| key_ring.clone());
+                let open = |dir: &DamageDir, read_only: bool| {
+                    MaterializedViewCatalog::open_with_keyring_opts(&dir.0, kr.clone(), read_only)
+                };
+                let dir = DamageDir::new("frames");
+                {
+                    let cat = open(&dir, false).unwrap();
+                    create_all_views(&cat);
+                    for seq in 1..=3 {
+                        feed_all_views(&cat, seq, &format!("g{seq}"));
+                    }
+                }
+                let groups = |n: usize| -> Vec<(String, u64)> {
+                    (1..=n).map(|i| (format!("g{i}"), 1)).collect()
+                };
+                for view in ALL_VIEWS {
+                    let path = dir.file(view, "wal");
+                    let mut raw = fs::read(&path).unwrap();
+                    let offsets = frame_offsets(&raw);
+                    assert_eq!(offsets.len(), 3);
+                    edit(&mut raw, &offsets);
+                    fs::write(&path, raw).unwrap();
+                }
+                let tag = format!("{name}, encrypted={encrypted}");
+                // With a master key every wrong checksum and every plaintext frame stops the
+                // open, as before.
+                if encrypted && (is_damage || name == "last payload" || name.starts_with("zeros")) {
+                    // Zeros count as a plaintext frame or as a wrong checksum.
+                    assert!(open(&dir, false).is_err(), "{tag}");
+                    continue;
+                }
+                let before = fs::read(dir.file(SCORE_VIEW, "wal")).unwrap();
+                let cat = open(&dir, true).unwrap_or_else(|e| panic!("{tag}, read-only: {e}"));
+                for view in ALL_VIEWS {
+                    if is_damage {
+                        assert_refused(&cat, view, &format!("{tag}, read-only"));
+                    } else {
+                        assert_eq!(read_counts(&cat, view).unwrap(), groups(usable), "{tag}");
+                    }
+                }
+                assert_eq!(fs::read(dir.file(SCORE_VIEW, "wal")).unwrap(), before, "{tag}");
+                drop(cat);
+                for round in 1..=2 {
+                    let cat = open(&dir, false).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                    for view in ALL_VIEWS {
+                        let phase = format!("{tag}, open {round}, {view}");
+                        if is_damage {
+                            assert_refused(&cat, view, &phase);
+                            let expected = if view == EVENT_VIEW {
+                                FileDamage::CatchUp
+                            } else {
+                                FileDamage::Rebuild
+                            };
+                            assert_eq!(damage_of(&cat, view), (true, Some(expected)), "{phase}");
+                            assert_eq!(quarantined(&dir, view, "wal"), 1, "{phase}");
+                        } else {
+                            assert_eq!(damage_of(&cat, view), (false, None), "{phase}");
+                            assert_eq!(quarantined(&dir, view, "wal"), 0, "{phase}");
+                        }
+                        // An entry reads the frames before the damage, as earlier releases did.
+                        let _level = ApplyLevelScope::enter(3);
+                        assert_eq!(read_counts(&cat, view).unwrap(), groups(usable), "{phase}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frames behind a zeroed one were always applied, and entries must go on seeing them. The
+    /// cursor of a later frame then stands past the lost one, so reading on is no repair.
+    #[test]
+    fn zeros_in_place_of_a_whole_frame_need_a_rebuild() {
+        let dir = DamageDir::new("zeros");
+        let empty: Vec<u8> = {
+            let cat = dir.open();
+            create_all_views(&cat);
+            feed_events(&cat, 1, "one");
+            feed_events(&cat, 2, "two");
+            fs::read(dir.file(EVENT_VIEW, "wal")).unwrap()
+        };
+        let at = frame_offsets(&empty);
+        // Replace the first frame by zeros that end on a frame boundary.
+        let len = (at[1] - at[0]).next_multiple_of(16);
+        let raw = [&empty[..at[0]], &vec![0; len], &empty[at[1]..]].concat();
+        fs::write(dir.file(EVENT_VIEW, "wal"), raw).unwrap();
+        for open in 1..=2 {
+            let cat = dir.open();
+            cat.adopt_legacy_custom_seq("events", 2, Some(EVENTS_UUID), true).unwrap();
+            assert_refused(&cat, EVENT_VIEW, &format!("open {open}"));
+            assert_eq!(damage_of(&cat, EVENT_VIEW), (true, Some(FileDamage::Rebuild)));
+            let _level = ApplyLevelScope::enter(3);
+            assert_eq!(read_counts(&cat, EVENT_VIEW).unwrap(), [("two".to_string(), 1)]);
+        }
+    }
+
+    /// Another view can still stop the open after the damaged log was set aside. The next open
+    /// must have the identity history of the frames that were read, or a new version of a row
+    /// would be counted next to the old one.
+    #[test]
+    fn history_of_a_damaged_log_survives_an_open_that_fails_later() {
+        for damaged in [SPAN_VIEW, SCORE_VIEW] {
+            let dir = DamageDir::new("history");
+            {
+                let cat = dir.open();
+                create_all_views(&cat);
+                for seq in 1..=3 {
+                    feed_all_views(&cat, seq, "one");
+                }
+            }
+            let path = dir.file(damaged, "wal");
+            let mut raw = fs::read(&path).unwrap();
+            let last = frame_offsets(&raw)[1];
+            raw[last + 16] ^= 0xFF;
+            fs::write(path, raw).unwrap();
+            // A state file of a later version stops the open. Views open in any order, so
+            // stop it in every other view.
+            let others = ALL_VIEWS.map(|view| (view, dir.file(view, "bin")));
+            let healthy = others.clone().map(|(_, path)| fs::read(path).unwrap());
+            for ((view, path), bytes) in others.iter().zip(&healthy) {
+                if *view != damaged {
+                    let mut newer = bytes.clone();
+                    newer[4] = 99;
+                    fs::write(path, newer).unwrap();
+                }
+            }
+            for _ in 0..12 {
+                assert!(MaterializedViewCatalog::open(&dir.0).is_err());
+            }
+            for ((view, path), bytes) in others.iter().zip(&healthy) {
+                if *view != damaged {
+                    fs::write(path, bytes).unwrap();
+                }
+            }
+            let cat = dir.open();
+            assert_refused(&cat, damaged, "direct");
+            let _level = ApplyLevelScope::enter(3);
+            assert_eq!(read_counts(&cat, damaged).unwrap(), [("one".to_string(), 1)]);
+            // The same row and score again: already counted.
+            feed_all_views(&cat, 1, "one");
+            assert_eq!(read_counts(&cat, damaged).unwrap(), [("one".to_string(), 1)], "{damaged}");
+        }
+    }
+
+    #[test]
+    fn damaged_header_or_content_of_a_view_log_marks_every_kind_of_view() {
+        for part in [MvWalPart::Header, MvWalPart::Content] {
+            let dir = DamageDir::new("log_part");
+            {
+                let cat = dir.open();
+                create_all_views(&cat);
+                feed_all_views(&cat, 1, "one");
+                cat.flush().unwrap();
+            }
+            for view in ALL_VIEWS {
+                let path = dir.file(view, "wal");
+                if part == MvWalPart::Header {
+                    fs::write(path, b"not a log of a view").unwrap();
+                } else {
+                    append_mv_wal_frame_opts(&path, u64::MAX / 2, b"{\"groups\":[{}]}", true)
+                        .unwrap();
+                }
+            }
+            assert!(
+                MaterializedViewCatalog::open_with_keyring_opts(&dir.0, None, true).is_err(),
+                "{part:?}: a read-only open still fails"
+            );
+            for open in 1..=2 {
+                let cat = dir.open();
+                for (view, expected) in ALL_VIEWS.into_iter().zip([
+                    None,
+                    Some(FileDamage::Rebuild),
+                    Some(if part == MvWalPart::Header {
+                        FileDamage::CatchUp
+                    } else {
+                        FileDamage::Rebuild
+                    }),
+                ]) {
+                    assert_refused(&cat, view, &format!("{part:?}, open {open}"));
+                    assert_eq!(damage_of(&cat, view), (true, expected), "{part:?}, open {open}");
+                }
+            }
+        }
+    }
+
+    /// Replicas must agree on what an entry reads. A replica of an earlier build with the same
+    /// files answers from what is left, so this one does as well.
+    #[test]
+    fn entries_keep_the_old_path_for_a_marked_view() {
+        let dir = DamageDir::new("entries");
+        {
+            let cat = dir.open();
+            create_all_views(&cat);
+            feed_all_views(&cat, 1, "one");
+            cat.flush().unwrap();
+            feed_all_views(&cat, 2, "two");
+        }
+        for view in ALL_VIEWS {
+            dir.flip_last_byte(view, "bin");
+        }
+        for open in 1..=2 {
+            let cat = dir.open();
+            for level in 1..=3 {
+                let phase = format!("open {open}, level {level}");
+                // The view on spans was refused everywhere before.
+                for (view, left) in [(SCORE_VIEW, true), (EVENT_VIEW, true), (SPAN_VIEW, false)] {
+                    let check = |phase: &str| {
+                        if left {
+                            let expected = [("two".to_string(), 1)];
+                            assert_eq!(read_counts(&cat, view).unwrap(), expected, "{phase}");
+                        } else {
+                            assert_refused(&cat, view, phase);
+                        }
+                    };
+                    {
+                        let _level = ApplyLevelScope::enter(level);
+                        check(&phase);
+                    }
+                    with_forwarded_apply_level(Some(level), || check(&format!("{phase}, worker")));
+                    assert_refused(&cat, view, &phase);
+                }
+            }
+            let exported = String::from_utf8(cat.export_state_bytes().unwrap()).unwrap();
+            assert!(!exported.contains("file_damage"));
+            let exported = json::parse(&exported).unwrap();
+            for view in exported.get("views").and_then(JsonValue::as_array).unwrap() {
+                let name = view.get("def").unwrap().get("name").and_then(JsonValue::as_str).unwrap();
+                let marked = view.get("state_corrupt").is_some();
+                let valid = view.get("coverage_valid").and_then(JsonValue::as_bool).unwrap();
+                assert_eq!((marked, valid), (name == SPAN_VIEW, name != SPAN_VIEW), "{name}");
+            }
+        }
+
+        // In-place backfill of a marked view fails for a direct statement and runs in an entry.
+        let cat = dir.open();
+        cat.populate_mv_from_custom_rows(EVENT_VIEW, &[event("three")]).unwrap_err();
+        let _level = ApplyLevelScope::enter(3);
+        cat.populate_mv_from_custom_rows(EVENT_VIEW, &[event("three")]).unwrap();
+    }
+
+    /// A view that was refused for another reason stays refused inside entries when one of its
+    /// files is damaged later.
+    #[test]
+    fn earlier_marks_keep_refusing_inside_entries() {
+        let dir = DamageDir::new("earlier");
+        {
+            let cat = dir.open();
+            create_all_views(&cat);
+            feed_all_views(&cat, 1, "one");
+            for mv in cat.mvs.write().unwrap().views.values_mut() {
+                mv.mark_state_incomplete();
+            }
+            cat.flush().unwrap();
+            for seq in 2..=4 {
+                feed_all_views(&cat, seq, "two");
+            }
+        }
+        for view in [SCORE_VIEW, EVENT_VIEW] {
+            let path = dir.file(view, "wal");
+            let mut raw = fs::read(&path).unwrap();
+            raw[MV_WAL_HEADER_LEN + 16] ^= 0xFF;
+            fs::write(path, raw).unwrap();
+        }
+        for _ in 0..2 {
+            let cat = dir.open();
+            for view in ALL_VIEWS {
+                assert_refused(&cat, view, "direct");
+                let _level = ApplyLevelScope::enter(2);
+                assert_refused(&cat, view, "entry");
+            }
+        }
+    }
+
+    /// Marks that entries and snapshots go by keep working on a view with damaged files, and a
+    /// direct statement is never answered from it through the automatic use of views.
+    #[test]
+    fn file_damage_leaves_the_marks_for_entries_alone() {
+        let dir = DamageDir::new("marks");
+        {
+            let cat = dir.open();
+            cat.create_mv(count_by(SPAN_VIEW, MvSourceTable::Spans, "model"), false).unwrap();
+            for seq in 1..=3 {
+                feed_all_views(&cat, seq, "one");
+            }
+        }
+        let path = dir.file(SPAN_VIEW, "wal");
+        let mut raw = fs::read(&path).unwrap();
+        let second = frame_offsets(&raw)[1];
+        raw[second + 16] ^= 0xFF;
+        fs::write(&path, raw).unwrap();
+
+        let rewrite = |cat: &MaterializedViewCatalog| {
+            let candidate =
+                cat.query_span_rewrite_candidate_and_rows(SPAN_VIEW, 1, None, true).unwrap();
+            assert_eq!(cat.list_span_rewrite_candidates().unwrap().len(), candidate.iter().len());
+            candidate.is_some()
+        };
+        let exported_marks = |cat: &MaterializedViewCatalog| {
+            let text = String::from_utf8(cat.export_state_bytes().unwrap()).unwrap();
+            let doc = json::parse(&text).unwrap();
+            let view = &doc.get("views").and_then(JsonValue::as_array).unwrap()[0];
+            let mark = |key: &str| view.get(key).and_then(JsonValue::as_bool).unwrap_or(false);
+            (mark("coverage_valid"), mark("state_corrupt"))
+        };
+        for open in 1..=2 {
+            let cat = dir.open();
+            assert!(!rewrite(&cat), "open {open}: direct");
+            assert_eq!(exported_marks(&cat), (true, false), "open {open}");
+            let _level = ApplyLevelScope::enter(3);
+            assert!(rewrite(&cat), "open {open}: entry");
+        }
+        dir.open().invalidate_span_coverage();
+        for open in 1..=2 {
+            let cat = dir.open();
+            assert_eq!(exported_marks(&cat), (false, false), "open {open}");
+            assert_refused(&cat, SPAN_VIEW, "direct");
+            let _level = ApplyLevelScope::enter(3);
+            assert!(!rewrite(&cat), "open {open}");
+            assert_eq!(read_counts(&cat, SPAN_VIEW).unwrap(), [("one".to_string(), 1)]);
+        }
+        dir.open().invalidate_span_state_corrupt();
+        for _ in 0..2 {
+            let cat = dir.open();
+            assert_eq!(exported_marks(&cat), (false, true));
+            let _level = ApplyLevelScope::enter(3);
+            assert_refused(&cat, SPAN_VIEW, "entry");
+        }
+    }
+
+    #[test]
+    fn file_damage_is_stored_only_when_set() {
+        for sum in [1.0, f64::INFINITY] {
+            for damage in [None, Some(FileDamage::Rebuild), Some(FileDamage::CatchUp)] {
+                let mut mv = LoadedMv::new(count_by("m", MvSourceTable::Scores, "name"));
+                mv.groups.insert(
+                    "k".into(),
+                    MvGroupEntry::from_json(
+                        &{
+                            let mut other =
+                                LoadedMv::new(count_by("m", MvSourceTable::Scores, "name"));
+                            other
+                                .ingest_row_returning_key(
+                                    &CustomRowAccessor(&CustomRow::from([
+                                        ("name".to_string(), JsonValue::String("k".into())),
+                                        ("v".to_string(), JsonValue::Float(1.0)),
+                                    ])),
+                                    false,
+                                )
+                                .unwrap();
+                            let (key, entry) = other.groups.iter().next().unwrap();
+                            entry.to_json(key)
+                        },
+                        2,
+                    )
+                    .unwrap()
+                    .1,
+                );
+                let group = mv.groups.values_mut().next().unwrap();
+                let AggregateState::Sum(state) = &mut group.states[1] else {
+                    panic!("s is a sum");
+                };
+                state.sum = sum;
+                if let Some(damage) = damage {
+                    mv.mark_files_damaged(damage);
+                }
+                for (coverage_valid, state_corrupt) in [(true, false), (false, false), (false, true)] {
+                    let tag = format!("{sum} {damage:?} {coverage_valid} {state_corrupt}");
+                    mv.coverage_valid = coverage_valid;
+                    mv.state_corrupt = state_corrupt;
+                    let bytes = mv.encode_state_with_runs(&[], false);
+                    let text = std::str::from_utf8(&bytes[28..]).unwrap();
+                    assert_eq!(text.contains("file_damage"), damage.is_some(), "{tag}");
+                    assert_eq!(text.contains(json::INTERNAL_STORAGE_PREFIX), sum.is_infinite());
+                    // An earlier release goes by the outer marks alone.
+                    let doc = json::parse_tagged_internal(text).unwrap();
+                    let mark = |key: &str| doc.get(key).and_then(JsonValue::as_bool);
+                    let damaged = damage.is_some();
+                    assert_eq!(mark("coverage_valid"), Some(coverage_valid && !damaged), "{tag}");
+                    let corrupt = (state_corrupt || damaged).then_some(true);
+                    assert_eq!(mark("state_corrupt"), corrupt, "{tag}");
+                    let mut back = LoadedMv::new(mv.def.clone());
+                    back.load_state_bin(&bytes).unwrap();
+                    assert_eq!(back.file_damage, damage, "{tag}");
+                    assert_eq!(back.coverage_valid, coverage_valid, "{tag}");
+                    assert_eq!(back.state_corrupt, state_corrupt, "{tag}");
+                }
+            }
+        }
+    }
+
+    /// The steps an open takes for a custom-table view with a damaged log, with the table
+    /// itself replaced by the rows it returns.
+    #[test]
+    fn catch_up_is_settled_once_and_never_by_update_ranges() {
+        // Rows of the table after the checkpoint, its update ranges, its highest number, its
+        // identity, and whether the view must be exact afterwards.
+        let row = |seq: u64| (seq, event("late"));
+        type Case = (&'static str, Vec<(u64, CustomRow)>, Vec<(u64, u64)>, u64, &'static str, bool);
+        let cases: [Case; 7] = [
+            ("all rows", vec![row(3), row(4)], vec![], 4, EVENTS_UUID, true),
+            ("out of order", vec![row(4), row(3)], vec![], 4, EVENTS_UUID, true),
+            ("a row is gone", vec![row(4)], vec![], 4, EVENTS_UUID, false),
+            ("a row was updated", vec![row(4)], vec![(5, 5)], 5, EVENTS_UUID, false),
+            ("every row was updated", vec![], vec![(3, 6)], 6, EVENTS_UUID, false),
+            ("another table", vec![row(3), row(4)], vec![], 4, "other-uuid", false),
+            ("more numbers than rows", vec![row(3), row(4)], vec![], 5, EVENTS_UUID, false),
+        ];
+        for (name, rows, updates, max_seq, uuid, exact) in cases {
+            for failed_write in [false, true] {
+                let tag = format!("{name}, failed_write={failed_write}");
+                let dir = DamageDir::new("catch_up");
+                {
+                    let cat = dir.open();
+                    cat.create_mv(
+                        count_by(EVENT_VIEW, MvSourceTable::Custom("events".into()), "kind"),
+                        false,
+                    )
+                    .unwrap();
+                    feed_events(&cat, 1, "early");
+                    cat.flush().unwrap();
+                    for seq in 2..=4 {
+                        feed_events(&cat, seq, if seq == 2 { "early" } else { "late" });
+                    }
+                }
+                let path = dir.file(EVENT_VIEW, "wal");
+                let mut raw = fs::read(&path).unwrap();
+                let second = frame_offsets(&raw)[1];
+                raw[second + 16] ^= 0xFF;
+                fs::write(&path, raw).unwrap();
+
+                let run_open = |fail: bool| {
+                    let cat = dir.open();
+                    cat.adopt_legacy_custom_seq("events", max_seq, Some(uuid), true).unwrap();
+                    cat.heal_stale_custom_cursors("events", max_seq, Some(uuid), true).unwrap();
+                    if damage_of(&cat, EVENT_VIEW).1 == Some(FileDamage::CatchUp) || uuid != EVENTS_UUID
+                    {
+                        let steps = BTreeMap::new();
+                        if !rows.is_empty() {
+                            cat.reconcile_custom_table_rows("events", &rows, &[], &steps, true)
+                                .unwrap();
+                            if fail {
+                                // The open ends before the reconciliation does.
+                                return cat;
+                            }
+                        }
+                        cat.reconcile_custom_table_rows("events", &[], &updates, &steps, true)
+                            .unwrap();
+                    }
+                    cat
+                };
+                if failed_write {
+                    let cat = run_open(true);
+                    if !rows.is_empty() {
+                        assert_refused(&cat, EVENT_VIEW, &format!("{tag}, unfinished open"));
+                    }
+                }
+                for open in 1..=3 {
+                    let cat = run_open(false);
+                    let phase = format!("{tag}, open {open}");
+                    if exact {
+                        assert_eq!(damage_of(&cat, EVENT_VIEW), (false, None), "{phase}");
+                        assert_eq!(
+                            read_counts(&cat, EVENT_VIEW).unwrap(),
+                            [("early".to_string(), 2), ("late".to_string(), 2)],
+                            "{phase}"
+                        );
+                    } else {
+                        assert_refused(&cat, EVENT_VIEW, &phase);
+                        assert_eq!(
+                            damage_of(&cat, EVENT_VIEW),
+                            (true, Some(FileDamage::Rebuild)),
+                            "{phase}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn mk_lww_span(
         tid: TraceId,

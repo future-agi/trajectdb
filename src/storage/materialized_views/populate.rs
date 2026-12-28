@@ -1492,6 +1492,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_view_used_after_the_crash_refuses_reads_until_rebuilt() {
+        let (live, crashed) = (TestDir::new("used_live"), TestDir::new("used_copy"));
+        let db = TrajectDb::open(DbConfig::new(&live.0)).unwrap();
+        db.ingest_spans(vec![crash_test_span(1, "m1", 1.0), crash_test_span(2, "m1", 2.0)])
+            .unwrap();
+        db.query(OLD_VIEW).unwrap();
+        with_crash_copy(&live.0, &crashed.0, || db.query(NEW_VIEW).unwrap());
+        used_by_an_earlier_release(&crashed.0);
+        for open in 1..=2 {
+            let db = TrajectDb::open(DbConfig::new(&crashed.0)).unwrap();
+            let err = db.query(READ_OLD).unwrap_err().to_string();
+            assert!(err.contains("corrupted or incomplete state"), "open {open}: {err}");
+            let _entry = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            db.mv_catalog().query_mv_rows("m").unwrap();
+        }
+        let db = TrajectDb::open(DbConfig::new(&crashed.0)).unwrap();
+        db.query(NEW_VIEW).unwrap();
+        assert_eq!(db.query(READ_NEW).unwrap().rows, new_rows());
+    }
+
     /// Without the catalog nobody can tell whether a publication was committed, so its files
     /// and its folder wait for the operator who puts the catalog back.
     #[test]
