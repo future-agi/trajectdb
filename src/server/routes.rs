@@ -13826,6 +13826,53 @@ fn resolve_clickhouse_http_insert_target(
     (None, target_low.to_string())
 }
 
+fn clickhouse_http_insert_resource(insert: &ParsedClickHouseHttpInsert<'_>) -> String {
+    let format = match insert.format {
+        ClickHouseHttpInsertFormat::Native => "Native",
+        ClickHouseHttpInsertFormat::JsonEachRow => "JSONEachRow",
+    };
+    format!("INSERT INTO {} FORMAT {format}", insert.table_name)
+}
+
+/// The refusal (HTTP status, exception code, message) of a ClickHouse HTTP `INSERT ... FORMAT` in
+/// read-only mode or by a caller without write rights. `mode` is the mode of the request and its
+/// session, `by_setting` tells whether a `readonly` setting brought it in, and `inline` is the
+/// value in the `SETTINGS` clause of the statement.
+fn clickhouse_http_insert_mode_refusal(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    mode: crate::server::ch_http_format::ClickHouseReadOnlyMode,
+    by_setting: bool,
+    inline: Option<&str>,
+) -> Option<(u16, i32, String)> {
+    use crate::server::ch_http_format::ClickHouseReadOnlyMode;
+    use crate::server::clickhouse_tcp::{
+        CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_READONLY,
+    };
+    let inline = match inline.map(ClickHouseReadOnlyMode::parse_value) {
+        Some(Err(msg)) => return Some((400, CH_ERR_BAD_ARGUMENTS, msg)),
+        Some(Ok(inline)) => inline,
+        None => ClickHouseReadOnlyMode::Off,
+    };
+    let (code, msg) = if mode.strictest(inline).is_active() {
+        if by_setting || inline.is_active() {
+            (CH_ERR_READONLY, "Cannot execute INSERT query in read-only mode (READONLY)")
+        } else {
+            (
+                CH_ERR_ACCESS_DENIED,
+                "read-only request: write and DDL statements are not permitted",
+            )
+        }
+    } else if db.is_read_only() {
+        (CH_ERR_ACCESS_DENIED, "read-only replica: writes are not permitted")
+    } else if !principal.can_write {
+        (CH_ERR_ACCESS_DENIED, "forbidden: role lacks write privileges")
+    } else {
+        return None;
+    };
+    Some((403, code, msg.into()))
+}
+
 /// Leader-side target check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
 /// proposed to Multi-Raft as `ApplyLocalHttpWrite`. It resolves the table exactly as
 /// `handle_clickhouse_http` does at apply time and returns `InvalidArgument` when it is missing on
@@ -13838,10 +13885,11 @@ fn resolve_clickhouse_http_insert_target(
 /// every replica until the proposal deadline, so the client would wait out the whole timeout and
 /// then get a retryable 503 instead of this deterministic client error (HTTP 400).
 ///
-/// A caller who may not write an existing target gets `PermissionDenied` with the handler's text.
-/// The handler runs the same grant, owner and tenant checks at apply, where a follower halts on
-/// that refusal. A value in the rows that belongs to another tenant is left to the handler, whose
-/// refusal every replica records alike.
+/// A caller who may not write an existing target, or who writes in read-only mode, gets
+/// `PermissionDenied` with the handler's text. The handler runs the same checks at apply, where a
+/// follower halts on that refusal, and a follower does not know the mode of the session. A value
+/// in the rows that belongs to another tenant is left to the handler, whose refusal every replica
+/// records alike. The refusals that the handler audits are audited here, as it does not run.
 ///
 /// A request it cannot recognise as such an insert (other SQL, a body that does not decompress, an
 /// invalid database name) returns `Ok(())`, and the apply-time handler stays authoritative.
@@ -13851,7 +13899,11 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
     principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<()> {
     use crate::error::DbError;
-    use crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED;
+    use crate::server::ch_http_format::{
+        parse_request_clickhouse_readonly, resolve_clickhouse_session_key,
+        resolve_effective_readonly,
+    };
+    use crate::server::clickhouse_tcp::{CH_ERR_ACCESS_DENIED, CH_ERR_READONLY};
     if req.method != "POST" {
         return Ok(());
     }
@@ -13875,6 +13927,39 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
     let Some(parsed) = parse_clickhouse_http_insert(&q_param, &body) else {
         return Ok(());
     };
+    let ch_error = |code: i32, msg: String| format!("Code: {code}. DB::Exception: {msg}");
+    let refused = |e: DbError| {
+        let outcome = if matches!(e, DbError::PermissionDenied(_)) { "deny" } else { "error" };
+        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        crate::engine::audit::AuditLabels::current(None, None).record(
+            db,
+            "sql.query",
+            &clickhouse_http_insert_resource(&parsed),
+            outcome,
+            false,
+        );
+        e
+    };
+    let req_ro = parse_request_clickhouse_readonly(req).map_err(DbError::InvalidArgument)?;
+    let session_ro = resolve_clickhouse_session_key(req, &principal.actor)
+        .map(|k| db.ch_http_sessions().get_readonly(&k))
+        .unwrap_or_default();
+    let mode = resolve_effective_readonly(req_ro, session_ro)
+        .map_err(|msg| DbError::PermissionDenied(ch_error(CH_ERR_READONLY, msg.into())))?;
+    if let Some((status, code, msg)) = clickhouse_http_insert_mode_refusal(
+        db,
+        principal,
+        mode,
+        req_ro.explicit_readonly_setting || session_ro.is_active(),
+        parsed.readonly_setting.as_deref(),
+    ) {
+        let msg = ch_error(code, msg);
+        return Err(refused(if status == 403 {
+            DbError::PermissionDenied(msg)
+        } else {
+            DbError::InvalidArgument(msg)
+        }));
+    }
     let (resolved, target) =
         resolve_clickhouse_http_insert_target(db, &parsed.target, &parsed.table_name);
     let (database, _) = crate::query::namespace::split_name(&parsed.raw_target, &active_db);
@@ -13888,9 +13973,7 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
         )));
     };
     let role = principal.resolved_role.as_deref();
-    let denied = |msg: String| {
-        DbError::PermissionDenied(format!("Code: {CH_ERR_ACCESS_DENIED}. DB::Exception: {msg}"))
-    };
+    let denied = |msg: String| DbError::PermissionDenied(ch_error(CH_ERR_ACCESS_DENIED, msg));
     // A failure that is not a refusal, such as a write fault of this server, keeps its own type.
     let rbac = |res: crate::error::Result<()>| match res {
         Err(e @ DbError::PermissionDenied(_)) => Err(denied(e.to_string())),
@@ -13903,12 +13986,12 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
         ClickHouseHttpInsertTarget::Dictionary => {
             validate_dictionary_write_scope(db, principal, &target, &mut []).map_err(denied)
         }
-        ClickHouseHttpInsertTarget::Spans => {
-            rbac(db.check_span_write_rbac(role))?;
+        ClickHouseHttpInsertTarget::Spans => rbac(db.check_span_write_rbac(role)).and_then(|()| {
             check_span_write_rls_scope(db, principal, &mut []).map_err(denied)
-        }
+        }),
         ClickHouseHttpInsertTarget::Scores => rbac(db.check_score_write_rbac(role)),
     }
+    .map_err(refused)
 }
 
 fn normalize_custom_table_datetime_int_cells(
@@ -15322,7 +15405,6 @@ fn handle_clickhouse_http(
     };
 
     let role = principal.resolved_role.as_deref();
-    let can_write = principal.can_write;
     let query_id = resolve_clickhouse_query_id(req);
     let default_format = resolve_clickhouse_default_format(req);
     let default_fmt_canon = canonical_clickhouse_format_name(&default_format).unwrap_or("TabSeparated");
@@ -15420,10 +15502,7 @@ fn handle_clickhouse_http(
             ClickHouseHttpInsertFormat::Native => "Native",
             ClickHouseHttpInsertFormat::JsonEachRow => "JSONEachRow",
         };
-        let resource = format!(
-            "INSERT INTO {} FORMAT {ins_fmt_name}",
-            parsed_insert.table_name
-        );
+        let resource = clickhouse_http_insert_resource(&parsed_insert);
         let record_insert_outcome = |status: u16| {
             let outcome = match status {
                 200..=299 => "allow",
@@ -15438,60 +15517,15 @@ fn handle_clickhouse_http(
                 false,
             );
         };
-        if let Some(ref raw_ro) = parsed_insert.readonly_setting {
-            match ClickHouseReadOnlyMode::parse_value(raw_ro) {
-                Ok(inline_ro) => {
-                    if inline_ro.is_active() {
-                        is_clickhouse_readonly = true;
-                    }
-                    effective_ro = effective_ro.strictest(inline_ro);
-                }
-                Err(msg) => {
-                    record_insert_outcome(400);
-                    return clickhouse_http_error(
-                        400,
-                        CH_ERR_BAD_ARGUMENTS,
-                        &msg,
-                        &query_id,
-                        ins_fmt_name,
-                    );
-                }
-            }
-        }
-        if effective_ro.is_active() {
-            record_insert_outcome(403);
-            let (code, msg) = if is_clickhouse_readonly {
-                (
-                    CH_ERR_READONLY,
-                    "Cannot execute INSERT query in read-only mode (READONLY)",
-                )
-            } else {
-                (
-                    CH_ERR_ACCESS_DENIED,
-                    "read-only request: write and DDL statements are not permitted",
-                )
-            };
-            return clickhouse_http_error(403, code, msg, &query_id, ins_fmt_name);
-        }
-        if db.is_read_only() {
-            record_insert_outcome(403);
-            return clickhouse_http_error(
-                403,
-                CH_ERR_ACCESS_DENIED,
-                "read-only replica: writes are not permitted",
-                &query_id,
-                ins_fmt_name,
-            );
-        }
-        if !can_write {
-            record_insert_outcome(403);
-            return clickhouse_http_error(
-                403,
-                CH_ERR_ACCESS_DENIED,
-                "forbidden: role lacks write privileges",
-                &query_id,
-                ins_fmt_name,
-            );
+        if let Some((status, code, msg)) = clickhouse_http_insert_mode_refusal(
+            db,
+            principal,
+            effective_ro,
+            is_clickhouse_readonly,
+            parsed_insert.readonly_setting.as_deref(),
+        ) {
+            record_insert_outcome(status);
+            return clickhouse_http_error(status, code, &msg, &query_id, ins_fmt_name);
         }
         if has_explicit_db
             && !active_db.eq_ignore_ascii_case("default")

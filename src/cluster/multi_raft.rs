@@ -96247,6 +96247,10 @@ mod tests {
     /// every replica.
     #[test]
     fn mutation_targets_are_checked_before_append_across_levels() {
+        use crate::server::ch_http_format::{
+            ClickHouseReadOnlyMode, resolve_clickhouse_session_key,
+        };
+
         let token = "mutation-target-admin";
         let mixed = "CREATE TABLE MixedItems (id Int64, n Int64) ENGINE = MergeTree ORDER BY id";
         let denied = "object access denied";
@@ -96290,6 +96294,12 @@ mod tests {
             db.query(&format!("SELECT count() FROM {table}")).unwrap().rows[0][0].as_i64()
         };
         let row = br#"{"id":7,"n":7}"#;
+        let insert_events = |db: &TrajectDb, table: &str| {
+            let resource = format!("INSERT INTO {table} FORMAT JSONEachRow");
+            let mut events = db.audit_logger().query_logs(1000, Some("sql.query")).unwrap();
+            events.retain(|e| e.resource == resource && e.outcome != "allow");
+            events
+        };
         for level in [1u32, 2, 3] {
             let dir = temp_dir(&format!("mutation_targets_l{level}"));
             let plain = TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap();
@@ -96405,6 +96415,66 @@ mod tests {
                     "{label} at level {level}: {err:?}"
                 );
             }
+            // The handler would have audited each of these inserts.
+            let events = insert_events(&leader.db, "owned_items");
+            assert_eq!(events.len(), 3, "level {level}: {events:?}");
+            assert!(events.iter().all(|e| e.role == "other_writer" && e.outcome == "deny"));
+            assert!(insert_events(&dbs[1], "owned_items").is_empty(), "level {level}");
+
+            // An insert in read-only mode gets the handler's reply, also from the table's owner.
+            let with_setting = |value: &str| {
+                let statement =
+                    format!("INSERT INTO shared_items SETTINGS readonly = {value} FORMAT JSONEachRow\n");
+                [statement.as_bytes(), row].concat()
+            };
+            let shared_body = text("shared_items", "JSONEachRow", row);
+            let session = "session_id=reader";
+            let direct = |query: &str, body: Vec<u8>, encoding: Option<&str>| {
+                let mut headers =
+                    HashMap::from([("authorization".into(), "Bearer table_owner_key".into())]);
+                if let Some(encoding) = encoding {
+                    headers.insert("content-encoding".into(), encoding.into());
+                }
+                let req = HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: query.into(),
+                    headers,
+                    body,
+                };
+                let caller = crate::server::routes::authenticate_http_request(&leader.db, &req)
+                    .unwrap_or_else(|r| panic!("level {level}: HTTP {}", r.status));
+                if let Some(key) = resolve_clickhouse_session_key(&req, &caller.actor) {
+                    for db in [&plain, leader.db.as_ref()] {
+                        db.ch_http_sessions().record_readonly(&key, ClickHouseReadOnlyMode::Strict);
+                    }
+                }
+                let resp = crate::server::routes::handle_request_with_principal(&plain, &req, caller);
+                (resp.status, String::from_utf8(resp.body).unwrap())
+            };
+            for (label, query, body, encoding, status) in [
+                ("read-only setting", "", with_setting("1"), None, 403),
+                ("invalid setting", "", with_setting("'maybe'"), None, 400),
+                ("compressed read-only request", "readonly=1", gzip(&shared_body), Some("gzip"), 403),
+                ("read-only session", session, shared_body.clone(), None, 403),
+            ] {
+                let (expected_status, expected) = direct(query, body.clone(), encoding);
+                assert_eq!(expected_status, status, "{label} at level {level}: {expected}");
+                let err = refused(insert("table_owner_key", query, &body, encoding), label);
+                let text = match (&err, status) {
+                    (DbError::PermissionDenied(m), 403) | (DbError::InvalidArgument(m), 400) => m,
+                    _ => panic!("{label} at level {level}: {err:?}"),
+                };
+                assert_eq!(text, expected.trim_end(), "{label} at level {level}");
+            }
+            let mut outcomes: Vec<String> =
+                insert_events(&leader.db, "shared_items").into_iter().map(|e| e.outcome).collect();
+            outcomes.sort();
+            assert_eq!(outcomes, ["deny", "deny", "deny", "error"], "level {level}");
+            commits(
+                insert("table_owner_key", "", &with_setting("0"), None),
+                "insert with the read-only mode off",
+            );
             for sql in [
                 "DELETE FROM mixeditems WHERE id = 1",
                 "UPDATE mixeditems SET n = 2 WHERE id = 1",
@@ -96427,7 +96497,7 @@ mod tests {
             );
             for db in &dbs {
                 assert_eq!(count(db, "owned_items"), Some(3), "level {level}");
-                assert_eq!(count(db, "shared_items"), Some(1), "level {level}");
+                assert_eq!(count(db, "shared_items"), Some(2), "level {level}");
             }
             for (sql, role) in [
                 ("INSERT INTO MixedItems (id, n) VALUES (1, 1)", None),
