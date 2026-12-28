@@ -11,7 +11,8 @@
 //!   - Automatic greedy lowest-cost connected-pair fallback for `> 12` relations.
 //!   - Safe cross-join fallback for disconnected join graphs.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::query::ast::{HybridQueryKind, VectorDistanceOp};
 
@@ -654,8 +655,119 @@ impl<'a> GreedyBudget<'a> {
     }
 }
 
-/// Build a left-deep join plan strictly preserving written relation order `0..tables.len()`
-/// in O(n + e) time without quadratic pair enumeration.
+/// Join order that places the preserved side of every non-`Inner` edge before its other side.
+/// Graphs whose non-`Inner` edges all point forward (`left_rel < right_rel`) keep the written
+/// order `0..n`; otherwise the lowest-numbered ready relation goes first. Cyclic graphs keep
+/// the written order.
+fn non_inner_preserving_order(n: usize, valid_edges: &[&JoinEdge]) -> Vec<usize> {
+    if valid_edges
+        .iter()
+        .all(|e| e.join_type == CboJoinType::Inner || e.left_rel < e.right_rel)
+    {
+        return (0..n).collect();
+    }
+    let mut indeg = vec![0usize; n];
+    let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &e in valid_edges {
+        if e.join_type != CboJoinType::Inner {
+            out_adj[e.left_rel].push(e.right_rel);
+            indeg[e.right_rel] += 1;
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> =
+        (0..n).filter(|&i| indeg[i] == 0).map(Reverse).collect();
+    let mut topo = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = ready.pop() {
+        topo.push(u);
+        for &v in &out_adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    if topo.len() == n { topo } else { (0..n).collect() }
+}
+
+/// Join `next_rel` onto `current_plan` through `connecting` edges (`(edge, edge.left_rel is in
+/// current_plan)`), keeping the preserved side of `Left`/`Semi`/`Anti` joins on the probe side.
+fn join_next_relation(
+    tables: &[TableStats],
+    current_plan: JoinPlanNode,
+    next_rel: usize,
+    connecting: &[(&JoinEdge, bool)],
+    allow_bloom: bool,
+) -> JoinPlanNode {
+    let next_scan = JoinPlanNode::Scan {
+        rel_idx: next_rel,
+        table_name: tables[next_rel].name.clone(),
+        estimated_rows: tables[next_rel].effective_rows(),
+        bloom_filters_pushed: Vec::new(),
+    };
+    let eval = if let Some(ev) = evaluate_join_pair(
+        tables,
+        current_plan.estimated_rows(),
+        next_scan.estimated_rows(),
+        connecting,
+    ) {
+        ev
+    } else {
+        // Synthetic mixed-type edge cut: NEVER drop predicates into a keyless CROSS JOIN!
+        // Keep `current_plan` on probe and `next_scan` on build with Bloom pushdown disabled.
+        let dom_type = connecting
+            .iter()
+            .find_map(|(e, _)| (e.join_type != CboJoinType::Inner).then_some(e.join_type))
+            .unwrap_or(CboJoinType::Inner);
+        let probe_rows = current_plan.estimated_rows();
+        let build_rows = next_scan.estimated_rows();
+        let output_rows = match dom_type {
+            CboJoinType::Left => probe_rows.clamp(1.0, MAX_EST_ROWS),
+            CboJoinType::Semi | CboJoinType::Anti => probe_rows.min(MAX_EST_ROWS),
+            CboJoinType::Inner => (probe_rows * build_rows).min(MAX_EST_ROWS),
+        };
+        JoinEval {
+            build_is_s1: false,
+            join_type: dom_type,
+            output_rows,
+            step_cost: build_rows * 2.0 + probe_rows * 1.0 + output_rows * 0.5,
+            push_bloom_to_probe: false,
+        }
+    };
+
+    let mut join_keys = Vec::with_capacity(connecting.len());
+    for &(edge, left_in_cur) in connecting {
+        let left_in_build = if eval.build_is_s1 {
+            left_in_cur
+        } else {
+            !left_in_cur
+        };
+        if left_in_build {
+            join_keys.push((edge.left_col.clone(), edge.right_col.clone()));
+        } else {
+            join_keys.push((edge.right_col.clone(), edge.left_col.clone()));
+        }
+    }
+
+    let (build, probe) = if eval.build_is_s1 {
+        (current_plan, next_scan)
+    } else {
+        (next_scan, current_plan)
+    };
+    let total_cost = build.estimated_cost() + probe.estimated_cost() + eval.step_cost;
+    JoinPlanNode::HashJoin {
+        build: Box::new(build),
+        probe: Box::new(probe),
+        join_keys,
+        join_type: eval.join_type,
+        estimated_rows: eval.output_rows,
+        estimated_cost: total_cost,
+        push_bloom_to_probe: allow_bloom && eval.push_bloom_to_probe,
+    }
+}
+
+/// Build a left-deep join plan in written relation order `0..tables.len()` without pair
+/// enumeration, in near-linear time in relations and edges. Outer, semi, and anti joins keep the
+/// same preserved side and nesting as the cost-based plan, so both return the same rows.
 pub fn build_written_order_plan(tables: &[TableStats], edges: &[JoinEdge]) -> JoinPlanNode {
     if tables.is_empty() {
         return JoinPlanNode::Scan {
@@ -666,57 +778,32 @@ pub fn build_written_order_plan(tables: &[TableStats], edges: &[JoinEdge]) -> Jo
         };
     }
     let n = tables.len();
-    let mut edges_by_max: Vec<Vec<&JoinEdge>> = vec![Vec::new(); n];
-    for e in edges {
-        if e.left_rel < n && e.right_rel < n && e.left_rel != e.right_rel {
-            edges_by_max[e.left_rel.max(e.right_rel)].push(e);
-        }
+    let valid_edges: Vec<&JoinEdge> = edges
+        .iter()
+        .filter(|e| e.left_rel < n && e.right_rel < n && e.left_rel != e.right_rel)
+        .collect();
+    let order = non_inner_preserving_order(n, &valid_edges);
+    let mut pos_of = vec![0usize; n];
+    for (pos, &rel) in order.iter().enumerate() {
+        pos_of[rel] = pos;
     }
-    let mut acc = JoinPlanNode::Scan {
-        rel_idx: 0,
-        table_name: tables[0].name.clone(),
-        estimated_rows: tables[0].effective_rows(),
+    // Each edge applies at the step that joins its later endpoint.
+    let mut edges_by_step: Vec<Vec<(&JoinEdge, bool)>> = vec![Vec::new(); n];
+    for &e in &valid_edges {
+        let (l, r) = (pos_of[e.left_rel], pos_of[e.right_rel]);
+        edges_by_step[l.max(r)].push((e, l < r));
+    }
+    let first = order[0];
+    let mut plan = JoinPlanNode::Scan {
+        rel_idx: first,
+        table_name: tables[first].name.clone(),
+        estimated_rows: tables[first].effective_rows(),
         bloom_filters_pushed: Vec::new(),
     };
-    for rel_idx in 1..n {
-        let right = JoinPlanNode::Scan {
-            rel_idx,
-            table_name: tables[rel_idx].name.clone(),
-            estimated_rows: tables[rel_idx].effective_rows(),
-            bloom_filters_pushed: Vec::new(),
-        };
-        let mut join_keys = Vec::new();
-        let mut join_type = CboJoinType::Inner;
-        for &e in &edges_by_max[rel_idx] {
-            if e.join_type != CboJoinType::Inner {
-                join_type = e.join_type;
-            }
-            if e.left_rel < rel_idx {
-                join_keys.push((e.left_col.clone(), e.right_col.clone()));
-            } else {
-                join_keys.push((e.right_col.clone(), e.left_col.clone()));
-            }
-        }
-        let b_rows = acc.estimated_rows();
-        let p_rows = right.estimated_rows();
-        let out_rows = if join_keys.is_empty() {
-            (b_rows * p_rows).min(MAX_EST_ROWS)
-        } else {
-            b_rows.max(p_rows).min(MAX_EST_ROWS)
-        };
-        let step_cost = b_rows * 2.0 + p_rows * 1.0 + out_rows * 0.5;
-        let total_cost = acc.estimated_cost() + right.estimated_cost() + step_cost;
-        acc = JoinPlanNode::HashJoin {
-            build: Box::new(acc),
-            probe: Box::new(right),
-            join_keys,
-            join_type,
-            estimated_rows: out_rows,
-            estimated_cost: total_cost,
-            push_bloom_to_probe: false,
-        };
+    for (pos, &rel) in order.iter().enumerate().skip(1) {
+        plan = join_next_relation(tables, plan, rel, &edges_by_step[pos], false);
     }
-    acc
+    plan
 }
 
 /// Cost-based multi-table join optimizer using exact DPccp (`<= 12` tables) and
@@ -948,40 +1035,7 @@ fn optimize_preserving_non_inner_boundaries_budgeted(
     // dependency. For standard SQL left-to-right plans (`left_rel < right_rel`), this yields
     // `[0, 1, ..., n - 1]` verbatim; if a caller specifies reversed indices (e.g. `1 -> 0 Left`),
     // Kahn's topological sort orders `left_rel` before `right_rel` without losing edges.
-    let all_non_inner_forward = valid_edges
-        .iter()
-        .filter(|e| e.join_type != CboJoinType::Inner)
-        .all(|e| e.left_rel < e.right_rel);
-    let order: Vec<usize> = if all_non_inner_forward {
-        (0..n).collect()
-    } else {
-        let mut indeg = vec![0usize; n];
-        let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for &e in valid_edges {
-            if e.join_type != CboJoinType::Inner {
-                out_adj[e.left_rel].push(e.right_rel);
-                indeg[e.right_rel] += 1;
-            }
-        }
-        let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
-        let mut topo = Vec::with_capacity(n);
-        while !ready.is_empty() {
-            ready.sort_unstable();
-            let u = ready.remove(0);
-            topo.push(u);
-            for &v in &out_adj[u] {
-                indeg[v] -= 1;
-                if indeg[v] == 0 {
-                    ready.push(v);
-                }
-            }
-        }
-        if topo.len() == n {
-            topo
-        } else {
-            (0..n).collect()
-        }
-    };
+    let order = non_inner_preserving_order(n, valid_edges);
 
     // Find the first position in `order` that is the RHS of any non-Inner edge.
     let mut pos_of = vec![0usize; n];
@@ -1004,12 +1058,6 @@ fn optimize_preserving_non_inner_boundaries_budgeted(
     // Advance strictly one relation at a time across/after non-Inner boundaries so no `Inner`
     // join can ever be pushed below a `Left`/`Semi`/`Anti` boundary and no predicate is dropped.
     for &next_rel in &order[first_non_inner_pos..] {
-        let next_scan = JoinPlanNode::Scan {
-            rel_idx: next_rel,
-            table_name: tables[next_rel].name.clone(),
-            estimated_rows: tables[next_rel].effective_rows(),
-            bloom_filters_pushed: Vec::new(),
-        };
         let mut connecting: Vec<(&JoinEdge, bool)> = Vec::new();
         for &e in valid_edges {
             if current_rels.contains(&e.left_rel) && e.right_rel == next_rel {
@@ -1019,65 +1067,7 @@ fn optimize_preserving_non_inner_boundaries_budgeted(
             }
         }
 
-        let eval = if let Some(ev) = evaluate_join_pair(
-            tables,
-            current_plan.estimated_rows(),
-            next_scan.estimated_rows(),
-            &connecting,
-        ) {
-            ev
-        } else {
-            // Synthetic mixed-type edge cut: NEVER drop predicates into a keyless CROSS JOIN!
-            // Keep `current_plan` on probe and `next_scan` on build with Bloom pushdown disabled.
-            let dom_type = connecting
-                .iter()
-                .find_map(|(e, _)| (e.join_type != CboJoinType::Inner).then_some(e.join_type))
-                .unwrap_or(CboJoinType::Inner);
-            let probe_rows = current_plan.estimated_rows();
-            let build_rows = next_scan.estimated_rows();
-            let output_rows = match dom_type {
-                CboJoinType::Left => probe_rows.clamp(1.0, MAX_EST_ROWS),
-                CboJoinType::Semi | CboJoinType::Anti => probe_rows.min(MAX_EST_ROWS),
-                CboJoinType::Inner => (probe_rows * build_rows).min(MAX_EST_ROWS),
-            };
-            JoinEval {
-                build_is_s1: false,
-                join_type: dom_type,
-                output_rows,
-                step_cost: build_rows * 2.0 + probe_rows * 1.0 + output_rows * 0.5,
-                push_bloom_to_probe: false,
-            }
-        };
-
-        let mut join_keys = Vec::with_capacity(connecting.len());
-        for &(edge, left_in_cur) in &connecting {
-            let left_in_build = if eval.build_is_s1 {
-                left_in_cur
-            } else {
-                !left_in_cur
-            };
-            if left_in_build {
-                join_keys.push((edge.left_col.clone(), edge.right_col.clone()));
-            } else {
-                join_keys.push((edge.right_col.clone(), edge.left_col.clone()));
-            }
-        }
-
-        let (build, probe) = if eval.build_is_s1 {
-            (current_plan, next_scan)
-        } else {
-            (next_scan, current_plan)
-        };
-        let total_cost = build.estimated_cost() + probe.estimated_cost() + eval.step_cost;
-        current_plan = JoinPlanNode::HashJoin {
-            build: Box::new(build),
-            probe: Box::new(probe),
-            join_keys,
-            join_type: eval.join_type,
-            estimated_rows: eval.output_rows,
-            estimated_cost: total_cost,
-            push_bloom_to_probe: eval.push_bloom_to_probe,
-        };
+        current_plan = join_next_relation(tables, current_plan, next_rel, &connecting, true);
         current_rels.insert(next_rel);
     }
 

@@ -18,7 +18,7 @@ use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::query::ast::{BinOp, Expr, Literal};
 use trajectdb::query::cbo::{
     build_written_order_plan, CboJoinType, CboOptimizeOptions, CostBasedJoinOptimizer, JoinEdge,
-    TableStats,
+    JoinPlanNode, TableStats, DEFAULT_MAX_CBO_RELATIONS,
 };
 use trajectdb::query::executor::{
     derived_merge_budget_skip_count, live_view_dependency_parse_count,
@@ -1323,6 +1323,269 @@ fn greedy_join_planning_bounds_work_falls_back_on_cap_and_optimizes_off_lock() {
 
     assert_eq!(res.rows, vec![vec![JsonValue::Int(1), JsonValue::Int(13)]]);
     assert!(!explain.rows.is_empty());
+}
+
+type PlanRow = BTreeMap<String, Option<i64>>;
+
+/// Reference interpreter for a [`JoinPlanNode`]: the probe side is the preserved side of
+/// `Left`/`Semi`/`Anti` joins and unmatched build columns are NULL-extended.
+fn eval_join_plan(node: &JoinPlanNode, rels: &[Vec<PlanRow>]) -> (Vec<String>, Vec<PlanRow>) {
+    let (build, probe, join_keys, join_type) = match node {
+        JoinPlanNode::Scan { rel_idx, .. } => {
+            let rows = rels[*rel_idx].clone();
+            return (rows[0].keys().cloned().collect(), rows);
+        }
+        JoinPlanNode::HashJoin {
+            build,
+            probe,
+            join_keys,
+            join_type,
+            ..
+        } => (build, probe, join_keys, *join_type),
+    };
+    let (build_cols, build_rows) = eval_join_plan(build, rels);
+    let (probe_cols, probe_rows) = eval_join_plan(probe, rels);
+    let mut out = Vec::new();
+    for p in &probe_rows {
+        let matches: Vec<&PlanRow> = build_rows
+            .iter()
+            .filter(|b| {
+                join_keys
+                    .iter()
+                    .all(|(bk, pk)| b[bk].is_some() && b[bk] == p[pk])
+            })
+            .collect();
+        match join_type {
+            CboJoinType::Semi if !matches.is_empty() => out.push(p.clone()),
+            CboJoinType::Anti if matches.is_empty() => out.push(p.clone()),
+            CboJoinType::Semi | CboJoinType::Anti => {}
+            CboJoinType::Inner | CboJoinType::Left => {
+                for b in &matches {
+                    let mut row = p.clone();
+                    row.extend(b.iter().map(|(k, v)| (k.clone(), *v)));
+                    out.push(row);
+                }
+                if matches.is_empty() && join_type == CboJoinType::Left {
+                    let mut row = p.clone();
+                    row.extend(build_cols.iter().map(|c| (c.clone(), None)));
+                    out.push(row);
+                }
+            }
+        }
+    }
+    let mut cols = probe_cols;
+    if matches!(join_type, CboJoinType::Inner | CboJoinType::Left) {
+        cols.extend(build_cols);
+    }
+    (cols, out)
+}
+
+#[test]
+fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
+    fn rel(cols: [&str; 2], rows: &[[i64; 2]]) -> Vec<PlanRow> {
+        rows.iter()
+            .map(|r| {
+                cols.iter()
+                    .zip(r)
+                    .map(|(c, v)| (c.to_string(), Some(*v)))
+                    .collect()
+            })
+            .collect()
+    }
+    fn edge(l: usize, r: usize, lc: &str, rc: &str, join_type: CboJoinType) -> JoinEdge {
+        JoinEdge {
+            left_rel: l,
+            right_rel: r,
+            left_col: lc.to_string(),
+            right_col: rc.to_string(),
+            join_type,
+        }
+    }
+
+    // Every relation has rows without a partner, and `t2` also fans out on `a_id = 1`.
+    let t0 = [[1i64, 10], [2, 20], [3, 30]];
+    let t1 = [[1i64, 100], [2, 200], [7, 700], [8, 800]];
+    let t2 = [[1i64, 1000], [1, 1001], [3, 3000], [9, 9000], [9, 9001]];
+    let rels = [
+        rel(["a_id", "a_v"], &t0),
+        rel(["b_id", "b_v"], &t1),
+        rel(["c_id", "c_v"], &t2),
+    ];
+    let tables: Vec<TableStats> = rels
+        .iter()
+        .enumerate()
+        .map(|(i, rows)| TableStats {
+            name: format!("t{i}"),
+            row_count: rows.len() as u64,
+            avg_row_bytes: 16,
+            column_ndv: HashMap::new(),
+            selectivity: 1.0,
+        })
+        .collect();
+
+    use CboJoinType::{Anti, Inner, Left, Semi};
+    let inner01 = edge(0, 1, "a_id", "b_id", Inner);
+    let graphs: Vec<(&str, Vec<JoinEdge>)> = vec![
+        ("adjacent left", vec![edge(0, 1, "a_id", "b_id", Left)]),
+        ("left over cross", vec![edge(0, 2, "a_id", "c_id", Left)]),
+        (
+            "left over inner",
+            vec![inner01.clone(), edge(0, 2, "a_id", "c_id", Left)],
+        ),
+        // The later relation is the preserved side, i.e. a right join of relation 0.
+        (
+            "reversed left over cross",
+            vec![edge(2, 0, "c_id", "a_id", Left)],
+        ),
+        (
+            "left then left",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Left),
+            ],
+        ),
+        (
+            "semi over inner",
+            vec![inner01.clone(), edge(0, 2, "a_id", "c_id", Semi)],
+        ),
+        ("anti over cross", vec![edge(0, 2, "a_id", "c_id", Anti)]),
+        (
+            "inner after left",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Inner),
+            ],
+        ),
+    ];
+
+    let cancel_fn = || true;
+    let limits = [
+        (
+            "relation cap",
+            CboOptimizeOptions {
+                max_relations: 2,
+                ..CboOptimizeOptions::default()
+            },
+        ),
+        (
+            "edge cap",
+            CboOptimizeOptions {
+                max_edges: 0,
+                ..CboOptimizeOptions::default()
+            },
+        ),
+        (
+            "cancel",
+            CboOptimizeOptions {
+                check_cancel: Some(&cancel_fn),
+                ..CboOptimizeOptions::default()
+            },
+        ),
+    ];
+    let rows_of = |plan: &JoinPlanNode| {
+        let (_, mut rows) = eval_join_plan(plan, &rels);
+        rows.sort();
+        rows
+    };
+    let mut failures = Vec::new();
+    for (graph, edges) in &graphs {
+        let full = CostBasedJoinOptimizer::optimize_with_options(
+            &tables,
+            edges,
+            &CboOptimizeOptions::default(),
+        );
+        assert!(!full.stats.fell_back_to_written_order, "{graph}");
+        let expected = rows_of(&full.plan);
+        for (limit, opts) in &limits {
+            let out = CostBasedJoinOptimizer::optimize_with_options(&tables, edges, opts);
+            assert!(out.stats.fell_back_to_written_order, "{graph} / {limit}");
+            if rows_of(&out.plan) != expected {
+                failures.push(format!(
+                    "{graph} / {limit}:\n{}\nuncapped:\n{}",
+                    out.plan.format_explain(),
+                    full.plan.format_explain()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+
+    // Anchor the interpreter to the engine: the capped plan returns what the SQL returns.
+    let dir = TempDirGuard::new("cbo_outer_fallback");
+    let db = open_uncached(dir.path());
+    for (name, cols, rows) in [
+        ("t0", ["a_id", "a_v"], &t0[..]),
+        ("t1", ["b_id", "b_v"], &t1[..]),
+        ("t2", ["c_id", "c_v"], &t2[..]),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {name} ({} Int64, {} Int64) ENGINE = MergeTree ORDER BY {}",
+            cols[0], cols[1], cols[0]
+        ))
+        .unwrap();
+        for r in rows {
+            db.query(&format!("INSERT INTO {name} VALUES ({}, {})", r[0], r[1]))
+                .unwrap();
+        }
+    }
+    db.query("CREATE TABLE one (o_id Int64) ENGINE = MergeTree ORDER BY o_id")
+        .unwrap();
+    db.query("INSERT INTO one VALUES (1)").unwrap();
+
+    let select = "SELECT t0.a_id, t0.a_v, t1.b_id, t1.b_v, t2.c_id, t2.c_v FROM t0 AS t0";
+    let sql_rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        let mut rows: Vec<Vec<Option<i64>>> = db
+            .query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        JsonValue::Null => None,
+                        JsonValue::Int(i) => Some(*i),
+                        other => panic!("unexpected value {other:?} from {sql}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    for (graph, joins) in [
+        (1, "CROSS JOIN t1 AS t1 LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id"),
+        (
+            2,
+            "INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+        ),
+    ] {
+        let capped = CostBasedJoinOptimizer::optimize_with_options(
+            &tables,
+            &graphs[graph].1,
+            &limits[0].1,
+        );
+        let mut planned: Vec<Vec<Option<i64>>> = rows_of(&capped.plan)
+            .into_iter()
+            .map(|r| r.into_values().collect())
+            .collect();
+        planned.sort();
+        assert_eq!(planned, sql_rows(&format!("{select} {joins}")), "{joins}");
+    }
+
+    // Statements over the relation cap execute their joins as written. Padding with single-row
+    // cross joins crosses the cap without changing any row.
+    let padding: String = (0..DEFAULT_MAX_CBO_RELATIONS)
+        .map(|i| format!(" CROSS JOIN one AS p{i}"))
+        .collect();
+    for (kind, expected_rows) in [("LEFT", 3), ("RIGHT", 5), ("FULL", 6)] {
+        let sql = format!(
+            "{select} INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id \
+             {kind} JOIN t2 AS t2 ON t0.a_id = t2.c_id"
+        );
+        let plain = sql_rows(&sql);
+        assert_eq!(plain.len(), expected_rows, "{kind}");
+        assert_eq!(sql_rows(&format!("{sql}{padding}")), plain, "{kind}");
+    }
 }
 
 // ============================================================================
