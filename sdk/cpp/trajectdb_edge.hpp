@@ -835,6 +835,10 @@ public:
     }
 
     // ── Encryption (XChaCha20-Poly1305 TEDE v1 / TEWE v1) ────────────────────────────────────────
+    // IMPORTANT (persistent handles): On any error from set_encryption_*, the on-disk snapshot may
+    // already be re-encrypted under the new key/passphrase (e.g. after a post-rename directory
+    // sync failure). Retain both old and new key material until a retry or reopen succeeds, and
+    // inspect is_encrypted() to check which state is active.
 
     [[nodiscard]] Result<void> set_encryption_key(std::span<const std::byte, 32> key) {
         if (!handle_) return closed_err();
@@ -889,9 +893,10 @@ public:
         return rc == 1;
     }
 
-    /// `.tedge` format level of the snapshots this handle writes: `1` (the default, the layout
-    /// earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block
-    /// with the KDF id, round count and salt; releases before level 2 refuse these files).
+    /// `.tedge` format level of files this handle writes: `1` (the default, the layout earlier
+    /// releases read) or `2` (enables both KDF blocks on passphrase-sealed snapshots and paired
+    /// `TEDW\x02` WAL headers + pairing metadata on plaintext databases; v1.12.0 and earlier
+    /// releases refuse both encrypted and plaintext level-2 files).
     [[nodiscard]] Result<uint32_t> format_level() const {
         if (!handle_) return closed_err();
         int32_t level = traject_edge_format_level(handle_.get());

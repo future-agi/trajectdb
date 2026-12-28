@@ -400,6 +400,96 @@ int main() {
         fs::remove_all(pass_dir, ec);
     }
 
+    // 10. Verify documented C/C++ contracts: plaintext format level 2 writes TEDW\x02 WAL header,
+    //     and higher-priority flight clip eviction causes NACK of an evicted in-flight clip to return false.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto contract_dir = fs::temp_directory_path() / "trajectdb_cpp_contract_test";
+        fs::remove_all(contract_dir, ec);
+        fs::create_directories(contract_dir, ec);
+        const auto lvl2_path = (contract_dir / "plain_lvl2.tedge").string();
+        try {
+            {
+                auto db = EdgeDb::open_persistent(lvl2_path).value();
+                require(db.set_format_level(2).has_value(), "plaintext set_format_level(2)");
+                require(
+                    db.ingest_span_json(R"({"trace_id":"33333333333333333333333333333333","span_id":"l2","name":"lvl2"})")
+                        .has_value(),
+                    "plaintext lvl2 ingest"
+                );
+                require(db.flush_wal().has_value(), "plaintext lvl2 flush_wal");
+            }
+            std::ifstream wal_in(lvl2_path + ".wal", std::ios::binary);
+            char hdr[5] = {};
+            wal_in.read(hdr, 5);
+            require(wal_in.gcount() == 5, "level 2 plaintext WAL must have >= 5 bytes");
+            require(
+                hdr[0] == 'T' && hdr[1] == 'E' && hdr[2] == 'D' && hdr[3] == 'W' && hdr[4] == 2,
+                "level 2 plaintext WAL header must be TEDW\\x02"
+            );
+
+            // Flight recorder higher-priority eviction of an in-flight lower-priority clip.
+            auto fdb = EdgeDb::open().value();
+            const std::string evict_policy = R"({
+                "policy_id": "evict-p0-over-p2",
+                "version": 1,
+                "fleet_id": "fleet-cpp",
+                "vehicle_or_node_id": "node-cpp",
+                "max_ring_bytes": 1048576,
+                "max_ring_duration_ms": 60000,
+                "max_frozen_clips": 1,
+                "rules": [
+                    {
+                        "rule_id": "p2_minor",
+                        "priority": 2,
+                        "pre_trigger_ms": 1000,
+                        "post_trigger_ms": 500,
+                        "cooldown_ms": 0,
+                        "max_clips_per_hour": 100,
+                        "condition": {"type": "metric_threshold", "metric": "minor", "op": ">", "value": 0.5}
+                    },
+                    {
+                        "rule_id": "p0_crit",
+                        "priority": 0,
+                        "pre_trigger_ms": 1000,
+                        "post_trigger_ms": 500,
+                        "cooldown_ms": 0,
+                        "max_clips_per_hour": 100,
+                        "condition": {"type": "metric_threshold", "metric": "crit", "op": ">", "value": 0.5}
+                    }
+                ]
+            })";
+            require(fdb.flight_deploy_policy_json(evict_policy).has_value(), "deploy eviction policy");
+            require(
+                fdb.flight_ingest_frame_json(R"({"timestamp_ms":1000,"modality":"imu","payload_text":"p2","metrics":{"minor":1.0}})")
+                    .has_value(),
+                "ingest p2 frame"
+            );
+            require(fdb.flight_flush_clips().has_value(), "seal p2 clip");
+            auto drained_p2 = fdb.flight_drain_clips(1024 * 1024).value();
+            require(drained_p2.size() == 1 && drained_p2[0].priority == 2, "drain p2 clip");
+
+            require(
+                fdb.flight_ingest_frame_json(R"({"timestamp_ms":3000,"modality":"imu","payload_text":"p0","metrics":{"crit":1.0}})")
+                    .has_value(),
+                "ingest p0 frame"
+            );
+            require(fdb.flight_flush_clips().has_value(), "seal p0 clip (evicts in-flight p2)");
+            auto nack_p2 = fdb.flight_nack_clip(drained_p2[0].clip_id).value();
+            require(!nack_p2, "NACK of evicted in-flight P2 clip returns false (0)");
+            auto fstats = fdb.flight_stats().value();
+            require(
+                fstats.find("\"clips_evicted_low_priority\":1") != std::string::npos,
+                "flight_stats must report clips_evicted_low_priority == 1"
+            );
+        } catch (...) {
+            fs::remove_all(contract_dir, ec);
+            throw;
+        }
+        fs::remove_all(contract_dir, ec);
+    }
+
     std::cout << "ALL_CPP20_EDGE_E2E_PASSED version=" << ver
               << " tdfr_bytes=" << clip.tdfr_bytes.size() << "\n";
     return 0;

@@ -200,6 +200,19 @@ fun main() {
             req(db.ackUploadClip(clipEscalated!!.clipId), "ack must clear clip")
             req(db.pollUploadClip() == null, "empty queue must return null")
         }
+
+        // 8. Negative validFromMs / asOfMs must be rejected loudly instead of defaulting.
+        TrajectEdge.open().use { db ->
+            db.remember("m1", "u1", "lives in Pune", validFromMs = 1_700_000_000_000L)
+            reqThrows("remember must reject negative validFromMs") {
+                db.remember("m2", "u1", "born in Delhi", validFromMs = -283_996_800_000L)
+            }
+            reqThrows("recall must reject negative asOfMs") {
+                db.recall("u1", asOfMs = -157_766_400_000L)
+            }
+            val recallOk = db.recall("u1", asOfMs = 1_700_000_000_000L)
+            req(recallOk.contains("lives in Pune"), "non-negative asOfMs must still recall valid memory")
+        }
     } finally {
         deleteTree(tmpDir)
     }

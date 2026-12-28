@@ -690,6 +690,12 @@ public:
                 auto r = core_->nack_clip(msg->data);
                 if (!r) {
                     RCLCPP_WARN(get_logger(), "Clip NACK error: %s", r.error().message.c_str());
+                } else if (!r.value()) {
+                    RCLCPP_WARN(
+                        get_logger(),
+                        "Clip NACK did not requeue '%s' (already acknowledged, unknown, or evicted by a higher-priority clip)",
+                        msg->data.c_str()
+                    );
                 }
             });
 

@@ -65,6 +65,11 @@ int32_t traject_edge_seed_entropy(const uint8_t *ptr, size_t len);
  * Enable XChaCha20-Poly1305 encryption (`TEDE` v1 snapshots & `TEWE` v1 WAL frames) on `handle`
  * using an exact 64-character hex 256-bit key. Temporary key buffers are volatile-zeroized.
  * Returns `0` on success, `-1` on error.
+ *
+ * IMPORTANT (persistent handles): A `-1` error (for example a post-rename directory fsync error)
+ * can still leave the on-disk snapshot re-encrypted under the new key. After any error, callers
+ * MUST retain both the previous key and the new key until a retry or reopen succeeds, and may
+ * call `traject_edge_is_encrypted(handle)` to inspect which state is active.
  */
 int32_t traject_edge_set_encryption_key_hex(
     TrajectEdgeHandle *handle,
@@ -75,8 +80,15 @@ int32_t traject_edge_set_encryption_key_hex(
 /**
  * Derive a 256-bit XChaCha20-Poly1305 key via RFC 2898 PBKDF2-HMAC-SHA256 (600,000 iterations)
  * and activate encryption on `handle`. Rejects empty passphrases or salts shorter than 16 bytes.
- * The salt is not stored; keep it with your application data.
+ * At format level 1 the salt is not stored; keep it with your application data.
+ * At format level 2 the salt is stored in the snapshot KDF block and must be 16 to 32 bytes
+ * (salts longer than 32 bytes are refused at level 2).
  * Returns `0` on success, `-1` on error.
+ *
+ * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
+ * under the new passphrase-derived key. After any error, callers MUST retain both the previous
+ * and new key/passphrase material until a retry or reopen succeeds, and may call
+ * `traject_edge_is_encrypted(handle)` to inspect which state is active.
  */
 int32_t traject_edge_set_encryption_passphrase(
     TrajectEdgeHandle *handle,
@@ -94,6 +106,11 @@ int32_t traject_edge_is_encrypted(TrajectEdgeHandle *handle);
 /**
  * Enable XChaCha20-Poly1305 encryption on `handle` using an exact 32-byte raw 256-bit key.
  * Stack copies are volatile-zeroized before returning. Returns `0` on success, `-1` on error.
+ *
+ * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
+ * under the new key. After any error, callers MUST retain both the previous key and the new key
+ * until a retry or reopen succeeds, and may call `traject_edge_is_encrypted(handle)` to inspect
+ * which state is active.
  * Available on native (non-WASM) targets.
  */
 int32_t traject_edge_set_encryption_key_bytes(
@@ -132,10 +149,12 @@ TrajectEdgeHandle *traject_edge_from_snapshot_with_key_bytes(
 );
 
 /**
- * Choose the `.tedge` format level of snapshots `handle` writes: `1` (the default, the layout
- * earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block with
- * the KDF id, round count and salt; releases before level 2 refuse these files). Lowering the
- * level to `1` is refused while the active key came from a level-2 passphrase.
+ * Choose the `.tedge` format level of files `handle` writes: `1` (the default, the layout
+ * earlier releases read) or `2` (enables both KDF metadata blocks on passphrase-sealed snapshots
+ * AND paired `TEDW\x02` (`TDWP`) WAL headers plus snapshot pairing metadata section 15 on
+ * plaintext databases; v1.12.0 and earlier releases refuse both encrypted and plaintext level-2
+ * WAL/snapshot files fail-closed). Lowering the level to `1` is refused while the active key
+ * came from a level-2 passphrase.
  * Returns `0` on success, `-1` on error. Available on native (non-WASM) targets.
  */
 int32_t traject_edge_set_format_level(TrajectEdgeHandle *handle, uint32_t level);
@@ -151,6 +170,11 @@ int32_t traject_edge_format_level(TrajectEdgeHandle *handle);
  * passphrase and a 16-byte salt taken from the platform CSPRNG, and activate it. The salt is
  * written to the KDF block of every snapshot this key seals, so the passphrase alone opens them.
  * Refused at format level 1. Returns `0` on success, `-1` on error.
+ *
+ * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
+ * under the new passphrase-derived key. After any error, callers MUST retain both the previous
+ * key/passphrase and the new passphrase until a retry or reopen succeeds, and may call
+ * `traject_edge_is_encrypted(handle)` to inspect which state is active.
  * Available on native (non-WASM) targets.
  */
 int32_t traject_edge_set_encryption_passphrase_generated_salt(
@@ -235,7 +259,9 @@ void traject_edge_close(TrajectEdgeHandle *handle);
  * - `"search_vectors_rabitq4"`  : Explicit FWHT 4-bit RaBitQ (`dim/2` B/vec) FastScan vector search + rerank
  * - `"search_text"`             : Native BM25 full-text search
  * - `"hybrid_search"`           : Reciprocal Rank Fusion (BM25 + vector cosine)
- * - `"remember"`                : Store bi-temporal agent memory fact
+ * - `"remember"`                : Store bi-temporal agent memory fact (on WebAssembly direct ABI,
+ *                                 callers MUST supply `"wall_ms"` in Unix epoch milliseconds so LWW
+ *                                 sync versions compare properly against native peers)
  * - `"recall_memory"`           : Valid-time + BM25 + vector + importance + 1-hop graph recall
  * - `"invalidate_memory"`       : Close valid-time window `[valid_from_ms, invalid_at_ms)`
  * - `"add_memory_edge"`         : Add knowledge-graph edge `(from_id, relation, to_id)`
@@ -248,7 +274,7 @@ void traject_edge_close(TrajectEdgeHandle *handle);
  * - `"query_sql"`               : Embedded SQL over `spans`, `memories`, `vectors`, `sensors`, `kv_cache`, `agent_loops`, `dedup_stats`
  * - `"export_ndjson"` / `"import_ndjson"` : NDJSON sync with central TrajectDB cloud clusters
  * - `"enable_wal"` / `"wal_stats"`        : Enable/configure & inspect CRC32C-framed `.tedge.wal` micro-WAL
- * - `"export_wal_bytes"` / `"apply_wal_bytes"` : Export/replay `TEDW\x01` micro-WAL stream (torn-tail crash safe)
+ * - `"export_wal_bytes"` / `"apply_wal_bytes"` : Export/replay `TEDW\x01` / `TEDW\x02` micro-WAL stream (torn-tail crash safe)
  * - `"checkpoint"`                        : Atomically compact `.tedge` snapshot & truncate `.tedge.wal`
  * - `"sync_manifest"`                     : Receiver inventory of IDs and BLAKE3 content hashes
  * - `"build_sync_delta"` / `"apply_sync_delta"` : Bidirectional BLAKE3 Merkle-hash delta sync (LZ4 chunks + LWW)
@@ -414,9 +440,13 @@ int32_t tdb_edge_flight_ingest_frame_json(
 /**
  * Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (base64 + metadata)
  * ordered by `(priority ASC, triggered_at_ms DESC)`.
- * Drained bundles reserve queue capacity until ACK. Inspect flight_stats
- * in_flight_clip_ids to NACK an interrupted delivery. Persistent handles
- * requeue unacknowledged bundles on restart. Only sealed bundles persist.
+ * Drained bundles count against queue capacity until ACK, except that when the queue is full a
+ * strictly higher-priority clip may evict a drained lower-priority clip's stored payload
+ * (tracked in `flight_stats.clips_evicted_low_priority`); an evicted clip is no longer listed in
+ * `in_flight_clip_ids`, is not requeued on restart, and `tdb_edge_flight_nack_clip` returns `0`
+ * for it. Callers requiring guaranteed retention of lower-priority bundles under queue pressure
+ * MUST retain the drained bundle bytes until ACK or a NACK result of `1`. Non-evicted
+ * unacknowledged sealed bundles are requeued on restart for persistent handles.
  * Writes newly allocated UTF-8 JSON batch to `*out_ptr` / `*out_len`.
  * Caller MUST free `*out_ptr` with `traject_edge_free_bytes(*out_ptr, *out_len)`.
  * Returns `0` on success, `-1` on error (inspect `traject_edge_last_error()`).
@@ -441,7 +471,9 @@ int32_t tdb_edge_flight_ack_clip(
 /**
  * Re-enqueue a previously drained in-flight `TDFR` clip identified by its 64-char hex BLAKE3 `clip_id`
  * after a transient network / LTE upload failure.
- * Returns `1` if re-enqueued, `0` if not found / already acknowledged, or `-1` on error.
+ * Returns `1` if re-enqueued, `0` if not found / already acknowledged / evicted by a strictly
+ * higher-priority clip while in flight, or `-1` on error. Callers that must not lose a
+ * lower-priority clip under queue pressure should retain its drained bytes unless this returns `1`.
  */
 int32_t tdb_edge_flight_nack_clip(
     TrajectEdgeHandle *handle,

@@ -192,7 +192,7 @@ build_ios() {
   fi
   echo "==> Building iOS staticlib ($target, --profile edge)..."
   cargo build --locked --target "$target" --no-default-features --features edge --profile edge --lib
-  print_size "iOS arm64 libtrajectdb.a" "target/$target/edge/libtrajectdb.a"
+  print_size "iOS arm64 libtrajectdb.a" "$TARGET_DIR/$target/edge/libtrajectdb.a"
 }
 
 build_android() {
@@ -208,7 +208,7 @@ build_android() {
     fi
     echo "==> Building Android $abi cdylib ($target, --profile edge)..."
     cargo build --locked --target "$target" --no-default-features --features edge --profile edge --lib
-    print_size "Android $abi libtrajectdb.so" "target/$target/edge/libtrajectdb.so"
+    print_size "Android $abi libtrajectdb.so" "$TARGET_DIR/$target/edge/libtrajectdb.so"
   done
 }
 
@@ -217,7 +217,7 @@ build_xcframework() {
     echo "error: --xcframework requires macOS with xcodebuild installed" >&2
     exit 1
   fi
-  local hdr_dir="target/xcframework-headers"
+  local hdr_dir="$TARGET_DIR/xcframework-headers"
   local out_xc="sdk/swift/TrajectEdgeFFI.xcframework"
   rm -rf "$hdr_dir" "$out_xc"
   mkdir -p "$hdr_dir"
@@ -230,14 +230,28 @@ module TrajectEdgeFFI {
 EOF
 
   local args=()
-  for target in "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"; do
-    if ! has_target "$target"; then
-      echo "  [skip] $target not installed (install via: rustup target add $target)"
+  for target in \
+    "aarch64-apple-ios" \
+    "aarch64-apple-ios-sim" \
+    "aarch64-apple-darwin" \
+    "aarch64-apple-visionos" \
+    "aarch64-apple-visionos-sim"; do
+    if has_target "$target"; then
+      echo "==> Building Apple staticlib ($target, --profile edge)..."
+      cargo build --locked --target "$target" --no-default-features --features edge --profile edge --lib
+    elif [[ "$target" == *visionos* ]] && [[ "${TRAJECTDB_VISIONOS_BUILD_STD:-0}" == "1" ]]; then
+      echo "==> Building Apple visionOS staticlib ($target, --profile edge, -Z build-std)..."
+      cargo +nightly build --locked -Z build-std=std,panic_abort --target "$target" \
+        --no-default-features --features edge --profile edge --lib
+    else
+      if [[ "$target" == *visionos* ]]; then
+        echo "  [skip] $target not installed (install via: rustup target add $target, or set TRAJECTDB_VISIONOS_BUILD_STD=1 with nightly + rust-src)"
+      else
+        echo "  [skip] $target not installed (install via: rustup target add $target)"
+      fi
       continue
     fi
-    echo "==> Building Apple staticlib ($target, --profile edge)..."
-    cargo build --locked --target "$target" --no-default-features --features edge --profile edge --lib
-    local lib="target/$target/edge/libtrajectdb.a"
+    local lib="$TARGET_DIR/$target/edge/libtrajectdb.a"
     print_size "$target libtrajectdb.a" "$lib"
     args+=(-library "$lib" -headers "$hdr_dir")
   done
