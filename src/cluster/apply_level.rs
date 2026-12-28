@@ -916,6 +916,13 @@ pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 /// server keep `v1.13.2` live behaviour (leaving row, bytes, and access entries intact).
 pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 
+/// First level at which secondary HNSW vector index persistence writes a compact `THN3` oversize
+/// marker instead of failing when a width's graph exceeds the 4 GiB unpacked graph limit or
+/// 10,000,000 live vectors (keeping secondary indexes dirty so any entry below level 3 still
+/// returns the `v1.13.2` `Codec` error). Below this level (levels 1 and 2), replicated apply
+/// keeps `v1.13.2` `to_bytes` serialization semantics during rolling upgrades.
+pub const LEVEL_HNSW_OVERSIZE_MARKER: u32 = 3;
+
 /// First level at which span fallback pre-filtering evaluates row policies before caller `WHERE`
 /// conjuncts (and isolates unread-policy or last-write-wins pre-filter evaluations in a probe
 /// context). Below it (including level 1 and level 2 clusters running `v1.13.2`), replicated apply
@@ -5033,6 +5040,20 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_INDEX_CLEANUP_BY_ID);
             assert!(apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
+        }
+    }
+
+    #[test]
+    fn hnsw_oversize_marker_gate_uses_level_3() {
+        assert_eq!(LEVEL_HNSW_OVERSIZE_MARKER, 3);
+        assert!(apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
+        for legacy_lvl in [1u32, LEVEL_HNSW_OVERSIZE_MARKER - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_HNSW_OVERSIZE_MARKER);
+            assert!(apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
         }
     }
 

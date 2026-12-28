@@ -789,4 +789,104 @@ mod tests {
         assert_eq!(got_post[0].tool_args, post_span.tool_args);
         assert_eq!(got_post[0].tool_result, post_span.tool_result);
     }
+
+    #[test]
+    fn upgrade_succeeds_with_oversized_hnsw_vector_index() {
+        use crate::storage::vector::TestHnswGraphLimitGuard;
+
+        for vector_dim in [128usize, 3usize] {
+            let label = format!("dim={vector_dim}");
+            let dir = Directory::new(&format!("hnsw_oversize_{vector_dim}"));
+            let make_cfg = |key_ring: Option<KeyRing>| {
+                let mut cfg = DbConfig::new(&dir.0);
+                cfg.vector_dim = vector_dim;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                cfg.key_ring = key_ring;
+                cfg
+            };
+
+            let mut written = Vec::with_capacity(9);
+            let mut q3 = Vec::new();
+            for i in 0..8usize {
+                let angle = (i as f32) * 0.37 + 0.1;
+                let emb = vec![angle.cos(), angle.sin(), 0.25 + (i as f32) * 0.1];
+                if i == 0 {
+                    q3 = emb.clone();
+                }
+                written.push(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("tde_v3_{i}"),
+                    user_id: "alice".into(),
+                    start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+                    end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+                    embedding: Some(emb),
+                    ..Span::default()
+                });
+            }
+            let q4 = vec![0.4, 0.5, 0.6, 0.7];
+            written.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "tde_v4_0".into(),
+                user_id: "alice".into(),
+                start_ns: 1_700_000_000_000_010_000,
+                end_ns: 1_700_000_000_000_010_500,
+                embedding: Some(q4.clone()),
+                ..Span::default()
+            });
+
+            let post_span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "tde_post_write".into(),
+                user_id: "bob".into(),
+                start_ns: 1_700_000_000_000_020_000,
+                end_ns: 1_700_000_000_000_020_500,
+                ..Span::default()
+            };
+
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(make_cfg(None)).unwrap();
+                db.ingest_spans(written.clone()).unwrap();
+                db.flush().unwrap();
+
+                FREE_BYTES_OVERRIDE.set(Some(u64::MAX));
+                db.rotate_encryption_key(1, KEY).unwrap();
+                assert!(
+                    !tde_upgrade_marker_path(&dir.0).exists(),
+                    "{label}: finished TDE upgrade must leave no incomplete marker"
+                );
+
+                // Post-upgrade writes and flush must continue working.
+                db.ingest_spans(vec![post_span.clone()]).unwrap();
+                db.flush().unwrap();
+            }
+
+            // Reopen with the encryption key and verify all 9 vectors and the post-upgrade write.
+            let reopened = TrajectDb::open(make_cfg(Some(KeyRing::new(1, KEY)))).unwrap();
+            let hits3 = reopened.search_vector_raw(&q3, 20).unwrap();
+            let ids3: HashSet<(TraceId, SpanId)> =
+                hits3.iter().map(|h| (h.trace_id, h.span_id)).collect();
+            for sp in &written[..8] {
+                assert!(
+                    ids3.contains(&(sp.trace_id, sp.span_id)),
+                    "{label}: missing 3-wide vector {} after encrypted reopen",
+                    sp.name
+                );
+            }
+            let hits4 = reopened.search_vector_raw(&q4, 20).unwrap();
+            assert!(
+                hits4
+                    .iter()
+                    .any(|h| h.trace_id == written[8].trace_id && h.span_id == written[8].span_id),
+                "{label}: missing 4-wide vector after encrypted reopen"
+            );
+            let got_post = reopened.get_trace_spans(&post_span.trace_id).unwrap();
+            assert_eq!(got_post.len(), 1, "{label}: post-upgrade write must be readable");
+            assert_eq!(got_post[0].name, post_span.name);
+        }
+    }
 }

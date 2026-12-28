@@ -795,16 +795,18 @@ impl TrajectDb {
                 &stage.0.join("fulltext.tidx"),
                 keys.as_ref(),
             )?;
-            save_secondary_vector_index(
+            let primary_saved = save_secondary_vector_index(
                 &rebuilt.vector,
                 &stage.0.join("vectors.thnsw"),
                 keys.as_ref(),
             )?;
+            let mut parts_saved = true;
             let mut staged_partition_files: Vec<String> = Vec::with_capacity(rebuilt.vector_partitions.len());
             for (&dim, part) in &rebuilt.vector_partitions {
                 if !part.is_empty() {
                     let fname = vector_partition_filename(dim);
-                    save_secondary_vector_index(part, &stage.0.join(&fname), keys.as_ref())?;
+                    parts_saved &=
+                        save_secondary_vector_index(part, &stage.0.join(&fname), keys.as_ref())?;
                     staged_partition_files.push(fname);
                 }
             }
@@ -1057,7 +1059,9 @@ impl TrajectDb {
             }
             let _ = fs::remove_file(osp_secondary_exclusions_path(&root));
             crate::storage::kernel_io::sync_dir(dir)?;
-            indexes.dirty = false;
+            if primary_saved && parts_saved {
+                indexes.dirty = false;
+            }
             indexes.ivf_delta_dirty = false;
             drop(indexes);
             drop(db);

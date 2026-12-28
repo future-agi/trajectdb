@@ -6899,6 +6899,15 @@ impl TrajectDb {
                     vectors_loaded = true;
                     v
                 }
+                Ok(Err(DbError::PayloadTooLarge(msg))) if !can_rebuild_vector => {
+                    eprintln!(
+                        "[trajectdb] secondary vector index {} (dim {}) omitted on disk ({msg}); leaving dim {} empty on this server",
+                        thnsw_path.display(),
+                        config.vector_dim,
+                        config.vector_dim,
+                    );
+                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                }
                 Ok(Err(err)) => {
                     if active_master_kr.is_some() {
                         if can_rebuild_vector {
@@ -6974,6 +6983,7 @@ impl TrajectDb {
                 active_master_kr,
                 allow_large_legacy_vector,
                 partition_load_policy,
+                !can_rebuild_vector,
             ) {
                 Ok(Ok((parts, dims))) => {
                     vector_partitions = parts;
@@ -28747,14 +28757,13 @@ impl TrajectDb {
                     if fs::create_dir_all(&idx_dir).is_ok()
                         && save_secondary_fulltext_index(&idx.fulltext, &tidx_path, kr.as_ref())
                             .is_ok()
-                        && save_secondary_vector_partitions(
+                        && let Ok(parts_saved) = save_secondary_vector_partitions(
                             &idx.vector_partitions,
                             &idx_dir,
                             kr.as_ref(),
                         )
-                        .is_ok()
-                        && save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
-                            .is_ok()
+                        && let Ok(primary_saved) =
+                            save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
                     {
                         if idx.sketches_current {
                             let _ = write_sketch_input_stamp(
@@ -28783,7 +28792,9 @@ impl TrajectDb {
                             let _ = fs::remove_file(osp_secondary_exclusions_path(
                                 &db.config.data_dir,
                             ));
-                            idx.dirty = false;
+                            if parts_saved && primary_saved {
+                                idx.dirty = false;
+                            }
                             idx.has_unpersisted_erasure = false;
                         }
                     }
@@ -52389,8 +52400,10 @@ fn save_secondary_index_files(
         &idx_dir.join("fulltext.tidx"),
         kr.as_ref(),
     )?;
-    save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
-    save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
+    let parts_saved =
+        save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
+    let primary_saved =
+        save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
     save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
     if idx.sketches_current {
         // Best effort: a missing or stale stamp only makes the next open rebuild the index.
@@ -52411,7 +52424,9 @@ fn save_secondary_index_files(
     write_watermark_atomic(&wm_final, &format!("{wm_to_write}\n"))?;
     let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
     idx.persisted_watermark_lsn = wm_to_write;
-    idx.dirty = false;
+    if parts_saved && primary_saved {
+        idx.dirty = false;
+    }
     idx.has_unpersisted_erasure = false;
     Ok(())
 }
@@ -53060,28 +53075,47 @@ fn load_secondary_fulltext_index(
     }
 }
 
+/// Persist a secondary HNSW vector index (or, at apply level 3+, a compact `THN3` oversize marker
+/// when the graph exceeds the single-file persistence limit). Returns `Ok(true)` when the full
+/// graph was written, or `Ok(false)` when an oversize marker was written instead.
 fn save_secondary_vector_index(
     vec_idx: &HnswIndex,
     path: &Path,
     key_ring: Option<&KeyRing>,
-) -> Result<()> {
-    let active_kr = key_ring.filter(|kr| kr.has_master_key());
-    let Some(kr) = active_kr else {
-        return vec_idx.save(path);
-    };
+) -> Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut plain = vec_idx.to_bytes()?;
-    let sealed_res = kr.encrypt(SECONDARY_HNSW_AAD, &plain);
-    crate::crypto::aead::zeroize_bytes(&mut plain);
-    drop(plain);
-    let sealed = sealed_res?;
-    let tmp = path.with_extension("thnsw.enc.tmp");
+    let (mut plain, saved_graph) = if crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_HNSW_OVERSIZE_MARKER,
+    ) {
+        let bytes = vec_idx.to_file_bytes()?;
+        let saved = !HnswIndex::is_oversize_marker(&bytes);
+        (bytes, saved)
+    } else {
+        (vec_idx.to_bytes()?, true)
+    };
+    if !saved_graph {
+        eprintln!(
+            "[trajectdb] secondary vector index {} exceeds single-file persistence limit ({} vectors, dim {}); writing oversize marker",
+            path.display(),
+            vec_idx.len(),
+            vec_idx.dim(),
+        );
+    }
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    let (disk_bytes, tmp) = if let Some(kr) = active_kr {
+        let sealed_res = kr.encrypt(SECONDARY_HNSW_AAD, &plain);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        drop(plain);
+        (sealed_res?, path.with_extension("thnsw.enc.tmp"))
+    } else {
+        (plain, path.with_extension("thnsw.tmp"))
+    };
     let write_res: Result<()> = (|| {
         {
             let mut f = fs::File::create(&tmp)?;
-            std::io::Write::write_all(&mut f, &sealed)?;
+            std::io::Write::write_all(&mut f, &disk_bytes)?;
             f.sync_data()?;
         }
         fs::rename(&tmp, path)?;
@@ -53094,7 +53128,7 @@ fn save_secondary_vector_index(
     if let Some(p) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(p);
     }
-    Ok(())
+    Ok(saved_graph)
 }
 
 /// Load a persisted `.thnsw` vector index, separating transport/authentication failures
@@ -53255,15 +53289,21 @@ fn save_secondary_vector_partitions(
     partitions: &BTreeMap<usize, HnswIndex>,
     idx_dir: &Path,
     key_ring: Option<&KeyRing>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut all_graphs_saved = true;
     for (&dim, part) in partitions {
         if !part.is_empty() {
-            save_secondary_vector_index(part, &idx_dir.join(vector_partition_filename(dim)), key_ring)?;
+            let saved = save_secondary_vector_index(
+                part,
+                &idx_dir.join(vector_partition_filename(dim)),
+                key_ring,
+            )?;
+            all_graphs_saved &= saved;
         }
     }
     prune_stale_vector_partition_files(idx_dir, partitions);
     write_watermark_atomic(&idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
-    Ok(())
+    Ok(all_graphs_saved)
 }
 
 const SKIPPED_EXPLICIT_DIMS_FILE: &str = "skipped_explicit_dims.json";
@@ -53368,6 +53408,7 @@ fn load_secondary_vector_partitions(
     key_ring: Option<&KeyRing>,
     allow_large_legacy: bool,
     policy: VectorPartitionLoadPolicy,
+    skip_oversize_markers: bool,
 ) -> Result<LoadedVectorPartitionsInner> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
@@ -53394,6 +53435,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::Strict => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
                     Ok(hnsw) => hnsw,
+                    Err(DbError::PayloadTooLarge(msg)) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Err(err) => {
                         first_inner_err = Some((path, err));
                         parts.clear();
@@ -53405,6 +53453,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::SkipDamagedKeepGood => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
                     Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(DbError::PayloadTooLarge(msg))) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Ok(Err(err)) => {
                         eprintln!(
                             "[trajectdb] skipping damaged secondary vector partition {}: {err}",
@@ -53427,6 +53482,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::SkipAllErrorsKeepGood => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
                     Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(DbError::PayloadTooLarge(msg))) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Ok(Err(err)) | Err(err) => {
                         eprintln!(
                             "[trajectdb] skipping damaged secondary vector partition {}: {err}",
