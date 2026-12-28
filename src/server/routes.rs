@@ -30648,10 +30648,7 @@ fn alert_drop_query(req: &HttpRequest) -> (Option<String>, bool) {
 }
 
 fn alert_drop_body(req: &HttpRequest) -> std::result::Result<(String, Option<String>, bool), HttpResponse> {
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
-        Err(resp) => return Err(resp),
-    };
+    let val = parse_http_json_object_or_empty(req)?;
     let name = match json_req_str(&val, &["name", "alert_name"], "name") {
         Ok(n) => n,
         Err(e) => return Err(db_err_to_http_resp(e)),
@@ -33252,10 +33249,7 @@ fn iceberg_drop_ref_name(req: &HttpRequest, segs: &[&str]) -> std::result::Resul
                 "Iceberg ref delete request body exceeds 1 MiB safety limit",
             ));
         }
-        let val = match parse_http_json_object_or_empty(req) {
-            Ok(v) => v,
-            Err(resp) => return Err(resp),
-        };
+        let val = parse_http_json_object_or_empty(req)?;
         match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
             Ok(s) => Some(s.to_string()),
             Err(e) => return Err(db_err_to_http_resp(e)),
