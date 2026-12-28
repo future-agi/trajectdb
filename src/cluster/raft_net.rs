@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::TrySendError;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,8 +40,14 @@ const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
 /// A frame whose sender was checked is dropped when nothing more arrives for this long.
 const FRAME_STALL: Duration = Duration::from_millis(1500);
-/// Complete frames that may wait for a worker, for each of the two worker pools.
-const MAX_QUEUED_FRAMES: usize = 64;
+/// Readers of the control-plane listener. As many consensus frames may wait for a worker.
+const READERS: usize = 16;
+/// Forwarded proposals that may wait for a worker. Two workers wait for their quorum, so a short
+/// burst needs more room than the consensus frames.
+const MAX_QUEUED_PROPOSALS: usize = 64;
+/// Memory that the frames in one of the two queues may hold. One frame can have 96 MiB, so their
+/// number does not limit it.
+const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 /// A forwarded proposal that waited longer is not started. Its sender stops waiting after 4 s
 /// and tries again, so the commit could come too late and the command would be proposed twice.
 const MAX_PROPOSAL_WAIT: Duration = Duration::from_secs(1);
@@ -421,6 +427,8 @@ pub struct RaftNetConfig {
     pub max_connections_per_address: usize,
     /// Time an inbound connection has from accept until its sender is checked.
     admission_budget: Duration,
+    /// Memory that the frames in one work queue may hold.
+    max_queued_bytes: usize,
 }
 
 impl RaftNetConfig {
@@ -440,6 +448,7 @@ impl RaftNetConfig {
             snapshot_threshold: 128,
             max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
             admission_budget: Duration::from_millis(1500),
+            max_queued_bytes: MAX_QUEUED_BYTES,
         }
     }
 }
@@ -594,6 +603,71 @@ enum Inbound {
     Status,
 }
 
+impl Inbound {
+    /// Memory for the part of the frame that has no fixed length.
+    fn size(&self) -> usize {
+        match self {
+            Self::Append(req) => req.entries.iter().map(|e| size_of_val(e) + e.command.len()).sum(),
+            Self::Snapshot(req) => req.data.len(),
+            Self::Propose(command) => command.len(),
+            Self::Vote(_) | Self::Status => 0,
+        }
+    }
+}
+
+/// A complete frame, when it was queued, and its share of the memory its queue may hold.
+type QueuedFrame = (MaybeTlsStream, Inbound, Instant, QueuedBytes);
+
+/// Given back when a worker takes the frame.
+struct QueuedBytes {
+    queue: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        self.queue.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Complete frames that wait for one pool of workers, limited by number and by size.
+struct FrameQueue {
+    frames: SyncSender<QueuedFrame>,
+    bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl FrameQueue {
+    fn new(max_frames: usize, max_bytes: usize) -> (Self, Receiver<QueuedFrame>) {
+        let (frames, receiver) = std::sync::mpsc::sync_channel(max_frames);
+        (Self { frames, bytes: Arc::default(), max_bytes }, receiver)
+    }
+
+    /// Returns the connection when there is no room. An empty queue takes a frame of any size.
+    fn push(
+        &self,
+        stream: MaybeTlsStream,
+        request: Inbound,
+    ) -> std::result::Result<(), MaybeTlsStream> {
+        let bytes = request.size();
+        let mut held = self.bytes.load(Ordering::Relaxed);
+        loop {
+            let total = held.saturating_add(bytes);
+            if held != 0 && total > self.max_bytes {
+                return Err(stream);
+            }
+            match self.bytes.compare_exchange_weak(held, total, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        let bytes = QueuedBytes { queue: self.bytes.clone(), bytes };
+        self.frames.try_send((stream, request, Instant::now(), bytes)).map_err(|e| match e {
+            TrySendError::Full((stream, ..)) | TrySendError::Disconnected((stream, ..)) => stream,
+        })
+    }
+}
+
 /// Live multi-threaded networked Raft node communicating over TCP or native TLS 1.3 / mTLS.
 pub struct NetworkedRaftNode {
     pub node_id: u64,
@@ -682,8 +756,8 @@ impl NetworkedRaftNode {
         // Only verified, fully decoded frames enter the dispatch queues. Keep
         // blocking client proposals separate from votes and replication.
         let mut joins = Vec::new();
-        let (consensus, rpc_rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_FRAMES);
-        let (proposals, proposal_rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_FRAMES);
+        let (consensus, rpc_rx) = FrameQueue::new(READERS, cfg.max_queued_bytes);
+        let (proposals, proposal_rx) = FrameQueue::new(MAX_QUEUED_PROPOSALS, cfg.max_queued_bytes);
         for (workers, receiver) in [(8, rpc_rx), (2, proposal_rx)] {
             let rx = Arc::new(Mutex::new(receiver));
             for _ in 0..workers {
@@ -694,7 +768,8 @@ impl NetworkedRaftNode {
                         let Ok(queue) = rx.lock() else { break };
                         queue.recv()
                     };
-                    let Ok((stream, request, queued)) = item else { break };
+                    let Ok((stream, request, queued, bytes)) = item else { break };
+                    drop(bytes);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         me.handle_incoming_rpc(stream, request, queued);
                     }));
@@ -705,7 +780,7 @@ impl NetworkedRaftNode {
         let limits = admission::Limits {
             listener: admission::Listener::Catalog,
             node_id: shared.node_id,
-            readers: 16,
+            readers: READERS,
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,
             budget: cfg.admission_budget,
@@ -741,11 +816,7 @@ impl NetworkedRaftNode {
                 let is_proposal = matches!(request, Inbound::Propose(_));
                 let target = if is_proposal { &proposals } else { &consensus };
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-                if let Err(
-                    TrySendError::Full((mut stream, ..))
-                    | TrySendError::Disconnected((mut stream, ..)),
-                ) = target.try_send((stream, request, Instant::now()))
-                {
+                if let Err(mut stream) = target.push(stream, request) {
                     permit.refuse();
                     // The other frames have no reply for this. Their sender repeats them.
                     if is_proposal {
@@ -1971,20 +2042,10 @@ mod tests {
         let node = NetworkedRaftNode::spawn(cfg).unwrap();
         // The two proposal workers stop at this lock.
         let held = node.runtime.lock().unwrap();
-        let senders: Vec<_> = (0..MAX_QUEUED_FRAMES + 16)
-            .map(|_| {
-                let socket = TcpStream::connect(&node.addr).unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let mut stream = MaybeTlsStream::Plain(socket);
-                write_frame(&mut stream, MSG_CLIENT_PROPOSE_REQ, LEADER_NOOP_CMD).unwrap();
-                stream
-            })
+        let senders: Vec<_> = (0..MAX_QUEUED_PROPOSALS + 16)
+            .map(|_| send_frame(&node, MSG_CLIENT_PROPOSE_REQ, LEADER_NOOP_CMD))
             .collect();
-        let start = Instant::now();
-        while node.admission_counts().refused < 14 {
-            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", node.admission_counts());
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_refused(&node, 14);
         drop(held);
         let mut full = 0;
         for mut sender in senders {
@@ -1994,6 +2055,69 @@ mod tests {
         }
         // The workers may have taken their two proposals only after the queue was full.
         assert!((14..=16).contains(&full), "{full}");
+        node.stop();
+    }
+
+    fn send_frame(node: &NetworkedRaftNode, kind: u8, body: &[u8]) -> MaybeTlsStream {
+        let socket = TcpStream::connect(&node.addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut stream = MaybeTlsStream::Plain(socket);
+        write_frame(&mut stream, kind, body).unwrap();
+        stream
+    }
+
+    fn wait_for_refused(node: &NetworkedRaftNode, least: u64) {
+        let start = Instant::now();
+        while node.admission_counts().refused < least {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", node.admission_counts());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn queued_frames_are_limited_by_their_size() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        cfg.max_queued_bytes = 1024 * 1024;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let send = |bytes| send_frame(&node, MSG_CLIENT_PROPOSE_REQ, &vec![b' '; bytes]);
+        let is_full = |stream: &mut MaybeTlsStream| {
+            read_propose_reply(stream).error.is_some_and(|e| e.contains("queue is full"))
+        };
+        let held = node.runtime.lock().unwrap();
+        // Two are taken by the workers and two fit into the queue.
+        let mut senders: Vec<_> = (0..12).map(|_| send(400 * 1024)).collect();
+        wait_for_refused(&node, 8);
+        drop(held);
+        let full = senders.iter_mut().map(is_full).filter(|full| *full).count();
+        assert!((8..=10).contains(&full), "{full}");
+        // The room is given back, and an empty queue takes a frame above the limit.
+        assert!(!is_full(&mut send(400 * 1024)));
+        assert!(!is_full(&mut send(2 * 1024 * 1024)));
+        node.stop();
+    }
+
+    #[test]
+    fn the_consensus_queue_holds_one_frame_for_each_reader() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let vote = encode_request_vote_req(&RequestVoteReq {
+            term: 1, candidate_id: 2, last_log_index: 0, last_log_term: 0,
+        });
+        // The eight consensus workers stop at this lock.
+        let held = node.runtime.lock().unwrap();
+        let mut senders: Vec<_> =
+            (0..8 + READERS + 6).map(|_| send_frame(&node, MSG_REQUEST_VOTE_REQ, &vote)).collect();
+        wait_for_refused(&node, 6);
+        drop(held);
+        let answered = senders.iter_mut().filter_map(|s| read_frame(s).ok()).count();
+        assert_eq!(answered + node.admission_counts().refused as usize, senders.len());
+        assert!((READERS..=8 + READERS).contains(&answered), "{answered}");
         node.stop();
     }
 
