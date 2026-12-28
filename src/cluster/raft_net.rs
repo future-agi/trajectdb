@@ -28,6 +28,8 @@ use crate::crypto::crc32c::crc32c;
 use crate::crypto::tls::{MaybeTlsStream, TlsClientConfig, TlsServerConfig};
 use crate::error::{DbError, Result};
 
+pub(super) mod admission;
+
 const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
 const LEADER_NOOP_CMD: &[u8] = br#"{"op":"noop"}"#;
@@ -564,6 +566,14 @@ enum PeerRpc {
     Snapshot(InstallSnapshotReq),
 }
 
+enum Inbound {
+    Vote(RequestVoteReq),
+    Append(AppendEntriesReq),
+    Snapshot(InstallSnapshotReq),
+    Propose(Vec<u8>),
+    Status,
+}
+
 /// Live multi-threaded networked Raft node communicating over TCP or native TLS 1.3 / mTLS.
 pub struct NetworkedRaftNode {
     pub node_id: u64,
@@ -578,6 +588,7 @@ pub struct NetworkedRaftNode {
     peer_wake_cv: Arc<Condvar>,
     peer_wake_lock: Arc<Mutex<u64>>,
     shutdown: Arc<AtomicBool>,
+    admission: Arc<admission::Admission>,
     #[cfg(test)]
     test_inject_accept_errors: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -638,6 +649,7 @@ impl NetworkedRaftNode {
             peer_wake_cv: Arc::new(Condvar::new()),
             peer_wake_lock: Arc::new(Mutex::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             #[cfg(test)]
             test_inject_accept_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -647,42 +659,59 @@ impl NetworkedRaftNode {
             joins: Mutex::new(Vec::new()),
         });
 
-        // 1. Bounded RPC listener & worker thread pool
-        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(128);
-        let rx = Arc::new(Mutex::new(rx));
+        // Only verified, fully decoded frames enter the dispatch queues. Keep
+        // blocking client proposals separate from votes and replication.
         let mut joins = Vec::new();
-        for _ in 0..8 {
-            let rx_w = rx.clone();
-            let me = shared.clone();
-            let tls_s = cfg.tls_server.clone();
-            let snap_thresh = cfg.snapshot_threshold;
-            joins.push(thread::spawn(move || loop {
-                let stream = {
-                    let Ok(g) = rx_w.lock() else {
-                        break;
+        let (consensus, rpc_rx) = std::sync::mpsc::sync_channel(4);
+        let (proposals, proposal_rx) = std::sync::mpsc::sync_channel(2);
+        for (workers, receiver) in [(8, rpc_rx), (2, proposal_rx)] {
+            let rx = Arc::new(Mutex::new(receiver));
+            for _ in 0..workers {
+                let rx = rx.clone();
+                let me = shared.clone();
+                joins.push(thread::spawn(move || loop {
+                    let item = {
+                        let Ok(queue) = rx.lock() else { break };
+                        queue.recv()
                     };
-                    g.recv()
-                };
-                match stream {
-                    Ok(s) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let deadline = Instant::now() + Duration::from_millis(1500);
-                            let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-                            let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
-                            let transport = match &tls_s {
-                                Some(tcfg) => match tcfg.accept_with_deadline(s, deadline) {
-                                    Ok(ts) => ts,
-                                    Err(_) => return,
-                                },
-                                None => MaybeTlsStream::Plain(s),
-                            };
-                            me.handle_incoming_rpc(transport, snap_thresh);
-                        }));
-                    }
-                    Err(_) => break,
-                }
-            }));
+                    let Ok((stream, request)) = item else { break };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        me.handle_incoming_rpc(stream, request);
+                    }));
+                }));
+            }
         }
+        let me = shared.clone();
+        let readers = shared.admission.readers(
+            16,
+            Duration::from_millis(1500),
+            &mut joins,
+            move |socket, permit| {
+                let _ = socket.set_write_timeout(Some(Duration::from_millis(1500)));
+                let mut stream = match &cfg.tls_server {
+                    Some(tls) => match tls.accept_with_deadline(socket, permit.deadline) {
+                        Ok(stream) => stream,
+                        Err(_) => return permit.reject(),
+                    },
+                    None => MaybeTlsStream::Plain(socket),
+                };
+                let Ok(request) = me.read_permitted_frame(&mut stream, permit.deadline) else {
+                    return permit.reject();
+                };
+                if !permit.complete() {
+                    return;
+                }
+                let target = if matches!(request, Inbound::Propose(_)) {
+                    &proposals
+                } else {
+                    &consensus
+                };
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+                if target.try_send((stream, request)).is_err() {
+                    permit.reject();
+                }
+            },
+        );
 
         let sd_accept = shared.shutdown.clone();
         let node_id_accept = shared.node_id;
@@ -696,6 +725,7 @@ impl NetworkedRaftNode {
             let mut last_err_log: Option<Instant> = None;
             let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
+                readers.expire();
                 #[cfg(test)]
                 let inject_err = {
                     let mut injected = false;
@@ -723,13 +753,13 @@ impl NetworkedRaftNode {
                 #[cfg(not(test))]
                 let accept_res = listener.accept();
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok((stream, remote)) => {
                         if sd_accept.load(Ordering::SeqCst) {
                             drop(stream);
                             break;
                         }
                         let _ = stream.set_nonblocking(false);
-                        let _ = tx.try_send(stream);
+                        readers.submit(stream, remote.ip());
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -763,7 +793,7 @@ impl NetworkedRaftNode {
                     }
                 }
             }
-            drop(tx);
+            drop(readers);
         }));
 
         // 2. Independent per-peer replication & vote worker threads (ZERO head-of-line blocking!)
@@ -969,6 +999,11 @@ impl NetworkedRaftNode {
                 }
             }
         }
+    }
+
+    /// Current inbound readers, cumulative refusals and read timeouts.
+    pub fn admission_counts(&self) -> (usize, u64, u64) {
+        self.admission.counts()
     }
 
     pub fn peer_count(&self) -> usize {
@@ -1183,18 +1218,64 @@ impl NetworkedRaftNode {
             .any(|&pid| self.verify_peer_rpc_sender(stream, pid))
     }
 
-    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, snapshot_threshold: usize) {
-        let Ok((msg_type, payload)) = read_frame(&mut stream) else {
-            return;
-        };
-        match msg_type {
-            MSG_REQUEST_VOTE_REQ => {
-                let Ok(req) = decode_request_vote_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.candidate_id) {
-                    return;
-                }
+    fn read_permitted_frame(&self, stream: &mut MaybeTlsStream, deadline: Instant) -> Result<Inbound> {
+        let mut header = [0u8; 9];
+        stream.read_exact_with_deadline_cancel(&mut header, Some(deadline), Some(&self.shutdown))?;
+        let kind = header[4];
+        let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        if &header[..4] != FRAME_MAGIC || len > MAX_FRAME_BYTES {
+            return Err(DbError::Corruption("invalid Raft frame header".into()));
+        }
+        let mut frame = Vec::from(&header[4..]);
+        match kind {
+            MSG_REQUEST_VOTE_REQ if len == 32 => {}
+            MSG_APPEND_ENTRIES_REQ if len >= 44 => {}
+            MSG_INSTALL_SNAPSHOT_REQ if len >= 36 => {}
+            MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ if self.verify_any_known_raft_peer(stream) => {}
+            _ => return Err(DbError::Corruption("unexpected Raft request".into())),
+        }
+        if !matches!(kind, MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ) {
+            // Every consensus message starts with term:u64, sender:u64.
+            // Check the binding before accepting the variable-length payload.
+            let mut prefix = [0u8; 16];
+            stream.read_exact_with_deadline_cancel(&mut prefix, Some(deadline), Some(&self.shutdown))?;
+            let sender = u64::from_le_bytes(prefix[8..].try_into().unwrap());
+            if !self.verify_peer_rpc_sender(stream, sender) {
+                return Err(DbError::PermissionDenied("unrecognized Raft sender".into()));
+            }
+            frame.extend_from_slice(&prefix);
+        }
+        // Grow with bytes received, never with an unconfirmed frame length.
+        let mut scratch = [0u8; 16 * 1024];
+        while frame.len() < 5 + len {
+            let n = (5 + len - frame.len()).min(scratch.len());
+            stream.read_exact_with_deadline_cancel(
+                &mut scratch[..n], Some(deadline), Some(&self.shutdown),
+            )?;
+            frame.extend_from_slice(&scratch[..n]);
+        }
+        let mut checksum = [0u8; 4];
+        stream.read_exact_with_deadline_cancel(&mut checksum, Some(deadline), Some(&self.shutdown))?;
+        if crc32c(&frame) != u32::from_le_bytes(checksum) {
+            return Err(DbError::Corruption("Raft RPC CRC32C mismatch".into()));
+        }
+        let body = &frame[5..];
+        match kind {
+            MSG_REQUEST_VOTE_REQ => decode_request_vote_req(body).map(Inbound::Vote),
+            MSG_APPEND_ENTRIES_REQ => decode_append_entries_req(body).map(Inbound::Append),
+            MSG_INSTALL_SNAPSHOT_REQ => decode_install_snapshot_req(body).map(Inbound::Snapshot),
+            MSG_CLIENT_PROPOSE_REQ => {
+                frame.drain(..5);
+                Ok(Inbound::Propose(frame))
+            }
+            MSG_STATUS_REQ => Ok(Inbound::Status),
+            _ => unreachable!(),
+        }
+    }
+
+    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, request: Inbound) {
+        match request {
+            Inbound::Vote(req) => {
                 let resp = {
                     let Ok(mut rt) = self.runtime.lock() else {
                         return;
@@ -1215,13 +1296,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_APPEND_ENTRIES_REQ => {
-                let Ok(req) = decode_append_entries_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.leader_id) {
-                    return;
-                }
+            Inbound::Append(req) => {
                 let resp = {
                     let Ok(mut rt) = self.runtime.lock() else {
                         return;
@@ -1232,7 +1307,7 @@ impl NetworkedRaftNode {
                     {
                         rt.record_leader_rpc(self.election_timeout_ms);
                         let prev_applied = rt.node.last_applied;
-                        rt.apply_committed_and_maybe_compact(snapshot_threshold);
+                        rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
                         if rt.node.last_applied > prev_applied {
                             self.commit_cv.notify_all();
                         }
@@ -1247,13 +1322,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_INSTALL_SNAPSHOT_REQ => {
-                let Ok(req) = decode_install_snapshot_req(&payload) else {
-                    return;
-                };
-                if !self.verify_peer_rpc_sender(&stream, req.leader_id) {
-                    return;
-                }
+            Inbound::Snapshot(req) => {
                 // Validate snapshot state-machine bytes BEFORE mutating Raft snapshot_index / last_applied!
                 let parsed_catalog = match ClusterCatalogStateMachine::from_snapshot_bytes(&req.data) {
                     Ok(c) => c,
@@ -1288,7 +1357,7 @@ impl NetworkedRaftNode {
                             let (si, st) = (rt.node.snapshot_index, rt.node.snapshot_term);
                             rt.catalog = parsed_catalog;
                             rt.applied_terms.insert(si, st);
-                            rt.apply_committed_and_maybe_compact(snapshot_threshold);
+                            rt.apply_committed_and_maybe_compact(self.snapshot_threshold);
                             self.commit_cv.notify_all();
                         }
                     }
@@ -1302,10 +1371,7 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            MSG_CLIENT_PROPOSE_REQ => {
-                if !self.verify_any_known_raft_peer(&stream) {
-                    return;
-                }
+            Inbound::Propose(payload) => {
                 let is_leader = self
                     .runtime
                     .lock()
@@ -1337,10 +1403,7 @@ impl NetworkedRaftNode {
                     &encode_client_propose_resp(&wire),
                 );
             }
-            MSG_STATUS_REQ => {
-                if !self.verify_any_known_raft_peer(&stream) {
-                    return;
-                }
+            Inbound::Status => {
                 if let Ok(rt) = self.runtime.lock() {
                     let mut obj = rt.node.snapshot().to_json();
                     if let JsonValue::Object(ref mut m) = obj {
@@ -1356,7 +1419,6 @@ impl NetworkedRaftNode {
                     );
                 }
             }
-            _ => {}
         }
     }
 
@@ -1619,6 +1681,9 @@ fn decode_append_entries_req(b: &[u8]) -> Result<AppendEntriesReq> {
         });
         pos += clen;
     }
+    if pos != b.len() {
+        return Err(DbError::Corruption("trailing AppendEntries data".into()));
+    }
     Ok(AppendEntriesReq {
         term,
         leader_id,
@@ -1737,6 +1802,42 @@ fn decode_client_propose_resp(b: &[u8]) -> Result<ClientProposeResp> {
 mod tests {
     use super::*;
     use crate::cluster::raft::{MAX_RAFT_TERM, MAX_RAFT_TERM_JUMP, TERM_ADVANCE_RATE_PER_SEC};
+
+    #[test]
+    fn catalog_admission_keeps_a_peer_slot_for_complete_frames() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..12 {
+            let mut socket = TcpStream::connect(&node.addr).unwrap();
+            socket.write_all(b"TR").unwrap();
+            pending.push(socket);
+        }
+        let send = |sender, term| {
+            let socket = TcpStream::connect(&node.addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut stream = MaybeTlsStream::Plain(socket);
+            let vote = RequestVoteReq {
+                term, candidate_id: sender, last_log_index: 0, last_log_term: 0,
+            };
+            write_frame(&mut stream, MSG_REQUEST_VOTE_REQ, &encode_request_vote_req(&vote)).unwrap();
+            read_frame(&mut stream).ok()
+        };
+        let term = node.status().unwrap().current_term;
+        assert!(send(3, term + 2).is_none());
+        assert_eq!(node.status().unwrap().current_term, term);
+        let (kind, body) = send(2, term + 1).expect("roster vote");
+        assert_eq!(kind, MSG_REQUEST_VOTE_RESP);
+        assert!(decode_request_vote_resp(&body).unwrap().vote_granted);
+        let (active, denied, _) = node.admission_counts();
+        assert!(active <= 8);
+        assert!(denied > 0);
+        node.stop();
+        assert_eq!(node.admission_counts().0, 0);
+    }
 
     /// The control-plane Raft runs the same `RaftNode` handlers as Multi-Raft, so its listener
     /// applies the peer-term admission ceiling: an `AppendEntries` from a roster peer at

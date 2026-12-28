@@ -55,7 +55,7 @@ use crate::model::eval::EvalScore;
 use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
 use crate::model::span::{Span, SpanLwwKey};
 use crate::server::http::{
-    read_bounded_line, read_http_request_from_reader_raw, write_http_response, HttpRequest,
+    read_bounded_line, read_http_request_checked, write_http_response, HttpRequest,
     HttpResponse,
 };
 
@@ -28732,6 +28732,8 @@ fn halted_handoff_target_ready(st: &ShardGroupStatus, term: u64, halted_at: u64)
     st.current_term == term && st.last_apply_error.is_none() && st.last_applied >= halted_at
 }
 
+type ConsensusRequest = (HttpRequest, std::sync::mpsc::SyncSender<HttpResponse>);
+
 /// Live multi-shard Raft cluster node hosting N independent `ShardRaftGroup`s over ONE TCP/mTLS
 /// socket, with per-peer non-blocking replication workers and a unified election/check-quorum timer.
 pub struct MultiRaftClusterNode {
@@ -28750,6 +28752,7 @@ pub struct MultiRaftClusterNode {
     auto_detect_disk_sibling_shared: bool,
     migrate_legacy_plaintext_raft: bool,
     partitioned: Arc<AtomicBool>,
+    admission: Arc<crate::cluster::raft_net::admission::Admission>,
     test_delay_next_propose_ms: Arc<std::sync::atomic::AtomicU64>,
     test_drop_next_propose_reply: Arc<AtomicBool>,
     #[cfg(test)]
@@ -28847,6 +28850,7 @@ impl MultiRaftClusterNode {
             auto_detect_disk_sibling_shared: cfg.auto_detect_disk_sibling_shared,
             migrate_legacy_plaintext_raft: cfg.migrate_legacy_plaintext_raft,
             partitioned,
+            admission: Arc::default(),
             test_delay_next_propose_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             test_drop_next_propose_reply: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -28862,40 +28866,44 @@ impl MultiRaftClusterNode {
         });
 
         let worker_count = cfg.workers.clamp(2, 64);
-        let (consensus_tx, consensus_rx) = std::sync::mpsc::sync_channel::<TcpStream>(256);
+        let (consensus_tx, consensus_rx) =
+            std::sync::mpsc::sync_channel::<ConsensusRequest>(worker_count);
         let consensus_rx = Arc::new(Mutex::new(consensus_rx));
         let (propose_tx, propose_rx) =
             std::sync::mpsc::sync_channel::<(MaybeTlsStream, HttpRequest)>(propose_queue_capacity);
         let propose_rx = Arc::new(Mutex::new(propose_rx));
         let mut joins = Vec::new();
 
-        // 1a. Dedicated fast ingress + consensus RPC worker pool (`request_vote`, `append_entries`,
-        // `install_snapshot`, `status`). Blocking `propose` RPCs are handed off immediately to Pool 1b
-        // so concurrent client proposals can NEVER starve Raft heartbeats or elections (Audit #9)!
+        // Readers own their buffered transport across keep-alive requests. Only
+        // complete authenticated requests can occupy a consensus worker, and a
+        // slow response reader cannot keep that worker busy.
         for _ in 0..worker_count {
             let rx_w = consensus_rx.clone();
-            let ptx = propose_tx.clone();
             let me = shared.clone();
-            let tls_s = cfg.tls_server.clone();
             joins.push(thread::spawn(move || loop {
-                let stream = {
-                    let Ok(g) = rx_w.lock() else {
-                        break;
-                    };
+                let item = {
+                    let Ok(g) = rx_w.lock() else { break };
                     g.recv()
                 };
-                match stream {
-                    Ok(s) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            me.handle_connection(s, tls_s.as_ref(), &ptx);
-                        }));
+                let Ok((request, reply)) = item else { break };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !me.partitioned.load(Ordering::Acquire) && !me.shutdown.load(Ordering::SeqCst) {
+                        let response = MultiRaftTransport::dispatch_http_request(&me.manager, &request);
+                        let _ = reply.send(response);
                     }
-                    Err(_) => break,
-                }
+                }));
             }));
         }
-        // Drop original sender so Pool 1b closes cleanly as soon as Pool 1a finishes draining!
-        drop(propose_tx);
+        let me = shared.clone();
+        let tls = cfg.tls_server.clone();
+        let readers = shared.admission.readers(
+            (worker_count * 2).clamp(8, 64),
+            Duration::from_secs(5),
+            &mut joins,
+            move |socket, permit| {
+                me.handle_connection(socket, permit, tls.as_ref(), &consensus_tx, &propose_tx);
+            },
+        );
 
         // 1b. Dedicated blocking client `propose` worker pool (isolated from consensus RPCs, with
         // per-request socket write timeout matched to the proposal's `timeout_ms`!).
@@ -28945,6 +28953,7 @@ impl MultiRaftClusterNode {
             let mut last_err_log: Option<Instant> = None;
             let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
+                readers.expire();
                 #[cfg(test)]
                 let inject_err = {
                     let mut injected = false;
@@ -28972,13 +28981,13 @@ impl MultiRaftClusterNode {
                 #[cfg(not(test))]
                 let accept_res = listener.accept();
                 match accept_res {
-                    Ok((stream, _)) => {
+                    Ok((stream, remote)) => {
                         if sd_accept.load(Ordering::SeqCst) {
                             drop(stream);
                             break;
                         }
                         let _ = stream.set_nonblocking(false);
-                        let _ = consensus_tx.try_send(stream);
+                        readers.submit(stream, remote.ip());
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -29012,7 +29021,7 @@ impl MultiRaftClusterNode {
                     }
                 }
             }
-            drop(consensus_tx);
+            drop(readers);
         }));
 
         // 3. Dedicated async state-machine applier thread (keeps TrajectDb WAL/fsync completely OFF
@@ -29539,33 +29548,41 @@ impl MultiRaftClusterNode {
         }
     }
 
+    /// Current inbound readers, cumulative refusals and read timeouts.
+    pub fn admission_counts(&self) -> (usize, u64, u64) {
+        self.admission.counts()
+    }
+
     fn handle_connection(
         &self,
         stream: TcpStream,
+        mut permit: crate::cluster::raft_net::admission::Permit,
         tls_s: Option<&TlsServerConfig>,
+        consensus_tx: &std::sync::mpsc::SyncSender<ConsensusRequest>,
         propose_tx: &std::sync::mpsc::SyncSender<(MaybeTlsStream, HttpRequest)>,
     ) {
         if self.partitioned.load(Ordering::Acquire) {
             // Simulate complete network partition drop on incoming TCP!
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = permit.deadline;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let transport = match tls_s {
             Some(tcfg) => match tcfg.accept_with_deadline(stream, deadline) {
                 Ok(ts) => ts,
-                Err(_) => return,
+                Err(_) => return permit.reject(),
             },
             None => MaybeTlsStream::Plain(stream),
         };
         if tls_s.is_some_and(|t| t.require_client_auth) && self.manager.all_groups().is_empty() {
             let mut reject_reader = BufReader::with_capacity(4096, transport);
-            let _ = read_http_request_from_reader_raw(
+            let _ = read_http_request_checked(
                 &mut reject_reader,
                 Duration::from_millis(250),
                 false,
+                |_| Err((503, String::new())),
             );
             let _ = write_http_response(
                 reject_reader.get_mut(),
@@ -29587,13 +29604,13 @@ impl MultiRaftClusterNode {
             match self.verify_mtls_peer_identity(&transport) {
                 Some(peer) => Some(peer),
                 None => {
-                    // Drain the client's first HTTP request before replying 403 and closing so
-                    // TLS clients writing a request body do not hit EPIPE/Broken pipe mid-write.
+                    // Consume at most the request headers before replying and closing.
                     let mut reject_reader = BufReader::with_capacity(4096, transport);
-                    let _ = read_http_request_from_reader_raw(
+                    let _ = read_http_request_checked(
                         &mut reject_reader,
                         Duration::from_millis(250),
                         false,
+                        |_| Err((403, String::new())),
                     );
                     let _ = write_http_response(
                         reject_reader.get_mut(),
@@ -29605,7 +29622,7 @@ impl MultiRaftClusterNode {
                         None,
                     );
                     let _ = reject_reader.get_mut().flush();
-                    return;
+                    return permit.reject();
                 }
             }
         } else {
@@ -29616,37 +29633,43 @@ impl MultiRaftClusterNode {
             if self.shutdown.load(Ordering::SeqCst) || self.partitioned.load(Ordering::Acquire) {
                 return;
             }
+            if req_seq > 0 && !permit.next_request(Duration::from_secs(5)) {
+                return;
+            }
             let read_timeout = if req_seq == 0 {
-                Duration::from_secs(5)
+                permit.deadline.saturating_duration_since(Instant::now())
             } else {
                 Duration::from_millis(400)
             };
-            let mut parsed =
-                match read_http_request_from_reader_raw(&mut reader, read_timeout, req_seq > 0) {
-                    Ok(Some(p)) => p,
-                    Ok(None) => return,
-                    Err((status, msg)) => {
-                        let _ = write_http_response(
-                            reader.get_mut(),
-                            HttpResponse::error_json(status, &msg),
-                            false,
-                            None,
-                        );
-                        return;
-                    }
-                };
-            // The mTLS peer is already bound to a configured node; decode before the sender-binding
-            // check so it never inspects a compressed body.
-            if mtls_peer.is_some()
-                && let Err((status, msg)) = parsed.req.decode_content_encoding()
-            {
+            let parsed = read_http_request_checked(&mut reader, read_timeout, req_seq > 0, |headers| {
+                if let Some(expected) = &self.peer_auth_token
+                    && !headers.get(RAFT_PEER_TOKEN_HEADER).is_some_and(|value| {
+                        constant_time_eq(value.trim().as_bytes(), expected.as_bytes())
+                    })
+                {
+                    return Err((
+                        401, "unauthorized: invalid or missing X-TrajectDB-Raft-Peer-Token".into(),
+                    ));
+                }
+                Ok(())
+            });
+            let mut parsed = match parsed {
+                Ok(Some(p)) => p,
+                Ok(None) => return,
+                Err((status, msg)) => {
+                    let _ = write_http_response(
+                        reader.get_mut(), HttpResponse::error_json(status, &msg), false, None,
+                    );
+                    return permit.reject();
+                }
+            };
+            // Both token and certificate checks precede decompression. A
+            // consensus sender is checked against the decoded request.
+            if let Err((status, msg)) = parsed.req.decode_content_encoding() {
                 let _ = write_http_response(
-                    reader.get_mut(),
-                    HttpResponse::error_json(status, &msg),
-                    false,
-                    None,
+                    reader.get_mut(), HttpResponse::error_json(status, &msg), false, None,
                 );
-                return;
+                return permit.reject();
             }
             if let Some(ref peer) = mtls_peer
                 && let Err(msg) = self.verify_rpc_sender_binding(peer, &parsed.req)
@@ -29657,7 +29680,7 @@ impl MultiRaftClusterNode {
                     false,
                     None,
                 );
-                return;
+                return permit.reject();
             }
             if self.partitioned.load(Ordering::Acquire) {
                 // Nothing has been dispatched yet, so the request was not processed.
@@ -29669,38 +29692,7 @@ impl MultiRaftClusterNode {
                 );
                 return;
             }
-            if let Some(ref expected_token) = self.peer_auth_token {
-                let provided = parsed
-                    .req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(RAFT_PEER_TOKEN_HEADER))
-                    .map(|(_, v)| v.trim());
-                let authorized = provided
-                    .is_some_and(|v| constant_time_eq(v.as_bytes(), expected_token.as_bytes()));
-                if !authorized {
-                    let _ = write_http_response(
-                        reader.get_mut(),
-                        HttpResponse::error_json(
-                            401,
-                            "unauthorized: invalid or missing X-TrajectDB-Raft-Peer-Token",
-                        ),
-                        false,
-                        None,
-                    );
-                    return;
-                }
-            }
-            // Without mTLS, decompress the request body only after the peer-token check.
-            if mtls_peer.is_none()
-                && let Err((status, msg)) = parsed.req.decode_content_encoding()
-            {
-                let _ = write_http_response(
-                    reader.get_mut(),
-                    HttpResponse::error_json(status, &msg),
-                    false,
-                    None,
-                );
+            if !permit.complete() {
                 return;
             }
             // Record the transport identity this connection proved, for the `issued_by` stamp of
@@ -29768,7 +29760,11 @@ impl MultiRaftClusterNode {
             let wants_keep_alive = parsed.req.headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("keep-alive")
             }) && req_seq + 1 < 512;
-            let resp = MultiRaftTransport::dispatch_http_request(&self.manager, &parsed.req);
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            if consensus_tx.try_send((parsed.req, reply)).is_err() {
+                return permit.reject();
+            }
+            let Ok(resp) = response.recv() else { return };
             if write_http_response(reader.get_mut(), resp, wants_keep_alive, None).is_err()
                 || !wants_keep_alive
             {
@@ -53823,6 +53819,48 @@ mod tests {
     }
 
     #[test]
+    fn shard_admission_checks_headers_before_body_and_keeps_serving() {
+        use std::io::BufRead;
+        let dir = temp_dir("shard_admission");
+        let mut cfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", &dir)
+            .with_peer_auth_token("test-raft-peer");
+        cfg.workers = 2;
+        let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+        let mut pending = Vec::new();
+        for i in 0..8 {
+            let mut socket = TcpStream::connect(node.addr()).unwrap();
+            if i % 2 == 0 {
+                socket.write_all(b"GET /raft/status HTTP/1.1\r\nX-Unfinished: ").unwrap();
+            }
+            pending.push(socket);
+        }
+        let mut socket = TcpStream::connect(node.addr()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.write_all(b"POST /raft/status HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1048576\r\nX-TrajectDB-Raft-Peer-Token: incorrect\r\n\r\n").unwrap();
+        let mut status = String::new();
+        BufReader::new(socket).read_line(&mut status).unwrap();
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}");
+
+        let mut slow = TcpStream::connect(node.addr()).unwrap();
+        slow.write_all(b"POST /raft/status HTTP/1.1\r\nContent-Length: 64\r\nX-TrajectDB-Raft-Peer-Token: test-raft-peer\r\n\r\na").unwrap();
+        let mut socket = TcpStream::connect(node.addr()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.write_all(b"GET /raft/status HTTP/1.1\r\nX-TrajectDB-Raft-Peer-Token: test-raft-peer\r\nConnection: keep-alive\r\n\r\nGET /raft/status HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut replies = String::new();
+        socket.read_to_string(&mut replies).unwrap();
+        assert!(replies.starts_with("HTTP/1.1 200"), "{replies}");
+        assert!(replies.contains("HTTP/1.1 401"), "{replies}");
+        let (active, rejected, _) = node.admission_counts();
+        assert!(active <= 4);
+        assert!(rejected > 0);
+        let start = Instant::now();
+        node.stop();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(node.admission_counts().0, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_mtls_multi_raft_quorum_replication() {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 
@@ -53884,6 +53922,16 @@ mod tests {
             let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
             n.add_shard(0, peers, db.clone(), None).unwrap();
             dbs.push(db);
+        }
+
+        // Hold incomplete TLS handshakes open through election and proposal.
+        let mut pending = Vec::new();
+        for node in &nodes {
+            for _ in 0..8 {
+                let mut socket = TcpStream::connect(node.addr()).unwrap();
+                socket.write_all(&[0x16, 0x03]).unwrap();
+                pending.push(socket);
+            }
         }
 
         let replicas: Vec<ShardReplicaEndpoint> = nodes

@@ -6002,6 +6002,17 @@ pub(crate) fn read_http_request_from_reader_raw(
     first_line_timeout: Duration,
     is_keepalive_idle: bool,
 ) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
+    read_http_request_checked(reader, first_line_timeout, is_keepalive_idle, |_| Ok(()))
+}
+
+/// Run the listener's access check on the normalized, merged headers before
+/// sending a provisional response or reading a request body.
+pub(crate) fn read_http_request_checked(
+    reader: &mut BufReader<MaybeTlsStream>,
+    first_line_timeout: Duration,
+    is_keepalive_idle: bool,
+    check: impl FnOnce(&HashMap<String, String>) -> std::result::Result<(), (u16, String)>,
+) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
     let first_deadline = Instant::now() + first_line_timeout;
     let request_line = match read_bounded_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, first_deadline) {
         Ok(line) => line,
@@ -6164,6 +6175,8 @@ pub(crate) fn read_http_request_from_reader_raw(
             format!("request body exceeds {} MiB limit", MAX_BODY_BYTES / (1024 * 1024)),
         ));
     }
+
+    check(&headers)?;
 
     // Honor `Expect: 100-continue` so curl / urllib3 / large media uploads don't stall for 1 second!
     if headers
