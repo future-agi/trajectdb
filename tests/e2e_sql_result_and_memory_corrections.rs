@@ -480,6 +480,35 @@ fn select_star_lists_every_joined_table_without_rows() {
     }
 }
 
+#[test]
+fn fleet_wide_analyses_skip_over_long_prompt_chains() {
+    let (_dir, db) = open("long_chain");
+    let chat = |n: usize, tag: &str| -> Span {
+        let messages: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"role":"user","content":"{tag} {i}"}}"#))
+            .collect();
+        let doc = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","start_ns":{BASE_NS},"end_ns":{},"input_tokens":10,"attributes":{{"project_id":"p"}},"input_messages":[{}]}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+            BASE_NS + 5,
+            messages.join(",")
+        );
+        Span::from_json(&json::parse(&doc).unwrap()).unwrap()
+    };
+    let (long, limit) = (chat(4_097, "long"), chat(4_096, "limit"));
+    let (long_id, limit_id) = (long.trace_id.to_hex(), limit.trace_id.to_hex());
+    db.ingest_spans(vec![long, limit, chat(3, "short"), chat(3, "other")]).unwrap();
+    let report = db.query("ANALYZE KV_CACHE WHERE project_id = 'p'").unwrap();
+    let extra = report.extra_json.unwrap();
+    assert_eq!(extra.get("spans_over_depth_limit"), Some(&JsonValue::Int(1)));
+    assert_eq!(extra.get("traces_analyzed"), Some(&JsonValue::Int(4)));
+    run(&db, "DIFF TRAJECTORY FAILURE_CLUSTER WHERE project_id = 'p'");
+    // Asking for the long trace itself is a request the server cannot answer, not damaged data.
+    let e = err(&db, &format!("DIFF TRAJECTORY '{long_id}' VS '{limit_id}'"));
+    assert!(e.contains("4096 messages") && !e.to_lowercase().contains("corrupt"), "{e}");
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,

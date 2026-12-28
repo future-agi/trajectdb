@@ -20844,12 +20844,18 @@ fn execute_statement_inner_body(
             let pid = where_clause
                 .as_ref()
                 .and_then(extract_simple_project_id_eq);
-            let clusters = db.diff_failure_clusters_merkle_with_role(
+            let (clusters, skipped) = db.diff_failure_clusters_counting_skipped(
                 pid.as_deref(),
                 limit.min(10),
                 limit,
                 active_role,
             )?;
+            if skipped > 0 {
+                eprintln!(
+                    "[trajectdb] DIFF TRAJECTORY FAILURE_CLUSTER left out {skipped} trace(s) with a prompt chain of more than {} messages",
+                    crate::query::merkle_diff::MAX_MERKLE_DEPTH
+                );
+            }
             let (cols, rows) =
                 crate::query::merkle_diff::failure_clusters_to_sql_rows(&clusters);
             let extra = crate::query::merkle_diff::failure_clusters_to_json(&clusters);

@@ -15,7 +15,7 @@ use crate::error::{DbError, Result};
 use crate::model::ids::{Hash256, TraceId};
 use crate::model::pricing::lookup_pricing;
 use crate::model::span::{Span, SpanKind, SpanStatus};
-use crate::query::merkle_diff::{hydrate_chunk_preview, resolve_dag_chain_cached};
+use crate::query::merkle_diff::{hydrate_chunk_preview, resolve_dag_chain_within_limit};
 use crate::storage::merkle_dag::{DagNode, MerkleReadHandle};
 
 /// Configuration for [`analyze_kv_cache_cliffs`].
@@ -107,6 +107,10 @@ pub struct KvCacheTelemetryReport {
     pub cache_hit_ratio: f64,
     pub estimated_savings_usd: f64,
     pub wasted_miss_cost_usd: f64,
+    /// Spans whose prompt chain is longer than the analysis reads
+    /// ([`crate::query::merkle_diff::MAX_MERKLE_DEPTH`]). They count with their reported token
+    /// numbers and cannot show up in `cliffs`.
+    pub spans_over_depth_limit: usize,
     pub cliffs: Vec<KvCacheCliff>,
 }
 
@@ -142,6 +146,12 @@ impl KvCacheTelemetryReport {
             "wasted_miss_cost_usd".into(),
             JsonValue::Float(self.wasted_miss_cost_usd),
         );
+        if self.spans_over_depth_limit > 0 {
+            m.insert(
+                "spans_over_depth_limit".into(),
+                JsonValue::Int(self.spans_over_depth_limit as i64),
+            );
+        }
         m.insert(
             "cliffs".into(),
             JsonValue::Array(self.cliffs.iter().map(KvCacheCliff::to_json).collect()),
@@ -249,12 +259,13 @@ pub fn analyze_kv_cache_cliffs(
     let mut uncached_tokens = 0u64;
     let mut estimated_savings_usd = 0.0;
     let mut wasted_miss_cost_usd = 0.0;
+    let mut spans_over_depth_limit = 0usize;
 
     for sp in &ordered_spans {
         let price_delta_per_token = kv_price_delta(cfg, &sp.model)?;
         if let Some(head) = sp.context_dag_head {
-            match resolve_dag_chain_cached(head, merkle, &mut node_cache) {
-                Ok(chain) if !chain.is_empty() => {
+            match resolve_dag_chain_within_limit(head, merkle, &mut node_cache) {
+                Ok(Some(chain)) if !chain.is_empty() => {
                     let n = chain.len();
                     let mut suffix_tokens = vec![0u64; n];
                     let mut running = 0u64;
@@ -304,7 +315,8 @@ pub fn analyze_kv_cache_cliffs(
                     }
                     continue;
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                Ok(None) => spans_over_depth_limit += 1,
                 Err(DbError::NotFound(_)) => {
                     // Gracefully fall through to columnar token counters below.
                 }
@@ -424,6 +436,7 @@ pub fn analyze_kv_cache_cliffs(
         cache_hit_ratio,
         estimated_savings_usd,
         wasted_miss_cost_usd,
+        spans_over_depth_limit,
         cliffs: ranked_cliffs.into_iter().map(|r| r.cliff).collect(),
     })
 }

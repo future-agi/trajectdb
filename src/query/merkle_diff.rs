@@ -50,6 +50,22 @@ pub(crate) fn resolve_dag_chain_cached(
     merkle: &MerkleReadHandle,
     cache: &mut HashMap<Hash256, DagNode>,
 ) -> Result<Vec<DagNode>> {
+    resolve_dag_chain_within_limit(head, merkle, cache)?.ok_or_else(|| {
+        DbError::InvalidArgument(format!(
+            "the prompt chain at Merkle-DAG node {} is longer than the {MAX_MERKLE_DEPTH} messages this analysis reads",
+            head.to_hex()
+        ))
+    })
+}
+
+/// [`resolve_dag_chain_cached`] that returns `None` for a chain of more than [`MAX_MERKLE_DEPTH`]
+/// nodes. Such a chain is valid, since ingest has no message limit, so a scan over many traces
+/// can leave it out and go on.
+pub(crate) fn resolve_dag_chain_within_limit(
+    head: Hash256,
+    merkle: &MerkleReadHandle,
+    cache: &mut HashMap<Hash256, DagNode>,
+) -> Result<Option<Vec<DagNode>>> {
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut curr = Some(head);
@@ -61,10 +77,7 @@ pub(crate) fn resolve_dag_chain_cached(
             )));
         }
         if chain.len() >= MAX_MERKLE_DEPTH {
-            return Err(DbError::Corruption(format!(
-                "Merkle-DAG depth exceeded safety cap {MAX_MERKLE_DEPTH} at node {}",
-                h.to_hex()
-            )));
+            return Ok(None);
         }
         let node = if let Some(&cached) = cache.get(&h) {
             cached
@@ -82,7 +95,7 @@ pub(crate) fn resolve_dag_chain_cached(
         chain.push(node);
     }
     chain.reverse();
-    Ok(chain)
+    Ok(Some(chain))
 }
 
 /// Walk parent pointers from `head` to root using ONLY DAG metadata headers (`0` payload chunk
@@ -842,9 +855,23 @@ pub fn diff_failure_clusters_merkle(
     hydrate_top_k: usize,
     limit: usize,
 ) -> Result<Vec<FailureClusterMerkleDiff>> {
+    diff_failure_clusters_counting_skipped(spans, scores, merkle, hydrate_top_k, limit)
+        .map(|(clusters, _)| clusters)
+}
+
+/// [`diff_failure_clusters_merkle`] with the number of traces it left out because their prompt
+/// chain is longer than [`MAX_MERKLE_DEPTH`] messages.
+pub(crate) fn diff_failure_clusters_counting_skipped(
+    spans: &[Span],
+    scores: &[EvalScore],
+    merkle: &MerkleReadHandle,
+    hydrate_top_k: usize,
+    limit: usize,
+) -> Result<(Vec<FailureClusterMerkleDiff>, usize)> {
     if limit == 0 || spans.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+    let mut over_limit = 0usize;
 
     // Group spans by trace_id deterministically.
     let mut spans_by_trace: BTreeMap<TraceId, Vec<&Span>> = BTreeMap::new();
@@ -904,8 +931,12 @@ pub fn diff_failure_clusters_merkle(
         let Some(head) = find_deepest_dag_head(&trace_spans, merkle, &mut node_cache)? else {
             continue;
         };
-        let chain = match resolve_dag_chain_cached(head, merkle, &mut node_cache) {
-            Ok(c) => c,
+        let chain = match resolve_dag_chain_within_limit(head, merkle, &mut node_cache) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                over_limit += 1;
+                continue;
+            }
             Err(DbError::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
@@ -1066,7 +1097,7 @@ pub fn diff_failure_clusters_merkle(
         item.cluster.passing_branch_preview = hydrate_chunk_preview(merkle, item.pass_chunk_hash)?;
     }
 
-    Ok(ranked.into_iter().map(|r| r.cluster).collect())
+    Ok((ranked.into_iter().map(|r| r.cluster).collect(), over_limit))
 }
 
 pub fn failure_clusters_to_sql_rows(
@@ -1765,8 +1796,8 @@ mod tests {
 
         let depth_err = merkle_chain_metadata(deep_head, &handle).unwrap_err();
         assert!(
-            matches!(depth_err, DbError::Corruption(ref s) if s.contains("depth exceeded")),
-            "expected max-depth corruption error, got {depth_err:?}"
+            matches!(depth_err, DbError::InvalidArgument(ref s) if s.contains("4096 messages")),
+            "expected a limit error, got {depth_err:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -17752,6 +17752,19 @@ impl TrajectDb {
         limit: usize,
         active_role: Option<&str>,
     ) -> Result<Vec<crate::query::merkle_diff::FailureClusterMerkleDiff>> {
+        self.diff_failure_clusters_counting_skipped(project_id, hydrate_top_k, limit, active_role)
+            .map(|(clusters, _)| clusters)
+    }
+
+    /// [`Self::diff_failure_clusters_merkle_with_role`] with the number of traces left out because
+    /// their prompt chain is longer than the analysis reads.
+    pub(crate) fn diff_failure_clusters_counting_skipped(
+        &self,
+        project_id: Option<&str>,
+        hydrate_top_k: usize,
+        limit: usize,
+        active_role: Option<&str>,
+    ) -> Result<(Vec<crate::query::merkle_diff::FailureClusterMerkleDiff>, usize)> {
         let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
         let scores = {
             let inner = self
@@ -17774,7 +17787,7 @@ impl TrajectDb {
         if self.is_stateless_s3() {
             merkle_handle.index_inline_prompts(&mut spans, hydrate_top_k > 0);
         }
-        crate::query::merkle_diff::diff_failure_clusters_merkle(
+        crate::query::merkle_diff::diff_failure_clusters_counting_skipped(
             &spans,
             &scores,
             &merkle_handle,
