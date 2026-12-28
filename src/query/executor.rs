@@ -52656,7 +52656,7 @@ fn execute_select_leaf_inner(
         if let Some(bm25_q) = spec.bm25_query.as_deref() {
             validate_fulltext_query_operands("BM25_SCORE", bm25_q)?;
         }
-        let snapshot = vector_topk::Snapshot::capture(&guard, &spec, qctx)?;
+        let mut snapshot = vector_topk::Snapshot::capture(&guard, &spec, qctx)?;
         drop(guard);
         return snapshot.query(
             &stmt,

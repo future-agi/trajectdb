@@ -159957,6 +159957,168 @@ mod routed_replication_tests {
             t1.elapsed()
         );
     }
+
+    /// Two replicas of one shard receive a span in two `ApplyLocalHttpWrite` posts (`POST /api/v1/spans`)
+    /// where replica B flushes and compacts between writes while replica A stays unmerged. A
+    /// replicated `DELETE FROM t WHERE name IN (SELECT name FROM spans ORDER BY COSINE_DISTANCE(...) LIMIT 1)`
+    /// keeps `chat` on A and `other` on B at levels 1 and 2 (matching v1.13.2), and deletes `chat`
+    /// on both replicas (keeping only `other`) at apply level 3.
+    #[test]
+    fn span_parts_vector_topk_delete_via_apply_local_http_write() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let post_span_cmd = |json_body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(json_body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+        let open_db_cfg = |db_dir: &Path| {
+            let mut db_cfg = DbConfig::new(db_dir);
+            db_cfg.enable_query_cache = false;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.span_memtable_flush_rows = 10_000_000;
+            db_cfg.span_memtable_flush_bytes = usize::MAX;
+            db_cfg
+        };
+        let read_names = |db: &TrajectDb| -> Vec<String> {
+            db.query("SELECT name FROM t ORDER BY name ASC")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| match &r[0] {
+                    JsonValue::String(s) => s.clone(),
+                    other => panic!("expected String, got {other:?}"),
+                })
+                .collect()
+        };
+
+        let p1 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","embedding":[1,0,0],"start_ns":1760000000000000000}"#;
+        let p2 = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"status":"OK"}"#;
+        let other = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"other","embedding":[0,1,0],"start_ns":1760000000000000000}"#;
+        let delete_sql = "DELETE FROM t WHERE name IN (SELECT name FROM spans ORDER BY COSINE_DISTANCE(embedding, [1,0,0]) LIMIT 1)";
+
+        for level in [1u32, 2u32, 3u32] {
+            let dir = temp_dir(&format!("span_parts_vtopk_http_l{level}"));
+            let db_dir_a = dir.join("replica_a/db");
+            let db_dir_b = dir.join("replica_b/db");
+            let raft_dir_a = dir.join("replica_a/raft");
+            let raft_dir_b = dir.join("replica_b/raft");
+
+            let open_replica = |db_dir: &Path, raft_dir: &Path, node_id: u64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                let persist_dir = raft_dir.join("multi_raft").join("shard_9");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+                let db = Arc::new(TrajectDb::open(open_db_cfg(db_dir))?);
+                let mut cfg = ShardRaftConfig::new(
+                    9,
+                    node_id,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let group = ShardRaftGroup::open(cfg)?;
+                assert_eq!(group.apply_level(), level);
+                Ok((db, group))
+            };
+
+            let (db_a, group_a) = open_replica(&db_dir_a, &raft_dir_a, 1)?;
+            let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2)?;
+
+            let mut next_idx = 1u64;
+            let mut apply_both = |cmd: MultiRaftCmd| -> Result<()> {
+                let entry = RaftLogEntry {
+                    index: next_idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                };
+                next_idx += 1;
+                let ra = group_a.apply_single_entry(&entry, true)?;
+                assert!(
+                    ra.apply_error.is_none(),
+                    "replica_a L{level} error: {:?}",
+                    ra.apply_error
+                );
+                let rb = group_b.apply_single_entry(&entry, false)?;
+                assert!(
+                    rb.apply_error.is_none(),
+                    "replica_b L{level} error: {:?}",
+                    rb.apply_error
+                );
+                Ok(())
+            };
+
+            apply_both(MultiRaftCmd::execute_ddl(
+                1,
+                "CREATE TABLE t (name String) ENGINE = MergeTree ORDER BY name".into(),
+                None,
+            ))?;
+            apply_both(MultiRaftCmd::execute_ddl(
+                1,
+                "INSERT INTO t (name) VALUES ('chat'), ('other')".into(),
+                None,
+            ))?;
+            apply_both(post_span_cmd(p1))?;
+            db_b.flush()?;
+            apply_both(post_span_cmd(p2))?;
+            apply_both(post_span_cmd(other))?;
+            db_b.flush()?;
+            db_b.query("VACUUM")?;
+
+            apply_both(MultiRaftCmd::execute_ddl(1, delete_sql.into(), None))?;
+
+            if level >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS {
+                assert_eq!(
+                    read_names(&db_a),
+                    vec!["other"],
+                    "level {level}: unmerged replica A must delete `chat`"
+                );
+                assert_eq!(
+                    read_names(&db_b),
+                    vec!["other"],
+                    "level {level}: merged replica B must delete `chat`"
+                );
+            } else {
+                assert_eq!(
+                    read_names(&db_a),
+                    vec!["chat"],
+                    "level {level}: unmerged replica A keeps legacy single-row behaviour"
+                );
+                assert_eq!(
+                    read_names(&db_b),
+                    vec!["other"],
+                    "level {level}: merged replica B keeps only `other`"
+                );
+            }
+
+            drop((group_a, group_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 mod shared_refusal_tests {
