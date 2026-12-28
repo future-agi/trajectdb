@@ -24,6 +24,7 @@ use crate::crypto::aead::{is_aead_envelope, KeyRing};
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
 use crate::security::{GrantedRole, RlsPolicy};
+use crate::storage::external_lake::open_regular_file_under_root;
 use crate::storage::custom_tables::{
     atomic_write_bytes, check_create_owner, check_owner_access, quarantine_corrupt_file,
     remove_file_if_exists, validate_identifier, CustomTableStore,
@@ -3986,11 +3987,16 @@ fn validate_dict_def(def: &DictionaryDef) -> Result<()> {
 /// - Requires `metadata.is_file()` (rejecting `/dev/zero`, FIFOs, sockets, dirs)
 /// - When `enforce_allowlist` is true, requires canonical path to reside inside
 ///   one of `allowed_dirs`.
+struct CheckedDictFile {
+    path: PathBuf,
+    root: Option<PathBuf>,
+}
+
 fn validate_dict_file_path(
     path: &Path,
     allowed_dirs: &[PathBuf],
     enforce_allowlist: bool,
-) -> Result<PathBuf> {
+) -> Result<CheckedDictFile> {
     let canonical = fs::canonicalize(path).map_err(|e| {
         DbError::PermissionDenied(format!(
             "FILE dictionary path '{}' cannot be resolved: {e}",
@@ -4009,19 +4015,30 @@ fn validate_dict_file_path(
             canonical.display()
         )));
     }
-    if enforce_allowlist {
-        let permitted = allowed_dirs.iter().any(|dir| {
+    let root = if enforce_allowlist {
+        let matched = allowed_dirs.iter().find_map(|dir| {
             let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            canonical.starts_with(&canon_dir)
+            if canonical.starts_with(&canon_dir) {
+                Some(if canon_dir.is_file() {
+                    canon_dir.parent().unwrap_or(&canon_dir).to_path_buf()
+                } else {
+                    canon_dir
+                })
+            } else {
+                None
+            }
         });
-        if !permitted {
+        if matched.is_none() {
             return Err(DbError::PermissionDenied(format!(
                 "FILE dictionary path '{}' is outside allowed_file_dirs",
                 canonical.display()
             )));
         }
-    }
-    Ok(canonical)
+        matched
+    } else {
+        None
+    };
+    Ok(CheckedDictFile { path: canonical, root })
 }
 
 enum DictLoadOutcome {
@@ -4096,8 +4113,18 @@ fn load_persisted_dict_file(path: &Path, active_kr: Option<&KeyRing>) -> DictLoa
 
 /// Bounded streaming read of a JSON / NDJSON dictionary file capped at
 /// `MAX_DICT_FILE_BYTES` (32 MiB) via `Read::take(limit + 1)` (P0 #8).
-fn load_json_file_bounded(path: &Path, target: &mut LoadedDictionary) -> Result<()> {
-    let file = File::open(path)?;
+fn load_json_file_bounded(checked: &CheckedDictFile, target: &mut LoadedDictionary) -> Result<()> {
+    let path = &checked.path;
+    let file = match &checked.root {
+        Some(root) => open_regular_file_under_root(root, path).map_err(|err| match err {
+            DbError::Io(_) => err,
+            _ => DbError::PermissionDenied(format!(
+                "FILE dictionary path '{}' changed after the allowlist check",
+                path.display()
+            )),
+        })?,
+        None => File::open(path)?,
+    };
     let mut buf = Vec::new();
     file.take(MAX_DICT_FILE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_DICT_FILE_BYTES {
@@ -8725,4 +8752,51 @@ mod access_control_tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_swapped_for_a_symlink_after_the_check_is_refused() {
+        let root = std::env::temp_dir().join(format!("tdb_dict_symlink_leaf_{}", crate::model::ids::SpanId::new_random().to_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let allowed = root.join("allowed");
+        let outside = root.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let path = allowed.join("rows.json");
+        fs::write(&path, r#"[{"id":"inside"}]"#).unwrap();
+        fs::write(outside.join("secret.json"), r#"[{"id":"outside"}]"#).unwrap();
+        let checked = validate_dict_file_path(&path, std::slice::from_ref(&allowed), true).unwrap();
+        fs::rename(&path, allowed.join("rows.old")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.json"), &path).unwrap();
+        let mut target = LoadedDictionary::new(DictionaryDef::new(
+            "d", DictionaryLayout::Hashed, vec!["id".into()], vec![], DictionarySource::Inline, 0,
+        ));
+        let err = load_json_file_bounded(&checked, &mut target).unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_swapped_for_a_symlink_after_the_check_is_refused() {
+        let root = std::env::temp_dir().join(format!("tdb_dict_symlink_dir_{}", crate::model::ids::SpanId::new_random().to_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let allowed = root.join("allowed");
+        let outside = root.join("outside");
+        fs::create_dir_all(allowed.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let path = allowed.join("sub/rows.json");
+        fs::write(&path, r#"[{"id":"inside"}]"#).unwrap();
+        fs::write(outside.join("rows.json"), r#"[{"id":"outside"}]"#).unwrap();
+        let checked = validate_dict_file_path(&path, std::slice::from_ref(&allowed), true).unwrap();
+        fs::rename(allowed.join("sub"), allowed.join("sub.old")).unwrap();
+        std::os::unix::fs::symlink(&outside, allowed.join("sub")).unwrap();
+        let mut target = LoadedDictionary::new(DictionaryDef::new(
+            "d", DictionaryLayout::Hashed, vec!["id".into()], vec![], DictionarySource::Inline, 0,
+        ));
+        let err = load_json_file_bounded(&checked, &mut target).unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
 }
