@@ -74,7 +74,9 @@ use crate::multimodal::{
     MediaChunkRef, MediaTrack, TimelineEvent, VoiceDiagnosticsReport, VoiceSession, VoiceTurn,
 };
 use crate::query::compaction::{
-    analyze_compaction_with_handle, rehydrate_trajectory_with_handle, CompactionAnalysis,
+    analyze_compaction_any_spelling, analyze_compaction_with_handle,
+    compaction_records_any_spelling, rehydrate_trajectory_from_prompts,
+    rehydrate_trajectory_with_handle, CompactionAnalysis, PromptHead,
     RehydrateMode, RehydratedTrajectory,
 };
 use crate::query::executor::{
@@ -67665,7 +67667,52 @@ impl TrajectDb {
     /// `ExactLlmView`, `FullLossless`, or `AtTurn(N)` mode with fail-closed tenant verification.
     /// Clones a lock-free `MerkleReadHandle` and drops `self.inner.read()` BEFORE hydration so
     /// concurrent writers are NEVER starved (RT4-P0-4).
+    ///
+    /// Shows the newest conversation of the trace, with records found under every spelling of the
+    /// trace ID. A replicated entry keeps the answer that the leader recorded for it.
     pub fn rehydrate_trajectory(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+        mode: RehydrateMode,
+    ) -> Result<RehydratedTrajectory> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.rehydrate_trajectory_in_entry(trace_id, tenant_id, mode);
+        }
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let records = compaction_records_any_spelling(&handle, trace_id, tenant_id)?;
+        let mut spans = if records.is_empty() {
+            self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?
+        } else {
+            // The records prove that this tenant has a conversation under the trace ID, so spans
+            // of another tenant under the same ID are left out instead of refusing the read.
+            let mut spans = self.get_trace_spans_by_str(trace_id)?;
+            spans.retain(|sp| span_tenant_id(sp) == tenant_id);
+            spans.sort_by_key(|s| (s.step_index, s.start_ns, s.context_depth));
+            spans
+        };
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
+        }
+        let prompts: Vec<PromptHead> = spans
+            .iter()
+            .filter_map(|sp| sp.context_dag_head)
+            .map(|head| PromptHead {
+                head,
+                on_branch: false,
+            })
+            .collect();
+        rehydrate_trajectory_from_prompts(&handle, trace_id, tenant_id, &records, &prompts, mode)
+    }
+
+    /// [`Self::rehydrate_trajectory`] inside a replicated entry, at every apply level.
+    fn rehydrate_trajectory_in_entry(
         &self,
         trace_id: &str,
         tenant_id: &str,
@@ -67698,7 +67745,43 @@ impl TrajectDb {
     /// Analyze context-compaction compression ratios, cumulative tokens saved, dropped-entity recall,
     /// and KV-cache cliff attribution for `trace_id` under strict fail-closed tenant isolation.
     /// Drops `self.inner.read()` BEFORE running forensics over a lock-free `MerkleReadHandle`.
+    ///
+    /// Records are found under every spelling of the trace ID, and an unknown trace is not found.
+    /// A replicated entry keeps the answer that the leader recorded for it.
     pub fn analyze_compaction(
+        &self,
+        trace_id: &str,
+        tenant_id: &str,
+    ) -> Result<CompactionAnalysis> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.analyze_compaction_in_entry(trace_id, tenant_id);
+        }
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let mut spans = self.resolve_trace_spans_for_tenant(trace_id, tenant_id)?;
+        if self.is_stateless_s3() {
+            handle.index_inline_prompts(&mut spans, true);
+        }
+        let turn_heads: Vec<Hash256> = spans
+            .iter()
+            .filter_map(|sp| sp.context_dag_head)
+            .collect();
+        analyze_compaction_any_spelling(
+            &handle,
+            trace_id,
+            tenant_id,
+            &turn_heads,
+            !spans.is_empty(),
+        )
+    }
+
+    /// [`Self::analyze_compaction`] inside a replicated entry, at every apply level.
+    fn analyze_compaction_in_entry(
         &self,
         trace_id: &str,
         tenant_id: &str,
@@ -68891,8 +68974,96 @@ impl TrajectDb {
         )
     }
 
+    /// Prompts written on the branch win over prompts and heads of `main`. A replicated entry
+    /// keeps the answer that the leader recorded for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rehydrate_trajectory_on_branch_for_role_with_merkle_tenant(
+        &self,
+        trace_id: &str,
+        branch: &str,
+        branch_tenant_id: &str,
+        merkle_tenant_id: &str,
+        mode: RehydrateMode,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<RehydratedTrajectory> {
+        if crate::cluster::apply_level::is_in_replicated_apply_scope() {
+            return self.rehydrate_trajectory_on_branch_in_entry(
+                trace_id,
+                branch,
+                branch_tenant_id,
+                merkle_tenant_id,
+                mode,
+                role,
+                extra_rls,
+            );
+        }
+        let tid = TraceId::parse_flexible(trace_id)?;
+        let mut spans = self.get_trace_spans_hydrated_on_branch_for_role(
+            &tid,
+            branch,
+            branch_tenant_id,
+            role,
+            extra_rls,
+        )?;
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!(
+                "trace {trace_id} not found on branch {branch}"
+            )));
+        }
+        let mut written_on_branch: HashSet<SpanId> = HashSet::new();
+        if branch.trim() != MAIN_BRANCH {
+            let meta = self.branches.get_branch(branch, branch_tenant_id)?;
+            written_on_branch.extend(
+                meta.overlay_spans
+                    .values()
+                    .filter(|sp| sp.trace_id == tid)
+                    .map(|sp| sp.span_id),
+            );
+        }
+        // A branch copy of a span that kept its prompt was not prompted on the branch.
+        let main_heads: HashMap<SpanId, Option<Hash256>> = if written_on_branch.is_empty() {
+            HashMap::new()
+        } else {
+            self.get_trace_spans(&tid)?
+                .into_iter()
+                .map(|sp| (sp.span_id, sp.context_dag_head))
+                .collect()
+        };
+        let mut handle = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.read_handle()
+        };
+        let records = compaction_records_any_spelling(&handle, trace_id, merkle_tenant_id)?;
+        handle.index_inline_prompts(&mut spans, true);
+        spans.sort_by_key(|s| (s.step_index, s.start_ns, s.context_depth));
+        let prompts: Vec<PromptHead> = spans
+            .iter()
+            .filter_map(|sp| {
+                Some(PromptHead {
+                    head: sp.context_dag_head?,
+                    on_branch: written_on_branch.contains(&sp.span_id)
+                        && main_heads.get(&sp.span_id) != Some(&sp.context_dag_head),
+                })
+            })
+            .collect();
+        rehydrate_trajectory_from_prompts(
+            &handle,
+            trace_id,
+            merkle_tenant_id,
+            &records,
+            &prompts,
+            mode,
+        )
+    }
+
+    /// [`Self::rehydrate_trajectory_on_branch_for_role_with_merkle_tenant`] inside a replicated
+    /// entry, at every apply level.
+    #[allow(clippy::too_many_arguments)]
+    fn rehydrate_trajectory_on_branch_in_entry(
         &self,
         trace_id: &str,
         branch: &str,

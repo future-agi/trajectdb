@@ -245,6 +245,9 @@ pub struct RehydratedTrajectory {
     pub boundaries: Vec<CompactionBoundary>,
     pub reconstructed_tokens: u64,
     pub original_uncompacted_tokens: u64,
+    /// Whether `original_uncompacted_tokens` was computed. `false` when a compacted turn could not
+    /// be read, so the full history of the trace is not known.
+    pub original_tokens_known: bool,
     /// Canonical SHA-256 digest over the reconstructed message stream (matches [`sha256_messages`]).
     pub sha256_digest: [u8; 32],
     pub compactions_traversed: usize,
@@ -287,7 +290,11 @@ impl RehydratedTrajectory {
         );
         m.insert(
             "original_uncompacted_tokens".into(),
-            JsonValue::Int(self.original_uncompacted_tokens as i64),
+            if self.original_tokens_known {
+                JsonValue::Int(self.original_uncompacted_tokens as i64)
+            } else {
+                JsonValue::Null
+            },
         );
         m.insert(
             "sha256_digest".into(),
@@ -366,17 +373,63 @@ pub fn rehydrate_trajectory_with_handle(
         &mut node_cache,
     )?;
 
-    let edge_by_summary: HashMap<[u8; 32], &CompactionEdge> =
-        edges.iter().map(|e| (e.summary_node_hash, e)).collect();
+    let view = TimelineView {
+        edge_by_summary: edges.iter().map(|e| (e.summary_node_hash, e)).collect(),
+        ..TimelineView::default()
+    };
 
     // Compute exact full-timeline spans iteratively in O(|V|) so we have `original_uncompacted_tokens`,
     // `original_turn_index`, and `AtTurn(N)` span boundaries without ever using call-stack recursion.
-    let timeline = compute_full_timeline_iterative(
+    let timeline =
+        compute_full_timeline_iterative(merkle, &live_chain, &view, &mut node_cache)?;
+    render_trajectory(
         merkle,
+        trace_id,
+        tenant_id,
+        mode,
         &live_chain,
-        &edge_by_summary,
+        &view,
+        Some(&timeline),
         &mut node_cache,
-    )?;
+    )
+}
+
+/// The records a trajectory is rendered with. `skip` and `unstored` are filled only by
+/// [`rehydrate_trajectory_from_prompts`]; without them every record is expanded in full.
+#[derive(Default)]
+struct TimelineView<'a> {
+    /// Record of each summary node in the chain or inside another record.
+    edge_by_summary: HashMap<[u8; 32], &'a CompactionEdge>,
+    /// Number of leading compacted turns of a summary that the chain already shows before it.
+    skip: HashMap<[u8; 32], usize>,
+    /// Summaries that were never stored as a message.
+    unstored: HashSet<[u8; 32]>,
+}
+
+impl<'a> TimelineView<'a> {
+    /// The turns shown when `summary` is expanded.
+    fn expansion(&self, summary: &[u8; 32], edge: &'a CompactionEdge) -> &'a [[u8; 32]] {
+        let skip = self.skip.get(summary).copied().unwrap_or(0);
+        edge.compacted_turn_hashes.get(skip..).unwrap_or(&[])
+    }
+}
+
+/// Render a resolved chain in `mode`. `timeline` may be absent only for `ExactLlmView`; the
+/// original turn numbers and token total are then unknown.
+#[allow(clippy::too_many_arguments)]
+fn render_trajectory(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+    mode: RehydrateMode,
+    live_chain: &[DagNode],
+    view: &TimelineView<'_>,
+    timeline: Option<&FullTimelineMeta>,
+    node_cache: &mut HashMap<Hash256, DagNode>,
+) -> Result<RehydratedTrajectory> {
+    let edge_by_summary = &view.edge_by_summary;
+    let no_timeline =
+        || DbError::NotFound(format!("full history of trace '{trace_id}' is not stored"));
 
     struct EmittedSlot {
         node: DagNode,
@@ -401,10 +454,17 @@ pub fn rehydrate_trajectory_with_handle(
             let mut bounds = Vec::new();
             let mut traversed = 0usize;
             let mut orig_cursor = 0usize;
-            for node in &live_chain {
+            for node in live_chain {
                 if let Some(&edge) = edge_by_summary.get(&node.node_hash.0) {
                     let idx = out.len();
-                    let span = timeline.summary_spans.get(&node.node_hash.0).copied();
+                    let span =
+                        timeline.and_then(|t| t.summary_spans.get(&node.node_hash.0).copied());
+                    if view.unstored.contains(&node.node_hash.0) {
+                        if let Some((_, span_end)) = span {
+                            orig_cursor = span_end;
+                        }
+                        continue;
+                    }
                     out.push(EmittedSlot {
                         node: *node,
                         original_turn_index: None,
@@ -434,7 +494,7 @@ pub fn rehydrate_trajectory_with_handle(
                 } else {
                     out.push(EmittedSlot {
                         node: *node,
-                        original_turn_index: Some(orig_cursor),
+                        original_turn_index: timeline.map(|_| orig_cursor),
                         is_summary: false,
                         compaction_seq: None,
                         compaction_depth: 0,
@@ -445,6 +505,7 @@ pub fn rehydrate_trajectory_with_handle(
             (out, bounds, traversed)
         }
         RehydrateMode::FullLossless => {
+            let timeline = timeline.ok_or_else(no_timeline)?;
             if timeline.full_turn_count > MAX_REHYDRATED_TURNS {
                 return Err(DbError::ResourceExhausted(format!(
                     "FullLossless trajectory exceeds MAX_REHYDRATED_TURNS ({MAX_REHYDRATED_TURNS})"
@@ -500,7 +561,7 @@ pub fn rehydrate_trajectory_with_handle(
                                 depth,
                                 start_idx,
                             });
-                            for &th in edge.compacted_turn_hashes.iter().rev() {
+                            for &th in view.expansion(&hash, edge).iter().rev() {
                                 stack.push(Work::Visit {
                                     hash: th,
                                     depth: depth + 1,
@@ -512,7 +573,7 @@ pub fn rehydrate_trajectory_with_handle(
                                     "FullLossless trajectory exceeded MAX_REHYDRATED_TURNS ({MAX_REHYDRATED_TURNS})"
                                 )));
                             }
-                            let node = resolve_node_cached(merkle, Hash256(hash), &mut node_cache)?;
+                            let node = resolve_node_cached(merkle, Hash256(hash), node_cache)?;
                             let orig_idx = out.len();
                             out.push(EmittedSlot {
                                 node,
@@ -553,6 +614,7 @@ pub fn rehydrate_trajectory_with_handle(
             (out, bounds, traversed)
         }
         RehydrateMode::AtTurn(target_turn) => {
+            let timeline = timeline.ok_or_else(no_timeline)?;
             if timeline.full_turn_count == 0 || target_turn >= timeline.full_turn_count {
                 return Err(DbError::InvalidArgument(format!(
                     "turn index {target_turn} out of bounds for trajectory '{trace_id}' ({} total turns)",
@@ -593,8 +655,10 @@ pub fn rehydrate_trajectory_with_handle(
                     }
                     let (_, span_end) = timeline.summary_spans[&hash];
                     let eff_turn = timeline.effective_turns[&hash];
-                    if eff_turn <= target_turn {
-                        let node = resolve_node_cached(merkle, Hash256(hash), &mut node_cache)?;
+                    if eff_turn <= target_turn && view.unstored.contains(&hash) {
+                        orig_cursor = span_end;
+                    } else if eff_turn <= target_turn {
+                        let node = resolve_node_cached(merkle, Hash256(hash), node_cache)?;
                         let idx = out.len();
                         out.push(EmittedSlot {
                             node,
@@ -621,12 +685,12 @@ pub fn rehydrate_trajectory_with_handle(
                         traversed += 1;
                         orig_cursor = span_end;
                     } else {
-                        for &th in edge.compacted_turn_hashes.iter().rev() {
+                        for &th in view.expansion(&hash, edge).iter().rev() {
                             walk.push((th, depth + 1));
                         }
                     }
                 } else {
-                    let node = resolve_node_cached(merkle, Hash256(hash), &mut node_cache)?;
+                    let node = resolve_node_cached(merkle, Hash256(hash), node_cache)?;
                     out.push(EmittedSlot {
                         node,
                         original_turn_index: Some(orig_cursor),
@@ -695,7 +759,8 @@ pub fn rehydrate_trajectory_with_handle(
         turns,
         boundaries,
         reconstructed_tokens,
-        original_uncompacted_tokens: timeline.full_tokens,
+        original_uncompacted_tokens: timeline.map_or(0, |t| t.full_tokens),
+        original_tokens_known: timeline.is_some(),
         sha256_digest: sha_hasher.finalize().into(),
         compactions_traversed,
     })
@@ -711,9 +776,10 @@ struct FullTimelineMeta {
 fn compute_full_timeline_iterative(
     merkle: &MerkleReadHandle,
     live_chain: &[DagNode],
-    edge_by_summary: &HashMap<[u8; 32], &CompactionEdge>,
+    view: &TimelineView<'_>,
     node_cache: &mut HashMap<Hash256, DagNode>,
 ) -> Result<FullTimelineMeta> {
+    let edge_by_summary = &view.edge_by_summary;
     enum Work {
         Visit { hash: [u8; 32], depth: usize },
         Exit {
@@ -778,7 +844,7 @@ fn compute_full_timeline_iterative(
                         start: full_turn_count,
                         start_tokens: full_tokens,
                     });
-                    for &th in edge.compacted_turn_hashes.iter().rev() {
+                    for &th in view.expansion(&hash, edge).iter().rev() {
                         stack.push(Work::Visit {
                             hash: th,
                             depth: depth + 1,
@@ -882,6 +948,7 @@ fn resolve_node_cached(
     if let Some(&n) = cache.get(&hash) {
         return Ok(n);
     }
+    note_dag_node_read();
     let node = merkle
         .resolve_dag_node(hash)?
         .ok_or_else(|| DbError::NotFound(format!("DAG node {}", hash.to_hex())))?;
@@ -937,6 +1004,895 @@ fn extract_entities_from_message(msg: &ChatMessage) -> BTreeSet<ExtractedEntity>
         }
     }
     entities
+}
+
+// ================================================================================================
+// 2b. Newest Conversation of a Trace (direct reads only)
+// ================================================================================================
+//
+// Replicated entries and the public functions above keep `resolve_live_chain_nodes` with its exact
+// lookups, so an entry of an older leader still gives the answer that leader recorded.
+
+thread_local! {
+    static DAG_NODE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_dag_node_read() {
+    DAG_NODE_READS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// Number of DAG nodes this thread has read from the store for rehydration and analysis.
+#[doc(hidden)]
+pub fn dag_node_reads_on_this_thread() -> u64 {
+    DAG_NODE_READS.with(std::cell::Cell::get)
+}
+
+/// One prompt of a trace. The caller lists them in span order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptHead {
+    pub(crate) head: Hash256,
+    /// Written on the branch that is read, not inherited from `main`.
+    pub(crate) on_branch: bool,
+}
+
+/// Compaction records and recorded trace heads of one trace, joined over all spellings of its ID.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompactionRecords {
+    /// Ordered by `compaction_seq`, each compaction once.
+    pub(crate) edges: Vec<CompactionEdge>,
+    /// The head recorded under the requested spelling comes first.
+    pub(crate) heads: Vec<[u8; 32]>,
+}
+
+impl CompactionRecords {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.edges.is_empty() && self.heads.is_empty()
+    }
+}
+
+/// Spellings under which a client may have recorded `trace_id`: as sent, plain hex, dashed, and
+/// both in capitals.
+fn compaction_trace_id_candidates(trace_id: &str) -> Vec<String> {
+    let trimmed = trace_id.trim();
+    let mut out = vec![trace_id.to_string()];
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    push_unique(trimmed.to_string());
+    if let Ok(tid) = crate::model::ids::TraceId::from_hex(trimmed) {
+        let hex = tid.to_hex();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let (hex_upper, dashed_upper) = (hex.to_ascii_uppercase(), dashed.to_ascii_uppercase());
+        for spelling in [hex, dashed, hex_upper, dashed_upper] {
+            push_unique(spelling);
+        }
+    }
+    out
+}
+
+/// Look up the records and heads of `trace_id` under every spelling. The requested spelling must
+/// belong to `tenant_id`; any other spelling that belongs to another tenant is left out.
+pub(crate) fn compaction_records_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+) -> Result<CompactionRecords> {
+    let mut out = CompactionRecords::default();
+    let mut seen_ids: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_summaries: HashSet<[u8; 32]> = HashSet::new();
+    for (i, spelling) in compaction_trace_id_candidates(trace_id).iter().enumerate() {
+        let found = merkle
+            .compaction_edges_for_trace(spelling, tenant_id)
+            .and_then(|edges| Ok((edges, merkle.trace_head(spelling, tenant_id)?)));
+        let (edges, head) = match found {
+            Ok(found) => found,
+            Err(DbError::PermissionDenied(_)) if i > 0 => continue,
+            Err(e) => return Err(e),
+        };
+        for edge in edges {
+            if seen_ids.insert(edge.edge_id) && seen_summaries.insert(edge.summary_node_hash) {
+                out.edges.push(edge);
+            }
+        }
+        if let Some(head) = head
+            && !out.heads.contains(&head)
+        {
+            out.heads.push(head);
+        }
+    }
+    out.edges
+        .sort_by_key(|e| (e.compaction_seq, e.timestamp_ns, e.edge_id));
+    Ok(out)
+}
+
+/// [`analyze_compaction_with_handle`] for direct reads: records are found under every spelling of
+/// the trace ID, and a trace without prompts, records and head is not found.
+pub(crate) fn analyze_compaction_any_spelling(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+    turn_heads: &[Hash256],
+    trace_has_spans: bool,
+) -> Result<CompactionAnalysis> {
+    let records = compaction_records_any_spelling(merkle, trace_id, tenant_id)?;
+    if records.is_empty() && !trace_has_spans {
+        return Err(DbError::NotFound(format!(
+            "trace '{trace_id}' not found (tenant '{tenant_id}')"
+        )));
+    }
+    let recorded_head = records.heads.first().copied();
+    analyze_compaction_records(
+        merkle,
+        trace_id,
+        tenant_id,
+        &records.edges,
+        recorded_head,
+        turn_heads,
+    )
+}
+
+/// Rehydrate the newest conversation of a trace from its prompts, records and recorded heads.
+pub(crate) fn rehydrate_trajectory_from_prompts(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+    records: &CompactionRecords,
+    prompts: &[PromptHead],
+    mode: RehydrateMode,
+) -> Result<RehydratedTrajectory> {
+    let mut reader = ChainReader {
+        merkle,
+        nodes: HashMap::new(),
+        missing: HashSet::new(),
+    };
+    let not_found = || {
+        DbError::NotFound(format!(
+            "no stored conversation found for trace '{trace_id}' (tenant '{tenant_id}')"
+        ))
+    };
+    let (chain, view) =
+        resolve_conversation_chain(&mut reader, records, prompts)?.ok_or_else(not_found)?;
+    let timeline =
+        match compute_full_timeline_iterative(merkle, &chain, &view, &mut reader.nodes) {
+            Ok(timeline) => Some(timeline),
+            // The prompt itself is stored, so it can be shown without the history behind it.
+            Err(DbError::NotFound(_) | DbError::ResourceExhausted(_))
+                if mode == RehydrateMode::ExactLlmView =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+    let out = render_trajectory(
+        merkle,
+        trace_id,
+        tenant_id,
+        mode,
+        &chain,
+        &view,
+        timeline.as_ref(),
+        &mut reader.nodes,
+    )?;
+    if out.turns.is_empty() {
+        return Err(not_found());
+    }
+    Ok(out)
+}
+
+/// Reads each DAG node once per request, and remembers the ones that are not stored.
+struct ChainReader<'m> {
+    merkle: &'m MerkleReadHandle,
+    nodes: HashMap<Hash256, DagNode>,
+    missing: HashSet<Hash256>,
+}
+
+impl ChainReader<'_> {
+    fn node(&mut self, hash: Hash256) -> Result<Option<DagNode>> {
+        if let Some(&node) = self.nodes.get(&hash) {
+            return Ok(Some(node));
+        }
+        if self.missing.contains(&hash) {
+            return Ok(None);
+        }
+        note_dag_node_read();
+        let node = self.merkle.resolve_dag_node(hash)?;
+        match node {
+            Some(node) => {
+                self.nodes.insert(hash, node);
+            }
+            None => {
+                self.missing.insert(hash);
+            }
+        }
+        Ok(node)
+    }
+
+    /// The chain that ends at `head`, oldest message first, or `None` when `head` is not stored.
+    fn chain(&mut self, head: Hash256) -> Result<Option<Vec<DagNode>>> {
+        if self.node(head)?.is_none() {
+            return Ok(None);
+        }
+        resolve_chain_cached(self.merkle, head, &mut self.nodes).map(Some)
+    }
+
+    /// Whether the message at `chunk` is a system message. An unreadable one counts as not.
+    fn is_system_message(&self, chunk: Hash256) -> bool {
+        self.merkle
+            .read_blob(chunk)
+            .and_then(|raw| decode_chat_message_blob(&raw))
+            .is_ok_and(|msg| matches!(msg.role.as_str(), "system" | "developer"))
+    }
+}
+
+/// Groups prompts that share at least one message. Messages are compared by content
+/// (`chunk_hash`), because a node hash also depends on every message before it.
+#[derive(Default)]
+struct PromptGroups {
+    parent: Vec<usize>,
+    by_node: HashMap<Hash256, usize>,
+    by_chunk: HashMap<Hash256, usize>,
+    /// First prompt, in span order, that contains a node.
+    first_prompt: HashMap<Hash256, usize>,
+}
+
+impl PromptGroups {
+    fn root(&mut self, mut group: usize) -> usize {
+        while self.parent[group] != group {
+            self.parent[group] = self.parent[self.parent[group]];
+            group = self.parent[group];
+        }
+        group
+    }
+
+    fn join(&mut self, a: usize, b: usize) -> usize {
+        let (a, b) = (self.root(a), self.root(b));
+        self.parent[b] = a;
+        a
+    }
+
+    /// Add the chain that ends at `head`. The walk stops at the first known node, so shared
+    /// beginnings are read once.
+    fn add(
+        &mut self,
+        reader: &mut ChainReader<'_>,
+        head: Hash256,
+        prompt: Option<usize>,
+    ) -> Result<Option<usize>> {
+        let mut group = None;
+        let mut cur = Some(head);
+        while let Some(hash) = cur {
+            if let Some(&known) = self.by_node.get(&hash) {
+                group = Some(match group {
+                    Some(g) => self.join(known, g),
+                    None => self.root(known),
+                });
+                break;
+            }
+            let Some(node) = reader.node(hash)? else {
+                break;
+            };
+            let g = match group {
+                Some(g) => g,
+                None => {
+                    self.parent.push(self.parent.len());
+                    self.parent.len() - 1
+                }
+            };
+            self.by_node.insert(hash, g);
+            if let Some(i) = prompt {
+                self.first_prompt.insert(hash, i);
+            }
+            let same_text = *self.by_chunk.entry(node.chunk_hash).or_insert(g);
+            group = Some(self.join(same_text, g));
+            cur = node.parent_hash;
+        }
+        Ok(group)
+    }
+}
+
+/// A turn of the uncompacted history. `node` is `None` when the turn is not stored.
+#[derive(Clone, Copy)]
+struct HistoryTurn {
+    hash: [u8; 32],
+    node: Option<DagNode>,
+}
+
+impl HistoryTurn {
+    fn same_message(&self, other: &HistoryTurn) -> bool {
+        matches!((self.node, other.node), (Some(a), Some(b)) if a.chunk_hash == b.chunk_hash)
+    }
+}
+
+/// Expand `hashes` into the original turns behind them, calling `visit` for each until it returns
+/// `false`. Stops at the limits that rendering refuses anyway.
+fn walk_history(
+    reader: &mut ChainReader<'_>,
+    edge_by_summary: &HashMap<[u8; 32], &CompactionEdge>,
+    hashes: &[[u8; 32]],
+    mut visit: impl FnMut(HistoryTurn) -> bool,
+) -> Result<()> {
+    let mut stack: Vec<([u8; 32], usize)> = hashes.iter().rev().map(|h| (*h, 0)).collect();
+    let mut turns = 0usize;
+    let mut steps = 0usize;
+    while let Some((hash, depth)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_DFS_STEPS || turns >= MAX_REHYDRATED_TURNS {
+            break;
+        }
+        if depth < MAX_COMPACTION_CHAIN_DEPTH
+            && let Some(edge) = edge_by_summary.get(&hash)
+        {
+            stack.extend(edge.compacted_turn_hashes.iter().rev().map(|h| (*h, depth + 1)));
+            continue;
+        }
+        turns += 1;
+        let node = reader.node(Hash256(hash))?;
+        if !visit(HistoryTurn { hash, node }) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The newest record that no other record compacted. Each spelling of a trace ID counts its
+/// records from 1, so the sequence decides within a spelling and the time between spellings.
+fn newest_open_edge<'a>(
+    edges: &'a [CompactionEdge],
+    nested: &HashSet<[u8; 32]>,
+) -> Option<&'a CompactionEdge> {
+    let mut by_spelling: BTreeMap<&str, &CompactionEdge> = BTreeMap::new();
+    for edge in edges {
+        if !nested.contains(&edge.edge_id) {
+            // `edges` is ordered by sequence, so the last one of a spelling stays.
+            by_spelling.insert(edge.trace_id.as_str(), edge);
+        }
+    }
+    by_spelling
+        .into_values()
+        .max_by_key(|e| (e.timestamp_ns, e.compaction_seq, e.edge_id))
+        .or(edges.last())
+}
+
+/// Map every node that carries a summary to its record: the recorded node itself, and nodes with
+/// the same message elsewhere, as in a prompt that repeats the summary behind another beginning.
+fn index_summaries<'a>(
+    reader: &mut ChainReader<'_>,
+    edges: &'a [CompactionEdge],
+    chain: &[DagNode],
+) -> Result<HashMap<[u8; 32], &'a CompactionEdge>> {
+    let mut by_node: HashMap<[u8; 32], &CompactionEdge> =
+        edges.iter().map(|e| (e.summary_node_hash, e)).collect();
+    // Later records win for a repeated text, as the newest summary is the one a prompt repeats.
+    let mut by_chunk: HashMap<Hash256, usize> = HashMap::new();
+    for (i, edge) in edges.iter().enumerate() {
+        if let Some(node) = reader.node(Hash256(edge.summary_node_hash))? {
+            by_chunk.insert(node.chunk_hash, i);
+        }
+    }
+    let mut first_user: HashMap<[u8; 32], usize> = HashMap::new();
+    for (i, edge) in edges.iter().enumerate() {
+        for &turn in &edge.compacted_turn_hashes {
+            first_user.entry(turn).or_insert(i);
+        }
+    }
+    for (&turn, &user) in &first_user {
+        if by_node.contains_key(&turn) {
+            continue;
+        }
+        // Only an earlier record can be inside a later one, which also rules out cycles.
+        if let Some(node) = reader.node(Hash256(turn))?
+            && let Some(&i) = by_chunk.get(&node.chunk_hash)
+            && i < user
+        {
+            by_node.insert(turn, &edges[i]);
+        }
+    }
+    if has_cycle(edges, &by_node) {
+        by_node = edges.iter().map(|e| (e.summary_node_hash, e)).collect();
+    }
+    for node in chain {
+        if !first_user.contains_key(&node.node_hash.0)
+            && let Some(&i) = by_chunk.get(&node.chunk_hash)
+        {
+            by_node.entry(node.node_hash.0).or_insert(&edges[i]);
+        }
+    }
+    Ok(by_node)
+}
+
+fn has_cycle(edges: &[CompactionEdge], by_node: &HashMap<[u8; 32], &CompactionEdge>) -> bool {
+    let mut open: HashMap<[u8; 32], usize> = edges.iter().map(|e| (e.edge_id, 0)).collect();
+    let inner = |edge: &CompactionEdge| {
+        edge.compacted_turn_hashes
+            .iter()
+            .filter_map(|h| by_node.get(h).map(|e| e.edge_id))
+            .collect::<Vec<_>>()
+    };
+    let by_id: HashMap<[u8; 32], &CompactionEdge> = edges.iter().map(|e| (e.edge_id, e)).collect();
+    for edge in edges {
+        for id in inner(edge) {
+            *open.entry(id).or_insert(0) += 1;
+        }
+    }
+    let mut ready: Vec<[u8; 32]> = open.iter().filter(|(_, n)| **n == 0).map(|(id, _)| *id).collect();
+    let mut done = 0usize;
+    while let Some(id) = ready.pop() {
+        done += 1;
+        for next in by_id.get(&id).map(|e| inner(e)).unwrap_or_default() {
+            if let Some(n) = open.get_mut(&next) {
+                *n -= 1;
+                if *n == 0 {
+                    ready.push(next);
+                }
+            }
+        }
+    }
+    done < open.len()
+}
+
+/// Position of a prompt, a compaction or a recorded head in the order of the trace. Prompt `i`
+/// stands at `2 * i`, and what lies between two prompts stands at the odd number.
+type TracePosition = i64;
+
+/// Resolve the newest conversation of a trace and place every compaction it does not show.
+///
+/// Returns the chain to render, where a summary stands for the turns it replaced, and the records
+/// to expand it with. `None` when nothing of the trace is stored.
+fn resolve_conversation_chain<'a>(
+    reader: &mut ChainReader<'_>,
+    records: &'a CompactionRecords,
+    prompts: &[PromptHead],
+) -> Result<Option<(Vec<DagNode>, TimelineView<'a>)>> {
+    let edges = records.edges.as_slice();
+    let by_node = index_summaries(reader, edges, &[])?;
+    let nested: HashSet<[u8; 32]> = edges
+        .iter()
+        .flat_map(|e| e.compacted_turn_hashes.iter())
+        .filter_map(|h| by_node.get(h).map(|e| e.edge_id))
+        .collect();
+    let last = newest_open_edge(edges, &nested);
+    let mut chain = match pick_conversation(reader, records, last, prompts)? {
+        Some(chain) => chain,
+        // Nothing but the record is stored: its compacted turns can still be shown.
+        None => match last {
+            Some(last) => vec![summary_marker(last)],
+            None => return Ok(None),
+        },
+    };
+
+    let mut view = TimelineView {
+        edge_by_summary: index_summaries(reader, edges, &chain)?,
+        ..TimelineView::default()
+    };
+    place_missing_summaries(reader, edges, &nested, &mut chain, &view.edge_by_summary)?;
+    for edge in edges {
+        if reader.node(Hash256(edge.summary_node_hash))?.is_none() {
+            view.unstored.insert(edge.summary_node_hash);
+        }
+    }
+    skip_repeated_system_messages(reader, &chain, &mut view)?;
+    Ok(Some((chain, view)))
+}
+
+/// Stands for a summary in the chain. Rendering looks up its record and never shows it when the
+/// summary itself is not stored.
+fn summary_marker(edge: &CompactionEdge) -> DagNode {
+    DagNode {
+        node_hash: Hash256(edge.summary_node_hash),
+        parent_hash: None,
+        chunk_hash: Hash256::ZERO,
+        depth: 0,
+        approx_tokens: 0,
+    }
+}
+
+/// Choose the prompt, recorded head or stored summary that the newest conversation ends at.
+fn pick_conversation(
+    reader: &mut ChainReader<'_>,
+    records: &CompactionRecords,
+    last: Option<&CompactionEdge>,
+    prompts: &[PromptHead],
+) -> Result<Option<Vec<DagNode>>> {
+    let edges = records.edges.as_slice();
+    struct StoredPrompt {
+        node: DagNode,
+        on_branch: bool,
+        group: usize,
+    }
+    let mut groups = PromptGroups::default();
+    let mut stored: Vec<StoredPrompt> = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let Some(node) = reader.node(prompt.head)? else {
+            continue;
+        };
+        if let Some(group) = groups.add(reader, prompt.head, Some(stored.len()))? {
+            stored.push(StoredPrompt {
+                node,
+                on_branch: prompt.on_branch,
+                group,
+            });
+        }
+    }
+
+    // Everything the records name belongs to the main conversation.
+    let mut main: Option<usize> = None;
+    let named = edges
+        .iter()
+        .flat_map(|e| {
+            [Some(e.pre_compaction_head), Some(e.summary_node_hash), e.post_compaction_first_hash]
+                .into_iter()
+                .flatten()
+                .chain(e.compacted_turn_hashes.iter().copied())
+        })
+        .chain(records.heads.iter().copied());
+    for hash in named {
+        if let Some(group) = groups.add(reader, Hash256(hash), None)? {
+            main = Some(match main {
+                Some(m) => groups.join(m, group),
+                None => group,
+            });
+        }
+    }
+    // Without a record the longest prompt marks the main conversation, and the newest of equals.
+    if main.is_none() {
+        main = stored.iter().max_by_key(|p| p.node.depth).map(|p| p.group);
+    }
+    let main = main.map(|m| groups.root(m));
+    let linked: Vec<bool> = stored
+        .iter()
+        .map(|p| Some(groups.root(p.group)) == main)
+        .collect();
+
+    // Nodes a record has compacted or left behind.
+    let mut left_behind: HashSet<Hash256> = HashSet::new();
+    let mut replaced: HashSet<Hash256> = HashSet::new();
+    for edge in edges {
+        replaced.extend(edge.compacted_turn_hashes.iter().map(|h| Hash256(*h)));
+        let mut cur = Some(Hash256(edge.pre_compaction_head));
+        while let Some(hash) = cur {
+            if !left_behind.insert(hash) {
+                break;
+            }
+            cur = reader.node(hash)?.and_then(|n| n.parent_hash);
+        }
+    }
+
+    // A compaction stands behind the last prompt that ended at its `pre_compaction_head`.
+    let mut last_prompt_at: HashMap<Hash256, usize> = HashMap::new();
+    for (i, p) in stored.iter().enumerate() {
+        last_prompt_at.insert(p.node.node_hash, i);
+    }
+    let compaction_position = |edge: &CompactionEdge| -> TracePosition {
+        let pre = Hash256(edge.pre_compaction_head);
+        last_prompt_at
+            .get(&pre)
+            .or_else(|| groups.first_prompt.get(&pre))
+            .map_or(-1, |&i| 2 * i as TracePosition + 1)
+    };
+    let last_position = last.map(compaction_position);
+
+    // On a branch the prompts written there decide, unless none of them is in the conversation.
+    let branch_only = stored.iter().zip(&linked).any(|(p, linked)| p.on_branch && *linked);
+
+    // The newest recorded head that no record compacted.
+    let mut newest_head: Option<(TracePosition, Vec<DagNode>)> = None;
+    if !branch_only {
+        for &head in &records.heads {
+            let head = Hash256(head);
+            if replaced.contains(&head) || left_behind.contains(&head) {
+                continue;
+            }
+            let Some(head_chain) = reader.chain(head)? else {
+                continue;
+            };
+            let mut position = TracePosition::MIN;
+            if let Some(&i) = last_prompt_at.get(&head) {
+                position = 2 * i as TracePosition;
+            } else if let Some(&i) = groups.first_prompt.get(&head) {
+                position = 2 * i as TracePosition - 1;
+            } else {
+                let in_chain: HashSet<Hash256> = head_chain
+                    .iter()
+                    .flat_map(|n| [n.node_hash, n.chunk_hash])
+                    .collect();
+                for node in &head_chain {
+                    if let Some(&i) = last_prompt_at.get(&node.node_hash) {
+                        position = position.max(2 * i as TracePosition + 1);
+                    }
+                }
+                for edge in edges {
+                    let summary = Hash256(edge.summary_node_hash);
+                    let follows = in_chain.contains(&summary)
+                        || edge
+                            .post_compaction_first_hash
+                            .is_some_and(|h| in_chain.contains(&Hash256(h)))
+                        || reader
+                            .node(summary)?
+                            .is_some_and(|n| in_chain.contains(&n.chunk_hash));
+                    if follows {
+                        position = position.max(compaction_position(edge));
+                    }
+                }
+            }
+            if newest_head.as_ref().is_none_or(|(best, _)| position > *best) {
+                newest_head = Some((position, head_chain));
+            }
+        }
+    }
+
+    let newest_linked = (0..stored.len())
+        .rev()
+        .find(|&i| linked[i] && (!branch_only || stored[i].on_branch));
+    let position_of = |i: usize| 2 * i as TracePosition;
+    let mut picked = newest_linked;
+    if let (Some(last), Some(last_position)) = (last, last_position) {
+        // A client may go on after a compaction without repeating anything of it. Then the newest
+        // later prompt continues the conversation, although it shares no message with it.
+        let went_on = newest_linked.is_some_and(|i| position_of(i) > last_position)
+            || newest_head.as_ref().is_some_and(|(position, chain)| {
+                *position >= last_position
+                    && chain
+                        .last()
+                        .is_some_and(|n| n.node_hash.0 != last.summary_node_hash)
+            });
+        if !went_on {
+            picked = (0..stored.len())
+                .rev()
+                .find(|&i| {
+                    position_of(i) > last_position && (!branch_only || stored[i].on_branch)
+                })
+                .or(newest_linked);
+        }
+    }
+
+    // Turns that the last compaction kept are only in the chain it started from. Without them a
+    // recorded head that the compaction took in full has nothing left to show but the summary.
+    let kept_turns =
+        last.is_some_and(|e| e.compacted_turn_hashes.last() != Some(&e.pre_compaction_head));
+    let compacted_head = last.is_some_and(|e| records.heads.contains(&e.pre_compaction_head));
+
+    if let Some((position, head_chain)) = newest_head
+        && picked.is_none_or(|i| position > position_of(i))
+    {
+        return Ok(Some(head_chain));
+    }
+    if let Some(i) = picked {
+        let head = stored[i].node.node_hash;
+        // The conversation has not gone on in a prompt since the last compaction.
+        let before_last = last_position.is_some_and(|at| position_of(i) < at || at < 0)
+            && left_behind.contains(&head);
+        if before_last
+            && let Some(first_later) = last.and_then(|e| e.post_compaction_first_hash)
+            && let Some(chain) = reader.chain(Hash256(first_later))?
+        {
+            return Ok(Some(chain));
+        }
+        if before_last
+            && compacted_head
+            && !kept_turns
+            && let Some(last) = last
+            && let Some(chain) = reader.chain(Hash256(last.summary_node_hash))?
+        {
+            return Ok(Some(chain));
+        }
+        return reader.chain(head);
+    }
+    let Some(last) = last else {
+        // Only a prompt outside the conversation is left, for example on a new branch.
+        return match stored.last() {
+            Some(p) => reader.chain(p.node.node_hash),
+            None => Ok(None),
+        };
+    };
+    if let Some(first_later) = last.post_compaction_first_hash
+        && let Some(chain) = reader.chain(Hash256(first_later))?
+    {
+        return Ok(Some(chain));
+    }
+    if kept_turns
+        && compacted_head
+        && let Some(chain) = reader.chain(Hash256(last.pre_compaction_head))?
+    {
+        return Ok(Some(chain));
+    }
+    reader.chain(Hash256(last.summary_node_hash))
+}
+
+/// Put the summary of every compaction that `chain` does not show behind the messages the chain
+/// shares with the prompt it was made from, in the order of the compactions.
+///
+/// A record is left out when it is inside a later summary, or when the shared beginning still
+/// holds one of its compacted turns: the prompt then branched off before that compaction.
+fn place_missing_summaries(
+    reader: &mut ChainReader<'_>,
+    edges: &[CompactionEdge],
+    nested: &HashSet<[u8; 32]>,
+    chain: &mut Vec<DagNode>,
+    edge_by_summary: &HashMap<[u8; 32], &CompactionEdge>,
+) -> Result<()> {
+    let shown: HashSet<[u8; 32]> = chain
+        .iter()
+        .filter_map(|n| edge_by_summary.get(&n.node_hash.0).map(|e| e.edge_id))
+        .collect();
+    if edges
+        .iter()
+        .all(|e| nested.contains(&e.edge_id) || shown.contains(&e.edge_id))
+    {
+        return Ok(());
+    }
+
+    // The chain in original turns, and how many of them stand behind each node of the chain.
+    let mut turns: Vec<HistoryTurn> = Vec::new();
+    let mut turns_per_node: Vec<usize> = Vec::with_capacity(chain.len());
+    for node in chain.iter() {
+        let before = turns.len();
+        walk_history(reader, edge_by_summary, &[node.node_hash.0], |turn| {
+            turns.push(turn);
+            true
+        })?;
+        turns_per_node.push(turns.len() - before);
+    }
+    let mut leading_system = turns
+        .iter()
+        .take_while(|t| t.node.is_some_and(|n| reader.is_system_message(n.chunk_hash)))
+        .count();
+    // Sequence of the summary at each place of the chain.
+    let order: HashMap<[u8; 32], usize> =
+        edges.iter().enumerate().map(|(i, e)| (e.edge_id, i)).collect();
+    let mut order_at: Vec<Option<usize>> = chain
+        .iter()
+        .map(|n| edge_by_summary.get(&n.node_hash.0).and_then(|e| order.get(&e.edge_id).copied()))
+        .collect();
+
+    for (seq, edge) in edges.iter().enumerate() {
+        if nested.contains(&edge.edge_id) || shown.contains(&edge.edge_id) {
+            continue;
+        }
+        // The prompt this compaction was made from, or what is still stored of it.
+        let mut source: Option<Vec<DagNode>> = None;
+        for &head in std::iter::once(&edge.pre_compaction_head)
+            .chain(edge.compacted_turn_hashes.iter().rev())
+        {
+            source = match reader.chain(Hash256(head)) {
+                Ok(chain) => chain,
+                Err(DbError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+            if source.is_some() {
+                break;
+            }
+        }
+        let source: Vec<[u8; 32]> = source.unwrap_or_default().iter().map(|n| n.node_hash.0).collect();
+
+        let mut shared: Vec<HistoryTurn> = Vec::new();
+        walk_history(reader, edge_by_summary, &source, |turn| {
+            let same = turns.get(shared.len()).is_some_and(|t| t.same_message(&turn));
+            if same {
+                shared.push(turn);
+            }
+            same
+        })?;
+        if shared.len() > leading_system {
+            let late: HashSet<[u8; 32]> = shared[leading_system..].iter().map(|t| t.hash).collect();
+            let late_text: HashSet<Hash256> = shared[leading_system..]
+                .iter()
+                .filter_map(|t| t.node.map(|n| n.chunk_hash))
+                .collect();
+            let in_source: HashSet<[u8; 32]> = source.iter().copied().collect();
+            let mut branched_off_before = false;
+            walk_history(reader, edge_by_summary, &edge.compacted_turn_hashes, |turn| {
+                branched_off_before = late.contains(&turn.hash)
+                    || (!in_source.contains(&turn.hash)
+                        && turn.node.is_some_and(|n| late_text.contains(&n.chunk_hash)));
+                !branched_off_before
+            })?;
+            if branched_off_before {
+                continue;
+            }
+        }
+
+        // Behind the shared beginning, and never in front of the system prompt of the chain.
+        let behind = shared.len().max(leading_system);
+        let mut covered = 0usize;
+        let mut at = 0usize;
+        while at < chain.len() && covered + turns_per_node[at] <= behind {
+            covered += turns_per_node[at];
+            at += 1;
+        }
+        if let Some(earlier) = order_at.iter().rposition(|o| o.is_some_and(|o| o < seq)) {
+            at = at.max(earlier + 1);
+        }
+        if let Some(later) = order_at.iter().position(|o| o.is_some_and(|o| o > seq)) {
+            at = at.min(later);
+        }
+        let turn_at: usize = turns_per_node[..at].iter().sum();
+        let mut added: Vec<HistoryTurn> = Vec::new();
+        walk_history(reader, edge_by_summary, &[edge.summary_node_hash], |turn| {
+            added.push(turn);
+            true
+        })?;
+        chain.insert(
+            at,
+            reader
+                .node(Hash256(edge.summary_node_hash))?
+                .unwrap_or_else(|| summary_marker(edge)),
+        );
+        turns_per_node.insert(at, added.len());
+        order_at.insert(at, Some(seq));
+        turns.splice(turn_at..turn_at, added);
+        leading_system = leading_system.min(turn_at);
+    }
+    Ok(())
+}
+
+/// A compaction that also took the system prompt repeats it when it is expanded behind that same
+/// prompt. Mark those leading turns so the history shows the system prompt once.
+fn skip_repeated_system_messages(
+    reader: &mut ChainReader<'_>,
+    chain: &[DagNode],
+    view: &mut TimelineView<'_>,
+) -> Result<()> {
+    if view.edge_by_summary.is_empty() {
+        return Ok(());
+    }
+    let leading: Vec<Hash256> = chain
+        .iter()
+        .take_while(|n| {
+            !view.edge_by_summary.contains_key(&n.node_hash.0)
+                && reader.is_system_message(n.chunk_hash)
+        })
+        .map(|n| n.chunk_hash)
+        .collect();
+    if leading.is_empty() {
+        return Ok(());
+    }
+    for node in &chain[leading.len()..] {
+        if !view.edge_by_summary.contains_key(&node.node_hash.0) {
+            continue;
+        }
+        let mut repeated = 0usize;
+        walk_history(reader, &view.edge_by_summary, &[node.node_hash.0], |turn| {
+            let same = turn
+                .node
+                .is_some_and(|n| leading.get(repeated) == Some(&n.chunk_hash));
+            repeated += usize::from(same);
+            same
+        })?;
+        for _ in 0..repeated {
+            // Drop the first turn that is still shown, inside the innermost summary that holds it.
+            let mut path = vec![node.node_hash.0];
+            while let Some(&summary) = path.last() {
+                let Some(&edge) = view.edge_by_summary.get(&summary) else {
+                    break;
+                };
+                match view.expansion(&summary, edge).first() {
+                    Some(first) if view.edge_by_summary.contains_key(first) => path.push(*first),
+                    Some(_) => {
+                        *view.skip.entry(summary).or_insert(0) += 1;
+                        break;
+                    }
+                    // Nothing is left of this one: go on behind it.
+                    None => {
+                        path.pop();
+                        if let Some(&outer) = path.last() {
+                            *view.skip.entry(outer).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ================================================================================================
@@ -1277,17 +2233,29 @@ pub fn analyze_compaction_with_handle(
 ) -> Result<CompactionAnalysis> {
     let edges = merkle.compaction_edges_for_trace(trace_id, tenant_id)?;
     let recorded_head = merkle.trace_head(trace_id, tenant_id)?;
+    analyze_compaction_records(merkle, trace_id, tenant_id, &edges, recorded_head, turn_heads)
+}
+
+/// Compaction forensics over records and a trace head that the caller has already looked up.
+fn analyze_compaction_records(
+    merkle: &MerkleReadHandle,
+    trace_id: &str,
+    tenant_id: &str,
+    edges: &[CompactionEdge],
+    recorded_head: Option<[u8; 32]>,
+    turn_heads: &[Hash256],
+) -> Result<CompactionAnalysis> {
     let mut node_cache: HashMap<Hash256, DagNode> = HashMap::new();
 
     // Compute exact nesting depth across trace edges iteratively.
-    let max_nesting_depth = compute_edges_max_nesting_depth(&edges);
+    let max_nesting_depth = compute_edges_max_nesting_depth(edges);
 
     // Pre-collect all unique chunks across compacted turns and summaries in ONE batch read.
     let mut unique_chunks: Vec<Hash256> = Vec::new();
     let mut chunk_idx: HashMap<Hash256, usize> = HashMap::new();
     let mut edge_turn_chunks: Vec<(Vec<Hash256>, Hash256)> = Vec::with_capacity(edges.len());
 
-    for edge in &edges {
+    for edge in edges {
         let mut pre_chunks = Vec::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
             let node = resolve_node_cached(merkle, Hash256(th), &mut node_cache)?;
@@ -1325,9 +2293,9 @@ pub fn analyze_compaction_with_handle(
     // the compaction boundary transitions + post-compaction chain lengths in the Merkle-DAG).
     let (kv_attribution, per_edge_kv): (KvCompactionAttribution, HashMap<[u8; 32], (u64, u64)>) =
         if !turn_heads.is_empty() {
-            attribute_kv_cliffs_from_turns(merkle, &edges, turn_heads, &mut node_cache)?
+            attribute_kv_cliffs_from_turns(merkle, edges, turn_heads, &mut node_cache)?
         } else {
-            attribute_kv_cliffs_from_edges(merkle, &edges, recorded_head, &mut node_cache)?
+            attribute_kv_cliffs_from_edges(merkle, edges, recorded_head, &mut node_cache)?
         };
 
     // Per-event & trace-wide entity recall and token accounting.
@@ -2654,6 +3622,172 @@ mod tests {
         assert!(analysis.dropped_entities.iter().any(|e| e.kind == EntityKind::ToolName && e.value == "fs_read"));
         assert!(analysis.preserved_entities.iter().any(|e| e.kind == EntityKind::FilePath && e.value == "src/storage/wal.rs"));
         assert!(analysis.to_json().get("overall_compression_ratio").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reopen_duplicate_dashed_and_undashed_compaction_records_returns_each_turn_once() {
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind};
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_dup_compaction_reopen_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tid = TraceId::new_random();
+        let undashed = tid.to_hex();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &undashed[0..8],
+            &undashed[8..12],
+            &undashed[12..16],
+            &undashed[16..20],
+            &undashed[20..32]
+        );
+
+        let m_a = ChatMessage::new("user", "Turn A before compaction.");
+        let m_b = ChatMessage::new("assistant", "Turn B before compaction.");
+        let m_sum = ChatMessage::new("system", "[Summary] Compacted A+B.");
+        let m_c = ChatMessage::new("user", "Turn C after compaction.");
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                name: "pre_turns".into(),
+                start_ns: 1_000,
+                end_ns: 2_000,
+                step_index: 1,
+                input_messages: vec![m_a.clone(), m_b.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            let pre_head = db.get_trace_spans(&tid).unwrap()[0]
+                .context_dag_head
+                .expect("pre head");
+
+            let helper = TraceId::new_random();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 1_100,
+                end_ns: 1_200,
+                step_index: 1,
+                input_messages: vec![m_a.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 2_100,
+                end_ns: 2_200,
+                step_index: 2,
+                input_messages: vec![m_sum.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            db.ingest_span(Span {
+                trace_id: helper,
+                span_id: SpanId::new_random(),
+                kind: SpanKind::Llm,
+                start_ns: 2_300,
+                end_ns: 2_400,
+                step_index: 3,
+                input_messages: vec![m_sum.clone(), m_c.clone()],
+                ..Span::default()
+            })
+            .unwrap();
+            let hspans = db.get_trace_spans(&helper).unwrap();
+            let pre0_hash = hspans
+                .iter()
+                .find(|s| s.step_index == 1)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+            let sum_hash = hspans
+                .iter()
+                .find(|s| s.step_index == 2)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+            let post_head = hspans
+                .iter()
+                .find(|s| s.step_index == 3)
+                .unwrap()
+                .context_dag_head
+                .unwrap();
+
+            // The same compaction, recorded once under each spelling of the trace ID.
+            let edge_undashed = CompactionEdge::new(
+                &undashed,
+                "default",
+                1,
+                pre_head.0,
+                vec![pre0_hash.0, pre_head.0],
+                sum_hash.0,
+                Some(post_head.0),
+                80,
+                20,
+                3_000,
+                "summary",
+                BTreeMap::new(),
+            );
+            let edge_dashed = CompactionEdge::new(
+                &dashed,
+                "default",
+                1,
+                pre_head.0,
+                vec![pre0_hash.0, pre_head.0],
+                sum_hash.0,
+                Some(post_head.0),
+                80,
+                20,
+                3_001,
+                "summary",
+                BTreeMap::new(),
+            );
+            assert_ne!(edge_undashed.edge_id, edge_dashed.edge_id);
+
+            db.record_compaction_edge(edge_undashed).unwrap();
+            db.record_compaction_edge(edge_dashed).unwrap();
+            db.record_compaction_trace_head(&undashed, "default", post_head.0)
+                .unwrap();
+            db.record_compaction_trace_head(&dashed, "default", post_head.0)
+                .unwrap();
+        }
+
+        // After a restart both spellings show each turn once and count the compaction once.
+        let reopened = TrajectDb::open(DbConfig::new(&dir))
+            .expect("store with duplicate dashed/undashed compaction records must reopen cleanly");
+        for query_tid in [&undashed, &dashed] {
+            let full = reopened
+                .rehydrate_trajectory(query_tid, "default", RehydrateMode::FullLossless)
+                .unwrap();
+            let contents: Vec<&str> = full.turns.iter().map(|t| t.content.as_str()).collect();
+            assert_eq!(
+                contents,
+                vec![
+                    "Turn A before compaction.",
+                    "Turn B before compaction.",
+                    "Turn C after compaction.",
+                ],
+                "FULL_LOSSLESS for `{query_tid}` must return each turn exactly once"
+            );
+            let analysis = reopened.analyze_compaction(query_tid, "default").unwrap();
+            assert_eq!(
+                analysis.compaction_count, 1,
+                "ANALYZE COMPACTION for `{query_tid}` must count duplicate spelling edges once"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
