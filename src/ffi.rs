@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::codec::json::{self, JsonValue};
-use crate::engine::{DbConfig, TrajectDb};
+use crate::engine::{DEFAULT_TX_SESSION, DbConfig, TrajectDb, TxSessionStatus};
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
 use crate::model::span::Span;
@@ -476,6 +476,16 @@ pub unsafe extern "C" fn trajectdb_ingest_spans_json(
         }
         let count = spans.len();
         let (_gate, db) = h.gated_db()?;
+        // SQL calls share the default transaction session, but this path stores spans directly,
+        // so a later ROLLBACK could not remove them.
+        if db.tx_session_status_in(DEFAULT_TX_SESSION)? == TxSessionStatus::Active {
+            return Err(DbError::InvalidArgument(
+                "SQLSTATE 0A000: feature not supported — trajectdb_ingest_spans_json is \
+                 non-transactional and refused inside an active transaction; use SQL INSERT INTO \
+                 spans, or COMMIT or ROLLBACK first"
+                    .into(),
+            ));
+        }
         db.ingest_spans(spans)?;
         let mut out = BTreeMap::new();
         out.insert("ingested".into(), JsonValue::Int(count as i64));

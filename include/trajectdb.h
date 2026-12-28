@@ -64,6 +64,8 @@ char *trajectdb_query_json(TrajectDbHandle *handle, const char *sql);
 /**
  * Ingest a single JSON span object OR a JSON array of span objects in-process.
  * Returns JSON: `{"ingested":N}`. Caller must free with `trajectdb_free_string`.
+ * The call is not transactional: between `BEGIN` and `COMMIT` or `ROLLBACK` on the same handle it
+ * stores nothing and returns NULL with an SQLSTATE 0A000 error. Use SQL `INSERT INTO spans` there.
  */
 char *trajectdb_ingest_spans_json(TrajectDbHandle *handle, const char *spans_json);
 
