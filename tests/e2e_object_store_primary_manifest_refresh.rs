@@ -7965,16 +7965,17 @@ fn retention_preserves_listed_files_when_compactor_runs_during_ambiguous_check_r
     writer.ingest_spans(s1).expect("ingest file 1");
     writer.flush().expect("flush file 1");
 
-    // File 2 (hour 2): mixed keep + old (rewritten by retention -> S2').
+    // File 2 (hour 1): small keep-only file in the same hour as file 1 (untouched by retention)
+    // flushed contiguously so write-order-preserving compaction merges exactly S1' and S3.
+    let s3 = make_user_spans(5, 3, hour1_ns + 60_000_000_000, "keep");
+    writer.ingest_spans(s3).expect("ingest file 3");
+    writer.flush().expect("flush file 3");
+
+    // File 3 (hour 2): mixed keep + old (rewritten by retention -> S2').
     let mut s2 = make_user_spans(3, 5, hour2_ns, "keep");
     s2.extend(make_user_spans(4, 5, hour2_ns + 10_000, "old"));
     writer.ingest_spans(s2).expect("ingest file 2");
     writer.flush().expect("flush file 2");
-
-    // File 3 (hour 1): small keep-only file in the same hour as file 1 (untouched by retention).
-    let s3 = make_user_spans(5, 3, hour1_ns + 60_000_000_000, "keep");
-    writer.ingest_spans(s3).expect("ingest file 3");
-    writer.flush().expect("flush file 3");
 
     writer
         .set_retention_policy(retention_keep_policy_1d(now))

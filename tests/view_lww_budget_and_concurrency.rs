@@ -14,7 +14,8 @@ fn atomic_budget_failure_and_retry() -> Result {
     }
     let small = || {
         let mut cfg = DbConfig::new(f.path.join("local"));
-        cfg.max_query_memory_bytes = 4096;
+        // Tighten below a single span batch after #454 eighth-of-limit POPULATE streaming.
+        cfg.max_query_memory_bytes = 256;
         TrajectDb::open(cfg)
     };
     {

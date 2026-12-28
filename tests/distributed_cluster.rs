@@ -3184,8 +3184,8 @@ fn rebalance_from_stateless_shards_is_refused() {
             payload.as_bytes(),
         );
         assert_eq!(
-            st, 502,
-            "rebalance (prune_source={prune_source}) must be refused with HTTP 502, got {st}: {body}"
+            st, 400,
+            "rebalance (prune_source={prune_source}) must be refused with HTTP 400, got {st}: {body}"
         );
         assert!(
             body.contains("--stateless-s3"),

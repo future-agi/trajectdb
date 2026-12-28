@@ -7877,6 +7877,9 @@ mod tests {
             object_key: format!("{prefix}/segments/seg_3.tseg"),
             ..seg1.clone()
         };
+        for seg in [&seg1, &seg2, &seg3] {
+            mem.put(&seg.object_key, b"seg").unwrap();
+        }
         cat.append_entries_cas_with_catalog_v3("w1", std::slice::from_ref(&seg1), &[], &[], 5, None, 4)
             .expect("seed manifest with catalog_v3");
 
@@ -7963,16 +7966,20 @@ mod tests {
         let prefix = "append-unknown-retired-and-partitioned";
         let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
 
-        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
-            segment_id: id,
-            filename: format!("{name}.tseg"),
-            object_key: format!("{prefix}/segments/{name}.tseg"),
-            file_size_bytes: 128,
-            row_count: 5,
-            min_start_ns: 100 * id,
-            max_start_ns: 100 * id + 50,
-            min_lsn: id,
-            max_lsn: id,
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
         };
 
         // Part A: Second guard in append — even when round 1's manifest cannot be read,
@@ -8056,16 +8063,20 @@ mod tests {
         // landed round 1 with zero duplicate segments and no extra manifest epoch.
         let part_prefix = "append-unknown-partitioned";
         let part_cat = ManifestCatalog::new(Arc::clone(&store), part_prefix);
-        let make_pseg = |id: u64| ManifestSegmentEntry {
-            segment_id: id,
-            filename: format!("seg_{id:04}.tseg"),
-            object_key: format!("{part_prefix}/segments/seg_{id:04}.tseg"),
-            file_size_bytes: 128,
-            row_count: 5,
-            min_start_ns: 100 * id,
-            max_start_ns: 100 * id + 50,
-            min_lsn: id,
-            max_lsn: id,
+        let make_pseg = |id: u64| {
+            let object_key = format!("{part_prefix}/segments/seg_{id:04}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("seg_{id:04}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
         };
         let seed_segs: Vec<ManifestSegmentEntry> = (1..=(INLINE_MANIFEST_SEGMENTS_LIMIT as u64))
             .map(make_pseg)
@@ -8111,16 +8122,20 @@ mod tests {
         let prefix = "unknown-round-post-loop-and-slow-put";
         let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
 
-        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
-            segment_id: id,
-            filename: format!("{name}.tseg"),
-            object_key: format!("{prefix}/segments/{name}.tseg"),
-            file_size_bytes: 128,
-            row_count: 5,
-            min_start_ns: 100 * id,
-            max_start_ns: 100 * id + 50,
-            min_lsn: id,
-            max_lsn: id,
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
         };
         let seg1 = make_seg(1, "seg_1");
         let seg2 = make_seg(2, "seg_2");
@@ -8250,16 +8265,20 @@ mod tests {
         let prefix = "replace-empty-add-and-unresolved-storage-err";
         let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
 
-        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
-            segment_id: id,
-            filename: format!("{name}.tseg"),
-            object_key: format!("{prefix}/segments/{name}.tseg"),
-            file_size_bytes: 128,
-            row_count: 5,
-            min_start_ns: 100 * id,
-            max_start_ns: 100 * id + 50,
-            min_lsn: id,
-            max_lsn: id,
+        let make_seg = |id: u64, name: &str| {
+            let object_key = format!("{prefix}/segments/{name}.tseg");
+            mem.put(&object_key, b"seg").unwrap();
+            ManifestSegmentEntry {
+                segment_id: id,
+                filename: format!("{name}.tseg"),
+                object_key,
+                file_size_bytes: 128,
+                row_count: 5,
+                min_start_ns: 100 * id,
+                max_start_ns: 100 * id + 50,
+                min_lsn: id,
+                max_lsn: id,
+            }
         };
         let seg1 = make_seg(1, "seg_1");
         let seg2 = make_seg(2, "seg_2");

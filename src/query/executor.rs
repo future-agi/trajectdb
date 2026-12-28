@@ -160353,15 +160353,23 @@ mod tests {
                 .unwrap();
             db.query("INSERT INTO res VALUES (1, -1)").unwrap();
 
-            let http = crate::server::http::spawn_server(db.clone(), "127.0.0.1:0", 2)
-                .expect("spawn http");
-            http_post_spans(&http.addr, std::slice::from_ref(&span_row));
-            db.flush().unwrap();
-            if dedup {
-                http_post_spans(&http.addr, std::slice::from_ref(&span_row));
+            // Simulate pre-level-3 spans whose long `attrs_string.note` was pruned from
+            // `Span.attributes` and stored only in the added `attrs_string` column (#448 retains
+            // `attrs_string` keys in `Span.attributes` at level 3 / direct HTTP ingest).
+            let ingest_pre_l3 = |db: &TrajectDb| {
+                let raw = crate::codec::json::parse(&span_row).unwrap();
+                let mut sp = Span::from_json(&raw).unwrap();
+                let _l2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                let exts = db.builtin_table_extensions("spans");
+                crate::server::routes::apply_span_builtin_extensions_with_exts(&exts, &raw, &mut sp);
+                db.ingest_spans(vec![sp]).unwrap();
                 db.flush().unwrap();
+            };
+            let _ = &http_post_spans;
+            ingest_pre_l3(&db);
+            if dedup {
+                ingest_pre_l3(&db);
             }
-            http.stop();
 
             // Inside a level-3 cluster log entry, SELECT must NOT read the added column so
             // dedup-on (whole-row) and dedup-off (scan) produce the exact same number for both

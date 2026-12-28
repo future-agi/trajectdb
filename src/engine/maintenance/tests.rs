@@ -16267,6 +16267,9 @@ fn vacuum_leftovers_keeps_remote_ivf_attached_for_tape_and_unstored_voice() {
         )
         .unwrap();
 
+        let v_voice_own = unit_vec_dim8(3);
+        let voice_own_tid = TraceId::new_random();
+        let voice_own_sid = crate::engine::synthetic_multimodal_span_id("voice", "vt_spanless_own");
         let mut voice_attrs = BTreeMap::new();
         voice_attrs.insert("tenant_id".into(), JsonValue::String("t_voice".into()));
         db.put_voice_turn(VoiceTurn {
@@ -16281,6 +16284,22 @@ fn vacuum_leftovers_keeps_remote_ivf_attached_for_tape_and_unstored_voice() {
             speech_end_ns: now + 500,
             spoken_text: "unstored voice turn transcript".into(),
             embedding: Some(v_voice.clone()),
+            attributes: voice_attrs.clone(),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "vt_spanless_own".into(),
+            session_id: "sess_unstored".into(),
+            trace_id: voice_own_tid,
+            span_id: None,
+            user_id: "u_voice".into(),
+            turn_index: 1,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: now + 1_000,
+            speech_end_ns: now + 1_500,
+            spoken_text: "spanless own voice turn transcript".into(),
+            embedding: Some(v_voice_own.clone()),
             attributes: voice_attrs,
             ..VoiceTurn::default()
         })
@@ -16328,14 +16347,34 @@ fn vacuum_leftovers_keeps_remote_ivf_attached_for_tape_and_unstored_voice() {
                     .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
                 "voice pass {pass}: voice turn naming unstored span must still be found by its vector (hits={voice_hits:?})"
             );
-            let (tenant_hits, _, _) = db
+            let (unscoped_hits, _, _) = db
+                .search_vector_hnsw_fallback(&v_voice, 5, None)
+                .unwrap();
+            assert!(
+                unscoped_hits
+                    .iter()
+                    .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
+                "voice pass {pass}: unscoped vector search must still find voice turn naming unstored span (hits={unscoped_hits:?})"
+            );
+            // Under #311, a voice turn naming a span_id is matched under tenant_id only through
+            // that span's row, whereas a span-less voice turn is matched by its own tenant tag.
+            let (linked_tenant_hits, _, _) = db
                 .search_vector_hnsw_fallback(&v_voice, 5, Some("t_voice"))
                 .unwrap();
             assert!(
-                tenant_hits
+                linked_tenant_hits
                     .iter()
-                    .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
-                "voice pass {pass}: tenant-filtered vector search must still find voice turn (hits={tenant_hits:?})"
+                    .all(|h| !(h.trace_id == voice_tid && h.span_id == unstored_sid)),
+                "voice pass {pass}: tenant-filtered search must not match unstored span via linked turn (#311, hits={linked_tenant_hits:?})"
+            );
+            let (own_tenant_hits, _, _) = db
+                .search_vector_hnsw_fallback(&v_voice_own, 5, Some("t_voice"))
+                .unwrap();
+            assert!(
+                own_tenant_hits
+                    .iter()
+                    .any(|h| h.trace_id == voice_own_tid && h.span_id == voice_own_sid && h.similarity > 0.99),
+                "voice pass {pass}: tenant-filtered search must still find span-less voice turn after VACUUM (hits={own_tenant_hits:?})"
             );
         }
 

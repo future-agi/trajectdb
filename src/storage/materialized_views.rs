@@ -13949,6 +13949,9 @@ mod tests {
             drop(reopened);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
     fn validate_mv_operand_static_accepts_attribute_keys_and_refuses_stored_sql_forms() {
         for key in [
             "time in queue",

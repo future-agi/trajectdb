@@ -3389,11 +3389,16 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
             assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/before_delete");
             db.query("DELETE USER 'nobody'").unwrap();
             db.flush().unwrap();
+            // With #449 bucket-vector preservation, fallback rebuild repairs the multimodal stamp
+            // while preserving Alice's valid bucket-backed 3D vector; deleting Alice removes it.
+            assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/after_nobody");
+            db.query("DELETE USER 'alice'").unwrap();
+            db.flush().unwrap();
         }
 
         assert!(
             !d3_path.exists(),
-            "when neither fulltext.tidx nor vectors.thnsw loaded, DELETE USER must run fallback rebuild"
+            "when neither fulltext.tidx nor vectors.thnsw loaded, deleting Alice must remove vectors_d3.thnsw"
         );
     }
 }

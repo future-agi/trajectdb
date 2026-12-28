@@ -1523,6 +1523,8 @@ fn one_value_array_join_mv_updates_and_deletes_after_flush() {
             "delete with _version 3 after flush must remove ('x','y') from {target}"
         );
     }
+}
+
 #[test]
 fn incremental_mv_reads_attribute_keys_with_spaces_and_punctuation() {
     let dir = TempDirGuard::new("tdb_mv_attr_keys_punct");

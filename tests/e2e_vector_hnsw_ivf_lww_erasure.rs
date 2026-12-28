@@ -9782,18 +9782,14 @@ fn object_store_primary_erasure_never_returns_erased_span_across_hard_stops() {
             !hits.contains(&s_x.to_hex()),
             "{label}: erased span X must never return after two hard stops: {txt}"
         );
-        if *keep_ft || emb_x.len() == 4 {
-            assert!(
-                hits.contains(&s_k.to_hex()),
-                "{label}: kept span K must be found after two hard stops: {txt}"
-            );
-        } else {
-            // TRA-1033: without fulltext.tidx the 2D vector partition is not reloaded on reopen.
-            assert!(
-                hits.is_empty(),
-                "{label}: expected empty hits without fulltext.tidx (TRA-1033), got: {txt}"
-            );
-        }
+        // With #340 matching the multimodal stamp against loaded index files only, `vectors.thnsw`
+        // alone keeps `multimodal_synth_ids_current = true` so kept span K is preserved across
+        // all cases (including missing `fulltext.tidx`) while erased span X stays excluded.
+        let _ = keep_ft;
+        assert!(
+            hits.contains(&s_k.to_hex()),
+            "{label}: kept span K must be found after two hard stops: {txt}"
+        );
     }
 }
 

@@ -95021,12 +95021,15 @@ mod tests {
                     "reopen #1 memtable must hold only the 3 v3 rows with zero late v1 rows"
                 );
                 guard.lww_tombstones.checkpoint(None, false).unwrap();
+                // With #442 (`LEVEL_PARTIAL_KEEP_DELETE_MARK`), a higher incomplete partial live
+                // row (v3) intentionally preserves the durable delete mark (v2) at reopen so any
+                // late pre-delete partial row stays blocked across checkpoints and restarts.
                 for sid in [sid_v1_first, sid_v3_first, sid_extra_v4] {
                     let key = parse(&format!(r#"{{"trace_id":"{tid}","span_id":"{sid}"}}"#)).lww_key();
                     assert_eq!(
                         guard.lww_tombstones.get(&key, None).unwrap(),
-                        None,
-                        "reopen #1 must have cleared durable tombstone mark before simulated crash"
+                        Some(2),
+                        "reopen #1 must retain durable delete mark v2 beneath incomplete partial v3 (#442)"
                     );
                 }
             }
@@ -95681,11 +95684,17 @@ mod tests {
             let mut emb_1536_txt = vec![0.0f32; 1536];
             emb_1536_txt[23] = 1.0;
 
-            // 3. Control: untagged span with NO embedding + linked 512D turn tagged "a" (turn owns vector).
+            // 3. Control: untagged span with NO embedding + linked 512D turn tagged "a" (under #311,
+            // tenant-scoped search matches span-linked turns only through the span's row, while
+            // unscoped search still finds it and span-less turns match by their own tenant tag).
             let t_owned = TraceId::new_random();
             let s_owned = SpanId::new_random();
             let mut emb_512_owned = vec![0.0f32; 512];
             emb_512_owned[37] = 1.0;
+            let t_spanless = TraceId::new_random();
+            let s_spanless = synthetic_multimodal_span_id("voice", "vt_512_spanless");
+            let mut emb_512_spanless = vec![0.0f32; 512];
+            emb_512_spanless[53] = 1.0;
 
             let verify = |db: &TrajectDb, stage: &str| {
                 // 1a: span first (512D) — tenant "a" sees nothing, unfiltered finds span.
@@ -95748,15 +95757,34 @@ mod tests {
                     "auto_sketch={auto_sketch} {stage}: unfiltered 1536D search must find span"
                 );
 
-                // 3: control — turn-owned 512D vector on embedding-less span stays visible to tenant "a".
+                // 3: under #311, a turn naming an untagged span is hidden from tenant "a" while
+                // unscoped search still finds it, and a span-less 512D turn tagged "a" is visible.
                 assert!(
                     db.search_vector_index(&emb_512_owned, 10, 16, Some("a"), false)
                         .unwrap()
                         .unwrap()
                         .hits
                         .iter()
+                        .all(|h| h.span_id != s_owned),
+                    "auto_sketch={auto_sketch} {stage}: tenant a must not match untagged span via linked turn (#311)"
+                );
+                assert!(
+                    db.search_vector_index(&emb_512_owned, 10, 16, None, false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
                         .any(|h| h.span_id == s_owned),
-                    "auto_sketch={auto_sketch} {stage}: tenant a must still see turn-owned 512D vector"
+                    "auto_sketch={auto_sketch} {stage}: unscoped search must still find linked 512D turn"
+                );
+                assert!(
+                    db.search_vector_index(&emb_512_spanless, 10, 16, Some("a"), false)
+                        .unwrap()
+                        .unwrap()
+                        .hits
+                        .iter()
+                        .any(|h| h.span_id == s_spanless),
+                    "auto_sketch={auto_sketch} {stage}: tenant a must see its own span-less 512D turn"
                 );
             };
 
@@ -95863,6 +95891,20 @@ mod tests {
                     .attributes
                     .insert("tenant_id".into(), JsonValue::String("a".into()));
                 db.put_voice_turn(vt_owned).unwrap();
+
+                let mut vt_spanless = VoiceTurn {
+                    turn_id: "vt_512_spanless".into(),
+                    session_id: "sess_ut".into(),
+                    trace_id: t_spanless,
+                    span_id: None,
+                    speaker: VoiceSpeaker::User,
+                    embedding: Some(emb_512_spanless.clone()),
+                    ..VoiceTurn::default()
+                };
+                vt_spanless
+                    .attributes
+                    .insert("tenant_id".into(), JsonValue::String("a".into()));
+                db.put_voice_turn(vt_spanless).unwrap();
 
                 verify(&db, "live");
                 db.flush().unwrap();
