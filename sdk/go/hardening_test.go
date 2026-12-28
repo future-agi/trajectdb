@@ -1113,8 +1113,12 @@ func TestRedirect307And308SameHostPolicy(t *testing.T) {
 	}))
 	defer tlsTarget.Close()
 
-	// 1. HTTP -> HTTPS 307 and 308 on same host name (127.0.0.1) ARE followed, preserving POST body & headers.
+	// 1a. Cross-port 307 and 308 redirects (even on same host) MUST be refused by default
+	// so bearer credentials and receipt keys cannot cross service port boundaries.
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		mu.Lock()
+		gotAuth = ""
+		mu.Unlock()
 		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
 			w.Header().Set("Location", tlsTarget.URL+r.URL.RequestURI())
@@ -1128,13 +1132,45 @@ func TestRedirect307And308SameHostPolicy(t *testing.T) {
 		})
 		if err != nil {
 			redirector.Close()
+			t.Fatalf("NewClient(default %d): %v", status, err)
+		}
+		_, err = cli.IngestSpan(context.Background(), map[string]any{"trace_id": NewTraceID(), "name": "redir_blocked"})
+		cli.Close()
+		redirector.Close()
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != status {
+			t.Fatalf("HTTP %d cross-port redirect must be refused by default, got %v", status, err)
+		}
+		mu.Lock()
+		if gotAuth != "" {
+			t.Fatalf("HTTP %d cross-port redirect forwarded Authorization %q", status, gotAuth)
+		}
+		mu.Unlock()
+	}
+
+	// 1b. With explicit TrustedRedirectOrigins, HTTP -> HTTPS 307 and 308 ARE followed, preserving POST body & headers.
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Location", tlsTarget.URL+r.URL.RequestURI())
+			w.WriteHeader(status)
+		}))
+		cli, err := NewClient(ClientConfig{
+			BaseURL:                redirector.URL,
+			APIKey:                 "secret-key",
+			InsecureSkip:           true,
+			DisableRetries:         true,
+			TrustedRedirectOrigins: []string{tlsTarget.URL},
+		})
+		if err != nil {
+			redirector.Close()
 			t.Fatalf("NewClient(%d): %v", status, err)
 		}
 		res, err := cli.IngestSpan(context.Background(), map[string]any{"trace_id": NewTraceID(), "name": "redir_ok"})
 		cli.Close()
 		redirector.Close()
 		if err != nil || res["accepted"] != json.Number("1") {
-			t.Fatalf("HTTP %d same-host http->https redirect failed: res=%v err=%v", status, res, err)
+			t.Fatalf("HTTP %d trusted http->https redirect failed: res=%v err=%v", status, res, err)
 		}
 		mu.Lock()
 		if gotMethod != http.MethodPost || gotAuth != "Bearer secret-key" || gotIdemp == "" || !strings.Contains(gotBody, "redir_ok") {
@@ -1980,4 +2016,253 @@ func TestQuerySQLReadOnlyClassificationAndAmbiguity(t *testing.T) {
 			t.Fatalf("read-only query %q must not return AmbiguousWriteError: %v", roSQL, err)
 		}
 	}
+}
+
+
+func TestSdkHardening(t *testing.T) {
+	t.Run("B1_IngestSpanNilRejectedLocally", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"accepted":1}`))
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, DisableRetries: true})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+		if _, err := cli.IngestSpan(context.Background(), nil); err == nil {
+			t.Fatalf("expected error for IngestSpan(ctx, nil), got nil")
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("IngestSpan(ctx, nil) must not send HTTP request, got %d calls", calls.Load())
+		}
+	})
+
+	t.Run("MutationGatedAmbiguity409AndFlattenedShard", func(t *testing.T) {
+		var postAttempt atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if r.Method == http.MethodGet || (r.URL.Path == "/api/v1/query" && strings.Contains(string(body), "SELECT")) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"SQLSTATE 40003 quoted in read","ambiguous":true}`))
+				return
+			}
+			n := postAttempt.Add(1)
+			if n == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"outcome_unknown":true,"error":"in-flight"}`))
+				return
+			}
+			if n == 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"storage failure"}`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"shard 0 HTTP 500: {\"ambiguous\":true,\"detail\":\"raft timeout\"}"}`))
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{
+			BaseURL:     srv.URL,
+			MaxRetries:  2,
+			BackoffBase: 5 * time.Millisecond,
+			BackoffMax:  10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		// Read errors quoting SQLSTATE 40003 / ambiguous=true must stay *HTTPError, NOT *AmbiguousWriteError.
+		_, err = cli.doRaw(context.Background(), http.MethodGet, "/health", nil)
+		var amb *AmbiguousWriteError
+		var he *HTTPError
+		if errors.As(err, &amb) || !errors.As(err, &he) {
+			t.Fatalf("GET health error must be *HTTPError, got %T: %v", err, err)
+		}
+		_, err = cli.Query(context.Background(), "SELECT 1")
+		if errors.As(err, &amb) || !errors.As(err, &he) {
+			t.Fatalf("SELECT query error must be *HTTPError, got %T: %v", err, err)
+		}
+
+		// Flagged 409 + Retry-After followed by plain 500 must preserve *AmbiguousWriteError.
+		_, err = cli.IngestSpan(context.Background(), map[string]any{"name": "flagged409"})
+		if !errors.As(err, &amb) {
+			t.Fatalf("flagged 409 followed by 500 must return *AmbiguousWriteError, got %T: %v", err, err)
+		}
+
+		// Flattened coordinator shard string with embedded JSON "ambiguous":true returns *AmbiguousWriteError.
+		_, err = cli.IngestSpan(context.Background(), map[string]any{"name": "flattened"})
+		if !errors.As(err, &amb) {
+			t.Fatalf("flattened shard ambiguous flag must return *AmbiguousWriteError, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("SanitizedRedirectAndReceiptErrors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			if r.Method == http.MethodGet {
+				w.Header().Set("Location", "https://alice:topsecret@other.test/next?token=secret_tok#frag")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ambiguous":true,"detail":"secret"}`))
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, DisableRetries: true})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		_, err = cli.doRaw(context.Background(), http.MethodGet, "/health", nil)
+		if err == nil {
+			t.Fatalf("expected redirect error")
+		}
+		if strings.Contains(err.Error(), "topsecret") || strings.Contains(err.Error(), "secret_tok") {
+			t.Fatalf("redirect error exposed credentials/query: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "https://other.test/next") {
+			t.Fatalf("redirect error missing sanitized URL: %q", err.Error())
+		}
+
+		fullKey := "receipt-secret-abcdef1234567890"
+		_, err = cli.doRawWithIdempotencyKey(context.Background(), http.MethodPost, "/api/v1/spans", []byte(`{"name":"x"}`), fullKey)
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) {
+			t.Fatalf("expected *AmbiguousWriteError, got %T: %v", err, err)
+		}
+		if amb.IdempotencyKey != fullKey {
+			t.Fatalf("struct IdempotencyKey mismatch: %q", amb.IdempotencyKey)
+		}
+		if strings.Contains(amb.Error(), fullKey) {
+			t.Fatalf("AmbiguousWriteError.Error() must redact full receipt key: %q", amb.Error())
+		}
+	})
+
+	t.Run("SQLEscapeStringsAndTransportRetry", func(t *testing.T) {
+		if !isReadOnlySQLPayload([]byte(`{"query":"SELECT E'it\\'s; DROP TABLE spans'"}`)) {
+			t.Fatalf("PostgreSQL E'...' with escaped quote should be read-only")
+		}
+		if !isReadOnlySQLPayload([]byte(`{"query":"SELECT e'can\\'t; INSERT INTO x VALUES (1)'"}`)) {
+			t.Fatalf("lowercase e'...' with escaped quote should be read-only")
+		}
+		if isReadOnlySQLPayload([]byte(`{"query":"SELECT E'ends\\\\'; DROP TABLE spans"}`)) {
+			t.Fatalf("escaped backslash before closing quote must classify subsequent DROP as mutating")
+		}
+		if isReadOnlySQLPayload([]byte(`{"query":"SELECT 'ends\\'; DROP TABLE spans"}`)) {
+			t.Fatalf("standard string backslash is literal; subsequent DROP must be mutating")
+		}
+		if isReadOnlySQLPayload([]byte(`{"query":"SELECT E'unterminated\\'"}`)) {
+			t.Fatalf("unterminated escape string must be classified conservatively as mutating")
+		}
+
+		// Transport drop on E'...' read query retries cleanly and returns rows.
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			if attempts.Add(1) == 1 {
+				hj, ok := w.(http.Hijacker)
+				if ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"columns":["v"],"rows":[{"v":"ok"}],"row_count":1}`))
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{
+			BaseURL:     srv.URL,
+			MaxRetries:  1,
+			BackoffBase: 5 * time.Millisecond,
+			BackoffMax:  10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+		qRes, err := cli.Query(context.Background(), "SELECT E'it\\'s; DROP TABLE spans' AS v")
+		if err != nil {
+			t.Fatalf("E'...' SELECT should retry cleanly on dropped reply, got %v", err)
+		}
+		if qRes.RowCount != 1 || attempts.Load() != 2 {
+			t.Fatalf("expected 1 row after 2 attempts, got rowCount=%d attempts=%d", qRes.RowCount, attempts.Load())
+		}
+	})
+
+	t.Run("SameOriginAllowedDifferentPortBlockedAndParquetPreserved", func(t *testing.T) {
+		var otherPortHits atomic.Int32
+		otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			otherPortHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("PAR1-WRONG-PORT"))
+		}))
+		defer otherSrv.Close()
+
+		var sameOriginHits atomic.Int32
+		mainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			switch r.URL.Path {
+			case "/api/v1/spans":
+				w.Header().Set("Location", "/api/v1/spans/v2")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			case "/api/v1/spans/v2":
+				sameOriginHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"accepted":1}`))
+			case "/api/v1/export/parquet":
+				w.Header().Set("Location", otherSrv.URL+"/api/v1/export/parquet")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer mainSrv.Close()
+
+		cli, err := NewClient(ClientConfig{
+			BaseURL:        mainSrv.URL,
+			APIKey:         "parquet-secret",
+			DisableRetries: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer cli.Close()
+
+		// Same-origin 307 redirect IS followed by default.
+		res, err := cli.IngestSpan(context.Background(), map[string]any{"name": "same-origin"})
+		if err != nil || res["accepted"] != json.Number("1") || sameOriginHits.Load() != 1 {
+			t.Fatalf("same-origin 307 failed: res=%v err=%v hits=%d", res, err, sameOriginHits.Load())
+		}
+
+		// Different-port 307 redirect on Parquet export MUST fail and preserve existing target file atomically.
+		tmpDir := t.TempDir()
+		outPath := filepath.Join(tmpDir, "existing.parquet")
+		original := []byte("ORIGINAL_PARQUET_SENTINEL")
+		if err := os.WriteFile(outPath, original, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		_, err = cli.ExportParquet(context.Background(), "SELECT 1", outPath)
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != http.StatusTemporaryRedirect {
+			t.Fatalf("expected 307 HTTPError on cross-port Parquet redirect, got %T: %v", err, err)
+		}
+		if otherPortHits.Load() != 0 {
+			t.Fatalf("cross-port target must never receive request, got %d hits", otherPortHits.Load())
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil || string(got) != string(original) {
+			t.Fatalf("existing Parquet file must be preserved atomically, got %q err=%v", string(got), err)
+		}
+	})
 }

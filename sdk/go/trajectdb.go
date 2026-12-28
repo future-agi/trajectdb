@@ -26,6 +26,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"regexp"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -52,8 +53,66 @@ type HTTPError struct {
 	Path   string
 }
 
+var flattenedAmbiguousRe = regexp.MustCompile(`"(?:ambiguous|outcome_unknown)"\s*:\s*true\b`)
+
+func sanitizeErrorText(text string, maxLen int) string {
+	if text == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	prevSpace := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c < 0x20 || c == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteByte(c)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if maxLen > 0 && len(cleaned) > maxLen {
+		return cleaned[:maxLen] + "... [truncated]"
+	}
+	return cleaned
+}
+
+func sanitizeURLForError(raw string) string {
+	cleaned := sanitizeErrorText(raw, 512)
+	if cleaned == "" {
+		return ""
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		idx := strings.IndexAny(cleaned, "?#")
+		if idx >= 0 {
+			cleaned = cleaned[:idx]
+		}
+		return sanitizeErrorText(cleaned, 256)
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return sanitizeErrorText(u.String(), 256)
+}
+
+func redactIdempotencyKeyForError(key string) string {
+	clean := sanitizeErrorText(key, 256)
+	if clean == "" {
+		return ""
+	}
+	if len(clean) <= 8 {
+		return fmt.Sprintf("<%d chars>", len(clean))
+	}
+	return clean[:4] + "..." + clean[len(clean)-4:]
+}
+
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("trajectdb HTTP %d on %s: %s", e.Status, e.Path, e.Body)
+	return fmt.Sprintf("trajectdb HTTP %d on %s: %s", e.Status, sanitizeURLForError(e.Path), sanitizeErrorText(e.Body, 256))
 }
 
 // AmbiguousWriteError indicates that a keyed mutating request may have
@@ -70,15 +129,17 @@ type AmbiguousWriteError struct {
 }
 
 func (e *AmbiguousWriteError) Error() string {
+	safePath := sanitizeURLForError(e.Path)
+	redactedKey := redactIdempotencyKeyForError(e.IdempotencyKey)
 	if e.Status != 0 {
 		return fmt.Sprintf(
 			"trajectdb write outcome unknown on %s (HTTP %d, Idempotency-Key=%s): %s",
-			e.Path, e.Status, e.IdempotencyKey, e.Body,
+			safePath, e.Status, redactedKey, sanitizeErrorText(e.Body, 256),
 		)
 	}
 	return fmt.Sprintf(
-		"trajectdb write outcome unknown on %s (Idempotency-Key=%s): %v",
-		e.Path, e.IdempotencyKey, e.Err,
+		"trajectdb write outcome unknown on %s (Idempotency-Key=%s): %s",
+		safePath, redactedKey, sanitizeErrorText(fmt.Sprint(e.Err), 256),
 	)
 }
 
@@ -123,11 +184,15 @@ type ClientConfig struct {
 	// BackoffMax caps both exponential backoff and server Retry-After delays.
 	// Zero defaults to DefaultBackoffMax (10s).
 	BackoffMax         time.Duration
-	CACertPath         string
-	ClientCertPath     string
-	ClientKeyPath      string
-	InsecureSkip       bool
-	BatchExport        bool
+	CACertPath             string
+	ClientCertPath         string
+	ClientKeyPath          string
+	InsecureSkip           bool
+	// TrustedRedirectOrigins lists additional normalized origins (scheme://host[:port])
+	// allowed for 307/308 credentialed redirects beyond the exact request origin.
+	// HTTPS-to-HTTP downgrades and userinfo are always refused.
+	TrustedRedirectOrigins []string
+	BatchExport            bool
 	BatchSize          int
 	BatchFlushInterval time.Duration
 	MaxQueueSize       int
@@ -145,13 +210,14 @@ type ClientConfig struct {
 
 // Client is a goroutine-safe, pooled HTTP/HTTPS client for TrajectDB.
 type Client struct {
-	baseURL        string
-	apiKey         string
-	maxRetries     int
-	backoffBase    time.Duration
-	backoffMax     time.Duration
-	httpClient     *http.Client
-	BatchProcessor *BatchSpanProcessor
+	baseURL                string
+	apiKey                 string
+	maxRetries             int
+	backoffBase            time.Duration
+	backoffMax             time.Duration
+	trustedRedirectOrigins map[string]struct{}
+	httpClient             *http.Client
+	BatchProcessor         *BatchSpanProcessor
 }
 
 // QueryResponse represents the JSON result of `/api/v1/query`.
@@ -314,12 +380,21 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     25 * time.Second,
 	}
+	trustedOrigins := make(map[string]struct{}, len(cfg.TrustedRedirectOrigins))
+	for _, rawOrigin := range cfg.TrustedRedirectOrigins {
+		if parsed, err := url.Parse(strings.TrimSpace(rawOrigin)); err == nil {
+			if key, ok := normalizedOriginKey(parsed); ok {
+				trustedOrigins[key] = struct{}{}
+			}
+		}
+	}
 	cli := &Client{
-		baseURL:     strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:      cfg.APIKey,
-		maxRetries:  maxRetries,
-		backoffBase: cfg.BackoffBase,
-		backoffMax:  cfg.BackoffMax,
+		baseURL:                strings.TrimRight(cfg.BaseURL, "/"),
+		apiKey:                 cfg.APIKey,
+		maxRetries:             maxRetries,
+		backoffBase:            cfg.BackoffBase,
+		backoffMax:             cfg.BackoffMax,
+		trustedRedirectOrigins: trustedOrigins,
 		httpClient: &http.Client{
 			Transport: tr,
 			Timeout:   cfg.Timeout,
@@ -1668,6 +1743,32 @@ func tokenizeSQL(sql string) ([]sqlTok, bool) {
 			i = i + 2 + end + 2
 			continue
 		}
+		if (ch == 'E' || ch == 'e') && i+1 < n && sql[i+1] == '\'' {
+			// PostgreSQL E'...' / e'...' escape string literal (matches src/query/lexer.rs).
+			i += 2
+			closed := false
+			for i < n {
+				if sql[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			tokens = append(tokens, sqlTok{kind: sqlTokOther, val: "'"})
+			continue
+		}
 		if ch == '\'' || ch == '"' || ch == '`' {
 			quote := ch
 			i++
@@ -1999,7 +2100,33 @@ func ParseRetryAfter(value string, maxDelay time.Duration, now time.Time) (time.
 	return 0, false
 }
 
-func resolveAllowedRedirect(currentRawURL string, status int, location string) (string, bool) {
+func normalizedOriginKey(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + ":" + port, true
+}
+
+func resolveAllowedRedirect(currentRawURL string, status int, location string, trustedOrigins map[string]struct{}) (string, bool) {
 	if status != http.StatusTemporaryRedirect && status != http.StatusPermanentRedirect {
 		return "", false
 	}
@@ -2019,20 +2146,27 @@ func resolveAllowedRedirect(currentRawURL string, status int, location string) (
 	if nextURL.User != nil {
 		return "", false
 	}
-	curScheme := strings.ToLower(curURL.Scheme)
-	nextScheme := strings.ToLower(nextURL.Scheme)
-	if nextScheme != "http" && nextScheme != "https" {
+	curOrigin, curOK := normalizedOriginKey(curURL)
+	nextOrigin, nextOK := normalizedOriginKey(nextURL)
+	if !curOK || !nextOK {
 		return "", false
 	}
-	if curScheme == "https" && nextScheme != "https" {
+	if strings.EqualFold(curURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "https") {
 		return "", false
 	}
-	curHost := curURL.Hostname()
-	nextHost := nextURL.Hostname()
-	if curHost == "" || nextHost == "" || !strings.EqualFold(curHost, nextHost) {
-		return "", false
+	if curOrigin == nextOrigin {
+		return nextURL.String(), true
 	}
-	return nextURL.String(), true
+	if len(trustedOrigins) > 0 {
+		if _, allowed := trustedOrigins[nextOrigin]; allowed {
+			return nextURL.String(), true
+		}
+	}
+	return "", false
+}
+
+func strIndicatesAmbiguousWrite(s string) bool {
+	return strings.Contains(s, "SQLSTATE 40003") || flattenedAmbiguousRe.MatchString(s)
 }
 
 func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
@@ -2041,7 +2175,7 @@ func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
 	}
 	switch x := v.(type) {
 	case string:
-		return strings.Contains(x, "SQLSTATE 40003")
+		return strIndicatesAmbiguousWrite(x)
 	case map[string]any:
 		if amb, ok := x["ambiguous"].(bool); ok && amb {
 			return true
@@ -2068,7 +2202,7 @@ func responseIndicatesAmbiguousWrite(body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	if bytes.Contains(body, []byte("SQLSTATE 40003")) {
+	if strIndicatesAmbiguousWrite(string(body)) {
 		return true
 	}
 	var parsed any
@@ -2153,7 +2287,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 				break
 			}
 			if (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) && redirects < maxRedirects {
-				if nextURL, ok := resolveAllowedRedirect(currentURL, resp.StatusCode, resp.Header.Get("Location")); ok {
+				if nextURL, ok := resolveAllowedRedirect(currentURL, resp.StatusCode, resp.Header.Get("Location"), c.trustedRedirectOrigins); ok {
 					currentURL = nextURL
 					continue
 				}
@@ -2215,6 +2349,9 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		isInflight409 := resp.StatusCode == http.StatusConflict && idempKey != "" && retryAfter != ""
 		if isInflight409 {
 			outcomeAmbiguous = true
+			if mutating && responseIndicatesAmbiguousWrite(data) {
+				serverReportedAmbiguous = true
+			}
 			if attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, retryAfter) {
 					continue
@@ -2236,7 +2373,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			}
 		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
-			if responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
@@ -2246,13 +2383,13 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			bodyStr := string(data)
-			if responseIndicatesAmbiguousWrite(data) {
+			if mutating && responseIndicatesAmbiguousWrite(data) {
 				outcomeAmbiguous = true
 				serverReportedAmbiguous = true
 			}
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, loc)
+					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, sanitizeURLForError(loc))
 					if bodyStr != "" {
 						bodyStr = prefix + ": " + bodyStr
 					} else {
@@ -2268,7 +2405,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					Body:           bodyStr,
 				}
 			}
-			if serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous)) {
+			if mutating && (serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous))) {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
@@ -2316,6 +2453,9 @@ func (c *Client) sleepBackoff(ctx context.Context, attempt int, retryAfter strin
 }
 
 func (c *Client) IngestSpan(ctx context.Context, span map[string]any) (map[string]any, error) {
+	if span == nil {
+		return nil, fmt.Errorf("trajectdb: span must not be nil")
+	}
 	b, err := json.Marshal(span)
 	if err != nil {
 		return nil, err
