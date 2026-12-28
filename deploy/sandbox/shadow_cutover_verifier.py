@@ -2067,7 +2067,8 @@ class EphemeralTrajectDbNode:
             start_new_session=True,
         )
         deadline = time.monotonic() + startup_timeout_secs
-        health_url = f"http://127.0.0.1:{self.health_port}/healthz"
+        # The main port opens after the health port, so ask on the main port.
+        ready_url = f"{self.base_url}/readyz"
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 stderr = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
@@ -2075,14 +2076,14 @@ class EphemeralTrajectDbNode:
                     f"TrajectDB node '{self.name}' exited prematurely (rc={self.proc.returncode}): {stderr[-600:]}"
                 )
             try:
-                status, _ = _http_request(health_url, method="GET", timeout=1.0)
+                status, _ = _http_request(ready_url, method="GET", timeout=1.0)
                 if status == 200:
                     return
             except Exception:
                 pass
             time.sleep(0.1)
         raise TimeoutError(
-            f"TrajectDB node '{self.name}' did not become healthy at {health_url} within {startup_timeout_secs}s"
+            f"TrajectDB node '{self.name}' did not become ready at {ready_url} within {startup_timeout_secs}s"
         )
 
     def stop(self) -> None:
