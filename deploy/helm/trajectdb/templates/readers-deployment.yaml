@@ -147,7 +147,7 @@ spec:
             - --audit-ephemeral
             {{- end }}
             - --workers
-            - {{ .Values.readers.workers | default 16 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "readers.workers" "value" (.Values.readers.workers | default 16)) | quote }}
             {{- if and (not .Values.tls.enabled) .Values.allowInsecureBind }}
             - --allow-insecure-bind
             {{- end }}
@@ -159,14 +159,14 @@ spec:
             - {{ include "trajectdb.shardPrefixes" . | quote }}
             {{- end }}
             - --sync-interval-secs
-            - {{ .Values.readers.syncIntervalSecs | default 5 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "readers.syncIntervalSecs" "value" (.Values.readers.syncIntervalSecs | default 5)) | quote }}
             - --drain-secs
-            - {{ .Values.engine.drainSecs | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "engine.drainSecs" "value" .Values.engine.drainSecs) | quote }}
             {{- if .Values.readers.nvmeCache.enabled }}
             - --nvme-cache-dir
             - /var/cache/trajectdb
             - --nvme-cache-max-mb
-            - {{ .Values.readers.nvmeCache.maxBytesMb | default 40960 | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "readers.nvmeCache.maxBytesMb" "value" (.Values.readers.nvmeCache.maxBytesMb | default 40960)) | quote }}
             {{- end }}
             {{- if .Values.tls.enabled }}
             - --tls-cert

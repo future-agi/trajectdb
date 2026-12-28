@@ -6,13 +6,13 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 data:
-  TRAJECTDB_WORKERS: {{ .Values.engine.workers | quote }}
-  TRAJECTDB_PG_MAX_CONNS: {{ .Values.engine.pgMaxConns | quote }}
-  TRAJECTDB_DRAIN_SECS: {{ .Values.engine.drainSecs | quote }}
-  TRAJECTDB_BLOCK_CACHE_MB: {{ .Values.engine.blockCacheMb | quote }}
-  TRAJECTDB_MAX_QUERY_MS: {{ .Values.engine.maxQueryMs | quote }}
-  TRAJECTDB_MAX_QUERY_MEMORY_MB: {{ .Values.engine.maxQueryMemoryMb | quote }}
-  TRAJECTDB_RATE_LIMIT_RPS: {{ .Values.engine.rateLimitRps | quote }}
+  TRAJECTDB_WORKERS: {{ include "trajectdb.uint" (dict "name" "engine.workers" "value" .Values.engine.workers) | quote }}
+  TRAJECTDB_PG_MAX_CONNS: {{ include "trajectdb.uint" (dict "name" "engine.pgMaxConns" "value" .Values.engine.pgMaxConns) | quote }}
+  TRAJECTDB_DRAIN_SECS: {{ include "trajectdb.uint" (dict "name" "engine.drainSecs" "value" .Values.engine.drainSecs) | quote }}
+  TRAJECTDB_BLOCK_CACHE_MB: {{ include "trajectdb.uint" (dict "name" "engine.blockCacheMb" "value" .Values.engine.blockCacheMb) | quote }}
+  TRAJECTDB_MAX_QUERY_MS: {{ include "trajectdb.uint" (dict "name" "engine.maxQueryMs" "value" .Values.engine.maxQueryMs) | quote }}
+  TRAJECTDB_MAX_QUERY_MEMORY_MB: {{ include "trajectdb.uint" (dict "name" "engine.maxQueryMemoryMb" "value" .Values.engine.maxQueryMemoryMb) | quote }}
+  TRAJECTDB_RATE_LIMIT_RPS: {{ include "trajectdb.uint" (dict "name" "engine.rateLimitRps" "value" .Values.engine.rateLimitRps) | quote }}
   TRAJECTDB_OBJECT_STORE: {{ .Values.objectStore.uri | quote }}
   TRAJECTDB_OBJECT_STORE_PRIMARY: {{ .Values.objectStore.primary | quote }}
   {{- /* Decimals in values.yaml decode as float64 (scientific notation from 1e6 up under quote);
@@ -47,10 +47,10 @@ data:
   TRAJECTDB_S3_CA_CERT: "/etc/trajectdb/object-store-ca/ca.crt"
   {{- end }}
   TRAJECTDB_S3_REGION: {{ .Values.objectStore.region | quote }}
-  TRAJECTDB_COMPACT_INTERVAL_SECS: {{ .Values.engine.compactIntervalSecs | quote }}
-  TRAJECTDB_SCRUB_INTERVAL_SECS: {{ .Values.engine.scrubIntervalSecs | quote }}
-  TRAJECTDB_GC_GRACE_SECS: {{ .Values.engine.gcGraceSecs | quote }}
-  TRAJECTDB_KEEP_MANIFESTS: {{ .Values.engine.keepManifests | quote }}
+  TRAJECTDB_COMPACT_INTERVAL_SECS: {{ include "trajectdb.uint" (dict "name" "engine.compactIntervalSecs" "value" .Values.engine.compactIntervalSecs) | quote }}
+  TRAJECTDB_SCRUB_INTERVAL_SECS: {{ include "trajectdb.uint" (dict "name" "engine.scrubIntervalSecs" "value" .Values.engine.scrubIntervalSecs) | quote }}
+  TRAJECTDB_GC_GRACE_SECS: {{ include "trajectdb.uint" (dict "name" "engine.gcGraceSecs" "value" .Values.engine.gcGraceSecs) | quote }}
+  TRAJECTDB_KEEP_MANIFESTS: {{ include "trajectdb.uint" (dict "name" "engine.keepManifests" "value" .Values.engine.keepManifests) | quote }}
   TRAJECTDB_SHARDS: {{ include "trajectdb.shardEndpoints" . | quote }}
   {{- if and .Values.allowInsecureBind (not .Values.tls.enabled) (not .Values.auth.enabled) }}
   {{- /* Without API keys every server rejects non-loopback Host headers unless they are allowlisted,

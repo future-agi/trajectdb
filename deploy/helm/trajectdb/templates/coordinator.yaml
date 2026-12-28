@@ -109,7 +109,7 @@ spec:
             - --health-bind
             - 0.0.0.0:8081
             - --workers
-            - {{ .Values.coordinator.workers | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "coordinator.workers" "value" .Values.coordinator.workers) | quote }}
             {{- if and (not .Values.tls.enabled) .Values.allowInsecureBind }}
             - --allow-insecure-bind
             {{- end }}
@@ -173,7 +173,7 @@ spec:
             - {{ .Values.coordinator.replicas | default 1 | quote }}
             {{- end }}
             - --drain-secs
-            - {{ .Values.engine.drainSecs | quote }}
+            - {{ include "trajectdb.uint" (dict "name" "engine.drainSecs" "value" .Values.engine.drainSecs) | quote }}
           ports:
             - name: https
               containerPort: 4318

@@ -28,6 +28,32 @@ trajectdb
 {{- if .Values.tls.enabled -}}https{{- else -}}http{{- end -}}
 {{- end -}}
 
+{{- /*
+Render a whole number from values as plain decimal digits. Numbers in a values file decode as
+float64, which `quote` prints in exponent form from 1000000 up (2592000 becomes "2.592e+06"), a form
+the server does not parse. Null and an empty string render as an empty string, which the server
+reads as unset. Anything else that is not a non-negative whole number fails the render.
+Call with (dict "name" "engine.gcGraceSecs" "value" .Values.engine.gcGraceSecs).
+*/ -}}
+{{- define "trajectdb.uint" -}}
+{{- $v := .value -}}
+{{- if kindIs "string" $v -}}
+{{- $s := toString $v | trim -}}
+{{- if not (regexMatch "^([+]?[0-9]+)?$" $s) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %q" .name $s) -}}
+{{- end -}}
+{{- $s -}}
+{{- else if or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v) -}}
+{{- $n := int64 $v -}}
+{{- if or (lt $n 0) (ne (float64 $v) (float64 $n)) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %v" .name $v) -}}
+{{- end -}}
+{{- $n -}}
+{{- else if not (kindIs "invalid" $v) -}}
+{{- fail (printf "%s must be a non-negative whole number, got %v" .name $v) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "trajectdb.shardPrefixes" -}}
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $root := .Values.objectStore.prefixRoot -}}
