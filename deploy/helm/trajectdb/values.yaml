@@ -163,6 +163,9 @@ shards:
 coordinator:
   # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
+  # HTTP worker threads. A worker can hold one request body of up to 96 MiB, so
+  # resources.limits.memory has to cover workers x 96Mi (3Gi for the default). Leave room on top for the
+  # process and for queries that run at the same time: each distributed aggregate may use memoryLimitMb.
   workers: 32
   # Most shard response data that one query may gather, in MiB of encoded rows (--max-fanin-mb).
   # Null keeps the server default of 64. A query over the cap gets HTTP 413. Raise
@@ -188,13 +191,14 @@ coordinator:
   # replacement. Set an existing ReadWriteOnce PVC (with coordinator.replicas=1) to allow it.
   stateDir:
     existingClaim: ""
+  # The limit is above the request so that an upgrade needs no more schedulable memory per pod.
   resources:
     requests:
       cpu: "2"
       memory: "2Gi"
     limits:
       cpu: "2"
-      memory: "2Gi"
+      memory: "4Gi"
 
 compactor:
   enabled: true
