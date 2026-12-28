@@ -74736,37 +74736,58 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 out
             }
             "ARRAYCONCAT" => {
+                let direct_read = is_direct_read_context();
                 let mut out = Vec::new();
+                let mut guard = EvalMemReleaseGuard::new(ctx, 0);
                 let mut checked = 0usize;
                 let mut pending_bytes = 0usize;
                 for a in args {
                     if !ctx.check_limits() {
+                        JsonValue::Array(out).drop_iterative();
                         return JsonValue::Array(Vec::new());
                     }
                     let mark = eval_thread_charged();
-                    let items = json_to_array_elements(&eval_expr(a, row, ctx));
+                    let arg_val = eval_expr(a, row, ctx);
+                    let items = json_to_array_elements(&arg_val);
+                    arg_val.drop_iterative();
                     let _release = EvalMemReleaseGuard::new(
                         ctx,
                         eval_thread_charged().saturating_sub(mark),
                     );
                     if ctx.has_eval_error() {
+                        JsonValue::Array(items).drop_iterative();
+                        JsonValue::Array(out).drop_iterative();
                         return JsonValue::Array(Vec::new());
                     }
                     for item in items {
+                        if direct_read && json_value_depth_exceeds(&item, MAX_EVAL_JSON_DEPTH - 1) {
+                            item.drop_iterative();
+                            JsonValue::Array(out).drop_iterative();
+                            record_eval_value_depth_error(ctx);
+                            return JsonValue::Array(Vec::new());
+                        }
                         pending_bytes = pending_bytes.saturating_add(json_value_mem_bytes(&item));
                         checked += 1;
                         if checked & (EVAL_CHECK_STRIDE - 1) == 0 {
                             if !ctx.reserve_eval_memory(pending_bytes) {
+                                item.drop_iterative();
+                                JsonValue::Array(out).drop_iterative();
                                 return JsonValue::Array(Vec::new());
                             }
+                            guard.add(pending_bytes);
                             pending_bytes = 0;
                         }
                         out.push(item);
                     }
                 }
-                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
-                    return JsonValue::Array(Vec::new());
+                if pending_bytes > 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        JsonValue::Array(out).drop_iterative();
+                        return JsonValue::Array(Vec::new());
+                    }
+                    guard.add(pending_bytes);
                 }
+                guard.disarm();
                 JsonValue::Array(out)
             }
             "ARRAYDISTINCT" => {
@@ -74936,9 +74957,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Array(Vec::new());
                 }
-                let mut items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
+                let direct_read = is_direct_read_context();
+                let arr_val = eval_expr(&args[0], row, ctx);
+                let mut items = json_to_array_elements(&arr_val);
+                arr_val.drop_iterative();
                 let elem = eval_expr(&args[1], row, ctx);
-                if ctx.has_eval_error() || !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                if ctx.has_eval_error() {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
+                    return JsonValue::Array(Vec::new());
+                }
+                if direct_read && json_value_depth_exceeds(&elem, MAX_EVAL_JSON_DEPTH - 1) {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
+                    record_eval_value_depth_error(ctx);
+                    return JsonValue::Array(Vec::new());
+                }
+                if !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
                     return JsonValue::Array(Vec::new());
                 }
                 items.push(elem);
@@ -74948,9 +74985,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.len() < 2 {
                     return JsonValue::Array(Vec::new());
                 }
-                let mut items = json_to_array_elements(&eval_expr(&args[0], row, ctx));
+                let direct_read = is_direct_read_context();
+                let arr_val = eval_expr(&args[0], row, ctx);
+                let mut items = json_to_array_elements(&arr_val);
+                arr_val.drop_iterative();
                 let elem = eval_expr(&args[1], row, ctx);
-                if ctx.has_eval_error() || !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                if ctx.has_eval_error() {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
+                    return JsonValue::Array(Vec::new());
+                }
+                if direct_read && json_value_depth_exceeds(&elem, MAX_EVAL_JSON_DEPTH - 1) {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
+                    record_eval_value_depth_error(ctx);
+                    return JsonValue::Array(Vec::new());
+                }
+                if !ctx.reserve_eval_memory(json_value_mem_bytes(&elem)) {
+                    elem.drop_iterative();
+                    JsonValue::Array(items).drop_iterative();
                     return JsonValue::Array(Vec::new());
                 }
                 items.insert(0, elem);
@@ -74960,43 +75013,87 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.is_empty() {
                     return JsonValue::Array(Vec::new());
                 }
+                let direct_read = is_direct_read_context();
                 let mark = eval_thread_charged();
                 let arrs: Vec<Vec<JsonValue>> = args
                     .iter()
-                    .map(|a| json_to_array_elements(&eval_expr(a, row, ctx)))
+                    .map(|a| {
+                        let v = eval_expr(a, row, ctx);
+                        let els = json_to_array_elements(&v);
+                        v.drop_iterative();
+                        els
+                    })
                     .collect();
                 let _release = EvalMemReleaseGuard::new(
                     ctx,
                     eval_thread_charged().saturating_sub(mark),
                 );
                 if ctx.has_eval_error() || !ctx.check_limits() {
+                    for a in arrs {
+                        JsonValue::Array(a).drop_iterative();
+                    }
                     return JsonValue::Null;
                 }
                 if !array_sizes_match("arrayZip", 1, &arrs, ctx) {
+                    for a in arrs {
+                        JsonValue::Array(a).drop_iterative();
+                    }
                     return JsonValue::Array(Vec::new());
                 }
                 let min_len = arrs.iter().map(|a| a.len()).min().unwrap_or(0);
                 let outer_bytes = min_len.saturating_mul(JSON_VALUE_SLOT_BYTES);
                 if !ctx.reserve_eval_memory(outer_bytes) {
+                    for a in arrs {
+                        JsonValue::Array(a).drop_iterative();
+                    }
                     return JsonValue::Array(Vec::new());
                 }
+                let mut guard = EvalMemReleaseGuard::new(ctx, outer_bytes);
                 let mut out = Vec::with_capacity(min_len);
                 let mut pending_bytes = 0usize;
                 for i in 0..min_len {
                     if i & (EVAL_CHECK_STRIDE - 1) == 0 {
                         if !ctx.reserve_eval_memory(pending_bytes) {
+                            JsonValue::Array(out).drop_iterative();
+                            for a in arrs {
+                                JsonValue::Array(a).drop_iterative();
+                            }
                             return JsonValue::Array(Vec::new());
                         }
+                        guard.add(pending_bytes);
                         pending_bytes = 0;
+                    }
+                    if direct_read
+                        && arrs
+                            .iter()
+                            .any(|a| json_value_depth_exceeds(&a[i], MAX_EVAL_JSON_DEPTH - 2))
+                    {
+                        JsonValue::Array(out).drop_iterative();
+                        for a in arrs {
+                            JsonValue::Array(a).drop_iterative();
+                        }
+                        record_eval_value_depth_error(ctx);
+                        return JsonValue::Array(Vec::new());
                     }
                     let tup: Vec<JsonValue> = arrs.iter().map(|a| a[i].clone()).collect();
                     let tup_bytes: usize = tup.iter().map(json_value_mem_bytes).sum();
                     pending_bytes = pending_bytes.saturating_add(tup_bytes);
                     out.push(JsonValue::Array(tup));
                 }
-                if pending_bytes > 0 && !ctx.reserve_eval_memory(pending_bytes) {
-                    return JsonValue::Array(Vec::new());
+                if pending_bytes > 0 {
+                    if !ctx.reserve_eval_memory(pending_bytes) {
+                        JsonValue::Array(out).drop_iterative();
+                        for a in arrs {
+                            JsonValue::Array(a).drop_iterative();
+                        }
+                        return JsonValue::Array(Vec::new());
+                    }
+                    guard.add(pending_bytes);
                 }
+                for a in arrs {
+                    JsonValue::Array(a).drop_iterative();
+                }
+                guard.disarm();
                 JsonValue::Array(out)
             }
             "ARRAYENUMERATE" => {
@@ -75155,23 +75252,39 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if map_overhead > 0 && !ctx.reserve_eval_memory(map_overhead) {
                     return JsonValue::Object(BTreeMap::new());
                 }
+                let direct_read = is_direct_read_context();
                 let mut map = BTreeMap::new();
                 let mut guard = EvalMemReleaseGuard::new(ctx, map_overhead);
                 let mut i = 0;
                 while i + 1 < args.len() {
                     if (i >> 1) & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+                        JsonValue::Object(map).drop_iterative();
                         return JsonValue::Object(BTreeMap::new());
                     }
                     let k_mark = eval_thread_charged();
-                    let k = format_cell(&eval_expr(&args[i], row, ctx));
+                    let k_val = eval_expr(&args[i], row, ctx);
+                    let k = format_cell(&k_val);
+                    k_val.drop_iterative();
                     let k_charged = eval_thread_charged().saturating_sub(k_mark);
                     if ctx.has_eval_error() {
+                        JsonValue::Object(map).drop_iterative();
+                        ctx.release_eval_memory(k_charged);
                         return JsonValue::Object(BTreeMap::new());
                     }
                     let v_mark = eval_thread_charged();
                     let v = eval_expr(&args[i + 1], row, ctx);
                     let v_charged = eval_thread_charged().saturating_sub(v_mark);
                     if ctx.has_eval_error() {
+                        v.drop_iterative();
+                        JsonValue::Object(map).drop_iterative();
+                        ctx.release_eval_memory(k_charged.saturating_add(v_charged));
+                        return JsonValue::Object(BTreeMap::new());
+                    }
+                    if direct_read && json_value_depth_exceeds(&v, MAX_EVAL_JSON_DEPTH - 1) {
+                        v.drop_iterative();
+                        JsonValue::Object(map).drop_iterative();
+                        ctx.release_eval_memory(k_charged.saturating_add(v_charged));
+                        record_eval_value_depth_error(ctx);
                         return JsonValue::Object(BTreeMap::new());
                     }
                     let entry_mem = k.len().saturating_add(json_value_mem_bytes(&v));
@@ -75179,6 +75292,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     if entry_mem > already {
                         let delta = entry_mem - already;
                         if !ctx.reserve_eval_memory(delta) {
+                            v.drop_iterative();
+                            JsonValue::Object(map).drop_iterative();
+                            ctx.release_eval_memory(already);
                             return JsonValue::Object(BTreeMap::new());
                         }
                         guard.add(delta);
@@ -77365,14 +77481,19 @@ fn eval_lambda_arrays(
         .map(|a| {
             let v = eval_expr(a, row, ctx);
             any_null |= matches!(v, JsonValue::Null);
-            json_to_array_elements(&v)
+            let els = json_to_array_elements(&v);
+            v.drop_iterative();
+            els
         })
         .collect();
-    if ctx.has_eval_error() {
+    let func = array_higher_order_display_name(func);
+    if ctx.has_eval_error() || !(any_null || array_sizes_match(func, first_arg, &arrays, ctx)) {
+        for a in arrays {
+            JsonValue::Array(a).drop_iterative();
+        }
         return None;
     }
-    let func = array_higher_order_display_name(func);
-    (any_null || array_sizes_match(func, first_arg, &arrays, ctx)).then_some(arrays)
+    Some(arrays)
 }
 
 fn eval_array_higher_order(
@@ -77407,11 +77528,19 @@ fn eval_array_higher_order(
         let Expr::Lambda { params, body } = &args[0] else {
             return JsonValue::Null;
         };
+        let direct_read = is_direct_read_context();
         let init_mark = eval_thread_charged();
         let init_val = eval_expr(args.last().unwrap(), row, ctx);
         let mut acc_charged = eval_thread_charged().saturating_sub(init_mark);
         if ctx.has_eval_error() {
+            init_val.drop_iterative();
             ctx.release_eval_memory(acc_charged);
+            return JsonValue::Null;
+        }
+        if direct_read && json_value_depth_exceeds(&init_val, MAX_EVAL_JSON_DEPTH) {
+            init_val.drop_iterative();
+            ctx.release_eval_memory(acc_charged);
+            record_eval_value_depth_error(ctx);
             return JsonValue::Null;
         }
         let arr_exprs = &args[1..args.len() - 1];
@@ -77422,6 +77551,7 @@ fn eval_array_higher_order(
             eval_thread_charged().saturating_sub(args_mark),
         );
         let Some(arrays) = arrays else {
+            init_val.drop_iterative();
             ctx.release_eval_memory(acc_charged);
             return JsonValue::Null;
         };
@@ -77429,6 +77559,10 @@ fn eval_array_higher_order(
         let mut acc = init_val;
         for i in 0..len {
             if (i & (EVAL_CHECK_STRIDE - 1) == 0 || acc_charged >= 4096) && !ctx.check_limits() {
+                acc.drop_iterative();
+                for a in arrays {
+                    JsonValue::Array(a).drop_iterative();
+                }
                 ctx.release_eval_memory(acc_charged);
                 return JsonValue::Null;
             }
@@ -77436,11 +77570,22 @@ fn eval_array_higher_order(
             let prev_acc = std::mem::replace(&mut acc, JsonValue::Null);
             if let Some(acc_param) = params.first() {
                 bound.insert(acc_param.clone(), prev_acc);
+            } else {
+                prev_acc.drop_iterative();
             }
             let iter_args_mark = eval_thread_charged();
             for (p, arr) in params.iter().skip(1).zip(&arrays) {
                 let elem = clone_row_value_checked(&arr[i], ctx);
                 if ctx.has_eval_error() {
+                    elem.drop_iterative();
+                    if let Some(acc_param) = params.first()
+                        && let Some(old_acc) = bound.remove(acc_param)
+                    {
+                        old_acc.drop_iterative();
+                    }
+                    for a in arrays {
+                        JsonValue::Array(a).drop_iterative();
+                    }
                     ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_args_mark));
                     ctx.release_eval_memory(acc_charged);
                     return JsonValue::Null;
@@ -77454,14 +77599,36 @@ fn eval_array_higher_order(
             let iter_mark = eval_thread_charged();
             let next_acc = eval_expr(body, &bound, ctx);
             let mut next_charged = eval_thread_charged().saturating_sub(iter_mark);
+            if let Some(acc_param) = params.first()
+                && let Some(old_acc) = bound.remove(acc_param)
+            {
+                old_acc.drop_iterative();
+            }
             ctx.release_eval_memory(acc_charged);
             if ctx.has_eval_error() {
+                next_acc.drop_iterative();
+                for a in arrays {
+                    JsonValue::Array(a).drop_iterative();
+                }
                 ctx.release_eval_memory(next_charged);
+                return JsonValue::Null;
+            }
+            if direct_read && json_value_depth_exceeds(&next_acc, MAX_EVAL_JSON_DEPTH) {
+                next_acc.drop_iterative();
+                for a in arrays {
+                    JsonValue::Array(a).drop_iterative();
+                }
+                ctx.release_eval_memory(next_charged);
+                record_eval_value_depth_error(ctx);
                 return JsonValue::Null;
             }
             let acc_mem = json_value_mem_bytes(&next_acc).saturating_sub(JSON_VALUE_SLOT_BYTES);
             if acc_mem > next_charged {
                 if !ctx.reserve_eval_memory(acc_mem - next_charged) {
+                    next_acc.drop_iterative();
+                    for a in arrays {
+                        JsonValue::Array(a).drop_iterative();
+                    }
                     ctx.release_eval_memory(next_charged);
                     return JsonValue::Null;
                 }
@@ -77472,6 +77639,9 @@ fn eval_array_higher_order(
             }
             acc_charged = next_charged;
             acc = next_acc;
+        }
+        for a in arrays {
+            JsonValue::Array(a).drop_iterative();
         }
         return acc;
     }
@@ -81923,27 +82093,109 @@ fn collect_split_parts_bounded<'a>(
     JsonValue::Array(parts)
 }
 
+/// Maximum container nesting depth permitted for computed JSON/array/tuple/map values on
+/// direct reads (matching the JSON parser depth limit).
+pub const MAX_EVAL_JSON_DEPTH: usize = 128;
+
+#[inline]
+fn json_value_depth_exceeds(val: &JsonValue, max_depth: usize) -> bool {
+    match val {
+        JsonValue::Array(arr) => {
+            if max_depth == 0 {
+                return true;
+            }
+            if arr.is_empty() {
+                return false;
+            }
+        }
+        JsonValue::Object(map) => {
+            if max_depth == 0 {
+                return true;
+            }
+            if map.is_empty() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    json_value_depth_exceeds_iter(val, max_depth)
+}
+
+fn json_value_depth_exceeds_iter(root: &JsonValue, max_depth: usize) -> bool {
+    let mut stack: Vec<(&JsonValue, usize)> = vec![(root, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        match cur {
+            JsonValue::Array(arr) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return true;
+                }
+                for item in arr {
+                    if matches!(item, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        stack.push((item, next_depth));
+                    }
+                }
+            }
+            JsonValue::Object(map) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return true;
+                }
+                for item in map.values() {
+                    if matches!(item, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        stack.push((item, next_depth));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn record_eval_value_depth_error(ctx: &EvalContext) {
+    ctx.record_eval_error(DbError::InvalidArgument(format!(
+        "computed value exceeded maximum container nesting depth ({MAX_EVAL_JSON_DEPTH})"
+    )));
+}
+
 fn eval_bounded_array_ctor(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue {
     let vec_bytes = args.len().saturating_mul(JSON_VALUE_SLOT_BYTES);
     if vec_bytes > 0 && !ctx.reserve_eval_memory(vec_bytes) {
         return JsonValue::Array(Vec::new());
     }
+    let direct_read = is_direct_read_context();
     let mut out = Vec::with_capacity(args.len());
     let mut guard = EvalMemReleaseGuard::new(ctx, vec_bytes);
     for (i, a) in args.iter().enumerate() {
         if i & (EVAL_CHECK_STRIDE - 1) == 0 && !ctx.check_limits() {
+            JsonValue::Array(out).drop_iterative();
             return JsonValue::Array(Vec::new());
         }
         let elem_mark = eval_thread_charged();
         let elem = eval_expr(a, row, ctx);
+        let elem_charged = eval_thread_charged().saturating_sub(elem_mark);
         if ctx.has_eval_error() {
+            elem.drop_iterative();
+            JsonValue::Array(out).drop_iterative();
+            ctx.release_eval_memory(elem_charged);
             return JsonValue::Array(Vec::new());
         }
-        let elem_charged = eval_thread_charged().saturating_sub(elem_mark);
+        if direct_read && json_value_depth_exceeds(&elem, MAX_EVAL_JSON_DEPTH - 1) {
+            elem.drop_iterative();
+            JsonValue::Array(out).drop_iterative();
+            ctx.release_eval_memory(elem_charged);
+            record_eval_value_depth_error(ctx);
+            return JsonValue::Array(Vec::new());
+        }
         let elem_heap = json_value_mem_bytes(&elem).saturating_sub(JSON_VALUE_SLOT_BYTES);
         if elem_heap > elem_charged {
             let delta = elem_heap - elem_charged;
             if !ctx.reserve_eval_memory(delta) {
+                elem.drop_iterative();
+                JsonValue::Array(out).drop_iterative();
+                ctx.release_eval_memory(elem_charged);
                 return JsonValue::Array(Vec::new());
             }
             guard.add(delta);
