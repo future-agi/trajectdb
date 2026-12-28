@@ -191,9 +191,6 @@ fn replayed_transaction_keeps_the_layout_it_ends_with() {
         let Some(fx) = Fixture::start("replayed_layout") else {
             return;
         };
-        if prepared && fx.major() < 15 {
-            return;
-        }
         fx.each(&[
             "CREATE TABLE t(id int PRIMARY KEY, v int, z int)",
             "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
@@ -239,9 +236,6 @@ fn restart_with_an_open_prepared_transaction_keeps_the_current_layout() {
     let Some(fx) = Fixture::start("held_prepare") else {
         return;
     };
-    if fx.major() < 15 {
-        return;
-    }
     fx.each(&[
         "CREATE TABLE t(id int PRIMARY KEY, v int)",
         "CREATE TABLE other(id int PRIMARY KEY)",
@@ -286,9 +280,6 @@ fn earlier_column_names_can_be_used_again() {
         let Some(fx) = Fixture::start("rename_back") else {
             return;
         };
-        if prepared && fx.major() < 15 {
-            return;
-        }
         fx.each(&[
             "CREATE TABLE t(id int PRIMARY KEY, a text)",
             "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
@@ -362,9 +353,6 @@ fn layout_sent_with_an_applied_transaction_is_used_by_the_next_one() {
         let Some(fx) = Fixture::start("applied_layout") else {
             return;
         };
-        if fx.major() < 15 {
-            return;
-        }
         fx.each(&[
             "CREATE TABLE t(id int PRIMARY KEY, a text)",
             "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
@@ -416,9 +404,6 @@ fn names_that_change_again_within_a_prepared_transaction() {
     let Some(fx) = Fixture::start("names_again") else {
         return;
     };
-    if fx.major() < 15 {
-        return;
-    }
     fx.each(&[
         "CREATE TABLE t(id int PRIMARY KEY, a text, n int)",
         "INSERT INTO t VALUES (1, 'one', 1), (2, 'two', 2)",
@@ -494,9 +479,6 @@ fn applied_prepared_transaction_does_not_bring_back_a_dropped_column() {
     let Some(fx) = Fixture::start("dropped_later") else {
         return;
     };
-    if fx.major() < 15 {
-        return;
-    }
     fx.each(&[
         "CREATE TABLE t(id int PRIMARY KEY, v int, z int)",
         "INSERT INTO t VALUES (1, 1, 1)",

@@ -45,6 +45,27 @@ fn accounts(tag: &str) -> Option<Fixture> {
     Some(fx)
 }
 
+/// PostgreSQL 14 can stop sending the changes of an attached partition, so the mirror refuses it
+/// before it creates anything. `PG_BIN_DIR` selects the version.
+#[test]
+fn only_postgresql_15_and_later_is_mirrored() {
+    let Some(fx) = accounts("server_version") else {
+        return;
+    };
+    let mirror = Mirror::start(fx.config("s", "p"), fx.sink());
+    if fx.major() >= 15 {
+        mirror.wait_ready();
+        assert_eq!(fx.live("acc", "id, v"), ["1|10"]);
+        mirror.stop().unwrap();
+        return;
+    }
+    let err = mirror.wait_error();
+    assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+    assert!(err.to_string().contains("requires PostgreSQL 15 or later"), "{err}");
+    assert_eq!(fx.sql("SELECT count(*) FROM pg_replication_slots").trim(), "0");
+    assert!(!fx.has_table("acc") && !fx.checkpoint_path("s").exists());
+}
+
 /// PostgreSQL silently starts at a recreated slot's position, so changes made between the
 /// checkpoint and the new slot would be in neither the copy nor the stream.
 #[test]
@@ -95,7 +116,18 @@ fn checkpoint_restored_from_a_lagging_object_store_copy_resumes() {
         cfg.checkpoint_object_store = Some((Arc::clone(&store), "ck/s".into()));
         cfg
     };
+    // How often the mirror continued from the slot instead of the checkpoint, as metric and status.
+    let adoptions = |mirror: &Mirror| {
+        let count = mirror.metrics.slot_position_adoptions_total.load(Ordering::SeqCst);
+        let line = format!("trajectdb_pg_mirror_slot_position_adoptions_total{{slot=\"s\"}} {count}\n");
+        assert!(mirror.metrics.render_prometheus("s").contains(&line));
+        let status = mirror.status();
+        let status = status.get("slot_position_adoptions_total").and_then(|v| v.as_i64());
+        assert_eq!(status, Some(count as i64));
+        count
+    };
     let mirror = fx.mirror(cfg());
+    assert_eq!(adoptions(&mirror), 0);
     let old_copy = store.get("ck/s").unwrap();
     fx.sql("INSERT INTO acc VALUES (2, 20)");
     fx.wait_live("acc", "id, v", &["1|10", "2|20"]);
@@ -110,6 +142,7 @@ fn checkpoint_restored_from_a_lagging_object_store_copy_resumes() {
     assert!(!fx.checkpoint_path("s").exists());
     let mirror = fx.mirror(cfg());
     fx.wait_live("acc", "id, v", &["1|10", "2|20", "3|30"]);
+    assert_eq!(adoptions(&mirror), 1);
     let first_host = std::fs::read(fx.checkpoint_path("s")).unwrap();
     mirror.stop().unwrap();
 

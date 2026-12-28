@@ -87,11 +87,7 @@ fn tables_rewritten_during_the_initial_copy_keep_their_rows() {
         fx.wait_live("b_rewritten", "id, v", &["1|0"]);
         fx.wait_live("c_recreated", "id, w", &["7|new", "9|later"]);
         fx.wait_live("d_truncated", "id", &["8", "9"]);
-        // PostgreSQL 14 does not send changes of a partition that a connection saw before it was
-        // attached.
-        if fx.major() >= 15 {
-            fx.wait_live("e_parted", "id, v", &["1|1", "2|2", "100|3", "101|4"]);
-        }
+        fx.wait_live("e_parted", "id, v", &["1|1", "2|2", "100|3", "101|4"]);
         fx.wait_live("f_wide", "id", &["1"]);
         mirror.stop().unwrap();
     }
@@ -173,6 +169,8 @@ fn copies_taken_on_a_standby_fit_the_stream() {
     }
     fx.each(&[
         "CREATE TABLE acc(id int PRIMARY KEY, amount numeric(12, 2), note text)",
+        // Without compression, so that the transaction below is large enough to be streamed.
+        "ALTER TABLE acc ALTER note SET STORAGE EXTERNAL",
         "INSERT INTO acc SELECT g, 1, 'new' FROM generate_series(1, 50) g",
         "CREATE TABLE t(id int PRIMARY KEY)",
         "INSERT INTO t VALUES (1)",
@@ -456,4 +454,75 @@ fn mirror_is_not_ready_while_a_filled_table_is_copied_again() {
     let err = mirror.wait_error().to_string();
     assert!(err.contains("incompatible PostgreSQL column type change"), "{err}");
     assert_eq!(fx.live("t", "id, v"), ["1|1", "2|20", "3|30"]);
+}
+
+/// A late copy waits for a command that rewrites the table. Its snapshot is from before that, and
+/// sees the new storage as empty, so the copy starts again with a newer one.
+#[test]
+fn table_rewritten_when_its_late_copy_starts_keeps_its_rows() {
+    let Some(fx) = Fixture::start("late_rewrite") else {
+        return;
+    };
+    fx.each(&[
+        "CREATE TABLE a(id int PRIMARY KEY)",
+        "CREATE TABLE t(id int PRIMARY KEY, v int)",
+        "INSERT INTO t SELECT g, g FROM generate_series(1, 100) g",
+        "CREATE PUBLICATION p FOR TABLE a",
+    ]);
+    let (psql, writer) = (fx.psql(), Arc::new(Mutex::new(fx.session())));
+    let rewritten = Arc::new(AtomicBool::new(false));
+    let during_copy = Arc::clone(&rewritten);
+    let sink = HookedSink::wrap(fx.sink(), move |call| {
+        // The mirror creates the destination right before it locks the table.
+        if let SinkCall::Ddl(sql) = call
+            && sql.starts_with("CREATE TABLE")
+            && sql.contains("`t`")
+            && !during_copy.swap(true, Ordering::SeqCst)
+        {
+            writer.lock().unwrap().run(
+                "BEGIN; ALTER TABLE t ADD COLUMN tok uuid NOT NULL DEFAULT gen_random_uuid();",
+            );
+            let (psql, writer) = (psql.clone(), Arc::clone(&writer));
+            std::thread::spawn(move || {
+                let blocked = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+                wait_until("the copy to wait", || psql.sql(blocked).trim() == "1");
+                writer.lock().unwrap().run("COMMIT;");
+            });
+        }
+        Ok(())
+    });
+    let mirror = Mirror::start(fx.config("s", "p"), sink);
+    mirror.wait_ready();
+    fx.sql("ALTER PUBLICATION p ADD TABLE t");
+    wait_until("the late copy", || fx.live("t", "id").len() == 100);
+    assert!(rewritten.load(Ordering::SeqCst));
+    fx.sql("DELETE FROM t WHERE id > 1");
+    fx.wait_live("t", "id, v", &["1|1"]);
+    assert_eq!(fx.columns("t"), ["id", "v", "tok"]);
+    mirror.stop().unwrap();
+}
+
+/// A late copy of a published column list needs no more privileges than the initial copy.
+#[test]
+fn late_copy_needs_only_the_published_columns() {
+    let Some(fx) = Fixture::start("late_columns") else {
+        return;
+    };
+    fx.each(&[
+        "CREATE TABLE a(id int PRIMARY KEY, v text, secret text)",
+        "INSERT INTO a VALUES (1, 'a', 's')",
+        "CREATE TABLE t(id int PRIMARY KEY, v text, secret text)",
+        "INSERT INTO t VALUES (1, 'a', 's')",
+        "CREATE PUBLICATION p FOR TABLE a (id, v)",
+        "CREATE ROLE cdc LOGIN REPLICATION PASSWORD 'cdc_password'",
+        "GRANT SELECT (id, v) ON a, t TO cdc",
+    ]);
+    let mirror = fx.mirror(fx.config_as("s", "p", "cdc", "cdc_password"));
+    assert_eq!(fx.live("a", "id, v"), ["1|a"]);
+    fx.sql("ALTER PUBLICATION p ADD TABLE t (id, v)");
+    fx.wait_live("t", "id, v", &["1|a"]);
+    fx.sql("INSERT INTO t VALUES (2, 'b', 's')");
+    fx.wait_live("t", "id, v", &["1|a", "2|b"]);
+    assert_eq!(fx.columns("t"), ["id", "v"]);
+    mirror.stop().unwrap();
 }

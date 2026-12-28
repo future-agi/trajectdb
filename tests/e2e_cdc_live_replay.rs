@@ -344,9 +344,6 @@ fn streamed_updates_behind_a_prepared_transaction_are_decoded_again() {
     let Some(fx) = Fixture::start_with("held", &["logical_decoding_work_mem=64kB"]) else {
         return;
     };
-    if fx.major() < 15 {
-        return;
-    }
     fx.each(&TABLES);
     fx.each(&[
         &format!("INSERT INTO logs SELECT g, 'new', {0}, {0} FROM generate_series(1, 9) g", large("old")),
@@ -387,9 +384,6 @@ fn a_prepared_transaction_survives_a_failed_write() {
     let Some(fx) = Fixture::start("prepared") else {
         return;
     };
-    if fx.major() < 15 {
-        return;
-    }
     fx.each(&[
         "CREATE TABLE big(id int PRIMARY KEY, body text)",
         "CREATE TABLE small(id int PRIMARY KEY)",

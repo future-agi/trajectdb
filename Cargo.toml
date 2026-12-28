@@ -328,8 +328,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[[test]]
-name = "cdc_dev"
-path = "tests/cdc_dev.rs"
-required-features = ["full"]

@@ -1,7 +1,7 @@
 //! A throwaway PostgreSQL server and an embedded `pg-mirror`, shared by the live CDC tests.
 //!
 //! `PG_BIN_DIR` selects the PostgreSQL version (CI points it at 17); without it the newest
-//! installed version from 17 down to 14 is used. Tests that find no server binaries skip through
+//! installed version from 17 down to 15 is used. Tests that find no server binaries skip through
 //! `require_or_skip`, which fails instead when live PostgreSQL is required.
 #![allow(dead_code)]
 
@@ -45,7 +45,7 @@ fn pg_bin_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("PG_BIN_DIR").map(PathBuf::from) {
         return Some(dir).filter(has_server);
     }
-    ["17", "16", "15", "14"]
+    ["17", "16", "15"]
         .iter()
         .flat_map(|v| {
             [
@@ -63,6 +63,8 @@ pub struct Fixture {
     pub pgdata: PathBuf,
     pub port: u16,
     pub db: Arc<TrajectDb>,
+    /// The settings given to `start_with`, which every later start of the server needs too.
+    settings: Vec<String>,
     server: Option<Child>,
 }
 
@@ -108,13 +110,15 @@ impl Fixture {
             pgdata,
             port: 0,
             db,
+            settings: settings.iter().map(|s| s.to_string()).collect(),
             server: None,
         };
-        fx.start_server(settings);
+        fx.start_server(&[]);
         Some(fx)
     }
 
-    pub fn start_server(&mut self, settings: &[&str]) {
+    /// Start the server with the settings of `start_with` and `extra` ones.
+    pub fn start_server(&mut self, extra: &[&str]) {
         self.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = fs::File::create(self.dir.join("postgres.log")).unwrap();
         let mut cmd = Command::new(self.bin.join("postgres"));
@@ -129,8 +133,9 @@ impl Fixture {
             "fsync=off",
             "synchronous_commit=off",
         ]
-        .iter()
-        .chain(settings)
+        .into_iter()
+        .chain(self.settings.iter().map(String::as_str))
+        .chain(extra.iter().copied())
         {
             cmd.args(["-c", setting]);
         }
@@ -168,6 +173,7 @@ impl Fixture {
             pgdata,
             port: 0,
             db: Arc::clone(&self.db),
+            settings: self.settings.clone(),
             server: None,
         };
         primary.start_server(&[]);

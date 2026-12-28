@@ -581,6 +581,10 @@ pub struct PgMirrorConfig {
     pub status_interval: Duration,
     /// Socket connect / read / write timeout.
     pub socket_timeout: Duration,
+    /// How long the copy of a late table or an attached partition waits for PostgreSQL to send the
+    /// next row. A scan that finds no row for a while is not a broken connection, so this is much
+    /// longer than `socket_timeout`.
+    pub copy_idle_timeout: Duration,
     /// Initial backoff delay after a transient replication drop.
     pub reconnect_base_delay: Duration,
     /// Maximum backoff delay after repeated transient drops.
@@ -716,6 +720,7 @@ impl PgMirrorConfig {
             max_tx_buffer_ops: 250_000,
             status_interval: Duration::from_secs(10),
             socket_timeout: Duration::from_secs(30),
+            copy_idle_timeout: Duration::from_secs(60 * 60),
             reconnect_base_delay: Duration::from_millis(250),
             reconnect_max_delay: Duration::from_secs(30),
             max_slot_lag_bytes: Some(4 * 1024 * 1024 * 1024), // 4 GiB default alert threshold
@@ -937,6 +942,9 @@ pub struct PgMirrorMetrics {
     pub heartbeats_received_total: AtomicU64,
     pub dlq_rows_total: AtomicU64,
     pub snapshot_parallel_chunks_total: AtomicU64,
+    /// Times a checkpoint restored from the Object Store was behind the replication slot, and the
+    /// mirror continued from the slot. Changes in between are missing if the slot was recreated.
+    pub slot_position_adoptions_total: AtomicU64,
     pub last_error: Mutex<Option<String>>,
     last_error_logged: Mutex<Option<(String, Instant)>>,
     /// Source tables whose filled destination was emptied and is being copied again.
@@ -1074,6 +1082,7 @@ impl PgMirrorMetrics {
         let hbs = self.heartbeats_received_total.load(Ordering::Relaxed);
         let dlq = self.dlq_rows_total.load(Ordering::Relaxed);
         let snap_chunks = self.snapshot_parallel_chunks_total.load(Ordering::Relaxed);
+        let adopted = self.slot_position_adoptions_total.load(Ordering::Relaxed);
         let recopying = self.recopying_tables().len();
         format!(
             concat!(
@@ -1170,6 +1179,9 @@ impl PgMirrorMetrics {
                 "# HELP trajectdb_pg_mirror_snapshot_parallel_chunks_total Parallel CTID snapshot chunks completed\n",
                 "# TYPE trajectdb_pg_mirror_snapshot_parallel_chunks_total counter\n",
                 "trajectdb_pg_mirror_snapshot_parallel_chunks_total{{slot=\"{slot}\"}} {snap_chunks}\n",
+                "# HELP trajectdb_pg_mirror_slot_position_adoptions_total Restored checkpoints that were behind the slot and continued from its position\n",
+                "# TYPE trajectdb_pg_mirror_slot_position_adoptions_total counter\n",
+                "trajectdb_pg_mirror_slot_position_adoptions_total{{slot=\"{slot}\"}} {adopted}\n",
                 "# HELP trajectdb_pg_mirror_reconnects_total Replication reconnect attempts after transient drops\n",
                 "# TYPE trajectdb_pg_mirror_reconnects_total counter\n",
                 "trajectdb_pg_mirror_reconnects_total{{slot=\"{slot}\"}} {reconn}\n",
@@ -1208,6 +1220,7 @@ impl PgMirrorMetrics {
             spill_b = spill_b,
             dlq = dlq,
             snap_chunks = snap_chunks,
+            adopted = adopted,
             reconn = reconn,
             errs = errs,
         )
@@ -1339,6 +1352,10 @@ impl PgMirrorMetrics {
         m.insert(
             "snapshot_parallel_chunks_total".into(),
             JsonValue::Int(self.snapshot_parallel_chunks_total.load(Ordering::Relaxed) as i64),
+        );
+        m.insert(
+            "slot_position_adoptions_total".into(),
+            JsonValue::Int(self.slot_position_adoptions_total.load(Ordering::Relaxed) as i64),
         );
         let last_err = self.last_error.lock().ok().and_then(|g| g.clone());
         m.insert("has_error".into(), JsonValue::Bool(last_err.is_some()));
@@ -2655,45 +2672,49 @@ impl PgWireClient {
         Ok((!kept.is_empty()).then_some((b'd', kept)))
     }
 
+    /// Wait until PostgreSQL has sent something, and return false when it sent nothing within
+    /// `poll_timeout`.
+    fn wait_for_data(&mut self, poll_timeout: Duration) -> Result<bool> {
+        if self.read_pos < self.read_end {
+            return Ok(true);
+        }
+        self.read_pos = 0;
+        self.read_end = 0;
+        self.set_read_timeout_if_needed(poll_timeout)?;
+        loop {
+            let stream = self.stream.as_mut().ok_or_else(|| {
+                DbError::Http("PostgreSQL connection is closed/aborted".into())
+            })?;
+            let err = match stream.read(&mut self.read_buf) {
+                Ok(0) => {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "PostgreSQL connection closed (EOF)")
+                }
+                Ok(n) => {
+                    self.read_end = n;
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    return Ok(false);
+                }
+                Err(e) => e,
+            };
+            let _ = self.set_read_timeout_if_needed(self.timeout);
+            return Err(DbError::Io(err));
+        }
+    }
+
     fn read_backend_msg_poll(&mut self, poll_timeout: Duration) -> Result<Option<(u8, Vec<u8>)>> {
         if self.large_change.remaining > 0 {
             return self.continue_large_change(poll_timeout);
         }
-        if self.read_pos == self.read_end {
-            self.read_pos = 0;
-            self.read_end = 0;
-            self.set_read_timeout_if_needed(poll_timeout)?;
-            loop {
-                let stream = self.stream.as_mut().ok_or_else(|| {
-                    DbError::Http("PostgreSQL connection is closed/aborted".into())
-                })?;
-                match stream.read(&mut self.read_buf) {
-                    Ok(0) => {
-                        let _ = self.set_read_timeout_if_needed(self.timeout);
-                        return Err(DbError::Http(
-                            "PostgreSQL replication connection closed (EOF)".into(),
-                        ));
-                    }
-                    Ok(n) => {
-                        self.read_pos = 0;
-                        self.read_end = n;
-                        break;
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(e) => {
-                        let _ = self.set_read_timeout_if_needed(self.timeout);
-                        return Err(DbError::Io(e));
-                    }
-                }
+        match self.wait_for_data(poll_timeout) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(DbError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(DbError::Http("PostgreSQL replication connection closed (EOF)".into()));
             }
+            Err(e) => return Err(e),
         }
         let mut hdr = [0u8; 5];
         self.read_exact_buffered(&mut hdr)?;
@@ -2791,6 +2812,34 @@ impl PgWireClient {
     where
         F: FnMut(&[u8]) -> Result<()>,
     {
+        self.copy_out(sql, None, |line| line.map_or(Ok(()), &mut on_line))
+    }
+
+    /// [`Self::copy_out_stream`] for a query that may find no row for longer than the socket
+    /// timeout. Calls `on_event` with every row, and with `None` each time PostgreSQL has sent
+    /// nothing for `poll`. Fails when it sends nothing for `limit`.
+    fn copy_out_stream_polled<F>(
+        &mut self,
+        sql: &str,
+        poll: Duration,
+        limit: Duration,
+        on_event: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(Option<&[u8]>) -> Result<()>,
+    {
+        self.copy_out(sql, Some((poll, limit)), on_event)
+    }
+
+    fn copy_out<F>(
+        &mut self,
+        sql: &str,
+        wait: Option<(Duration, Duration)>,
+        mut on_event: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(Option<&[u8]>) -> Result<()>,
+    {
         if self.copy_out_aborted {
             return Err(DbError::Http(
                 "PostgreSQL connection was aborted mid-COPY OUT and cannot accept further queries"
@@ -2810,6 +2859,18 @@ impl PgWireClient {
         let mut pg_err: Option<DbError> = None;
 
         loop {
+            if let Some((poll, limit)) = wait {
+                let waiting_since = Instant::now();
+                while !self.wait_for_data(poll)? {
+                    on_event(None)?;
+                    if waiting_since.elapsed() >= limit {
+                        return Err(DbError::Http(format!(
+                            "PostgreSQL sent no COPY data for {} seconds",
+                            limit.as_secs_f64()
+                        )));
+                    }
+                }
+            }
             let (tag, payload) = self.read_backend_msg()?;
             match tag {
                 b'H' => {} // CopyOutResponse
@@ -2827,7 +2888,7 @@ impl PgWireClient {
                     while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
                         let line = &line_buf[..nl];
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        on_line(line)?;
+                        on_event(Some(line))?;
                         count += 1;
                         line_buf.drain(..=nl);
                     }
@@ -2836,7 +2897,7 @@ impl PgWireClient {
                     // CopyDone: flush any trailing row without trailing newline
                     if !line_buf.is_empty() {
                         let line = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
-                        on_line(line)?;
+                        on_event(Some(line))?;
                         count += 1;
                         line_buf.clear();
                     }
@@ -4306,14 +4367,29 @@ impl PgTableColumnDdlState {
     }
 }
 
+/// Oldest PostgreSQL version (`server_version_num`) the mirror works with. On an older server a
+/// connection that has seen a table before it became a partition of a published table never sends
+/// later changes of that partition, so they would be lost without an error.
+const MIN_PG_SERVER_VERSION: u32 = 150_000;
+
+/// Refuse a server older than [`MIN_PG_SERVER_VERSION`]. `version` is 0 when it did not say.
+fn check_server_version(version: u32) -> Result<()> {
+    if (1..MIN_PG_SERVER_VERSION).contains(&version) {
+        return Err(DbError::InvalidArgument(format!(
+            "PostgreSQL {} is not supported: pg-mirror requires PostgreSQL {} or later, because earlier versions can stop sending the changes of an attached partition without an error",
+            version / 10_000,
+            MIN_PG_SERVER_VERSION / 10_000
+        )));
+    }
+    Ok(())
+}
+
 /// Whether a PostgreSQL server of `version` (`server_version_num`) can stop sending the changes of
 /// a table that entered the publication while a transaction was writing to it: decoding that
 /// transaction marks the table as unpublished for the rest of the connection. Fixed in the minor
 /// releases below.
 fn decoder_misses_added_tables(version: u32) -> bool {
     let fixed_in = match version / 10_000 {
-        ..=13 => 130_021,
-        14 => 140_018,
         15 => 150_013,
         16 => 160_009,
         17 => 170_005,
@@ -4456,7 +4532,7 @@ pub struct PgMirrorCheckpoint {
     /// Partitions of each mirrored partitioned table (`schema.table`) by OID. PostgreSQL sends no
     /// changes for `ATTACH PARTITION` and `DETACH PARTITION`, so the mirror compares this list
     /// with the catalog.
-    pub partition_leaves: BTreeMap<String, BTreeMap<String, PgPartitionLeaf>>,
+    pub partition_leaves: BTreeMap<String, BTreeMap<u32, PgPartitionLeaf>>,
 }
 
 impl PgMirrorCheckpoint {
@@ -4563,7 +4639,7 @@ impl PgMirrorCheckpoint {
         }
         if !self.partition_leaves.is_empty() {
             let tables = self.partition_leaves.iter().map(|(table, leaves)| {
-                let leaves = leaves.iter().map(|(oid, leaf)| (oid.clone(), leaf.to_json()));
+                let leaves = leaves.iter().map(|(oid, leaf)| (oid.to_string(), leaf.to_json()));
                 (table.clone(), JsonValue::Object(leaves.collect()))
             });
             m.insert("partition_leaves".into(), JsonValue::Object(tables.collect()));
@@ -4683,11 +4759,18 @@ impl PgMirrorCheckpoint {
             .into_iter()
             .flatten()
             .map(|(table, leaves)| {
-                let leaves = leaves.as_object().into_iter().flatten();
-                let leaves = leaves.map(|(oid, l)| (oid.clone(), PgPartitionLeaf::from_json(l)));
-                (table.clone(), leaves.collect())
+                let leaves = leaves.as_object().into_iter().flatten().map(|(oid, leaf)| {
+                    // The mirror puts these OIDs into SQL text.
+                    let oid = oid.parse::<u32>().map_err(|_| {
+                        DbError::Corruption(format!(
+                            "PG mirror checkpoint has the invalid partition OID {oid:?} for table '{table}'"
+                        ))
+                    })?;
+                    Ok((oid, PgPartitionLeaf::from_json(leaf)))
+                });
+                Ok((table.clone(), leaves.collect::<Result<_>>()?))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             slot_name,
             publication_name,
@@ -8900,23 +8983,43 @@ fn build_pg_snapshot_copy_sql(
     ctid_predicate: Option<&str>,
     row_filter: Option<&str>,
 ) -> String {
+    let from = format!("\"{schema}\".\"{pg_table}\"");
+    build_pg_copy_sql(&from, col_list, ctid_predicate, row_filter)
+}
+
+/// `COPY` of the rows of `from`, an already quoted table reference, that match both conditions.
+fn build_pg_copy_sql(
+    from: &str,
+    col_list: &[String],
+    ctid_predicate: Option<&str>,
+    row_filter: Option<&str>,
+) -> String {
     let cols = col_list.join(", ");
     let ctid = ctid_predicate.map(str::trim).filter(|s| !s.is_empty());
     let rf = row_filter.map(str::trim).filter(|s| !s.is_empty());
     match (ctid, rf) {
         (None, None) => format!(
-            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\") TO STDOUT (FORMAT text)"
+            "COPY (SELECT {cols} FROM {from}) TO STDOUT (FORMAT text)"
         ),
         (Some(c), None) => format!(
-            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE {c}) TO STDOUT (FORMAT text)"
+            "COPY (SELECT {cols} FROM {from} WHERE {c}) TO STDOUT (FORMAT text)"
         ),
         (None, Some(f)) => format!(
-            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE ({f})) TO STDOUT (FORMAT text)"
+            "COPY (SELECT {cols} FROM {from} WHERE ({f})) TO STDOUT (FORMAT text)"
         ),
         (Some(c), Some(f)) => format!(
-            "COPY (SELECT {cols} FROM \"{schema}\".\"{pg_table}\" WHERE ({c}) AND ({f})) TO STDOUT (FORMAT text)"
+            "COPY (SELECT {cols} FROM {from} WHERE ({c}) AND ({f})) TO STDOUT (FORMAT text)"
         ),
     }
+}
+
+/// Lock `schema.table` and its partitions against DDL until the open transaction ends. This is done
+/// with a query, because `LOCK TABLE` needs a privilege on the whole table while a copy of a
+/// published column list does not. A `REPEATABLE READ` transaction gets its snapshot before this
+/// waits for the lock.
+fn lock_table_against_ddl(sql_conn: &mut PgWireClient, schema: &str, pg_table: &str) -> Result<()> {
+    sql_conn.simple_query(&format!("SELECT 1 FROM \"{schema}\".\"{pg_table}\" LIMIT 0"))?;
+    Ok(())
 }
 
 fn build_pg_count_sql(schema: &str, pg_table: &str, row_filter: Option<&str>) -> String {
@@ -8946,9 +9049,16 @@ struct SessionTables {
     pending_copies: BTreeMap<String, PendingCopy>,
     /// Attached partitions whose rows are not in the destination yet, by partitioned table and
     /// partition OID.
-    pending_leaves: BTreeMap<(String, String), PendingLeaf>,
+    pending_leaves: BTreeMap<(String, u32), PendingLeaf>,
     /// The partitions of all mirrored tables were compared with the catalog at least once.
     partitions_compared: bool,
+    /// Partitioned tables that were compared because an update in the current transaction, or in
+    /// the current part of a streamed one, lacks a value.
+    compared_for_update: HashSet<String>,
+    /// Partitioned tables with such an update that was taken to belong to a partition whose copy
+    /// was already waiting. It may be in another one attached since, so the table is compared
+    /// again before that copy starts.
+    comparison_due: HashSet<String>,
     /// Position up to which the destination may already have changes that this session gets
     /// again: the end of the server's WAL when the session started, or when an attached partition
     /// was copied. 0 when unknown.
@@ -9793,6 +9903,10 @@ impl PgMirrorRunner {
         *self.session_tables() = SessionTables::default();
         // 1. Open control SQL connection, pin deterministic formatting GUCs, & validate `wal_level = logical`.
         let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+        if let Err(e) = check_server_version(sql_conn.server_version_num()) {
+            sql_conn.terminate();
+            return Err(e);
+        }
         sql_conn.simple_query(
             "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
         )?;
@@ -10885,7 +10999,9 @@ impl PgMirrorRunner {
         );
         ck.confirmed_flush_lsn = slot_lsn;
         ck.backfill_snapshots.retain(|_, snap| snap.wal_lsn > 0 && slot_lsn < snap.wal_lsn);
-        self.save_checkpoint_opts(ck, true)
+        self.save_checkpoint_opts(ck, true)?;
+        self.metrics.slot_position_adoptions_total.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn validate_slot_usable_for_streaming(
@@ -12676,8 +12792,7 @@ impl PgMirrorRunner {
     }
 
     /// Lock `schema.table` and its partitions against DDL and report whether the open snapshot can
-    /// no longer read them. The lock is taken with a query, because `LOCK TABLE` needs a privilege
-    /// on the whole table while a copy of a published column list does not.
+    /// no longer read them.
     ///
     /// A table with new storage must be copied from a newer snapshot. An `ALTER TABLE` that rewrites
     /// it (a volatile default, a new type, `SET LOGGED`) is not MVCC-safe: a snapshot taken before
@@ -12692,7 +12807,7 @@ impl PgMirrorRunner {
         schema: &str,
         pg_table: &str,
     ) -> Result<bool> {
-        sql_conn.simple_query(&format!("SELECT 1 FROM \"{schema}\".\"{pg_table}\" LIMIT 0"))?;
+        lock_table_against_ddl(sql_conn, schema, pg_table)?;
         let changed = sql_conn.simple_query(&format!(
             concat!(
                 "WITH cur(relid, parent) AS (",
@@ -12828,7 +12943,7 @@ impl PgMirrorRunner {
         // triggers a clean truncate-and-recopy backfill on restart (or, for a shared destination,
         // the fail-closed refusal above)! Keep `prior_meta`'s existing columns and tracked DDL
         // attnums/typmods until snapshot reconciliation alters the destination and the copy
-        // succeeds, so a failure before target DDL (e.g. LOCK TABLE, snapshot capture, or crash)
+        // succeeds, so a failure before target DDL (e.g. table lock, snapshot capture, or crash)
         // never overwrites prior attnums or hides pending column drops/re-adds on retry.
         let reused_prior_meta = prior_meta
             .as_ref()
@@ -12881,14 +12996,29 @@ impl PgMirrorRunner {
         let pre_copy_membership = self.fetch_table_pub_membership(sql_conn, schema, pg_table)?;
         let standby_position = self.standby_replay_position(sql_conn)?;
 
-        sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-        // Hold ACCESS SHARE before establishing the snapshot and re-introspecting the catalog so
-        // concurrent DDL cannot commit between txid_current_snapshot(), catalog read, and COPY.
-        if let Err(e) = sql_conn.simple_query(&format!(
-            "LOCK TABLE \"{schema}\".\"{pg_table}\" IN ACCESS SHARE MODE"
-        )) {
+        // Hold the lock from the snapshot to the end of the COPY, so that no DDL can commit between
+        // `txid_current_snapshot()`, the catalog read and the COPY. The query that takes the lock
+        // also takes the snapshot, and may then wait for a command that rewrites the table. That
+        // snapshot sees the new storage as empty, so take a newer one.
+        let mut attempts = 0;
+        loop {
+            sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
+            let changed = if self.pg_catalog_available.load(Ordering::Acquire) {
+                self.lock_table_and_compare_storage(sql_conn, schema, pg_table)
+            } else {
+                lock_table_against_ddl(sql_conn, schema, pg_table).map(|()| false)
+            };
+            if matches!(changed, Ok(false)) {
+                break;
+            }
             let _ = sql_conn.simple_query("ROLLBACK");
-            return Err(e);
+            changed?;
+            attempts += 1;
+            if attempts == 10 {
+                return Err(DbError::Storage(format!(
+                    "PostgreSQL table '{key}' was rewritten or given other partitions each time its copy started; it is tried again"
+                )));
+            }
         }
         // Capture the exact MVCC snapshot visibility (`txid_current_snapshot()`) and current WAL
         // insert watermark inside the REPEATABLE READ transaction before COPY so WAL replay skips
@@ -13256,14 +13386,19 @@ impl PgMirrorRunner {
         );
         let keepalive_interval = self.cfg.status_interval.min(Duration::from_secs(5));
         let mut last_keepalive = Instant::now();
-        let mut keep_alive = || {
+        let mut keep_alive = |is_waiting: bool| -> Result<()> {
             if let Some((conn, lsn)) = repl_keepalive.as_mut()
-                && last_keepalive.elapsed() >= keepalive_interval
+                && (is_waiting || last_keepalive.elapsed() >= keepalive_interval)
             {
-                let _ = conn.send_standby_status_update(*lsn, *lsn, *lsn, false);
+                let sent = conn.send_standby_status_update(*lsn, *lsn, *lsn, false);
                 self.metrics.keepalives_sent_total.fetch_add(1, Ordering::Relaxed);
                 last_keepalive = Instant::now();
+                // Without rows, this is the only sign that the server cannot be reached any more.
+                if is_waiting {
+                    return sent;
+                }
             }
+            Ok(())
         };
         let attempt_nonce = now_unix_nanos();
         let mut batch_seq = 0u64;
@@ -13281,12 +13416,16 @@ impl PgMirrorRunner {
         let mut batch: Vec<CustomRow> = Vec::with_capacity(self.cfg.snapshot_batch_rows);
         let mut batch_bytes = 0usize;
         let mut copied = 0u64;
+        let poll = keepalive_interval.clamp(Duration::from_millis(10), Duration::from_secs(1));
         sql_conn
-            .copy_out_stream(copy_sql, |line| {
+            .copy_out_stream_polled(copy_sql, poll, self.cfg.copy_idle_timeout, |line| {
                 if shutdown.load(Ordering::Acquire) {
                     return Err(DbError::Http("shutdown requested during table backfill".into()));
                 }
-                keep_alive();
+                keep_alive(line.is_none())?;
+                let Some(line) = line else {
+                    return Ok(());
+                };
                 let fields = parse_pg_copy_text_row(line)?;
                 if fields.len() != meta.columns.len() {
                     return Err(DbError::Corruption(format!(
@@ -13317,7 +13456,7 @@ impl PgMirrorRunner {
                     insert(std::mem::take(&mut batch))
                         .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
                     batch_bytes = 0;
-                    keep_alive();
+                    keep_alive(false)?;
                 }
                 batch_bytes += row_bytes;
                 batch.push(row);
@@ -13326,14 +13465,14 @@ impl PgMirrorRunner {
                     insert(std::mem::take(&mut batch))
                         .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
                     batch_bytes = 0;
-                    keep_alive();
+                    keep_alive(false)?;
                 }
                 Ok(())
             })
             .map_err(|e| self.annotate_session_copy_error(schema, pg_table, e))?;
         if !batch.is_empty() {
             insert(batch).map_err(|e| self.annotate_session_sink_error(schema, pg_table, e))?;
-            keep_alive();
+            keep_alive(false)?;
         }
         Ok(copied)
     }
@@ -13513,9 +13652,14 @@ impl PgMirrorRunner {
                 && active_stream_xid.is_none()
                 && self.pg_catalog_available.load(Ordering::Acquire)
             {
-                let compared = self.session_tables().partitions_compared;
+                let (compared, comparison_due) = {
+                    let session = self.session_tables();
+                    (session.partitions_compared, !session.comparison_due.is_empty())
+                };
+                let interval =
+                    if comparison_due { Duration::from_secs(1) } else { partition_check_interval };
                 if (!compared || !ck.partition_leaves.is_empty())
-                    && last_partition_check.is_none_or(|at| at.elapsed() >= partition_check_interval)
+                    && last_partition_check.is_none_or(|at| at.elapsed() >= interval)
                 {
                     last_partition_check = Some(Instant::now());
                     if let Err(e) = self.compare_partitions(ck) {
@@ -13700,6 +13844,7 @@ impl PgMirrorRunner {
                             cur_tx.commit_ts_pg_us = commit_ts_pg_us;
                             // The layouts of transactions that have ended are not asked for again.
                             let mut session = self.session_tables();
+                            session.compared_for_update.clear();
                             if session.layouts.len() > 64 {
                                 session.layouts.retain(|(_, xid), _| {
                                     streaming_txs.contains_key(xid)
@@ -13723,6 +13868,7 @@ impl PgMirrorRunner {
                             } else {
                                 end_lsn.max(wal_start)
                             };
+                            self.session_tables().compared_for_update.clear();
                             cur_tx.commit_ts_pg_us = prepare_ts_pg_us;
                             cur_tx.gid = Some(gid);
                         }
@@ -13767,6 +13913,8 @@ impl PgMirrorRunner {
                                     .or_insert_with(|| InFlightTx::new_active(xid));
                             }
                             active_stream_xid = Some(xid);
+                            // A partition can have been attached since the last part was sent.
+                            self.session_tables().compared_for_update.clear();
                         }
                         PgOutputMessage::StreamStop => {
                             active_stream_xid = None;
@@ -14369,10 +14517,10 @@ impl PgMirrorRunner {
                                 let is_gap = lacks_value
                                     && (self.is_replay(wal_start)
                                         && matches!(self.cfg.error_policy, PgCdcErrorPolicy::FailClosed)
-                                        || ck.partition_leaves.contains_key(full_key) && {
-                                            self.compare_partitions(ck).map_err(UpdateError::Spill)?;
-                                            self.waits_for_partition(full_key)
-                                        });
+                                        || ck.partition_leaves.contains_key(full_key)
+                                            && self
+                                                .may_be_in_new_partition(full_key, ck)
+                                                .map_err(UpdateError::Spill)?);
                                 let source_key = Some(full_key.to_string());
                                 let stored = match (later, row) {
                                     (_, Err(e)) if !is_gap => return Err(UpdateError::Row(e)),
@@ -17466,7 +17614,7 @@ impl PgMirrorRunner {
         if !next_session.is_empty() && !wait_for_position && ready.is_empty() {
             let keys: Vec<&str> = next_session.iter().map(|(key, _)| key.as_str()).collect();
             let message = format!(
-                "reconnecting before the copy of '{}': this PostgreSQL version can keep outdated publication data for the whole connection (fixed in 13.21, 14.18, 15.13, 16.9 and 17.5)",
+                "reconnecting before the copy of '{}': this PostgreSQL version can keep outdated publication data for the whole connection (fixed in 15.13, 16.9 and 17.5)",
                 keys.join("', '")
             );
             self.copies_after_reconnect().extend(next_session);
@@ -17484,13 +17632,12 @@ impl PgMirrorRunner {
         sql_conn: &mut PgWireClient,
         schema: &str,
         pg_table: &str,
-    ) -> Result<Option<BTreeMap<String, PgPartitionLeaf>>> {
+    ) -> Result<Option<BTreeMap<u32, PgPartitionLeaf>>> {
         let res = sql_conn.simple_query(&format!(
             concat!(
-                // PostgreSQL 13 has no column `inhdetachpending`.
                 "WITH RECURSIVE attached AS (",
                 "SELECT i.inhrelid, i.inhparent, i.xmin::text AS attached_by FROM pg_inherits i ",
-                "WHERE to_jsonb(i)->>'inhdetachpending' IS DISTINCT FROM 'true'), ",
+                "WHERE NOT i.inhdetachpending), ",
                 "tree(relid, attached_by) AS (",
                 "SELECT inhrelid, attached_by FROM attached ",
                 "WHERE inhparent = '\"{schema}\".\"{table}\"'::regclass ",
@@ -17516,7 +17663,7 @@ impl PgMirrorRunner {
                 attached_by: cell(3)?,
                 ..PgPartitionLeaf::default()
             };
-            Some((cell(1)?, leaf))
+            Some((cell(1)?.parse().ok()?, leaf))
         });
         Ok(Some(leaves.collect()))
     }
@@ -17542,10 +17689,14 @@ impl PgMirrorRunner {
             let is_unpublished = token.is_some_and(|token| token == "__dropped__");
             let is_copied = ck.tables.get(&key).is_some_and(|meta| meta.snapshot_completed);
             if is_unpublished || !is_copied || self.is_copy_pending(&key) {
+                self.session_tables().comparison_due.remove(&key);
                 continue;
             }
             match self.compare_partitions_of(&mut sql_conn, &key, ck) {
-                Ok(table_changed) => changed |= table_changed,
+                Ok(table_changed) => {
+                    changed |= table_changed;
+                    self.session_tables().comparison_due.remove(&key);
+                }
                 // The other tables are compared all the same.
                 Err(e) => self.metrics.record_error(format!(
                     "could not compare the partitions of '{key}' with the catalog: {e}"
@@ -17579,7 +17730,7 @@ impl PgMirrorRunner {
         let reattached: Vec<&str> = live
             .iter()
             .filter(|(oid, leaf)| {
-                let before = known.get(*oid);
+                let before = known.get(oid);
                 before.is_some_and(|k| k.detached || k.attached_by != leaf.attached_by)
             })
             .map(|(_, leaf)| leaf.name.as_str())
@@ -17604,17 +17755,18 @@ impl PgMirrorRunner {
             }
         }
         let mut changed = false;
-        let gone: Vec<&String> = known.keys().filter(|oid| !live.contains_key(*oid)).collect();
+        let gone: Vec<u32> = known.keys().filter(|oid| !live.contains_key(oid)).copied().collect();
         let leaves = ck.partition_leaves.entry(key.to_string()).or_default();
         if !gone.is_empty() {
-            let oids: Vec<&str> = gone.iter().map(|oid| oid.as_str()).collect();
+            let oids: Vec<String> = gone.iter().map(u32::to_string).collect();
             let res = sql_conn.simple_query(&format!(
                 "SELECT oid::text FROM pg_class WHERE oid IN ({})",
                 oids.join(", ")
             ))?;
-            let exists: HashSet<&str> = first_column(&res).collect();
+            let exists: HashSet<u32> =
+                first_column(&res).filter_map(|oid| oid.parse().ok()).collect();
             for oid in gone {
-                let Some(leaf) = leaves.get_mut(oid) else {
+                let Some(leaf) = leaves.get_mut(&oid) else {
                     continue;
                 };
                 if !leaf.detached {
@@ -17625,8 +17777,8 @@ impl PgMirrorRunner {
                     leaf.detached = true;
                     changed = true;
                 }
-                if !exists.contains(oid.as_str()) {
-                    leaves.remove(oid);
+                if !exists.contains(&oid) {
+                    leaves.remove(&oid);
                     changed = true;
                 }
             }
@@ -17646,7 +17798,7 @@ impl PgMirrorRunner {
             let mut writers = PendingCopy::ready("");
             // A standby shows every commit it has replayed, which is all up to `position`.
             if self.standby_replay_position(sql_conn)?.is_none() {
-                writers.xids = self.open_writers(sql_conn, &id.1)?;
+                writers.xids = self.open_writers(sql_conn, &id.1.to_string())?;
             }
             let pending = PendingLeaf {
                 leaf,
@@ -17722,20 +17874,8 @@ impl PgMirrorRunner {
             if shutdown.load(Ordering::Acquire) || pending.retry_after > Instant::now() {
                 continue;
             }
-            let (root, oid) = &id;
-            // PostgreSQL 14 and earlier skip the changes of an attached partition for as long as the
-            // connection lasts that has seen a change of it from before.
-            let entry = (root.clone(), format!("{oid}/{}", pending.leaf.attached_by));
-            if (1..150_000).contains(&repl_conn.server_version_num())
-                && !self.copies_after_reconnect().contains(&entry)
-            {
-                if ck.confirmed_flush_lsn >= pending.position {
-                    self.copies_after_reconnect().insert(entry);
-                    return Err(DbError::Http(format!(
-                        "reconnecting before the rows of partition '{}' are copied, because PostgreSQL 14 and earlier do not send its changes on a connection from before it was attached",
-                        pending.leaf.name
-                    )));
-                }
+            let (root, oid) = (&id.0, id.1);
+            if self.session_tables().comparison_due.contains(root) {
                 continue;
             }
             let started = Instant::now();
@@ -17795,14 +17935,14 @@ impl PgMirrorRunner {
     }
 
     /// Copy the rows of partition `oid` into the destination of partitioned table `root`. Reads
-    /// them through `root`, so the mirror's role needs no privilege on the partition itself.
+    /// them through `root` when the mirror's role has no privilege on the partition itself.
     /// Returns `None` when the partition cannot be copied yet.
     #[allow(clippy::too_many_arguments)]
     fn copy_partition(
         &self,
         sql_conn: &mut PgWireClient,
         root: &str,
-        oid: &str,
+        oid: u32,
         pending: &PendingLeaf,
         ck: &mut PgMirrorCheckpoint,
         shutdown: &AtomicBool,
@@ -17817,11 +17957,15 @@ impl PgMirrorRunner {
         )?;
         let meta_cols = ck.metadata_cols_for(root, self.cfg.compat_columns);
         sql_conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-        sql_conn.simple_query(&format!("SELECT 1 FROM \"{schema}\".\"{table}\" LIMIT 0"))?;
+        if self.lock_table_and_compare_storage(sql_conn, schema, table)? {
+            // The table was rewritten or got another partition since this snapshot was taken.
+            sql_conn.simple_query("ROLLBACK")?;
+            return Ok(None);
+        }
         let live = self.read_partition_leaves(sql_conn, schema, table)?.unwrap_or_default();
-        if live.get(oid) != Some(&pending.leaf) {
+        if live.get(&oid) != Some(&pending.leaf) {
             // It was detached meanwhile. The next comparison finds its current state.
-            self.session_tables().pending_leaves.remove(&(root.to_string(), oid.to_string()));
+            self.session_tables().pending_leaves.remove(&(root.to_string(), oid));
             return Ok(None);
         }
         // Copied rows must have the columns the destination has now. Otherwise wait for the next
@@ -17839,10 +17983,22 @@ impl PgMirrorRunner {
                 "the columns of '{root}' have changed, and the mirror applies that with the next change of a row"
             )));
         }
-        let res = sql_conn.simple_query(&format!("SELECT pg_get_partition_constraintdef({oid})"))?;
-        let rows_of_partition = match first_cell(&res) {
-            Some(constraint) => constraint.to_string(),
-            None => format!("tableoid = {oid}"),
+        // PostgreSQL cannot prune with the condition of a HASH or DEFAULT partition, so a read
+        // through the partitioned table scans all of it. Read the partition alone if allowed.
+        let res = sql_conn.simple_query(&format!(
+            "SELECT pg_get_partition_constraintdef(c.oid), \
+             CASE WHEN has_table_privilege(c.oid, 'SELECT') \
+             AND has_schema_privilege(n.oid, 'USAGE') AND NOT row_security_active(c.oid) \
+             THEN format('%I.%I', n.nspname, c.relname) END \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {oid}"
+        ))?;
+        let cell = |i: usize| res.first()?.rows.first()?.get(i)?.clone();
+        let (from, rows_of_partition) = match (cell(1), cell(0)) {
+            (Some(partition), _) => (format!("ONLY {partition}"), None),
+            (None, Some(constraint)) => (format!("\"{schema}\".\"{table}\""), Some(constraint)),
+            (None, None) => {
+                (format!("\"{schema}\".\"{table}\""), Some(format!("tableoid = {oid}")))
+            }
         };
         // The copy has changes that this session has not received yet.
         let copied_up_to = self.current_wal_position(sql_conn)?;
@@ -17853,11 +18009,10 @@ impl PgMirrorRunner {
         let col_list: Vec<String> =
             meta.columns.iter().map(|(name, _, _)| format!("\"{name}\"")).collect();
         let row_filter = self.cached_pub_table_filter(root).and_then(|f| f.row_filter);
-        let copy_sql = build_pg_snapshot_copy_sql(
-            schema,
-            table,
+        let copy_sql = build_pg_copy_sql(
+            &from,
             &col_list,
-            Some(&rows_of_partition),
+            rows_of_partition.as_deref(),
             row_filter.as_deref(),
         );
         let version = deterministic_cdc_version(pending.position).saturating_add(1);
@@ -17879,7 +18034,7 @@ impl PgMirrorRunner {
         ck.partition_leaves
             .entry(root.to_string())
             .or_default()
-            .insert(oid.to_string(), leaf);
+            .insert(oid, leaf);
         Ok(Some(rows))
     }
 
@@ -17961,6 +18116,21 @@ impl PgMirrorRunner {
 
     fn is_copy_pending(&self, key: &str) -> bool {
         self.session_tables().pending_copies.contains_key(key)
+    }
+
+    /// Whether a row of partitioned table `root` that the destination lacks may come with the copy
+    /// of an attached partition. Compares the partitions with the catalog at most once for a table
+    /// and transaction: PostgreSQL sends a transaction after its commit, so the first comparison
+    /// finds every partition it changed. A streamed one is sent earlier and compared per part.
+    fn may_be_in_new_partition(&self, root: &str, ck: &mut PgMirrorCheckpoint) -> Result<bool> {
+        if self.waits_for_partition(root) {
+            self.session_tables().comparison_due.insert(root.to_string());
+            return Ok(true);
+        }
+        if self.session_tables().compared_for_update.insert(root.to_string()) {
+            self.compare_partitions(ck)?;
+        }
+        Ok(self.waits_for_partition(root))
     }
 
     /// Whether rows of an attached partition of table `root` are still to be copied.
@@ -26213,8 +26383,8 @@ mod tests {
                     in_snapshot = true;
                     write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
                     write_test_pg_msg(&mut s, b'Z', b"T");
-                } else if sql.starts_with("LOCK TABLE ") {
-                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                } else if is_table_lock(&sql) {
+                    write_test_pg_msg(&mut s, b'C', b"SELECT 0\0");
                     write_test_pg_msg(&mut s, b'Z', b"T");
                 } else if sql.contains("txid_current_snapshot()") {
                     send_test_pg_rows(
@@ -26371,7 +26541,7 @@ mod tests {
             .expect("BEGIN REPEATABLE READ must be issued");
         let lock_pos = qlog
             .iter()
-            .position(|q| q.starts_with("LOCK TABLE \"public\".\"items\" IN ACCESS SHARE MODE"))
+            .position(|q| q == "SELECT 1 FROM \"public\".\"items\" LIMIT 0")
             .expect("ACCESS SHARE lock must be acquired");
         let snap_pos = qlog
             .iter()
@@ -27112,14 +27282,14 @@ mod tests {
                                     std::thread::sleep(Duration::from_millis(150));
                                     finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
-                                } else if sql.starts_with("LOCK TABLE ") {
+                                } else if is_table_lock(&sql) {
                                     if sql.contains("s_stream") && cur_phase < 1 {
                                         lock_before_w.fetch_add(1, Ordering::AcqRel);
                                     }
                                     if sql.contains("s_2pc") && cur_phase < 2 {
                                         lock_before_w.fetch_add(1, Ordering::AcqRel);
                                     }
-                                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                                    write_test_pg_msg(&mut s, b'C', b"SELECT 0\0");
                                     write_test_pg_msg(&mut s, b'Z', b"T");
                                 } else if sql.starts_with("BEGIN") {
                                     write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
@@ -27356,7 +27526,7 @@ mod tests {
         assert_eq!(
             lock_before_commit.load(Ordering::Acquire),
             0,
-            "LOCK TABLE must never run while a streaming or prepared tx is still uncommitted"
+            "the table lock must never run while a streaming or prepared tx is still uncommitted"
         );
         assert_eq!(
             db.query("SELECT COUNT(*) FROM `s_stream` FINAL WHERE `status` = 'x'")
@@ -27578,11 +27748,11 @@ mod tests {
                                     std::thread::sleep(Duration::from_millis(150));
                                     finish_test_pg_copy_stream(&mut s, &stop_w);
                                     break;
-                                } else if sql.starts_with("LOCK TABLE ") {
+                                } else if is_table_lock(&sql) {
                                     if !is_committed {
                                         lock_before_w.fetch_add(1, Ordering::AcqRel);
                                     }
-                                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                                    write_test_pg_msg(&mut s, b'C', b"SELECT 0\0");
                                     write_test_pg_msg(&mut s, b'Z', b"T");
                                 } else if sql.starts_with("BEGIN") {
                                     write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
@@ -27734,7 +27904,7 @@ mod tests {
         assert_eq!(
             lock_before_commit.load(Ordering::Acquire),
             0,
-            "LOCK TABLE must not execute while the streamed retype transaction is uncommitted"
+            "the table lock must not execute while the streamed retype transaction is uncommitted"
         );
         assert_eq!(
             db.query("SELECT `amount` FROM `o_stream` FINAL WHERE `id` = 5")
@@ -28297,7 +28467,7 @@ mod tests {
                 if sql.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ") {
                     write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
                     write_test_pg_msg(&mut s, b'Z', b"T");
-                } else if sql.starts_with("LOCK TABLE ") {
+                } else if is_table_lock(&sql) {
                     lock_attempts += 1;
                     if lock_attempts == 1 {
                         write_test_pg_msg(
@@ -28307,7 +28477,7 @@ mod tests {
                         );
                         write_test_pg_msg(&mut s, b'Z', b"E");
                     } else {
-                        write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                        write_test_pg_msg(&mut s, b'C', b"SELECT 0\0");
                         write_test_pg_msg(&mut s, b'Z', b"T");
                     }
                 } else if sql.contains("txid_current_snapshot()") {
@@ -28421,10 +28591,10 @@ mod tests {
                 None,
                 false,
             )
-            .expect_err("first attempt must fail on LOCK TABLE timeout");
+            .expect_err("first attempt must fail on the lock timeout");
         assert!(
             err.to_string().contains("lock timeout"),
-            "unexpected LOCK failure error: {err}"
+            "unexpected lock failure error: {err}"
         );
         assert_eq!(
             ck.table_column_ddl
@@ -28539,8 +28709,8 @@ mod tests {
                 if sql.starts_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ") {
                     write_test_pg_msg(&mut s, b'C', b"BEGIN\0");
                     write_test_pg_msg(&mut s, b'Z', b"T");
-                } else if sql.starts_with("LOCK TABLE ") {
-                    write_test_pg_msg(&mut s, b'C', b"LOCK TABLE\0");
+                } else if is_table_lock(&sql) {
+                    write_test_pg_msg(&mut s, b'C', b"SELECT 0\0");
                     write_test_pg_msg(&mut s, b'Z', b"T");
                 } else if sql.contains("txid_current_snapshot()") {
                     send_test_pg_rows(
@@ -30189,6 +30359,140 @@ mod tests {
         stream.write_all(&[tag]).unwrap();
         stream.write_all(&len.to_be_bytes()).unwrap();
         stream.write_all(payload).unwrap();
+    }
+
+    /// Whether the mirror sent `sql` to lock a table against DDL, see [`lock_table_against_ddl`].
+    fn is_table_lock(sql: &str) -> bool {
+        sql.starts_with("SELECT 1 FROM ") && sql.ends_with(" LIMIT 0")
+    }
+
+    #[test]
+    fn servers_before_postgresql_15_are_refused_before_anything_is_created() {
+        for unsupported in [130_022, 140_000, 140_025, 149_999] {
+            let err = check_server_version(unsupported).unwrap_err();
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+        }
+        for supported in [0, 150_000, 150_020, 160_000, 170_012, 180_000] {
+            check_server_version(supported).unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+            s.read_exact(&mut startup).unwrap();
+            write_mock_pg_frame(&mut s, b'R', &0u32.to_be_bytes());
+            write_mock_pg_frame(&mut s, b'S', b"server_version\x0014.25 (Ubuntu 14.25-1)\0");
+            write_mock_pg_frame(&mut s, b'Z', b"I");
+            // Everything the mirror sends afterwards.
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            rest
+        });
+        let dir = std::env::temp_dir()
+            .join(format!("tdb_old_pg_{}_{}", std::process::id(), now_unix_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1", port, "postgres", "u", "p", "s", "p", dir.join("s.pgcd"),
+        );
+        cfg.pg_tls_mode = PgTlsMode::Disable;
+        cfg.network_policy = NetworkEndpointPolicy { allow_private_endpoints_for_test: true };
+        let db = Arc::new(TrajectDb::open(crate::engine::DbConfig::new(dir.join("tdb"))).unwrap());
+        let runner = PgMirrorRunner::new(cfg, Arc::new(LocalTrajectDbSink::new(db))).unwrap();
+        let err = runner.run_until_shutdown(Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("PostgreSQL 14 is not supported"), "{text}");
+        assert!(text.contains("requires PostgreSQL 15 or later"), "{text}");
+        assert_eq!(server.join().unwrap(), b"X\0\0\0\x04", "only the end of the connection");
+        assert!(!dir.join("s.pgcd").exists());
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_with_an_invalid_partition_oid_is_corrupt() {
+        let leaf = PgPartitionLeaf {
+            name: "public.ev_a".into(),
+            attached_by: "750".into(),
+            copied_at: 7,
+            detached: true,
+        };
+        let ck = PgMirrorCheckpoint {
+            partition_leaves: BTreeMap::from([(
+                "public.ev".to_string(),
+                BTreeMap::from([(4_294_967_295, leaf)]),
+            )]),
+            ..PgMirrorCheckpoint::default()
+        };
+        let json = String::from_utf8(ck.to_json_bytes()).unwrap();
+        let loaded = PgMirrorCheckpoint::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(loaded.partition_leaves, ck.partition_leaves);
+        for oid in ["", "-1", "ev_a", "4294967296", "1); DROP TABLE t; --"] {
+            let bad = json.replace("4294967295", oid);
+            let err = PgMirrorCheckpoint::from_json_bytes(bad.as_bytes()).unwrap_err();
+            assert!(matches!(err, DbError::Corruption(_)), "{oid}: {err:?}");
+            assert!(err.to_string().contains("public.ev"), "{oid}: {err}");
+        }
+    }
+
+    /// A server that answers a COPY with one row after `silence`.
+    fn slow_copy_client(silence: Duration) -> (PgWireClient, std::thread::JoinHandle<()>) {
+        let (mut client, server) = spawn_mock_pg_sql_client(170_000, move |_| {
+            std::thread::sleep(silence);
+            MockSqlReply::CopyOut(vec!["1".into()])
+        });
+        client.timeout = Duration::from_millis(100);
+        (client, server)
+    }
+
+    #[test]
+    fn copy_waits_for_a_slow_scan_longer_than_the_socket_timeout() {
+        let silence = Duration::from_millis(600);
+        let poll = Duration::from_millis(20);
+        let copy = "COPY (SELECT 1) TO STDOUT (FORMAT text)";
+        let (mut client, server) = slow_copy_client(silence);
+        let (mut rows, mut waits) = (Vec::new(), 0);
+        let copied = client.copy_out_stream_polled(copy, poll, Duration::from_secs(20), |line| {
+            match line {
+                Some(line) => rows.push(line.to_vec()),
+                None => waits += 1,
+            }
+            Ok(())
+        });
+        assert_eq!(copied.unwrap(), 1);
+        assert_eq!(rows, [b"1".to_vec()]);
+        assert!(waits >= 3, "{waits}");
+        assert!(!client.is_copy_out_aborted());
+        client.terminate();
+        server.join().unwrap();
+
+        // The limit ends the wait, and the connection is not used for another query.
+        let (mut client, server) = slow_copy_client(silence);
+        let limit = Duration::from_millis(100);
+        let err = client.copy_out_stream_polled(copy, poll, limit, |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("sent no COPY data for 0.1 seconds"), "{err}");
+        assert!(!is_fatal_cdc_error(&err), "{err:?}");
+        assert!(client.is_copy_out_aborted());
+        drop(client);
+        let _ = server.join();
+
+        // So does an error of the caller while no row arrives, such as a shutdown.
+        let (mut client, server) = slow_copy_client(silence);
+        let stop = |line: Option<&[u8]>| match line {
+            Some(_) => Ok(()),
+            None => Err(DbError::Http("stopped".into())),
+        };
+        let limit = Duration::from_secs(20);
+        let err = client.copy_out_stream_polled(copy, poll, limit, stop).unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        drop(client);
+        let _ = server.join();
     }
 
     fn spawn_mock_pg_sql_client<F>(
