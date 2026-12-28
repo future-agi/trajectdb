@@ -63719,7 +63719,7 @@ mod tests {
             .unwrap();
         let before = group.runtime.lock().unwrap().node.last_log_index();
         let cases = [
-            (RECORD, r#"{"version":"m","statements":["DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY rand()) AS n FROM audit) s WHERE n = 1)"]}"#),
+            (RECORD, r#"{"version":"m","statements":["DELETE FROM audit WHERE ts = rand()"]}"#),
             (RECORD, r#"{"version":"m","sql":"SELECT 1; UPDATE audit SET ts = rand() WHERE id = 1"}"#),
             (RECORD, r#"{"version":"m","statements":["PREPARE p AS DELETE FROM audit WHERE ts < now()","EXPLAIN ANALYZE EXECUTE p"]}"#),
             (RECORD, r#"{"version":"m","statements":["DELETE FROM audit WHERE id IN (SELECT id FROM changing_ids)"]}"#),
