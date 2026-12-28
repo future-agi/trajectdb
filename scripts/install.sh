@@ -6,12 +6,12 @@
 # before either is installed; piped runs never execute local files from the working directory.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/scripts/install.sh | bash -s -- --with-studio
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.0/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.14.0/scripts/install.sh | bash -s -- --with-studio
 #   TRAJECTDB_BUILD_LOCAL=1 ./scripts/install.sh --with-studio
 set -eu
 
-VERSION="${TRAJECTDB_VERSION:-v1.13.2}"
+VERSION="${TRAJECTDB_VERSION:-v1.14.0}"
 REPO="${TRAJECTDB_REPO:-future-agi/trajectdb}"
 WITH_STUDIO=0
 
