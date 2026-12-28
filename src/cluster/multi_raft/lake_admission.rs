@@ -13,10 +13,11 @@
 //! - Replicas compare against a set, so each distinct cell is sent once, NULL included.
 //!
 //! The list is limited to [`MAX_SOURCE_SQL`] bytes, and the source to [`MAX_SOURCE_ROWS`] rows.
-//! Apply formats the subquery again for every row it checks, so a longer list would hold up the
-//! shard. For the same reason a list above [`SHORT_SOURCE_SQL`] bytes is refused when its length
-//! times the rows of the target is above [`MAX_APPLY_BYTES`]. A larger source has to be split,
-//! for example by key range, or stored in a replicated table that the statement then reads.
+//! Apply formats the parsed subquery again for every row it checks, so a longer list would hold
+//! up the shard. For the same reason a subquery that formats to more than [`SHORT_APPLY_TEXT`]
+//! bytes is refused when this length times the rows of the target is above [`MAX_APPLY_BYTES`].
+//! A larger source has to be split, for example by key range, or stored in a replicated table
+//! that the statement then reads.
 //!
 //! The read happens between two passes of the proposal, without any shard lock and with its own
 //! deadline. The second pass uses the values only at the same term, apply level and catalog.
@@ -44,9 +45,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 const MAX_SOURCE_ROWS: usize = 65_536;
 /// Encoded length of the distinct values.
 const MAX_SOURCE_SQL: usize = 64 * 1024;
-/// A list up to this length is accepted for a target of any size.
-const SHORT_SOURCE_SQL: usize = 1024;
-/// Bytes of values that apply may format for all rows of the target together.
+/// Formatted length up to which a subquery is accepted for a target of any size.
+const SHORT_APPLY_TEXT: usize = 4 * 1024;
+/// Bytes that apply may format for all rows of the target together. At the 300 MB/s of a test
+/// build this takes about 14 s, as long as a plain DELETE that checks a few million rows.
 const MAX_APPLY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SOURCE_MEMORY: usize = 16 * 1024 * 1024;
 /// Opening parentheses that are tried as the start of the subquery.
@@ -930,18 +932,12 @@ fn target_rows(db: &TrajectDb, stmt: &Statement) -> u64 {
 }
 
 /// Put the values in place of the source and reparse the result to verify the target, the
-/// assignments, the operator and the literal types.
-fn freeze(db: &TrajectDb, rows: &SourceRows) -> Result<String> {
+/// assignments, the operator and the literal types. `target_rows` counts the rows of the target.
+fn freeze(rows: &SourceRows, target_rows: impl FnOnce(&Statement) -> u64) -> Result<String> {
     let SourceRead { sql, dialect, .. } = &rows.read;
     let stmt = parse_as_applied(sql, *dialect)?;
     let (lhs, source, negated) = membership(&stmt).ok_or_else(refuse)?;
     let (cells, replacement) = literal_query(&rows.rows, *dialect)?;
-    let length = replacement.len();
-    if length > SHORT_SOURCE_SQL
-        && target_rows(db, &stmt).saturating_mul(length as u64) > MAX_APPLY_BYTES
-    {
-        return Err(DbError::InvalidArgument(TARGET_TOO_LARGE.into()));
-    }
     let mut frozen = sql.clone();
     frozen.replace_range(source_range(sql, source, *dialect)?, &replacement);
     let parsed = parse_as_applied(&frozen, *dialect).map_err(|_| refuse())?;
@@ -983,6 +979,13 @@ fn freeze(db: &TrajectDb, rows: &SourceRows) -> Result<String> {
     {
         return Err(refuse());
     }
+    // The text that apply builds for every row, which is much longer than the SQL.
+    let length = format!("{constants:?}").len();
+    if length > SHORT_APPLY_TEXT
+        && target_rows(&stmt).saturating_mul(length as u64) > MAX_APPLY_BYTES
+    {
+        return Err(DbError::InvalidArgument(TARGET_TOO_LARGE.into()));
+    }
     Ok(frozen)
 }
 
@@ -1001,7 +1004,7 @@ fn plan_or_freeze(
         r.read.dialect == dialect && r.read.role.as_deref() == role && r.read.level == level
     });
     match usable {
-        Some(rows) => freeze(db, rows).map(Admission::Frozen),
+        Some(rows) => freeze(rows, |stmt| target_rows(db, stmt)).map(Admission::Frozen),
         None => {
             let read = plan(db, sql, stmt, dialect, role, level)?;
             Ok(Admission::Read(Box::new(read)))
@@ -1336,16 +1339,17 @@ mod tests {
         assert_eq!(target_rows(&db, &parse_query(&delete("large")).unwrap()), 70_000);
         assert_eq!(target_rows(&db, &parse_query(&delete("spans")).unwrap()), 0);
 
+        let freeze = |rows: &SourceRows| super::freeze(rows, |stmt| target_rows(&db, stmt));
         let few = source_rows(&delete("large"), values[..50].to_vec());
-        assert!(freeze(&db, &few).is_ok());
-        let refused = freeze(&db, &source_rows(&delete("large"), values.clone()));
+        assert!(freeze(&few).is_ok());
+        let refused = freeze(&source_rows(&delete("large"), values.clone()));
         assert!(
             matches!(&refused, Err(DbError::InvalidArgument(m)) if m == TARGET_TOO_LARGE),
             "{refused:?}"
         );
 
         // The same list is close to the longest one and still parses and applies.
-        let frozen = freeze(&db, &source_rows(&delete("small"), values.clone())).unwrap();
+        let frozen = freeze(&source_rows(&delete("small"), values.clone())).unwrap();
         assert!(frozen.len() > MAX_SOURCE_SQL - 1024, "{}", frozen.len());
         for level in 1..=3u32 {
             insert("small", first - 2..first + 2);
@@ -1360,13 +1364,47 @@ mod tests {
         }
         // Parentheses in an assignment are not taken for the subquery.
         let update = "UPDATE small SET n = abs(n) WHERE id NOT IN (SELECT id FROM src)";
-        let frozen = freeze(&db, &source_rows(update, values[..2].to_vec())).unwrap();
+        let frozen = freeze(&source_rows(update, values[..2].to_vec())).unwrap();
         assert_eq!(
             frozen,
             "UPDATE small SET n = abs(n) WHERE id NOT IN (SELECT arrayJoin([100000000, 100000001]) AS v)"
         );
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The limit counts the text that apply formats per row, not the SQL. A few dozen
+    /// identifiers pass for a target of any size.
+    #[test]
+    fn target_size_limits_the_text_that_apply_formats() {
+        let sql = "DELETE FROM t WHERE id IN (SELECT s.id FROM src s)";
+        let ids = |id: fn(u64) -> String| -> Vec<Vec<JsonValue>> {
+            (0..33).map(|i| vec![JsonValue::String(id(i))]).collect()
+        };
+        for few in [
+            ids(|i| format!("{i:08x}-89ab-4def-8123-456789abcdef")),
+            ids(|i| format!("{i:032x}")),
+            ids(|i| format!("{i:064x}")),
+            (0..33).map(|i| vec![JsonValue::Int(i64::MIN + 1 + i)]).collect(),
+        ] {
+            let result = freeze(&source_rows(sql, few), |_| u64::MAX);
+            assert!(result.is_ok(), "{result:?}");
+        }
+
+        let many = source_rows(sql, (0..5_900).map(|i| vec![JsonValue::Int(100_000_000 + i)]).collect());
+        let frozen = freeze(&many, |_| 0).unwrap();
+        let stmt = parse_query(&frozen).unwrap();
+        let formatted = format!("{:?}", membership(&stmt).unwrap().1).len() as u64;
+        assert!(formatted > 2 * frozen.len() as u64);
+        let allowed = MAX_APPLY_BYTES / formatted;
+        assert!(freeze(&many, |_| allowed).is_ok());
+        for rows in [allowed + 1, MAX_APPLY_BYTES / frozen.len() as u64, u64::MAX] {
+            let refused = freeze(&many, |_| rows);
+            assert!(
+                matches!(&refused, Err(DbError::InvalidArgument(m)) if m == TARGET_TOO_LARGE),
+                "{rows}: {refused:?}"
+            );
+        }
     }
 
     #[test]
