@@ -229,3 +229,5 @@ mod e2e_mv_map_missing_key_default_and_coalesce;
 mod e2e_radix_pass2_cancellation_and_deadline;
 #[path = "e2e_sql_edge_cases.rs"]
 mod e2e_sql_edge_cases;
+#[path = "e2e_sql_cbo_and_score_hardening.rs"]
+mod e2e_sql_cbo_and_score_hardening;
