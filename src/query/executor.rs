@@ -34584,7 +34584,7 @@ impl MaterializedCte {
         already_ns: HashSet<String>,
         sort_types: HashMap<String, SortExprType>,
         scratch: &mut QueryScratch<'_>,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Self> {
         let columns = result.columns;
         let metadata = columns.iter().map(String::len)
             .chain(col_types.keys().map(String::len))
@@ -34602,13 +34602,13 @@ impl MaterializedCte {
             scratch.reserve(crate::storage::custom_tables::estimate_custom_row_bytes(&row))?;
             rows.push(row);
         }
-        Ok(Arc::new(Self {
+        Ok(Self {
             columns,
             rows,
             col_types,
             already_ns,
             sort_types,
-        }))
+        })
     }
 
     fn mutable_rows(&self, scratch: &mut QueryScratch<'_>) -> Result<Vec<RowMap>> {
@@ -53683,13 +53683,13 @@ fn execute_select_with_ctes_depth_inner(
             }
             merged_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                MaterializedCte::from_result(
+                Arc::new(MaterializedCte::from_result(
                     *res,
                     cte_col_types,
                     cte_already_ns,
                     cte_sort_types,
                     &mut cte_scratch,
-                )?,
+                )?),
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
@@ -53754,6 +53754,7 @@ fn execute_select_with_ctes_depth_inner(
         {
             return Ok(Box::new(rn_res));
         }
+        let mut derived_rows = None;
         if matches!(stmt.from, TableRef::Subquery(_)) {
             let synth_name = format!("__subq_d{depth}_{}", merged_ctes.len());
             let prev_from = std::mem::replace(
@@ -53807,22 +53808,25 @@ fn execute_select_with_ctes_depth_inner(
                     &from_col_aliases,
                     "derived table",
                 )?;
-                merged_ctes.insert(
-                    synth_name,
-                    MaterializedCte::from_result(
-                        *sub_res,
-                        sub_col_types,
-                        sub_already_ns,
-                        sub_sort_types,
-                        &mut cte_scratch,
-                    )?,
-                );
+                // A derived FROM has exactly one consumer. Keep the schema available
+                // for binding and move the charged rows into that scan. The owner
+                // scratch remains live until the leaf has finished.
+                let mut derived = MaterializedCte::from_result(
+                    *sub_res,
+                    sub_col_types,
+                    sub_already_ns,
+                    sub_sort_types,
+                    &mut cte_scratch,
+                )?;
+                derived_rows = Some((synth_name.clone(), std::mem::take(&mut derived.rows)));
+                merged_ctes.insert(synth_name, Arc::new(derived));
             }
         }
         let mut acc = *execute_select_leaf_boxed(
             db,
             stmt,
             &merged_ctes,
+            derived_rows,
             start,
             active_role,
             session_id,
@@ -53850,6 +53854,7 @@ fn execute_select_with_ctes_depth_inner(
         db,
         stmt,
         ctes,
+        None,
         start,
         active_role,
         session_id,
@@ -53866,6 +53871,7 @@ fn execute_select_leaf_boxed(
     db: &TrajectDb,
     stmt: Box<SelectStmt>,
     ctes: &CteMap,
+    derived_rows: Option<(String, Vec<RowMap>)>,
     start: Instant,
     active_role: Option<&str>,
     session_id: &str,
@@ -53879,6 +53885,7 @@ fn execute_select_leaf_boxed(
         db,
         *stmt,
         ctes,
+        derived_rows,
         start,
         active_role,
         session_id,
@@ -54343,6 +54350,7 @@ fn execute_select_leaf_inner(
     db: &TrajectDb,
     mut stmt: SelectStmt,
     ctes: &CteMap,
+    derived_rows: Option<(String, Vec<RowMap>)>,
     start: Instant,
     active_role: Option<&str>,
     session_id: &str,
@@ -60547,7 +60555,11 @@ fn execute_select_leaf_inner(
                 if !join_exact_int_agg_legacy() {
                     ctx.bind_wide_sort_types_map(&cte.sort_types, Some(qual));
                 }
-                (cte.columns.clone(), cte.mutable_rows(&mut scan_scratch)?)
+                let rows = match derived_rows {
+                    Some((name, rows)) if name == low => rows,
+                    _ => cte.mutable_rows(&mut scan_scratch)?,
+                };
+                (cte.columns.clone(), rows)
             } else if let Some(mv_def) = db
                 .mv_catalog()
                 .get_mv(view_name)?
@@ -63146,7 +63158,9 @@ fn execute_select_leaf_inner(
             }
         })
         .map(str::to_string);
-    if let Some(ref alias) = effective_from_alias {
+    if let Some(ref alias) = effective_from_alias
+        && (!from_cte || ctx.has_correlated_subqueries || cte_needs_qualified_rows(&stmt, alias))
+    {
         for r in &mut source_rows {
             if from_cte {
                 let keys = alias.len().saturating_add(1).saturating_mul(r.len());
@@ -64313,6 +64327,29 @@ fn execute_select_leaf_inner(
         Some(qctx),
         Some(&mut scan_scratch),
     )
+}
+
+// An explicit alias alone does not require a second copy of every value.
+// Keep qualification for multi-source scans, wildcard expansion and clauses
+// with their own name resolution. A dotted JSON path may be unqualified.
+fn cte_needs_qualified_rows(stmt: &SelectStmt, alias: &str) -> bool {
+    if !stmt.joins.is_empty()
+        || !stmt.array_joins.is_empty()
+        || !stmt.group_by.is_empty()
+        || !stmt.group_by_exprs.is_empty()
+        || !stmt.order_by.is_empty()
+        || stmt.limit_by.is_some()
+        || stmt.projections.iter().any(is_select_wildcard_item)
+        || alias.contains('.')
+    {
+        return true;
+    }
+    let mut refs = Vec::new();
+    collect_col_refs_deep_select(stmt, &mut refs);
+    refs.iter().any(|name| {
+        name.split_once('.')
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(alias))
+    })
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {
@@ -179991,7 +180028,7 @@ SQL: {stmt}"));
         };
         {
             let mut owner = QueryScratch::new_scan(&qctx);
-            let scope = CteMap::from([("a".into(), materialize(&mut owner).unwrap())]);
+            let scope = CteMap::from([("a".into(), Arc::new(materialize(&mut owner).unwrap()))]);
             let nested = scope.clone();
             assert!(Arc::ptr_eq(&scope["a"], &nested["a"]));
             let before = qctx.used_bytes.load(AtomicOrdering::Relaxed);
@@ -180028,6 +180065,15 @@ SQL: {stmt}"));
         }
         assert_eq!(run(&query, 8 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
         let payload = "p".repeat(64 << 10);
+        // COUNT reads only the row. Evaluating length(v) also needs a temporary
+        // owned column value, and a qualified reference retains the alias copy.
+        let owned = format!("SELECT count() FROM (SELECT '{payload}' AS v LIMIT 1) AS d");
+        assert_eq!(run(&owned, 96 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
+        let filtered = format!("{owned} WHERE length(v) > 0");
+        assert!(matches!(run(&filtered, 96 << 10), Err(DbError::ResourceExhausted(_))));
+        assert_eq!(run(&filtered, 160 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
+        let qualified = filtered.replace("length(v)", "length(d.v)");
+        assert_eq!(run(&qualified, 256 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
         let single = format!("WITH a AS (SELECT '{payload}' AS v) SELECT 1");
         assert_eq!(run(&single, 96 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
         let both = format!(
