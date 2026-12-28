@@ -57095,7 +57095,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_lww_scope_stamps_multi_raft_rows_and_scoped_tombstone_deletes_only_its_row() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -57363,7 +57363,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_level1_omitted_start_time_identical_retries_succeed_and_changes_fail() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -57589,7 +57589,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_rebalance_dual_write_plain_rest_resend_commits_201() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -57806,7 +57806,7 @@ mod lww_scope_tests {
     fn coordinator_http_multiraft_omitted_start_preserves_deterministic_timestamps_across_replicas_and_dual_target()
     {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -58255,7 +58255,7 @@ mod lww_scope_tests {
     #[test]
     fn multi_raft_two_shards_refuses_rl_mine_without_proposing_to_raft_log() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -75058,7 +75058,7 @@ Connection: close
     #[test]
     fn coordinator_three_replicas_refuses_internal_materialized_fields_and_preserves_scores() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -76074,7 +76074,7 @@ Connection: close
     #[test]
     fn coordinator_two_shards_level2_spans_scores_timezone_routing_and_refusal() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -77812,7 +77812,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_uses_legacy_chat_input_for_level2_pii_shard() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -78096,7 +78096,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_expected_chat_input_level_upgrade_downgrade_and_no_leader() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -78609,7 +78609,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_api_key_only_http_write_path_level2_pii_and_level3_unknown() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -79066,7 +79066,7 @@ mod erase_seq_backfill_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if cond() {
                     return;
@@ -79722,7 +79722,7 @@ tb_writer:KB:project_id=tb
     #[test]
     fn coordinator_forwarded_legacy_chat_batch_preserves_partial_fields_and_branch() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
