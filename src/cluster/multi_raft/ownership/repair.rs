@@ -7,6 +7,11 @@ use super::*;
 
 const COPY_SUFFIX: &str = ".damaged";
 
+/// Line of the install marker that a repair writes. An install replaces the whole marker before
+/// it changes the store, so the line tells an operator that the stored rows are complete. Older
+/// builds skip it.
+const LOST_RECORDS: &str = "reason=ownership_records\n";
+
 /// Digits of a cut record that are enough to identify its trace.
 const NAMED_DIGITS: usize = 8;
 
@@ -199,6 +204,8 @@ struct KeyScan {
     keys: HashSet<String>,
     /// The last line, when a short write cut it.
     cut: Option<Vec<u8>>,
+    /// The key of that line, when it lacks only its end.
+    last: Option<String>,
     /// Some other line does not hold a key.
     broken: bool,
 }
@@ -209,6 +216,7 @@ fn scan_keys(raw: &[u8]) -> KeyScan {
         let Some(body) = line.strip_suffix(b"\n") else {
             let tail = without_zero_fill(line);
             scan.broken |= !tail.is_empty() && !is_torn_owned_keys_delta_prefix(tail);
+            scan.last = parse_key(tail);
             scan.cut = Some(tail.to_vec());
             continue;
         };
@@ -331,7 +339,7 @@ impl SidecarRepair<'_> {
             scope = Some(all);
         }
         let owned_keys = keys.as_ref().map(|raw| {
-            let KeyScan { mut keys, cut, broken } = scan_keys(raw);
+            let KeyScan { mut keys, cut, last, broken } = scan_keys(raw);
             if self.shared {
                 let logged = |through| {
                     rebuild_owned_keys_from_snapshot_and_log(
@@ -345,16 +353,18 @@ impl SidecarRepair<'_> {
                 // The replay writes a cut key again if only entries above the watermark name it.
                 // The log does not name every key of an applied entry, so others can be missing.
                 let back = cut.is_none_or(|tail| {
-                    logged(u64::MAX).into_iter().any(|key| {
-                        let line = format!("+{}", JsonValue::String(key.clone()).to_canonical_string());
-                        !keys.contains(&key)
-                            && !ran.contains(&key)
-                            && line.as_bytes().starts_with(&tail)
-                    })
+                    self.replays_unnamed_keys()
+                        || logged(u64::MAX).into_iter().any(|key| {
+                            let line = format!("+{}", JsonValue::String(key.clone()).to_canonical_string());
+                            !keys.contains(&key)
+                                && !ran.contains(&key)
+                                && line.as_bytes().starts_with(&tail)
+                        })
                 });
                 lost |= broken || !back;
                 keys.extend(ran);
             }
+            keys.extend(last);
             keys
         });
 
@@ -372,7 +382,8 @@ impl SidecarRepair<'_> {
         // between cannot hide the loss.
         let marker = self.dir.join(INSTALL_PENDING_STATE_FILE);
         if lost && !alone && !marker.try_exists()? {
-            persist_install_pending(&marker, self.applied)?;
+            let text = format!("target_index={}\n{LOST_RECORDS}", self.applied);
+            atomic_write_file(&marker, text.as_bytes())?;
         }
         if let Some(set) = &scope {
             persist_owned_traces(&self.dir.join(TOMBS), self.shard, set, self.read)?;
@@ -439,6 +450,25 @@ impl SidecarRepair<'_> {
         Ok((plain && !whole(&raw)).then_some(raw))
     }
 
+    /// Whether an entry above the watermark can write keys that its command does not name, such
+    /// as a delete by user. A cut record is then taken as its own, and the entry runs again. At
+    /// worst a key stays without an owner. Snapshots carry such a key too and order it by version,
+    /// so this does not justify a shard that applies nothing.
+    fn replays_unnamed_keys(&self) -> bool {
+        self.node.log.iter().filter(|entry| entry.index > self.applied).any(|entry| {
+            matches!(
+                MultiRaftCmd::decode_log_entry(&entry.command),
+                Ok((
+                    MultiRaftCmd::DeleteByFilter { .. }
+                        | MultiRaftCmd::ExecuteDdl { .. }
+                        | MultiRaftCmd::ApplyLocalHttpWrite { .. }
+                        | MultiRaftCmd::InsertCustomRows { .. },
+                    _
+                ))
+            )
+        })
+    }
+
     /// Trace changes of the retained log, or `None` when an applied entry cannot be read.
     fn logged(&self) -> Option<Vec<Logged>> {
         let mut log = Vec::new();
@@ -462,7 +492,8 @@ impl SidecarRepair<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::super::tests::temp_dir;
-    use super::super::tests::{Replica, commit, deliver, install, lead, span};
+    use super::super::FAIL_STEP;
+    use super::super::tests::{Replica, commit, delete_of, deliver, install, lead, span};
     use super::*;
 
     fn added(id: TraceId) -> String {
@@ -737,6 +768,116 @@ mod tests {
             drop(g);
             let _ = fs::remove_dir_all(root);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_key_that_the_log_does_not_name_waits_only_below_the_watermark() -> Result<()> {
+        let memory = r#"{"memory_id":"m1","user_id":"u1","valid_from_ns":1,"recorded_ns":100,"content":"tea"}"#;
+        for applied in [false, true] {
+            for (tail, whole) in [("+\"7:m", false), ("+\"7:m1\"", true), ("\0\0\0", false)] {
+                let root = temp_dir("repair_unnamed_key");
+                let mut replica = Replica::new(&root, 1);
+                replica.shared = true;
+                let g = replica.open()?;
+                let term = lead(&g)?;
+                g.db.put_memory(crate::memory::MemoryRecord::from_json(&json::parse(memory)?)?)?;
+                let at = commit(
+                    &g,
+                    &MultiRaftCmd::DeleteByFilter {
+                        fencing_term: term,
+                        trace_id: None,
+                        user_id: Some("u1".into()),
+                    },
+                )?;
+                // The delete stores its result in both cases. Only the watermark tells whether it
+                // runs again.
+                if applied {
+                    g.apply_committed()?;
+                } else {
+                    FAIL_STEP.set(4);
+                    assert!(g.apply_committed().is_err());
+                }
+                assert!(g.db.recall_memories("tea", Some("u1"), None, 10)?.is_empty());
+                let dir = g.persist_dir.clone();
+                drop(g);
+                fs::write(dir.join(KEYS), format!("\"7:a\"\n{tail}"))?;
+                let g = replica.open()?;
+                assert_eq!(g.is_snapshot_install_pending(), applied, "tail {tail:?}");
+                let owned = || {
+                    let rt = g.runtime.lock().unwrap();
+                    (rt.owned_keys.contains("7:a"), rt.owned_keys.contains("7:m1"))
+                };
+                assert_eq!(owned(), (true, whole), "tail {tail:?}");
+                if !applied {
+                    g.runtime.lock().unwrap().node.commit_index = at;
+                    g.apply_committed()?;
+                    assert_running(&g);
+                    assert_eq!(g.last_applied_index(), at);
+                    assert_eq!(owned(), (true, whole));
+                    assert!(g.db.recall_memories("tea", Some("u1"), None, 10)?.is_empty());
+                }
+                drop(g);
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_voter_can_be_released_when_every_voter_waits() -> Result<()> {
+        let root = temp_dir("repair_release");
+        let voters = [Replica::new(&root, 1), Replica::new(&root, 2)];
+        let leader = voters[0].open()?;
+        let follower = voters[1].open()?;
+        let term = lead(&leader)?;
+        let (a, b, c) = (TraceId::new_random(), TraceId::new_random(), TraceId::new_random());
+        ingest(&leader, term, &[a, b])?;
+        deliver(&leader, &follower)?;
+        follower.apply_committed()?;
+        let marker = |g: &ShardRaftGroup| g.persist_dir.join(INSTALL_PENDING_STATE_FILE);
+        let markers = [marker(&leader), marker(&follower)];
+        for group in [leader, follower] {
+            group.force_compact_snapshot()?;
+            let path = group.persist_dir.join(TRACES);
+            drop(group);
+            fs::write(path, format!("{}not a record\n", added(a)))?;
+        }
+        // Both voters wait, and neither can make the snapshot that the other one needs.
+        for (voter, marker) in voters.iter().zip(&markers) {
+            let g = voter.open()?;
+            assert!(g.is_snapshot_install_pending());
+            assert!(g.force_compact_snapshot().is_err());
+            let text = fs::read_to_string(marker)?;
+            assert!(text.lines().any(|line| line == "reason=ownership_records"), "{text}");
+            assert_eq!(load_install_pending(marker), Some(g.last_applied_index()));
+        }
+        fs::remove_file(&markers[0])?;
+        let leader = voters[0].open()?;
+        assert_running(&leader);
+        assert_eq!(leader.owned_traces(), HashSet::from([a, b]));
+        let term = lead(&leader)?;
+        ingest(&leader, term, &[c])?;
+        let follower = voters[1].open()?;
+        // An install that has started changes stored rows, so its marker gives no such reason.
+        FAIL_STEP.set(5);
+        assert!(install(&leader, &follower, true).is_err());
+        assert!(!fs::read_to_string(&markers[1])?.contains("reason="));
+        drop(follower);
+        let follower = voters[1].open()?;
+        assert!(follower.is_snapshot_install_pending());
+        commit(&leader, &delete_of(term, a))?;
+        leader.apply_committed()?;
+        install(&leader, &follower, true)?;
+        for group in [&leader, &follower] {
+            assert_running(group);
+            assert_eq!(group.owned_traces(), HashSet::from([b, c]));
+            for (id, spans) in [(a, 0), (b, 1), (c, 1)] {
+                assert_eq!(group.db.get_trace_spans(&id)?.len(), spans);
+            }
+        }
+        drop((leader, follower));
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 
