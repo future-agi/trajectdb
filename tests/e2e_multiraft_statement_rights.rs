@@ -313,6 +313,26 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             "object access denied",
         ),
         (
+            "delete_other_owner",
+            "DELETE FROM priv WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "update_other_owner",
+            "UPDATE default.priv SET id = 2 WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "insert_other_owner",
+            "INSERT INTO priv (id) VALUES (1)",
+            "object access denied",
+        ),
+        (
+            "explain_analyze_other_owner",
+            "EXPLAIN ANALYZE DELETE FROM priv WHERE id = 1",
+            "object access denied",
+        ),
+        (
             "case3_alter_spans_add_column",
             "ALTER TABLE spans ADD COLUMN c Int64",
             "only an admin may alter built-in table 'spans'",
@@ -431,6 +451,11 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
                 .any(|d| d.eq_ignore_ascii_case("analytics")),
             "replica {i} should retain database analytics"
         );
+    }
+
+    propose_ddl_and_wait(&router, &nodes, "INSERT INTO priv (id) VALUES (1)", Some("a"));
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(query_count(db, "priv"), 1, "replica {i} owner insert");
     }
 
     // Subsequent insert replicates cleanly to all 3 replicas.
