@@ -500,11 +500,14 @@ where
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let leader_trial = crate::engine::active_leader_trial();
+    let non_direct_read = crate::query::executor::in_non_direct_read_scope();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
+        let _non_direct_guard =
+            crate::query::executor::WorkerNonDirectReadGuard::enter(non_direct_read);
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
@@ -588,11 +591,14 @@ where
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
     let leader_trial = crate::engine::active_leader_trial();
+    let non_direct_read = crate::query::executor::in_non_direct_read_scope();
     let task = |idx: usize| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
         let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
+        let _non_direct_guard =
+            crate::query::executor::WorkerNonDirectReadGuard::enter(non_direct_read);
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {

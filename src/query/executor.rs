@@ -8401,6 +8401,7 @@ pub(crate) fn strip_view_dialect_prefix(sql: &str) -> (&str, bool) {
 }
 
 pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)> {
+    let _stored_guard = NonDirectReadGuard::enter();
     let (clean, is_ch) = strip_view_dialect_prefix(sql);
     let dialect = if is_ch {
         crate::query::lexer::SqlDialect::ClickHouse
@@ -8787,6 +8788,63 @@ pub(crate) fn promoted_snapshot_reply_json(
 fn in_replicated_apply_context() -> bool {
     crate::engine::in_replicated_apply()
         || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+thread_local! {
+    static NON_DIRECT_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORKER_NON_DIRECT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII scope marking execution as outside direct top-level read eligibility (DML, DDL,
+/// stored view/materialized-view parsing and refresh, and feed evaluation).
+pub(crate) struct NonDirectReadGuard;
+
+impl NonDirectReadGuard {
+    pub(crate) fn enter() -> Self {
+        NON_DIRECT_READ_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for NonDirectReadGuard {
+    fn drop(&mut self) {
+        NON_DIRECT_READ_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// RAII guard propagating the caller's non-direct-read scope onto scoped worker threads.
+pub(crate) struct WorkerNonDirectReadGuard(bool);
+
+impl WorkerNonDirectReadGuard {
+    pub(crate) fn enter(non_direct: bool) -> Self {
+        let prev = WORKER_NON_DIRECT_READ.with(|c| c.replace(non_direct));
+        Self(prev)
+    }
+}
+
+impl Drop for WorkerNonDirectReadGuard {
+    fn drop(&mut self) {
+        WORKER_NON_DIRECT_READ.with(|c| c.set(self.0));
+    }
+}
+
+/// Returns `true` when executing inside a non-direct-read scope: replicated apply,
+/// leader trial, migration, DML, DDL, or stored view/materialized-view evaluation.
+#[inline]
+pub(crate) fn in_non_direct_read_scope() -> bool {
+    NON_DIRECT_READ_DEPTH.with(|c| c.get() > 0)
+        || WORKER_NON_DIRECT_READ.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::is_in_replicated_apply_scope()
+        || crate::cluster::apply_level::dict_in_replicated_apply()
+        || crate::storage::custom_tables::ct_int_expr_legacy()
+        || crate::engine::active_leader_trial().is_some()
+}
+
+/// Returns `true` only for direct read queries outside replicated apply, leader trials,
+/// migrations, DML, DDL, and stored view/materialized-view evaluation.
+#[inline]
+pub(crate) fn is_direct_read_context() -> bool {
+    !in_non_direct_read_scope()
 }
 
 fn regex_abort_error(qctx: &QueryExecutionContext) -> DbError {
@@ -12793,6 +12851,9 @@ fn execute_statement_inner_body(
     let _raft_stmt_scope = (!matches!(binding, BindMode::Bound))
         .then(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter);
     let _active_qctx_guard = ActiveQueryExecCtxGuard::enter(qctx);
+    let _non_direct_stmt_guard = (!is_read_only_stmt(&stmt)
+        && !matches!(stmt, Statement::ExecutePrepared { .. }))
+    .then(NonDirectReadGuard::enter);
     let start = Instant::now();
     if matches!(
         stmt,

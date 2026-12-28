@@ -27527,12 +27527,14 @@ impl TrajectDb {
             }
         }
         let body_scope = crate::query::executor::UnlabelledScope::enter();
+        let _mv_create_scope = crate::query::executor::NonDirectReadGuard::enter();
         let res = if is_ch {
             let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
             self.query_as_role_clickhouse_dialect(clean_sql, role)?
         } else {
             self.query_as_role(query_sql, role)?
         };
+        drop(_mv_create_scope);
         drop(body_scope);
         let now = now_unix_nanos();
         // Level-2+ semantics: only superusers (or unauthenticated admin calls) omit `owner_role`;
@@ -27709,6 +27711,7 @@ impl TrajectDb {
         let _clear_any_policy = run_as_non_owner
             .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
         let body_scope = crate::query::executor::UnlabelledScope::enter();
+        let _mv_refresh_scope = crate::query::executor::NonDirectReadGuard::enter();
         let res = if is_ch {
             let (clean_sql, _) =
                 crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
@@ -27716,6 +27719,7 @@ impl TrajectDb {
         } else {
             self.query_as_role(&existing.query_sql, existing.owner_role.as_deref())?
         };
+        drop(_mv_refresh_scope);
         drop(body_scope);
         drop(_clear_any_policy);
         let mv = MaterializedView {
@@ -43236,6 +43240,7 @@ impl TrajectDb {
                 // nested statements (`EXECUTE`, view creation/refresh, `COPY TO`) never inherit it.
                 let taken_width_report = crate::query::executor::take_width_report();
                 let is_cacheable_select = use_query_cache
+                    && crate::query::executor::is_direct_read_context()
                     && eff_branch.is_none()
                     && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
                     && !in_replicated_apply()
