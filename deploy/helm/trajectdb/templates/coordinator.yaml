@@ -176,6 +176,16 @@ spec:
             {{- end }}
             - --drain-secs
             - {{ include "trajectdb.uint" (dict "name" "engine.drainSecs" "value" .Values.engine.drainSecs) | quote }}
+            {{- range $name, $flag := dict "maxFaninMb" "--max-fanin-mb" "memoryLimitMb" "--coordinator-memory-limit-mb" }}
+            {{- $mib := include "trajectdb.uint" (dict "name" (printf "coordinator.%s" $name) "value" (get $.Values.coordinator $name)) }}
+            {{- if eq $mib "0" }}
+            {{- fail (printf "coordinator.%s must be at least 1 (MiB); leave it null for the server default" $name) }}
+            {{- end }}
+            {{- if $mib }}
+            - {{ $flag }}
+            - {{ $mib | quote }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: https
               containerPort: 4318

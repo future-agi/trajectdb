@@ -164,6 +164,14 @@ coordinator:
   # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
   workers: 32
+  # Most shard response data that one query may gather, in MiB of encoded rows (--max-fanin-mb).
+  # Null keeps the server default of 64. A query over the cap gets HTTP 413. Raise
+  # resources.limits.memory together with this value.
+  maxFaninMb: null
+  # Working memory of one distributed aggregate query, in MiB (--coordinator-memory-limit-mb). Null
+  # keeps the server default of 256. Shuffles and joins start to spill to disk at the smaller of this
+  # value and maxFaninMb, so raise both to give them more memory.
+  memoryLimitMb: null
   serviceType: ClusterIP
   minAvailable: 1
   # Custom tables replicated to every shard on coordinator INSERT so table-backed dictionaries
