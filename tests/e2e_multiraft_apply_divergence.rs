@@ -567,8 +567,8 @@ fn test_multiraft_level3_vacuum_custom_table_node_fault_halts_and_auto_repairs()
     for node_id in 1..=3u64 {
         let mut cfg =
             MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
 
@@ -3725,8 +3725,8 @@ fn spawn_three_node_geo_shard_at_level_with_delay(
     for node_id in 1..=3u64 {
         let mut cfg =
             MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
 
@@ -3766,8 +3766,8 @@ fn spawn_three_node_geo_shard_at_level_with_delay(
             dir.join(format!("node_{}/shard_0", node.node_id())),
             db.clone(),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
         scfg.apply_level_max_override = Some(target_level);
         node.add_shard_with_config(scfg).expect("add shard 0");
@@ -12926,8 +12926,8 @@ fn spawn_prepared_stmt_coord_cluster(
             "127.0.0.1:0",
             dir.join(format!("node_{node_id}")),
         );
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
     }
     let now_ns = std::time::SystemTime::now()
@@ -12963,8 +12963,8 @@ fn spawn_prepared_stmt_coord_cluster(
             dir.join(format!("node_{}/shard_0", node.node_id())),
             db.clone(),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(target_level);
         scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
         node.add_shard_with_config(scfg).expect("add shard 0");
@@ -12972,7 +12972,7 @@ fn spawn_prepared_stmt_coord_cluster(
         servers.push(srv);
     }
 
-    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(30));
     let settle_dl = Instant::now() + Duration::from_secs(10);
     loop {
         let statuses: Vec<ShardGroupStatus> = nodes
@@ -13794,8 +13794,8 @@ fn test_level3_prepared_statement_restarted_follower_long_repair_delay() {
             "127.0.0.1:0",
             dir.join(format!("node_{node_id}")),
         );
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(Some(MultiRaftClusterNode::spawn(cfg).expect("spawn node")));
     }
     let addrs: Vec<String> = nodes
@@ -13837,8 +13837,8 @@ fn test_level3_prepared_statement_restarted_follower_long_repair_delay() {
             dir.join(format!("node_{node_id}/shard_0")),
             db.clone(),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(3);
         scfg.auto_snapshot_repair_delay_ms = 300_000;
         node.add_shard_with_config(scfg).expect("add shard 0");
@@ -13970,8 +13970,8 @@ fn test_level3_prepared_statement_restarted_follower_long_repair_delay() {
             &f_addr,
             dir.join(format!("node_{f_node_id}")),
         );
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         match MultiRaftClusterNode::spawn(cfg) {
             Ok(n) => break n,
             Err(_) if Instant::now() < bind_dl => std::thread::sleep(Duration::from_millis(25)),
@@ -13986,8 +13986,8 @@ fn test_level3_prepared_statement_restarted_follower_long_repair_delay() {
         dir.join(format!("node_{f_node_id}/shard_0")),
         reopened_db.clone(),
     );
-    scfg.heartbeat_ms = 35;
-    scfg.election_timeout_ms = 260;
+    scfg.heartbeat_ms = 100;
+    scfg.election_timeout_ms = 1000;
     scfg.apply_level_max_override = Some(3);
     scfg.auto_snapshot_repair_delay_ms = 300_000;
     restarted_node

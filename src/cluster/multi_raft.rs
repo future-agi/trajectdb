@@ -174997,7 +174997,15 @@ mod shared_refusal_tests {
 
     #[test]
     fn prepared_statements_bound_params_not_stamped_8mib_cap_and_down_null_removal() {
-        let cluster = SrCluster::spawn("prep_unit_cap_down", [None, None, None], None, 60_000);
+        let cluster = SrCluster::spawn_with_options(
+            "prep_unit_cap_down",
+            [None, None, None],
+            None,
+            60_000,
+            None,
+            false,
+            2_000,
+        );
         cluster.wait_settled(Duration::from_secs(10));
         let hdrs = sr_admin_headers();
 

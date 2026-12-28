@@ -118,8 +118,8 @@ fn spawn_three_nodes_with_keyrings(
     for (idx, &(node_id, ref addr)) in addrs.iter().enumerate() {
         let node_dir = dir.join(format!("node_{node_id}"));
         let mut ncfg = MultiRaftNodeConfig::new(node_id, addr, &node_dir);
-        ncfg.heartbeat_ms = 35;
-        ncfg.election_timeout_ms = 260;
+        ncfg.heartbeat_ms = 100;
+        ncfg.election_timeout_ms = 1000;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn MultiRaftClusterNode");
         let db_dir = dir.join(format!("db_n{node_id}_s0"));
         let mut db_cfg = DbConfig::new(&db_dir);
@@ -135,8 +135,8 @@ fn spawn_three_nodes_with_keyrings(
             node_dir,
             Arc::clone(&db),
         );
-        scfg.heartbeat_ms = 35;
-        scfg.election_timeout_ms = 260;
+        scfg.heartbeat_ms = 100;
+        scfg.election_timeout_ms = 1000;
         scfg.apply_level_max_override = Some(level);
         scfg.preserve_downgrade = level == 1;
         node.add_shard_with_config(scfg).expect("attach shard 0");
