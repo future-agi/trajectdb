@@ -7442,7 +7442,23 @@ fn execute_high_card_u128_topk_2pass_bloom_gated(
     let cid0 = schema.columns[group_col_pair.0].col_id;
     let cid1 = schema.columns[group_col_pair.1].col_id;
     let is_unfiltered = pred_plan.is_empty();
-    let k0_only_filter: bool = if is_unfiltered && !active_segs.is_empty() {
+    // Pass 1, Pass 2A and the count-1 fill must share one duplicate hash per query. A segment
+    // that does not store both key columns (a JSON path absent from that file, for example) takes
+    // the general branches, which hash the key pair, so the first-key hash is only chosen when
+    // no such segment exists.
+    let all_segs_have_both_keys = active_segs.iter().filter(|s| s.row_count > 0).all(|seg| {
+        [cid0, cid1].iter().all(|cid| {
+            seg.cols_by_id.contains_key(cid)
+                && schema
+                    .col_cleared_before_seq
+                    .get(cid)
+                    .is_none_or(|&cs| cs <= seg.min_write_seq)
+        })
+    });
+    let k0_only_filter: bool = if is_unfiltered
+        && all_segs_have_both_keys
+        && !active_segs.is_empty()
+    {
         let s0 = active_segs[0];
         let rc0 = s0.row_count as usize;
         let cleared0 = schema
