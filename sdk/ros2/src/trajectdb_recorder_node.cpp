@@ -85,6 +85,13 @@ struct RecorderConfig {
     std::string robot_id = "robot-001";
     size_t max_ring_bytes = 32 * 1024 * 1024;
     int64_t max_ring_duration_ms = 30'000;
+    /// When true, apply `max_ring_bytes` and `max_ring_duration_ms` even when a stored or initial
+    /// OTA policy is active; when false (default), an active policy retains its own ring limits.
+    bool apply_ring_limits = false;
+    /// Maximum allowed past sensor timestamp lag (ms); 0 defaults to `max_ring_duration_ms`.
+    int64_t max_sensor_past_skew_ms = 0;
+    /// Maximum allowed future sensor timestamp lead (ms) before replacing with receipt time.
+    int64_t max_sensor_future_skew_ms = 5'000;
     bool wal_sync = false;
     size_t wal_checkpoint_threshold_bytes = 0;
     size_t max_store_bytes = 256 * 1024 * 1024;
@@ -96,11 +103,65 @@ struct RecorderConfig {
 
 namespace detail_ros2 {
 
-// Use the node clock for uninitialised or out-of-domain sensor stamps. A
-// device clock jump must not advance the ring beyond the node's flush clock.
-inline int64_t sensor_time_ms(int64_t stamp, int64_t now) {
-    constexpr int64_t tolerance = 1'000;
-    return stamp > 0 && stamp >= now - tolerance && stamp <= now + tolerance ? stamp : now;
+struct NormalizedSensorTime {
+    int64_t timestamp_ms = 0;
+    bool replaced = false;
+    int64_t original_stamp_ms = 0;
+};
+
+// Normalize sensor timestamps against configurable past/future skew bounds so delayed in-ring
+// sensor pipelines (e.g. camera/LiDAR) preserve accurate event timing while gross device clock
+// jumps fall back to the node receipt clock and record `original_stamp_ms`.
+inline NormalizedSensorTime normalize_sensor_time_ms(
+    int64_t stamp,
+    int64_t now,
+    int64_t max_past_skew_ms,
+    int64_t max_future_skew_ms
+) {
+    const int64_t past = std::max<int64_t>(0, max_past_skew_ms);
+    const int64_t future = std::max<int64_t>(0, max_future_skew_ms);
+    const int64_t min_ok =
+        now > std::numeric_limits<int64_t>::min() + past ? now - past : std::numeric_limits<int64_t>::min();
+    const int64_t max_ok =
+        now < std::numeric_limits<int64_t>::max() - future ? now + future : std::numeric_limits<int64_t>::max();
+    if (stamp > 0 && stamp >= min_ok && stamp <= max_ok) {
+        return NormalizedSensorTime{stamp, false, stamp};
+    }
+    return NormalizedSensorTime{now, true, stamp};
+}
+
+// Convenience overload preserving symmetric tolerance behavior for direct callers.
+inline int64_t sensor_time_ms(
+    int64_t stamp,
+    int64_t now,
+    int64_t max_past_skew_ms = 1'000,
+    int64_t max_future_skew_ms = 1'000
+) {
+    return normalize_sensor_time_ms(stamp, now, max_past_skew_ms, max_future_skew_ms).timestamp_ms;
+}
+
+inline std::string normalize_clip_id(std::string_view raw) {
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r')) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start &&
+           (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r')) {
+        --end;
+    }
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 // ROS strings may contain arbitrary bytes. Keep valid UTF-8, including
@@ -218,8 +279,15 @@ public:
             return EdgeError{ErrorCode::InvalidArgument, "upload_budget_bytes must be > 0"};
         }
 
-        if (cfg.upload_ack_timeout.count() <= 0) {
-            return EdgeError{ErrorCode::InvalidArgument, "upload_ack_timeout_ms must be > 0"};
+        if (cfg.max_sensor_past_skew_ms < 0 || cfg.max_sensor_future_skew_ms < 0) {
+            return EdgeError{ErrorCode::InvalidArgument, "sensor skew bounds must be >= 0"};
+        }
+        constexpr auto kMaxAckTimeout = std::chrono::hours(24);
+        if (cfg.upload_ack_timeout.count() <= 0 || cfg.upload_ack_timeout > kMaxAckTimeout) {
+            return EdgeError{
+                ErrorCode::InvalidArgument,
+                "upload_ack_timeout_ms must be between 1 ms and 86400000 ms (24 hours)"
+            };
         }
         auto key_res = detail_ros2::resolve_encryption_key_hex(cfg);
         if (!key_res) return key_res.error();
@@ -249,21 +317,34 @@ public:
         if (!budget) return budget.error();
         auto stored = db.flight_stats();
         if (!stored) return stored.error();
-        if (!detail::extract_json_i64(stored.value(), "active_policy_version")) {
+        const bool had_active_policy =
+            detail::extract_json_i64(stored.value(), "active_policy_version").has_value();
+        if (!had_active_policy) {
             auto fc = db.flight_configure(cfg.max_ring_bytes, cfg.max_ring_duration_ms);
             if (!fc) return fc.error();
         }
 
+        std::string startup_policy_notice;
         if (!cfg.initial_policy_json.empty()) {
             auto pol = db.flight_deploy_policy_json(cfg.initial_policy_json);
             if (!pol) {
                 // A persistent recorder may have a newer OTA policy than the startup parameter.
                 if (pol.error().message.find("anti-rollback") == std::string::npos) return pol.error();
                 auto state = db.flight_stats();
-                if (!state || !detail::extract_json_i64(state.value(), "active_policy_version")) {
+                const auto active_ver =
+                    state ? detail::extract_json_i64(state.value(), "active_policy_version") : std::nullopt;
+                if (!active_ver.has_value()) {
                     return pol.error();
                 }
+                startup_policy_notice =
+                    "retained stored OTA policy version " + std::to_string(*active_ver) +
+                    "; skipped startup initial_policy_json (" + pol.error().message + ")";
             }
+        }
+
+        if (cfg.apply_ring_limits) {
+            auto fc = db.flight_configure(cfg.max_ring_bytes, cfg.max_ring_duration_ms);
+            if (!fc) return fc.error();
         }
 
         // Scrub any plaintext key from stored config so `cfg_` NEVER retains secret key bytes!
@@ -278,7 +359,7 @@ public:
         }
 
         return std::unique_ptr<TrajectDbRecorderCore>(
-            new TrajectDbRecorderCore(std::move(sanitized_cfg), std::move(db))
+            new TrajectDbRecorderCore(std::move(sanitized_cfg), std::move(db), std::move(startup_policy_notice))
         );
     }
 
@@ -287,77 +368,58 @@ public:
         return db_.flight_deploy_policy_json(policy_json);
     }
 
+    [[nodiscard]] detail_ros2::NormalizedSensorTime normalize_sensor_timestamp(
+        int64_t sensor_stamp_ms,
+        int64_t node_now_ms
+    ) const noexcept {
+        const int64_t past_skew =
+            cfg_.max_sensor_past_skew_ms > 0 ? cfg_.max_sensor_past_skew_ms : cfg_.max_ring_duration_ms;
+        return detail_ros2::normalize_sensor_time_ms(
+            sensor_stamp_ms,
+            node_now_ms,
+            past_skew,
+            cfg_.max_sensor_future_skew_ms
+        );
+    }
+
     [[nodiscard]] Result<std::string> on_imu(int64_t timestamp_ms, const ImuSample& sample) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!std::isfinite(sample.accel_x) || !std::isfinite(sample.accel_y) || !std::isfinite(sample.accel_z) ||
-            !std::isfinite(sample.gyro_x) || !std::isfinite(sample.gyro_y) || !std::isfinite(sample.gyro_z)) {
-            return detail::non_finite("imu");
-        }
-        const std::array<float, 6> vec{
-            static_cast<float>(sample.accel_x),
-            static_cast<float>(sample.accel_y),
-            static_cast<float>(sample.accel_z),
-            static_cast<float>(sample.gyro_x),
-            static_cast<float>(sample.gyro_y),
-            static_cast<float>(sample.gyro_z),
-        };
-        auto sensor_rc = db_.ingest_sensor_frame(
-            cfg_.episode_id,
-            static_cast<uint64_t>(std::max<int64_t>(0, timestamp_ms)),
-            "imu",
-            vec
+        return on_imu_impl(timestamp_ms, std::nullopt, sample);
+    }
+
+    [[nodiscard]] Result<std::string> on_imu_at(
+        int64_t sensor_stamp_ms,
+        int64_t node_now_ms,
+        const ImuSample& sample,
+        bool* timestamp_replaced = nullptr
+    ) {
+        const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
+        if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        return on_imu_impl(
+            norm.timestamp_ms,
+            norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            sample
         );
-        // Capacity errors still allow a recorder event. Invalid samples must
-        // stop before formatting the payload or ingesting a flight frame.
-        if (!sensor_rc && sensor_rc.error().code == ErrorCode::InvalidArgument) {
-            return sensor_rc.error();
-        }
-        const double accel_mag = std::sqrt(
-            sample.accel_x * sample.accel_x +
-            sample.accel_y * sample.accel_y +
-            sample.accel_z * sample.accel_z
-        );
-        const std::string payload =
-            "imu:" + detail::format_number(sample.accel_x) + "," +
-            detail::format_number(sample.accel_y) + "," +
-            detail::format_number(sample.accel_z);
-        auto recorded = db_.flight_ingest_frame_text(
-            timestamp_ms,
-            "imu",
-            payload,
-            {
-                {"imu_accel_mag_mps2", accel_mag},
-                {"imu_accel_x", sample.accel_x},
-                {"imu_gyro_z", sample.gyro_z},
-            }
-        );
-        if (!recorded) return recorded.error();
-        if (!sensor_rc) return sensor_rc.error();
-        return recorded;
     }
 
     [[nodiscard]] Result<std::string> on_odometry(
         int64_t timestamp_ms,
         const OdometrySample& odom
     ) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const double speed = std::hypot(odom.vel_x, odom.vel_y);
-        if (!std::isfinite(odom.pos_x) || !std::isfinite(odom.pos_y) || !std::isfinite(odom.pos_z) ||
-            !std::isfinite(odom.vel_x) || !std::isfinite(odom.vel_y) || !std::isfinite(odom.yaw_rate_rps) ||
-            !std::isfinite(speed)) {
-            return detail::non_finite("odometry");
-        }
-        const std::string payload =
-            "odom:" + detail::format_number(odom.pos_x) + "," +
-            detail::format_number(odom.pos_y) + ",v=" + detail::format_number(speed);
-        return db_.flight_ingest_frame_text(
-            timestamp_ms,
-            "can_bus",
-            payload,
-            {
-                {"ego_speed_mps", speed},
-                {"yaw_rate_rps", odom.yaw_rate_rps},
-            }
+        return on_odometry_impl(timestamp_ms, std::nullopt, odom);
+    }
+
+    [[nodiscard]] Result<std::string> on_odometry_at(
+        int64_t sensor_stamp_ms,
+        int64_t node_now_ms,
+        const OdometrySample& odom,
+        bool* timestamp_replaced = nullptr
+    ) {
+        const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
+        if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        return on_odometry_impl(
+            norm.timestamp_ms,
+            norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            odom
         );
     }
 
@@ -369,24 +431,30 @@ public:
         std::span<const std::byte> image_bytes,
         std::string_view format = "rgba8"
     ) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto recorded = db_.flight_ingest_frame(
-            timestamp_ms,
-            "camera:" + std::to_string(camera_id),
+        return on_camera_frame_impl(timestamp_ms, std::nullopt, camera_id, width, height, image_bytes, format);
+    }
+
+    [[nodiscard]] Result<std::string> on_camera_frame_at(
+        int64_t sensor_stamp_ms,
+        int64_t node_now_ms,
+        uint8_t camera_id,
+        uint32_t width,
+        uint32_t height,
+        std::span<const std::byte> image_bytes,
+        std::string_view format = "rgba8",
+        bool* timestamp_replaced = nullptr
+    ) {
+        const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
+        if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        return on_camera_frame_impl(
+            norm.timestamp_ms,
+            norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            camera_id,
+            width,
+            height,
             image_bytes,
-            {
-                {"camera_width", static_cast<double>(width)},
-                {"camera_height", static_cast<double>(height)},
-            },
-            camera_id
+            format
         );
-        if (!image_bytes.empty() && width > 0 && height > 0) {
-            auto f_res = db_.put_frame(image_bytes, width, height, last_camera_hash_[camera_id], format);
-            if (!recorded) return recorded.error();
-            if (!f_res) return f_res.error();
-            last_camera_hash_[camera_id] = f_res.value();
-        }
-        return recorded;
     }
 
     [[nodiscard]] Result<std::string> on_lidar_scan(
@@ -395,15 +463,25 @@ public:
         double min_obstacle_dist_m,
         double ttc_s
     ) {
-        std::lock_guard<std::mutex> lk(mu_);
-        return db_.flight_ingest_frame(
-            timestamp_ms,
-            "lidar",
+        return on_lidar_scan_impl(timestamp_ms, std::nullopt, pointcloud_bytes, min_obstacle_dist_m, ttc_s);
+    }
+
+    [[nodiscard]] Result<std::string> on_lidar_scan_at(
+        int64_t sensor_stamp_ms,
+        int64_t node_now_ms,
+        std::span<const std::byte> pointcloud_bytes,
+        double min_obstacle_dist_m,
+        double ttc_s,
+        bool* timestamp_replaced = nullptr
+    ) {
+        const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
+        if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        return on_lidar_scan_impl(
+            norm.timestamp_ms,
+            norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
             pointcloud_bytes,
-            {
-                {"min_obstacle_dist_m", min_obstacle_dist_m},
-                {"ttc_s", ttc_s},
-            }
+            min_obstacle_dist_m,
+            ttc_s
         );
     }
 
@@ -485,44 +563,108 @@ public:
         return count;
     }
 
+    struct QueueLossDelta {
+        int64_t dropped = 0;
+        int64_t evicted = 0;
+    };
+
+    [[nodiscard]] Result<QueueLossDelta> poll_queue_loss_deltas() {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto stats = db_.flight_stats();
+        if (!stats) return stats.error();
+        const int64_t dropped =
+            detail::extract_json_i64(stats.value(), "clips_dropped_low_priority").value_or(0);
+        const int64_t evicted =
+            detail::extract_json_i64(stats.value(), "clips_evicted_low_priority").value_or(0);
+        QueueLossDelta delta{
+            dropped > last_dropped_ ? dropped - last_dropped_ : 0,
+            evicted > last_evicted_ ? evicted - last_evicted_ : 0,
+        };
+        last_dropped_ = dropped;
+        last_evicted_ = evicted;
+        return delta;
+    }
+
+    [[nodiscard]] const std::string& startup_policy_notice() const noexcept {
+        return startup_policy_notice_;
+    }
+
     [[nodiscard]] Result<std::vector<FlightClip>> drain_encrypted_clips(size_t max_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
         auto clips = db_.flight_drain_clips(max_bytes);
         if (!clips || max_bytes == 0) return clips;
-        if (clips.value().empty()) {
+        constexpr size_t max_clip_bytes = 128 * 1024 * 1024;
+        if (max_bytes < max_clip_bytes && (clips.value().empty() || clips.value()[0].priority > 0)) {
             auto state = db_.flight_stats();
             if (!state) return state.error();
-            const auto queued = detail::extract_json_i64(state.value(), "upload_queue_bytes").value_or(0);
-            // When nothing fits, each remaining clip is larger than the
-            // previous budget. Doubling can therefore select at most one.
-            constexpr size_t max_clip_bytes = 128 * 1024 * 1024;
-            while (clips.value().empty() && max_bytes < max_clip_bytes &&
-                   queued > static_cast<int64_t>(max_bytes)) {
-                max_bytes = std::min(max_clip_bytes, max_bytes * 2);
-                clips = db_.flight_drain_clips(max_bytes);
-                if (!clips) return clips.error();
+            const auto queued_bytes =
+                detail::extract_json_i64(state.value(), "upload_queue_bytes").value_or(0);
+            const auto queued_clips =
+                detail::extract_json_i64(state.value(), "upload_queue_clips").value_or(0);
+            if (clips.value().empty()) {
+                size_t probe = max_bytes;
+                while (clips.value().empty() && probe < max_clip_bytes &&
+                       queued_clips > 0 && queued_bytes > static_cast<int64_t>(probe)) {
+                    probe = probe > max_clip_bytes / 2 ? max_clip_bytes : probe * 2;
+                    clips = db_.flight_drain_clips(probe);
+                    if (!clips) return clips.error();
+                }
+            } else if (queued_clips > 0 && queued_bytes > static_cast<int64_t>(max_bytes)) {
+                // Ensure an oversized higher-priority clip (e.g. P0) is not starved behind
+                // smaller lower-priority clips that fit within `max_bytes`.
+                const uint8_t baseline_priority = clips.value()[0].priority;
+                size_t probe = max_bytes;
+                std::vector<FlightClip> probe_clips;
+                while (probe < max_clip_bytes && queued_bytes > static_cast<int64_t>(probe)) {
+                    probe = probe > max_clip_bytes / 2 ? max_clip_bytes : probe * 2;
+                    auto escalated = db_.flight_drain_clips(probe);
+                    if (!escalated) return escalated.error();
+                    if (!escalated.value().empty()) {
+                        probe_clips = std::move(escalated.value());
+                        break;
+                    }
+                }
+                if (!probe_clips.empty() && probe_clips[0].priority < baseline_priority) {
+                    for (const auto& lower : clips.value()) {
+                        (void)db_.flight_nack_clip(lower.clip_id);
+                    }
+                    for (size_t i = 1; i < probe_clips.size(); ++i) {
+                        (void)db_.flight_nack_clip(probe_clips[i].clip_id);
+                    }
+                    clips.value().clear();
+                    clips.value().push_back(std::move(probe_clips[0]));
+                } else if (!probe_clips.empty()) {
+                    for (const auto& extra : probe_clips) {
+                        (void)db_.flight_nack_clip(extra.clip_id);
+                    }
+                }
             }
         }
         const auto now = Clock::now();
-        for (const auto& clip : clips.value()) in_flight_[clip.clip_id] = now;
+        for (const auto& clip : clips.value()) {
+            in_flight_[detail_ros2::normalize_clip_id(clip.clip_id)] = now;
+        }
         return clips;
     }
 
     [[nodiscard]] Result<bool> ack_clip(std::string_view clip_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it = in_flight_.find(clip_id);
-        if (it == in_flight_.end()) return false;
-        auto result = db_.flight_ack_clip(clip_id);
-        if (result) in_flight_.erase(it);
+        const std::string norm = detail_ros2::normalize_clip_id(clip_id);
+        if (norm.empty()) return false;
+        // Delegate directly to persistent engine state after ASCII-lowercase normalization so
+        // uppercase ACKs, late ACKs after requeue timeout, and post-restart ACKs all succeed
+        // while unknown or already-acknowledged IDs still return false.
+        auto result = db_.flight_ack_clip(norm);
+        if (result) in_flight_.erase(norm);
         return result;
     }
 
     [[nodiscard]] Result<bool> nack_clip(std::string_view clip_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it = in_flight_.find(clip_id);
-        if (it == in_flight_.end()) return false;
-        auto result = db_.flight_nack_clip(clip_id);
-        if (result) in_flight_.erase(it);
+        const std::string norm = detail_ros2::normalize_clip_id(clip_id);
+        if (norm.empty()) return false;
+        auto result = db_.flight_nack_clip(norm);
+        if (result) in_flight_.erase(norm);
         return result;
     }
 
@@ -576,11 +718,142 @@ public:
     }
 
 private:
-    TrajectDbRecorderCore(RecorderConfig cfg, EdgeDb db)
-        : cfg_(std::move(cfg)), db_(std::move(db)) {}
+    TrajectDbRecorderCore(RecorderConfig cfg, EdgeDb db, std::string startup_policy_notice)
+        : cfg_(std::move(cfg)),
+          db_(std::move(db)),
+          startup_policy_notice_(std::move(startup_policy_notice)) {}
+
+    [[nodiscard]] Result<std::string> on_imu_impl(
+        int64_t timestamp_ms,
+        std::optional<int64_t> original_stamp_ms,
+        const ImuSample& sample
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!std::isfinite(sample.accel_x) || !std::isfinite(sample.accel_y) || !std::isfinite(sample.accel_z) ||
+            !std::isfinite(sample.gyro_x) || !std::isfinite(sample.gyro_y) || !std::isfinite(sample.gyro_z)) {
+            return detail::non_finite("imu");
+        }
+        const std::array<float, 6> vec{
+            static_cast<float>(sample.accel_x),
+            static_cast<float>(sample.accel_y),
+            static_cast<float>(sample.accel_z),
+            static_cast<float>(sample.gyro_x),
+            static_cast<float>(sample.gyro_y),
+            static_cast<float>(sample.gyro_z),
+        };
+        auto sensor_rc = db_.ingest_sensor_frame(
+            cfg_.episode_id,
+            static_cast<uint64_t>(std::max<int64_t>(0, timestamp_ms)),
+            "imu",
+            vec
+        );
+        if (!sensor_rc && sensor_rc.error().code == ErrorCode::InvalidArgument) {
+            return sensor_rc.error();
+        }
+        const double accel_mag = std::sqrt(
+            sample.accel_x * sample.accel_x +
+            sample.accel_y * sample.accel_y +
+            sample.accel_z * sample.accel_z
+        );
+        const std::string payload =
+            "imu:" + detail::format_number(sample.accel_x) + "," +
+            detail::format_number(sample.accel_y) + "," +
+            detail::format_number(sample.accel_z);
+        std::map<std::string, double> metrics{
+            {"imu_accel_mag_mps2", accel_mag},
+            {"imu_accel_x", sample.accel_x},
+            {"imu_gyro_z", sample.gyro_z},
+        };
+        if (original_stamp_ms.has_value()) {
+            metrics["original_stamp_ms"] = static_cast<double>(*original_stamp_ms);
+        }
+        auto recorded = db_.flight_ingest_frame_text(timestamp_ms, "imu", payload, metrics);
+        if (!recorded) return recorded.error();
+        if (!sensor_rc) return sensor_rc.error();
+        return recorded;
+    }
+
+    [[nodiscard]] Result<std::string> on_odometry_impl(
+        int64_t timestamp_ms,
+        std::optional<int64_t> original_stamp_ms,
+        const OdometrySample& odom
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const double speed = std::hypot(odom.vel_x, odom.vel_y);
+        if (!std::isfinite(odom.pos_x) || !std::isfinite(odom.pos_y) || !std::isfinite(odom.pos_z) ||
+            !std::isfinite(odom.vel_x) || !std::isfinite(odom.vel_y) || !std::isfinite(odom.yaw_rate_rps) ||
+            !std::isfinite(speed)) {
+            return detail::non_finite("odometry");
+        }
+        const std::string payload =
+            "odom:" + detail::format_number(odom.pos_x) + "," +
+            detail::format_number(odom.pos_y) + ",v=" + detail::format_number(speed);
+        std::map<std::string, double> metrics{
+            {"ego_speed_mps", speed},
+            {"yaw_rate_rps", odom.yaw_rate_rps},
+        };
+        if (original_stamp_ms.has_value()) {
+            metrics["original_stamp_ms"] = static_cast<double>(*original_stamp_ms);
+        }
+        return db_.flight_ingest_frame_text(timestamp_ms, "can_bus", payload, metrics);
+    }
+
+    [[nodiscard]] Result<std::string> on_camera_frame_impl(
+        int64_t timestamp_ms,
+        std::optional<int64_t> original_stamp_ms,
+        uint8_t camera_id,
+        uint32_t width,
+        uint32_t height,
+        std::span<const std::byte> image_bytes,
+        std::string_view format
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::map<std::string, double> metrics{
+            {"camera_width", static_cast<double>(width)},
+            {"camera_height", static_cast<double>(height)},
+        };
+        if (original_stamp_ms.has_value()) {
+            metrics["original_stamp_ms"] = static_cast<double>(*original_stamp_ms);
+        }
+        auto recorded = db_.flight_ingest_frame(
+            timestamp_ms,
+            "camera:" + std::to_string(camera_id),
+            image_bytes,
+            metrics,
+            camera_id
+        );
+        if (!image_bytes.empty() && width > 0 && height > 0) {
+            auto f_res = db_.put_frame(image_bytes, width, height, last_camera_hash_[camera_id], format);
+            if (!recorded) return recorded.error();
+            if (!f_res) return f_res.error();
+            last_camera_hash_[camera_id] = f_res.value();
+        }
+        return recorded;
+    }
+
+    [[nodiscard]] Result<std::string> on_lidar_scan_impl(
+        int64_t timestamp_ms,
+        std::optional<int64_t> original_stamp_ms,
+        std::span<const std::byte> pointcloud_bytes,
+        double min_obstacle_dist_m,
+        double ttc_s
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::map<std::string, double> metrics{
+            {"min_obstacle_dist_m", min_obstacle_dist_m},
+            {"ttc_s", ttc_s},
+        };
+        if (original_stamp_ms.has_value()) {
+            metrics["original_stamp_ms"] = static_cast<double>(*original_stamp_ms);
+        }
+        return db_.flight_ingest_frame(timestamp_ms, "lidar", pointcloud_bytes, metrics);
+    }
 
     RecorderConfig cfg_;
     EdgeDb db_;
+    std::string startup_policy_notice_;
+    int64_t last_dropped_ = 0;
+    int64_t last_evicted_ = 0;
     std::map<uint8_t, std::string> last_camera_hash_;
     std::map<std::string, Clock::time_point, std::less<>> in_flight_;
     std::mutex mu_;
@@ -604,8 +877,12 @@ public:
             declare_parameter<std::string>("encryption_key_env", "TRAJECTDB_ENCRYPTION_KEY_HEX");
         cfg.allow_plaintext = declare_parameter<bool>("allow_plaintext", false);
         allow_plaintext_ = cfg.allow_plaintext;
-        cfg.upload_ack_timeout = std::chrono::milliseconds(
-            declare_parameter<int64_t>("upload_ack_timeout_ms", 30'000));
+        const int64_t raw_ack_timeout_ms =
+            declare_parameter<int64_t>("upload_ack_timeout_ms", 30'000);
+        if (raw_ack_timeout_ms <= 0 || raw_ack_timeout_ms > 86'400'000) {
+            throw std::invalid_argument("upload_ack_timeout_ms must be between 1 and 86400000");
+        }
+        cfg.upload_ack_timeout = std::chrono::milliseconds(raw_ack_timeout_ms);
         cfg.episode_id = declare_parameter<std::string>("episode_id", "ros2_live");
         cfg.fleet_id = declare_parameter<std::string>("fleet_id", "fleet-ros2");
         cfg.robot_id = declare_parameter<std::string>("robot_id", "robot-001");
@@ -623,6 +900,15 @@ public:
             throw std::invalid_argument("max_ring_duration_ms parameter must be > 0");
         }
         cfg.max_ring_duration_ms = raw_ring_duration_ms;
+        cfg.apply_ring_limits = declare_parameter<bool>("apply_ring_limits", false);
+
+        const int64_t raw_past_skew = declare_parameter<int64_t>("max_sensor_past_skew_ms", 0);
+        const int64_t raw_future_skew = declare_parameter<int64_t>("max_sensor_future_skew_ms", 5'000);
+        if (raw_past_skew < 0 || raw_future_skew < 0) {
+            throw std::invalid_argument("sensor skew parameters must be >= 0");
+        }
+        cfg.max_sensor_past_skew_ms = raw_past_skew;
+        cfg.max_sensor_future_skew_ms = raw_future_skew;
 
         cfg.wal_sync = declare_parameter<bool>("wal_sync", false);
         const auto checkpoint = declare_parameter<int64_t>("wal_checkpoint_threshold_bytes", 0);
@@ -660,6 +946,19 @@ public:
         } else {
             throw std::runtime_error("Recorder encryption is required");
         }
+        if (!core_->startup_policy_notice().empty()) {
+            RCLCPP_WARN(get_logger(), "Startup policy notice: %s", core_->startup_policy_notice().c_str());
+        }
+        if (auto st = core_->flight_stats()) {
+            const auto eff_bytes = detail::extract_json_i64(st.value(), "max_ring_bytes").value_or(0);
+            const auto eff_ms = detail::extract_json_i64(st.value(), "max_ring_duration_ms").value_or(0);
+            RCLCPP_INFO(
+                get_logger(),
+                "Effective flight ring limits: max_ring_bytes=%lld max_ring_duration_ms=%lld",
+                static_cast<long long>(eff_bytes),
+                static_cast<long long>(eff_ms)
+            );
+        }
 
         const auto imu_topic = declare_parameter<std::string>("imu_topic", "/imu/data");
         const auto odom_topic = declare_parameter<std::string>("odom_topic", "/odom");
@@ -681,6 +980,12 @@ public:
                 auto r = core_->ack_clip(msg->data);
                 if (!r) {
                     RCLCPP_WARN(get_logger(), "Clip ACK error: %s", r.error().message.c_str());
+                } else if (!r.value()) {
+                    RCLCPP_WARN(
+                        get_logger(),
+                        "Clip ACK ignored for '%s' (already acknowledged or unknown clip_id)",
+                        msg->data.c_str()
+                    );
                 }
             });
 
@@ -710,7 +1015,9 @@ public:
                     msg->angular_velocity.y,
                     msg->angular_velocity.z,
                 };
-                auto r = core_->on_imu(stamp_to_ms(msg->header.stamp), s);
+                bool replaced = false;
+                auto r = core_->on_imu_at(raw_stamp_to_ms(msg->header.stamp), now_ms(), s, &replaced);
+                if (replaced) warn_replaced_stamp();
                 if (!r) RCLCPP_WARN(get_logger(), "IMU ingest error: %s", r.error().message.c_str());
             });
 
@@ -725,7 +1032,9 @@ public:
                     msg->twist.twist.linear.y,
                     msg->twist.twist.angular.z,
                 };
-                auto r = core_->on_odometry(stamp_to_ms(msg->header.stamp), o);
+                bool replaced = false;
+                auto r = core_->on_odometry_at(raw_stamp_to_ms(msg->header.stamp), now_ms(), o, &replaced);
+                if (replaced) warn_replaced_stamp();
                 if (!r) RCLCPP_WARN(get_logger(), "Odometry ingest error: %s", r.error().message.c_str());
             });
 
@@ -735,9 +1044,11 @@ public:
                 std::span<const std::byte> bytes(
                     reinterpret_cast<const std::byte*>(msg->data.data()), msg->data.size()
                 );
-                auto r = core_->on_camera_frame(
-                    stamp_to_ms(msg->header.stamp), 0, msg->width, msg->height, bytes, msg->encoding
+                bool replaced = false;
+                auto r = core_->on_camera_frame_at(
+                    raw_stamp_to_ms(msg->header.stamp), now_ms(), 0, msg->width, msg->height, bytes, msg->encoding, &replaced
                 );
+                if (replaced) warn_replaced_stamp();
                 if (!r) RCLCPP_WARN(get_logger(), "Camera ingest error: %s", r.error().message.c_str());
             });
 
@@ -747,7 +1058,11 @@ public:
                 std::span<const std::byte> bytes(
                     reinterpret_cast<const std::byte*>(msg->data.data()), msg->data.size()
                 );
-                auto r = core_->on_lidar_scan(stamp_to_ms(msg->header.stamp), bytes, 10.0, 5.0);
+                bool replaced = false;
+                auto r = core_->on_lidar_scan_at(
+                    raw_stamp_to_ms(msg->header.stamp), now_ms(), bytes, 10.0, 5.0, &replaced
+                );
+                if (replaced) warn_replaced_stamp();
                 if (!r) RCLCPP_WARN(get_logger(), "LiDAR ingest error: %s", r.error().message.c_str());
             });
 
@@ -793,15 +1108,22 @@ public:
     }
 
 private:
-    int64_t stamp_to_ms(const builtin_interfaces::msg::Time& stamp) {
-        const auto supplied = static_cast<int64_t>(stamp.sec) * 1000LL +
-                              static_cast<int64_t>(stamp.nanosec) / 1'000'000LL;
-        const auto timestamp = detail_ros2::sensor_time_ms(supplied, now().nanoseconds() / 1'000'000);
-        if (timestamp != supplied) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                                 "Using receipt time for a sensor stamp outside the node clock range");
-        }
-        return timestamp;
+    static int64_t raw_stamp_to_ms(const builtin_interfaces::msg::Time& stamp) {
+        return static_cast<int64_t>(stamp.sec) * 1000LL +
+               static_cast<int64_t>(stamp.nanosec) / 1'000'000LL;
+    }
+
+    int64_t now_ms() {
+        return now().nanoseconds() / 1'000'000;
+    }
+
+    void warn_replaced_stamp() {
+        RCLCPP_WARN_THROTTLE(
+            get_logger(),
+            *get_clock(),
+            5000,
+            "Using receipt time for a sensor stamp outside configured skew bounds (original_stamp_ms preserved)"
+        );
     }
 
     void drain_and_publish_clips() {
@@ -811,14 +1133,16 @@ private:
         } else if (expired.value()) {
             RCLCPP_WARN(get_logger(), "Requeued %zu clips awaiting confirmation", expired.value());
         }
-        auto stats = core_->flight_stats();
-        if (stats) {
-            const auto dropped = detail::extract_json_i64(stats.value(), "clips_dropped_low_priority").value_or(0);
-            if (dropped > last_dropped_) {
-                RCLCPP_WARN(get_logger(), "Recorder dropped %lld clips since the previous check",
-                            static_cast<long long>(dropped - last_dropped_));
+        auto deltas = core_->poll_queue_loss_deltas();
+        if (deltas) {
+            if (deltas.value().dropped > 0) {
+                RCLCPP_WARN(get_logger(), "Recorder dropped %lld low-priority clips since the previous check",
+                            static_cast<long long>(deltas.value().dropped));
             }
-            last_dropped_ = dropped;
+            if (deltas.value().evicted > 0) {
+                RCLCPP_WARN(get_logger(), "Recorder evicted %lld low-priority clips for urgent triggers since the previous check",
+                            static_cast<long long>(deltas.value().evicted));
+            }
         }
         // Never drain or acknowledge clips when zero upload subscribers are connected!
         if (!clip_pub_ || clip_pub_->get_subscription_count() == 0) {
@@ -866,7 +1190,6 @@ private:
     size_t upload_budget_bytes_ = 2 * 1024 * 1024;
     bool require_upload_ack_ = true;
     bool allow_plaintext_ = false;
-    int64_t last_dropped_ = 0;
     rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr clip_pub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr clip_ack_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr clip_nack_sub_;
@@ -1167,6 +1490,126 @@ int main() {
         require(clips.size() == 1 && clips[0].primary_rule_id == "p0_disengage"
                 && clips[0].priority == 0 && clips[0].frame_count == 2,
                 "recorder must retain refused camera and disengagement frames");
+    }
+
+
+    // Hardening checks: (case-insensitive/late/post-restart ACK), (explicit ring limits
+    // & startup policy notice), (production sensor timestamp normalization), (oversized P0 over P2),
+    // (clips_evicted_low_priority deltas), and bounded upload_ack_timeout.
+    {
+        RecorderConfig base_cfg = cfg;
+        base_cfg.max_store_bytes = 256 * 1024 * 1024;
+
+        // upload_ack_timeout > 24h rejected.
+        RecorderConfig bad_timeout = base_cfg;
+        bad_timeout.db_path = (tmp_dir / "bad_timeout.tedge").string();
+        bad_timeout.upload_ack_timeout = std::chrono::hours(25);
+        require(!TrajectDbRecorderCore::create(bad_timeout), "upload_ack_timeout > 24h must fail");
+
+        // explicit apply_ring_limits overrides active policy ring duration; anti-rollback notice recorded.
+        RecorderConfig override_cfg = base_cfg;
+        override_cfg.db_path = (tmp_dir / "ros2_robot.tedge").string();
+        override_cfg.apply_ring_limits = true;
+        override_cfg.max_ring_duration_ms = 45'000;
+        auto ov_core = TrajectDbRecorderCore::create(override_cfg).value();
+        auto ov_state = ov_core->flight_stats().value();
+        require(detail::extract_json_i64(ov_state, "max_ring_duration_ms") == 45'000,
+                "explicit apply_ring_limits must override stored policy ring duration");
+        require(!ov_core->startup_policy_notice().empty(),
+                "anti-rollback skipped startup policy must populate startup_policy_notice");
+
+        // production on_camera_frame_at preserves 1.5s delayed frame; on_imu_at replaces far-future stamp.
+        bool cam_replaced = true;
+        std::vector<std::byte> delayed_cam(16, std::byte{0x11});
+        require(ov_core->on_camera_frame_at(100'000 - 1'500, 100'000, 0, 2, 2, delayed_cam, "rgba8", &cam_replaced).has_value(),
+                "1.5s delayed camera frame via on_camera_frame_at must succeed");
+        require(!cam_replaced, "1.5s delayed camera frame within ring duration must NOT be clobbered");
+
+        bool imu_replaced = false;
+        require(ov_core->on_imu_at(2'147'483'647'000LL, 100'500, ImuSample{0.1, 0.2, 9.81, 0.0, 0.0, 0.0}, &imu_replaced).has_value(),
+                "far-future IMU frame via on_imu_at must succeed with normalized receipt time");
+        require(imu_replaced, "far-future IMU stamp must be marked replaced");
+
+        // uppercase ACK, late ACK after requeue_expired, and unknown ACK returns false.
+        RecorderConfig ack_cfg = base_cfg;
+        ack_cfg.db_path = (tmp_dir / "ack_norm.tedge").string();
+        auto ack_core = TrajectDbRecorderCore::create(ack_cfg).value();
+        require(ack_core->on_disengagement(30'000, 8.5, 5.0, "ack_test").has_value(), "trigger ack_test clip");
+        require(ack_core->periodic_flush(32'000).has_value(), "close ack_test clip");
+        auto drained = ack_core->drain_encrypted_clips(1024 * 1024).value();
+        require(drained.size() == 1, "drain 1 clip for ACK test");
+        const auto cid = drained[0].clip_id;
+        // Expire in-flight lease so clip is requeued, then send late UPPERCASE ACK!
+        const auto t_exp = TrajectDbRecorderCore::Clock::now() + ack_cfg.upload_ack_timeout + std::chrono::seconds(1);
+        require(ack_core->requeue_expired(t_exp).value() == 1, "requeue expired clip");
+        std::string upper_cid = cid;
+        for (char& ch : upper_cid) {
+            if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        require(ack_core->ack_clip("  " + upper_cid + "\n").value(),
+                "late uppercase ACK after requeue_expired must still succeed");
+        require(!ack_core->ack_clip(cid).value(), "duplicate ACK after late ACK must return false");
+        require(!ack_core->ack_clip("0000000000000000000000000000000000000000000000000000000000000000").value(),
+                "unknown clip ACK must return false");
+        require(ack_core->drain_encrypted_clips(1024 * 1024).value().empty(),
+                "late-ACKed clip must not be re-delivered");
+
+        // Oversized P0 clip + small P2 clip -> drain with 1 MiB budget delivers oversized P0 FIRST!
+        RecorderConfig prio_cfg = base_cfg;
+        prio_cfg.db_path = (tmp_dir / "oversized_p0.tedge").string();
+        prio_cfg.max_ring_bytes = 16 * 1024 * 1024;
+        prio_cfg.upload_budget_bytes = 1 * 1024 * 1024;
+        prio_cfg.initial_policy_json =
+            R"({"policy_id":"prio-b5","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-b5",)"
+            R"("max_ring_bytes":16777216,"max_ring_duration_ms":30000,"compress_clips":false,"rules":[)"
+            R"({"rule_id":"p0_disengage","priority":0,"pre_trigger_ms":2000,"post_trigger_ms":500,)"
+            R"("cooldown_ms":100,"max_clips_per_hour":60,)"
+            R"("condition":{"type":"human_steering_override","min_torque_nm":4.5}},)"
+            R"({"rule_id":"p2_shadow","priority":2,"pre_trigger_ms":1000,"post_trigger_ms":500,)"
+            R"("cooldown_ms":100,"max_clips_per_hour":60,)"
+            R"("condition":{"type":"shadow_policy_divergence","min_l2":0.8,"consecutive_frames":2}}]})";
+        auto prio_core = TrajectDbRecorderCore::create(prio_cfg).value();
+        // Seal small P2 clip first
+        require(prio_core->on_shadow_policy_output(10'000, 0.95, "s1").has_value(), "p2 s1");
+        require(prio_core->on_shadow_policy_output(10'100, 0.95, "s2").has_value(), "p2 s2");
+        require(prio_core->periodic_flush(12'000).has_value(), "seal small p2 clip");
+        // Seal oversized (>2 MiB) P0 clip second
+        std::vector<std::byte> big_scan(2 * 1024 * 1024 + 262144, std::byte{0x5a});
+        require(prio_core->on_lidar_scan(20'000, big_scan, 9.0, 2.5).has_value(), "big scan");
+        require(prio_core->on_disengagement(20'500, 9.0, 5.0, "big_p0").has_value(), "big p0 trigger");
+        require(prio_core->periodic_flush(22'000).has_value(), "seal big p0 clip");
+
+        auto first_batch = prio_core->drain_encrypted_clips(1 * 1024 * 1024).value();
+        require(first_batch.size() == 1 && first_batch[0].priority == 0 &&
+                first_batch[0].tdfr_bytes.size() > 1 * 1024 * 1024,
+                "oversized P0 clip must be delivered before smaller P2 clip");
+        require(prio_core->ack_clip(first_batch[0].clip_id).value(), "ack big p0");
+        auto second_batch = prio_core->drain_encrypted_clips(1 * 1024 * 1024).value();
+        require(second_batch.size() == 1 && second_batch[0].priority == 2,
+                "smaller P2 clip must still be delivered after P0");
+
+        // clips_evicted_low_priority surfaced via poll_queue_loss_deltas().
+        RecorderConfig ev_cfg = base_cfg;
+        ev_cfg.db_path = (tmp_dir / "evict_b6.tedge").string();
+        ev_cfg.initial_policy_json =
+            R"({"policy_id":"evict-b6","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-b6",)"
+            R"("max_ring_bytes":1048576,"max_ring_duration_ms":30000,"max_frozen_clips":1,"rules":[)"
+            R"({"rule_id":"p0_disengage","priority":0,"pre_trigger_ms":1000,"post_trigger_ms":500,)"
+            R"("cooldown_ms":0,"max_clips_per_hour":60,)"
+            R"("condition":{"type":"human_steering_override","min_torque_nm":4.5}},)"
+            R"({"rule_id":"p2_shadow","priority":2,"pre_trigger_ms":1000,"post_trigger_ms":500,)"
+            R"("cooldown_ms":0,"max_clips_per_hour":60,)"
+            R"("condition":{"type":"shadow_policy_divergence","min_l2":0.8,"consecutive_frames":2}}]})";
+        auto ev_core = TrajectDbRecorderCore::create(ev_cfg).value();
+        require(ev_core->on_shadow_policy_output(10'000, 0.95, "e1").has_value(), "ev p2 1");
+        require(ev_core->on_shadow_policy_output(10'100, 0.95, "e2").has_value(), "ev p2 2");
+        require(ev_core->periodic_flush(12'000).has_value(), "seal ev p2");
+        auto ev_p2 = ev_core->drain_encrypted_clips(1024 * 1024).value();
+        require(ev_p2.size() == 1 && ev_p2[0].priority == 2, "drain ev p2");
+        require(ev_core->on_disengagement(20'000, 9.0, 5.0, "ev_p0").has_value(), "trigger ev p0");
+        require(ev_core->periodic_flush(22'000).has_value(), "seal ev p0 (evicts in-flight p2)");
+        auto loss = ev_core->poll_queue_loss_deltas().value();
+        require(loss.evicted == 1, "poll_queue_loss_deltas must report evicted == 1");
     }
 
     std::filesystem::remove_all(tmp_dir);

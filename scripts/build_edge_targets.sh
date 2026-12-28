@@ -154,14 +154,15 @@ build_host() {
 sync_playground_assets() {
   local wasm_src="$1"
   local playground_dir="docs/playground"
-  check_wasm_budget "$wasm_src" "playground trajectdb.wasm"
-  mkdir -p "$playground_dir"
+  check_wasm_budget "$wasm_src" "shipped trajectdb.wasm"
+  mkdir -p "$playground_dir" "sdk/wasm"
 
+  cp "$wasm_src" "sdk/wasm/trajectdb.wasm"
   cp "$wasm_src" "$playground_dir/trajectdb.wasm"
   cp sdk/wasm/trajectdb_wasm.mjs "$playground_dir/trajectdb_wasm.mjs"
-  chmod 644 "$playground_dir/trajectdb.wasm" "$playground_dir/trajectdb_wasm.mjs"
+  chmod 644 "sdk/wasm/trajectdb.wasm" "$playground_dir/trajectdb.wasm" "$playground_dir/trajectdb_wasm.mjs"
 
-  echo "  synced: $playground_dir/trajectdb.wasm + $playground_dir/trajectdb_wasm.mjs"
+  echo "  synced: sdk/wasm/trajectdb.wasm + $playground_dir/trajectdb.wasm + $playground_dir/trajectdb_wasm.mjs"
 }
 
 build_wasm() {
@@ -219,7 +220,9 @@ build_xcframework() {
   fi
   local hdr_dir="$TARGET_DIR/xcframework-headers"
   local out_xc="sdk/swift/TrajectEdgeFFI.xcframework"
-  rm -rf "$hdr_dir" "$out_xc"
+  local stage_xc="$TARGET_DIR/TrajectEdgeFFI.xcframework.staging"
+  local backup_xc="$TARGET_DIR/TrajectEdgeFFI.xcframework.backup"
+  rm -rf "$hdr_dir" "$stage_xc" "$backup_xc"
   mkdir -p "$hdr_dir"
   cp sdk/c/trajectdb_edge.h "$hdr_dir/trajectdb_edge.h"
   cat > "$hdr_dir/module.modulemap" <<'EOF'
@@ -229,7 +232,29 @@ module TrajectEdgeFFI {
 }
 EOF
 
+  local required_targets="${TRAJECTDB_XCFRAMEWORK_REQUIRED_TARGETS:-}"
+  if [[ "${TRAJECTDB_XCFRAMEWORK_STRICT:-0}" == "1" && -z "$required_targets" ]]; then
+    required_targets="aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin"
+  fi
+  local missing_required=()
+  if [[ -n "$required_targets" ]]; then
+    local req
+    for req in $required_targets; do
+      if ! has_target "$req"; then
+        if [[ "$req" == *visionos* ]] && [[ "${TRAJECTDB_VISIONOS_BUILD_STD:-0}" == "1" ]]; then
+          continue
+        fi
+        missing_required+=("$req")
+      fi
+    done
+    if [[ ${#missing_required[@]} -gt 0 ]]; then
+      echo "error: missing required Apple Rust targets for --xcframework: ${missing_required[*]}" >&2
+      exit 1
+    fi
+  fi
+
   local args=()
+  local built_count=0
   for target in \
     "aarch64-apple-ios" \
     "aarch64-apple-ios-sim" \
@@ -254,16 +279,43 @@ EOF
     local lib="$TARGET_DIR/$target/edge/libtrajectdb.a"
     print_size "$target libtrajectdb.a" "$lib"
     args+=(-library "$lib" -headers "$hdr_dir")
+    built_count=$((built_count + 1))
   done
 
-  if [[ ${#args[@]} -eq 0 ]]; then
+  if [[ "$built_count" -eq 0 ]]; then
     echo "error: no Apple Rust targets installed for --xcframework" >&2
     exit 1
   fi
 
-  echo "==> Packaging $out_xc..."
-  xcodebuild -create-xcframework "${args[@]}" -output "$out_xc"
-  echo "  staged: $out_xc"
+  echo "==> Packaging staged XCFramework ($built_count slice(s))..."
+  xcodebuild -create-xcframework "${args[@]}" -output "$stage_xc"
+  if [[ ! -f "$stage_xc/Info.plist" ]]; then
+    rm -rf "$stage_xc"
+    echo "error: staged XCFramework missing Info.plist; previous $out_xc left untouched" >&2
+    exit 1
+  fi
+  local plist_slices
+  plist_slices=$(grep -c "<key>LibraryIdentifier</key>" "$stage_xc/Info.plist" || true)
+  if [[ "$plist_slices" -lt "$built_count" ]]; then
+    rm -rf "$stage_xc"
+    echo "error: staged XCFramework Info.plist lists $plist_slices slice(s) < expected $built_count; previous $out_xc left untouched" >&2
+    exit 1
+  fi
+
+  # Atomically swap staged XCFramework into place so failures never delete a prior good bundle.
+  if [[ -e "$out_xc" ]]; then
+    mv "$out_xc" "$backup_xc"
+  fi
+  if ! mv "$stage_xc" "$out_xc"; then
+    if [[ -e "$backup_xc" ]]; then
+      mv "$backup_xc" "$out_xc" || true
+    fi
+    rm -rf "$stage_xc"
+    echo "error: failed to move staged XCFramework into $out_xc" >&2
+    exit 1
+  fi
+  rm -rf "$backup_xc"
+  echo "  staged: $out_xc ($built_count slice(s) verified)"
 }
 
 stage_npm_package() {

@@ -24,13 +24,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <map>
 #include <memory>
@@ -40,9 +43,24 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace trajectdb {
 
@@ -717,11 +735,15 @@ public:
         return EdgeDb(h);
     }
 
+    /// Default maximum `.tedge` snapshot size read into memory by `open_persistent_passphrase`.
+    static constexpr size_t kDefaultMaxSnapshotBytes = 512ULL * 1024ULL * 1024ULL;
+
     [[nodiscard]] static Result<EdgeDb> open_persistent_passphrase(
         std::string_view path,
         std::string_view passphrase,
         bool wal_sync = false,
-        size_t checkpoint_threshold_bytes = 0
+        size_t checkpoint_threshold_bytes = 0,
+        size_t max_snapshot_bytes = kDefaultMaxSnapshotBytes
     ) {
         if (path.empty()) {
             return EdgeError{ErrorCode::InvalidArgument, "persistent path must not be empty"};
@@ -729,9 +751,11 @@ public:
         if (passphrase.empty()) {
             return EdgeError{ErrorCode::InvalidArgument, "passphrase must not be empty"};
         }
-        std::string path_str(path);
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(path_str, ec) && !ec;
+        if (max_snapshot_bytes == 0) {
+            return EdgeError{ErrorCode::InvalidArgument, "max_snapshot_bytes must be > 0"};
+        }
+        const std::string path_str(path);
+        const std::string wal_path_str = path_str + ".wal";
         std::string open_req = std::string("{\"op\":\"open_persistent\",\"path\":") +
                                detail::json_escape(path) +
                                ",\"sync\":" + (wal_sync ? "true" : "false");
@@ -740,25 +764,110 @@ public:
         }
         open_req += "}";
 
-        if (exists) {
-            std::ifstream in(path_str, std::ios::binary | std::ios::ate);
+        auto open_existing_snapshot = [&]() -> Result<EdgeDb> {
+            std::error_code st_ec;
+            const auto st = std::filesystem::status(path_str, st_ec);
+            if (st_ec) {
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "failed to inspect snapshot file: " + st_ec.message()
+                };
+            }
+            if (!std::filesystem::is_regular_file(st)) {
+                return EdgeError{ErrorCode::OpenFailed, "snapshot path is not a regular file"};
+            }
+            std::error_code sz_ec;
+            const uintmax_t raw_sz = std::filesystem::file_size(path_str, sz_ec);
+            if (sz_ec) {
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "failed to stat snapshot file size: " + sz_ec.message()
+                };
+            }
+            if (raw_sz == 0) {
+                return EdgeError{ErrorCode::OpenFailed, "snapshot file is empty"};
+            }
+            if (raw_sz > static_cast<uintmax_t>(max_snapshot_bytes) ||
+                raw_sz > static_cast<uintmax_t>(std::numeric_limits<size_t>::max())) {
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "snapshot file size (" + std::to_string(raw_sz) +
+                        " bytes) exceeds max_snapshot_bytes (" + std::to_string(max_snapshot_bytes) + ")"
+                };
+            }
+            std::ifstream in(path_str, std::ios::binary);
             if (!in) {
                 return EdgeError{ErrorCode::IoFailed, "failed to open snapshot file for passphrase unlock"};
             }
-            const auto sz = in.tellg();
-            if (sz <= 0) {
-                return EdgeError{ErrorCode::OpenFailed, "snapshot file is empty"};
+            std::vector<std::byte> buf;
+            buf.reserve(static_cast<size_t>(raw_sz));
+            std::array<char, 65536> chunk{};
+            while (in) {
+                in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+                const std::streamsize got = in.gcount();
+                if (got > 0) {
+                    const size_t n = static_cast<size_t>(got);
+                    if (buf.size() + n > max_snapshot_bytes) {
+                        return EdgeError{
+                            ErrorCode::IoFailed,
+                            "snapshot file grew past max_snapshot_bytes (" +
+                                std::to_string(max_snapshot_bytes) + ") while reading"
+                        };
+                    }
+                    const size_t prev_sz = buf.size();
+                    buf.resize(prev_sz + n);
+                    std::memcpy(buf.data() + prev_sz, chunk.data(), n);
+                }
             }
-            std::vector<std::byte> buf(static_cast<size_t>(sz));
-            in.seekg(0, std::ios::beg);
-            if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) {
-                return EdgeError{ErrorCode::IoFailed, "failed to read snapshot file"};
+            if (in.bad() || (!in.eof() && in.fail())) {
+                return EdgeError{ErrorCode::IoFailed, "failed while reading snapshot file"};
+            }
+            if (buf.empty()) {
+                return EdgeError{ErrorCode::OpenFailed, "snapshot file is empty"};
             }
             auto db_res = open_snapshot_with_passphrase(buf, passphrase);
             if (!db_res) return db_res;
             auto persist_res = db_res.value().exec_json(open_req);
             if (!persist_res) return persist_res.error();
             return db_res;
+        };
+
+        auto ensure_no_orphan_wal = [&]() -> Result<void> {
+            std::error_code wal_ec;
+            const auto wal_st = std::filesystem::status(wal_path_str, wal_ec);
+            if (wal_ec) {
+                if (wal_ec == std::errc::no_such_file_or_directory) {
+                    return {};
+                }
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "failed to inspect sibling WAL path: " + wal_ec.message()
+                };
+            }
+            if (std::filesystem::exists(wal_st)) {
+                return EdgeError{
+                    ErrorCode::OpenFailed,
+                    "orphan WAL file exists without snapshot file; refusing to create a new database over it"
+                };
+            }
+            return {};
+        };
+
+        std::error_code probe_ec;
+        const auto probe_st = std::filesystem::status(path_str, probe_ec);
+        if (!probe_ec) {
+            if (std::filesystem::exists(probe_st)) {
+                return open_existing_snapshot();
+            }
+        } else if (probe_ec != std::errc::no_such_file_or_directory) {
+            return EdgeError{
+                ErrorCode::IoFailed,
+                "failed to inspect persistent snapshot path: " + probe_ec.message()
+            };
+        }
+
+        if (auto wal_chk = ensure_no_orphan_wal(); !wal_chk) {
+            return wal_chk.error();
         }
 
         auto db_res = open();
@@ -767,8 +876,154 @@ public:
         if (!lvl_res) return lvl_res.error();
         auto pass_res = db_res.value().set_encryption_passphrase_generated_salt(passphrase);
         if (!pass_res) return pass_res.error();
-        auto save_res = db_res.value().save_file(path);
-        if (!save_res) return save_res.error();
+        auto snap_res = db_res.value().save_snapshot();
+        if (!snap_res) return snap_res.error();
+        const auto& snap_bytes = snap_res.value();
+
+        // Atomically publish the initial snapshot without clobbering any concurrent creator.
+        bool raced_existing = false;
+#ifdef _WIN32
+        HANDLE h = CreateFileA(
+            path_str.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+                raced_existing = true;
+            } else {
+                return EdgeError{ErrorCode::IoFailed, "failed to create initial snapshot file"};
+            }
+        } else {
+            size_t off = 0;
+            while (off < snap_bytes.size()) {
+                const DWORD chunk_n = static_cast<DWORD>(
+                    std::min<size_t>(snap_bytes.size() - off, 16ULL * 1024ULL * 1024ULL)
+                );
+                DWORD written = 0;
+                if (!WriteFile(h, snap_bytes.data() + off, chunk_n, &written, nullptr) || written == 0) {
+                    CloseHandle(h);
+                    DeleteFileA(path_str.c_str());
+                    return EdgeError{ErrorCode::IoFailed, "failed to write initial snapshot file"};
+                }
+                off += static_cast<size_t>(written);
+            }
+            if (!FlushFileBuffers(h)) {
+                CloseHandle(h);
+                DeleteFileA(path_str.c_str());
+                return EdgeError{ErrorCode::IoFailed, "failed to flush initial snapshot file"};
+            }
+            CloseHandle(h);
+        }
+#else
+        auto write_all_and_sync = [](int fd, const std::vector<std::byte>& data) -> bool {
+            size_t off = 0;
+            while (off < data.size()) {
+                const ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                off += static_cast<size_t>(w);
+            }
+            return ::fsync(fd) == 0;
+        };
+
+        std::string tmp_path;
+        int tmp_fd = -1;
+        const auto pid = static_cast<unsigned long long>(::getpid());
+        for (unsigned attempt = 0; attempt < 32; ++attempt) {
+            const auto tick = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count()
+            );
+            tmp_path = path_str + ".init." + std::to_string(pid) + "." +
+                       std::to_string(tick) + "." + std::to_string(attempt);
+            tmp_fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+            if (tmp_fd >= 0) break;
+            if (errno != EEXIST) {
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "failed to create staged snapshot file: " + std::string(std::strerror(errno))
+                };
+            }
+        }
+        if (tmp_fd < 0) {
+            return EdgeError{ErrorCode::IoFailed, "failed to allocate unique staged snapshot file"};
+        }
+        const bool wrote_tmp = write_all_and_sync(tmp_fd, snap_bytes);
+        const int write_errno = errno;
+        const bool closed_tmp = (::close(tmp_fd) == 0);
+        if (!wrote_tmp || !closed_tmp) {
+            (void)::unlink(tmp_path.c_str());
+            return EdgeError{
+                ErrorCode::IoFailed,
+                "failed to write/sync staged snapshot file: " + std::string(std::strerror(write_errno))
+            };
+        }
+        if (auto wal_chk2 = ensure_no_orphan_wal(); !wal_chk2) {
+            (void)::unlink(tmp_path.c_str());
+            return wal_chk2.error();
+        }
+        if (::link(tmp_path.c_str(), path_str.c_str()) != 0) {
+            const int link_errno = errno;
+            (void)::unlink(tmp_path.c_str());
+            if (link_errno == EEXIST) {
+                raced_existing = true;
+            } else if (link_errno == ENOTSUP || link_errno == EOPNOTSUPP ||
+                       link_errno == EPERM || link_errno == EXDEV) {
+                // Fallback for filesystems without hard links: exclusive direct creation.
+                const int excl_fd = ::open(path_str.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+                if (excl_fd < 0) {
+                    if (errno == EEXIST) {
+                        raced_existing = true;
+                    } else {
+                        return EdgeError{
+                            ErrorCode::IoFailed,
+                            "failed to create initial snapshot file: " + std::string(std::strerror(errno))
+                        };
+                    }
+                } else {
+                    const bool ok_w = write_all_and_sync(excl_fd, snap_bytes);
+                    const int w_err = errno;
+                    const bool ok_c = (::close(excl_fd) == 0);
+                    if (!ok_w || !ok_c) {
+                        (void)::unlink(path_str.c_str());
+                        return EdgeError{
+                            ErrorCode::IoFailed,
+                            "failed to write/sync initial snapshot file: " + std::string(std::strerror(w_err))
+                        };
+                    }
+                }
+            } else {
+                return EdgeError{
+                    ErrorCode::IoFailed,
+                    "failed to publish initial snapshot atomically: " + std::string(std::strerror(link_errno))
+                };
+            }
+        } else {
+            (void)::unlink(tmp_path.c_str());
+            // Best-effort parent directory fsync for crash durability.
+            const auto parent = std::filesystem::path(path_str).parent_path();
+            const std::string parent_str = parent.empty() ? "." : parent.string();
+            const int dir_fd = ::open(parent_str.c_str(), O_RDONLY);
+            if (dir_fd >= 0) {
+                (void)::fsync(dir_fd);
+                (void)::close(dir_fd);
+            }
+        }
+#endif
+
+        if (raced_existing) {
+            db_res.value().close();
+            return open_existing_snapshot();
+        }
+
         auto persist_res = db_res.value().exec_json(open_req);
         if (!persist_res) return persist_res.error();
         return db_res;

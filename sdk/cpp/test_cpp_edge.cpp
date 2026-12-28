@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -488,6 +490,106 @@ int main() {
             throw;
         }
         fs::remove_all(contract_dir, ec);
+    }
+
+
+    // 11. Hardened open_persistent_passphrase — fail-closed inspection errors,
+    //     orphan WAL rejection, max_snapshot_bytes bound, and non-clobbering concurrent creation.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto open_dir = fs::temp_directory_path() / "trajectdb_cpp_open_test";
+        fs::remove_all(open_dir, ec);
+        fs::create_directories(open_dir, ec);
+        try {
+            // 11a. Orphan .wal without snapshot fails closed and preserves the WAL bytes.
+            const auto orphan_base = (open_dir / "orphan.tedge").string();
+            const auto orphan_wal = orphan_base + ".wal";
+            {
+                std::ofstream out(orphan_wal, std::ios::binary);
+                out << "ORPHAN_WAL_SENTINEL";
+            }
+            auto orphan_res = EdgeDb::open_persistent_passphrase(orphan_base, "pass-orphan");
+            require(!orphan_res && orphan_res.error().code == ErrorCode::OpenFailed,
+                    "orphan WAL without snapshot must fail closed with OpenFailed");
+            require(!fs::exists(orphan_base), "orphan WAL rejection must not create snapshot file");
+            {
+                std::ifstream in(orphan_wal, std::ios::binary);
+                std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                require(contents == "ORPHAN_WAL_SENTINEL", "orphan WAL must remain untouched");
+            }
+
+            // 11b. Non-ENOENT filesystem inspection failure (path under regular file -> ENOTDIR) fails closed.
+            const auto not_dir_file = (open_dir / "not_a_dir").string();
+            {
+                std::ofstream out(not_dir_file, std::ios::binary);
+                out << "file";
+            }
+            auto inspect_res = EdgeDb::open_persistent_passphrase(not_dir_file + "/child.tedge", "pass-err");
+            require(!inspect_res && inspect_res.error().code == ErrorCode::IoFailed,
+                    "non-ENOENT path inspection error must fail closed with IoFailed");
+
+            // 11c. Existing snapshot larger than max_snapshot_bytes is rejected before full read.
+            const auto big_path = (open_dir / "bounded.tedge").string();
+            {
+                auto db = EdgeDb::open_persistent_passphrase(big_path, "pass-bound").value();
+                require(db.ingest_span_json(R"({"trace_id":"44444444444444444444444444444444","span_id":"b1","name":"bounded_row"})").has_value(),
+                        "bounded ingest");
+                require(db.checkpoint().has_value(), "bounded checkpoint");
+            }
+            auto bound_err = EdgeDb::open_persistent_passphrase(big_path, "pass-bound", false, 0, 16);
+            require(!bound_err && bound_err.error().code == ErrorCode::IoFailed,
+                    "snapshot exceeding max_snapshot_bytes must fail closed with IoFailed");
+
+            // 11d. Concurrent creation race with different passphrases: winner persists, loser never overwrites.
+            const auto race_path = (open_dir / "race.tedge").string();
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::string winner_pass;
+            std::mutex win_mu;
+            int wins = 0;
+            int losses = 0;
+            auto worker = [&](const std::string& pass, const std::string& span_name) {
+                ready.fetch_add(1);
+                while (!go.load()) {
+                    std::this_thread::yield();
+                }
+                auto res = EdgeDb::open_persistent_passphrase(race_path, pass);
+                std::lock_guard<std::mutex> lk(win_mu);
+                if (res.has_value()) {
+                    ++wins;
+                    winner_pass = pass;
+                    require(res.value().ingest_span_json(
+                        std::string(R"({"trace_id":"55555555555555555555555555555555","span_id":"r1","name":")") +
+                        span_name + R"("})"
+                    ).has_value(), "winner ingest");
+                    require(res.value().flush_wal().has_value(), "winner flush");
+                } else {
+                    ++losses;
+                }
+            };
+            std::thread t1(worker, "race-pass-alpha", "alpha_row");
+            std::thread t2(worker, "race-pass-beta", "beta_row");
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            go.store(true);
+            t1.join();
+            t2.join();
+            require(wins == 1 && losses == 1, "concurrent creators with distinct passphrases must have 1 winner and 1 loser");
+            const std::string loser_pass = (winner_pass == "race-pass-alpha") ? "race-pass-beta" : "race-pass-alpha";
+            const std::string expected_row = (winner_pass == "race-pass-alpha") ? "alpha_row" : "beta_row";
+            require(!EdgeDb::open_persistent_passphrase(race_path, loser_pass).has_value(),
+                    "loser passphrase must not unlock winner snapshot");
+            auto reopened_winner = EdgeDb::open_persistent_passphrase(race_path, winner_pass).value();
+            auto wq = reopened_winner.query_sql("SELECT name FROM spans").value();
+            require(wq.find(expected_row) != std::string::npos,
+                    "winner data must survive concurrent creation race intact");
+        } catch (...) {
+            fs::remove_all(open_dir, ec);
+            throw;
+        }
+        fs::remove_all(open_dir, ec);
     }
 
     std::cout << "ALL_CPP20_EDGE_E2E_PASSED version=" << ver

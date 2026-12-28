@@ -213,6 +213,52 @@ fun main() {
             val recallOk = db.recall("u1", asOfMs = 1_700_000_000_000L)
             req(recallOk.contains("lives in Pune"), "non-negative asOfMs must still recall valid memory")
         }
+
+        // 9. Oversized P0 clip must be delivered ahead of a smaller P2 clip even under a 1 MiB budget.
+        val prioPath = tmpDir.resolve("prio_oversized_p0.tedge").toAbsolutePath().toString()
+        TrajectEdge.openPersistent(prioPath).use { db ->
+            db.flightRecorderInit(FlightRecorderConfig(maxRingBytes = 64L * 1024L * 1024L, maxRingDurationMs = 60_000L))
+            val policyJson =
+                """{"policy_id":"prio-kt-order","version":1,"fleet_id":"fleet-kt","vehicle_or_node_id":"node-kt-order",""" +
+                    """"max_ring_bytes":67108864,"max_ring_duration_ms":60000,"compress_clips":false,"rules":[""" +
+                    """{"rule_id":"p0_override","priority":0,"pre_trigger_ms":2000,"post_trigger_ms":500,""" +
+                    """"cooldown_ms":100,"max_clips_per_hour":60,""" +
+                    """"condition":{"type":"human_steering_override","min_torque_nm":4.0}},""" +
+                    """{"rule_id":"p2_minor","priority":2,"pre_trigger_ms":1000,"post_trigger_ms":500,""" +
+                    """"cooldown_ms":100,"max_clips_per_hour":60,""" +
+                    """"condition":{"type":"metric_threshold","metric":"minor","op":">","value":0.5}}]}"""
+            db.installSignedPolicy(policyJson)
+            // Small P2 clip sealed first
+            db.recordTelemetryFrame(
+                timestampMs = 1_000L,
+                modality = "imu",
+                payloadText = "small_p2",
+                metrics = mapOf("minor" to 1.0),
+            )
+            db.flushFlightClips()
+            // Oversized (>1.5 MiB) P0 clip sealed second
+            val rng = java.util.Random(99L)
+            for (i in 0 until 6) {
+                val frame = ByteArray(300 * 1024)
+                rng.nextBytes(frame)
+                db.recordTelemetryFrame(
+                    timestampMs = 10_000L + i * 100L,
+                    modality = "camera:0",
+                    payloadBytes = frame,
+                    metrics = if (i == 5) mapOf("steering_torque_nm" to 9.0) else emptyMap(),
+                )
+            }
+            db.flushFlightClips()
+            val first = db.pollUploadClip(1_048_576L)
+            req(
+                first != null && first.priority == 0 && first.sealedBytesLen > 1_048_576,
+                "oversized P0 clip must be delivered before smaller P2 clip"
+            )
+            req(db.ackUploadClip(first!!.clipId), "ack oversized P0")
+            val second = db.pollUploadClip(1_048_576L)
+            req(second != null && second.priority == 2, "smaller P2 clip must follow P0")
+            req(db.ackUploadClip(second!!.clipId), "ack P2")
+        }
     } finally {
         deleteTree(tmpDir)
     }

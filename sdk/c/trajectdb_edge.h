@@ -68,8 +68,9 @@ int32_t traject_edge_seed_entropy(const uint8_t *ptr, size_t len);
  *
  * IMPORTANT (persistent handles): A `-1` error (for example a post-rename directory fsync error)
  * can still leave the on-disk snapshot re-encrypted under the new key. After any error, callers
- * MUST retain both the previous key and the new key until a retry or reopen succeeds, and may
- * call `traject_edge_is_encrypted(handle)` to inspect which state is active.
+ * MUST retain both the previous key and the new key until a retry or reopen succeeds. Note that
+ * `traject_edge_is_encrypted(handle)` returns only a boolean (`1` encrypted, `0` plaintext) and
+ * cannot distinguish between two encrypted key generations during key rotation.
  */
 int32_t traject_edge_set_encryption_key_hex(
     TrajectEdgeHandle *handle,
@@ -87,8 +88,9 @@ int32_t traject_edge_set_encryption_key_hex(
  *
  * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
  * under the new passphrase-derived key. After any error, callers MUST retain both the previous
- * and new key/passphrase material until a retry or reopen succeeds, and may call
- * `traject_edge_is_encrypted(handle)` to inspect which state is active.
+ * and new key/passphrase material until a retry or reopen succeeds. Note that
+ * `traject_edge_is_encrypted(handle)` returns only a boolean (`1` encrypted, `0` plaintext) and
+ * cannot distinguish between two encrypted key generations during rotation.
  */
 int32_t traject_edge_set_encryption_passphrase(
     TrajectEdgeHandle *handle,
@@ -100,6 +102,8 @@ int32_t traject_edge_set_encryption_passphrase(
 
 /**
  * Return `1` if XChaCha20-Poly1305 encryption is active on `handle`, `0` if plaintext, or `-1` on error.
+ * Note: This reports only whether encryption is enabled; it cannot distinguish which key generation
+ * is active after an encrypted-to-encrypted key rotation error.
  */
 int32_t traject_edge_is_encrypted(TrajectEdgeHandle *handle);
 
@@ -109,8 +113,8 @@ int32_t traject_edge_is_encrypted(TrajectEdgeHandle *handle);
  *
  * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
  * under the new key. After any error, callers MUST retain both the previous key and the new key
- * until a retry or reopen succeeds, and may call `traject_edge_is_encrypted(handle)` to inspect
- * which state is active.
+ * until a retry or reopen succeeds. Note that `traject_edge_is_encrypted(handle)` returns only a
+ * boolean (`1` encrypted, `0` plaintext) and cannot distinguish between two encrypted key generations.
  * Available on native (non-WASM) targets.
  */
 int32_t traject_edge_set_encryption_key_bytes(
@@ -173,8 +177,9 @@ int32_t traject_edge_format_level(TrajectEdgeHandle *handle);
  *
  * IMPORTANT (persistent handles): A `-1` error can still leave the on-disk snapshot re-encrypted
  * under the new passphrase-derived key. After any error, callers MUST retain both the previous
- * key/passphrase and the new passphrase until a retry or reopen succeeds, and may call
- * `traject_edge_is_encrypted(handle)` to inspect which state is active.
+ * key/passphrase and the new passphrase until a retry or reopen succeeds. Note that
+ * `traject_edge_is_encrypted(handle)` returns only a boolean (`1` encrypted, `0` plaintext) and
+ * cannot distinguish between two encrypted key generations.
  * Available on native (non-WASM) targets.
  */
 int32_t traject_edge_set_encryption_passphrase_generated_salt(
