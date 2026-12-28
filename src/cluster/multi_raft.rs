@@ -15180,7 +15180,7 @@ impl ShardRaftGroup {
                         // A trace with a kept span or a span carried in two or more live rows is
                         // not dropped. Queue text/long-value hashes of differing rows for VACUUM
                         // reclaim, then drop all remaining differing traces in one
-                        // `purge_trace_spans_batch` call so views rebuild once and scores stay
+                        // `purge_trace_spans_for_snapshot_refill` call so views rebuild once and scores stay
                         // untouched.
                         let kept_traces: HashSet<TraceId> = kept_by_key.values().copied().collect();
                         let mut refill_traces: Vec<TraceId> = Vec::new();
@@ -15204,7 +15204,7 @@ impl ShardRaftGroup {
                             self.db.queue_merkle_reclaim_hashes(refill_reclaim_hashes)?;
                         }
                         if !refill_traces.is_empty() {
-                            self.db.purge_trace_spans_batch(&refill_traces)?;
+                            self.db.purge_trace_spans_for_snapshot_refill(&refill_traces)?;
                         }
                     } else {
                         drop(refill_by_key);
@@ -40762,6 +40762,9 @@ fn read_install_snapshot_reply(
 // ── Unit Tests ────────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+pub(crate) use tests::run_snapshot_install_between_dbs_for_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::DbConfig;
@@ -48245,6 +48248,70 @@ mod tests {
             )?;
             assert!(resp.success, "chunk {seq} install must succeed");
         }
+        Ok(())
+    }
+
+    pub(crate) fn run_snapshot_install_between_dbs_for_test(
+        leader_raft_dir: &Path,
+        leader_db: Arc<TrajectDb>,
+        follower_raft_dir: &Path,
+        follower_db: Arc<TrajectDb>,
+        apply_level: u32,
+        leader_span_bodies: &[String],
+    ) -> Result<()> {
+        let leader_peers: HashMap<u64, String> = [(2u64, "127.0.0.1:19991".to_string())].into();
+        let mut lcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            leader_peers,
+            leader_raft_dir.to_path_buf(),
+            leader_db.clone(),
+        );
+        lcfg.snapshot_threshold = 0;
+        lcfg.apply_level_max_override = Some(apply_level);
+        let leader = ShardRaftGroup::open(lcfg)?;
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = apply_level;
+            rt.node.start_election()?;
+            let t = rt.node.current_term;
+            assert!(rt.node.handle_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: t,
+                    vote_granted: true,
+                },
+            )?);
+            rt.on_became_leader()?;
+            rt.node.commit_index = rt.node.last_log_index();
+        }
+        leader_db.set_multi_raft_apply_level(apply_level)?;
+        leader_db.note_raft_apply_level(0, apply_level)?;
+        leader.apply_committed()?;
+        for body in leader_span_bodies {
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(body))?;
+        }
+        leader_db.flush()?;
+        leader.force_compact_snapshot()?;
+        let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+        let follower_peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19992".to_string())].into();
+        let mut fcfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            follower_peers,
+            follower_raft_dir.to_path_buf(),
+            follower_db.clone(),
+        );
+        fcfg.snapshot_threshold = 0;
+        fcfg.apply_level_max_override = Some(apply_level);
+        let follower = ShardRaftGroup::open(fcfg)?;
+        follower.runtime.lock().unwrap().active_apply_level = apply_level;
+        follower_db.set_multi_raft_apply_level(apply_level)?;
+        follower_db.note_raft_apply_level(0, apply_level)?;
+        install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
         Ok(())
     }
 
