@@ -7522,27 +7522,75 @@ fn epoch_i64_to_hour_of_day(v: i64) -> i64 {
     ts_sec.rem_euclid(86_400) / 3_600
 }
 
+/// [`is_valid_utc_sec_tail`], where a zero offset (`+00:00`, `+0000`, `+00`, or the same with `-`)
+/// may stand in place of `Z`.
+#[inline]
+fn is_valid_utc_or_zero_offset_sec_tail(tail: &[u8]) -> bool {
+    if is_valid_utc_sec_tail(tail) {
+        return true;
+    }
+    let Some(sign_pos) = tail.iter().position(|c| matches!(c, b'+' | b'-')) else {
+        return false;
+    };
+    let (sec, offset) = tail.split_at(sign_pos);
+    matches!(&offset[1..], b"00:00" | b"0000" | b"00")
+        && sec.last().is_some_and(u8::is_ascii_digit)
+        && is_valid_utc_sec_tail(sec)
+}
+
+/// Extract the UTC hour-of-day (`0..=23`) from a UTF-8 timestamp byte slice (ISO-8601 or epoch int
+/// string), aligned with the row evaluator: an offset is applied, a date without a time is
+/// midnight, and text that is not a valid timestamp gives `None`.
+///
+/// Valid UTC text, with or without a zero offset, gives its written hour for every year, also
+/// outside the `i64` nanosecond range.
+/// Inside a replicated-log statement ([`ct_int_expr_legacy`]) any text with date-time separators
+/// gives the hour it writes, so an entry applies the same way on every replica and version.
 #[inline]
 fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
-    if b.len() >= 19
+    let two_digits = |i: usize| -> Option<u32> {
+        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
+            .then(|| u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0'))
+    };
+    let has_datetime_separators = b.len() >= 19
         && b[4] == b'-'
         && b[7] == b'-'
         && (b[10] == b' ' || b[10] == b'T')
         && b[13] == b':'
-        && b[16] == b':'
-        && b[11].is_ascii_digit()
-        && b[12].is_ascii_digit()
+        && b[16] == b':';
+    if has_datetime_separators
+        && let (Some(century), Some(yy), Some(month), Some(day), Some(hour), Some(minute)) = (
+            two_digits(0),
+            two_digits(2),
+            two_digits(5),
+            two_digits(8),
+            two_digits(11),
+            two_digits(14),
+        )
+        && (1..=days_in_month_ct(i64::from(century * 100 + yy), month)).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && is_valid_utc_or_zero_offset_sec_tail(&b[17..])
     {
-        let h = ((b[11] - b'0') as i64) * 10 + ((b[12] - b'0') as i64);
-        if (0..=23).contains(&h) {
-            return Some(h);
-        }
+        return Some(i64::from(hour));
+    }
+    let written_hour_rule = ct_int_expr_legacy();
+    if written_hour_rule
+        && has_datetime_separators
+        && let Some(hour) = two_digits(11)
+        && hour <= 23
+    {
+        return Some(i64::from(hour));
     }
     let s = std::str::from_utf8(b).ok()?.trim();
     if let Ok(iv) = s.parse::<i64>() {
         return Some(epoch_i64_to_hour_of_day(iv));
     }
-    None
+    if written_hour_rule {
+        return None;
+    }
+    let ns = crate::query::executor::parse_iso_str_to_unix_ns_signed(s)?;
+    Some(ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600)
 }
 
 fn json_value_to_hour_of_day_with_scale(v: &JsonValue, scale: FastTsScale) -> Option<i64> {

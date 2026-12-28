@@ -238,3 +238,179 @@ fn minmax_radix_topk_null_order_unchanged_in_replicated_apply() {
     });
     assert_eq!(row[1], JsonValue::Int(5));
 }
+
+/// `(hour, rows)` groups of a `SELECT <hour>, count(*) ... GROUP BY <hour>` result, sorted by hour
+/// with the NULL group first.
+fn sorted_hour_groups(rows: &[Vec<JsonValue>]) -> Vec<(Option<i64>, i64)> {
+    let mut groups: Vec<(Option<i64>, i64)> = rows
+        .iter()
+        .map(|row| match row.as_slice() {
+            [JsonValue::Null, JsonValue::Int(n)] => (None, *n),
+            [JsonValue::Int(hour), JsonValue::Int(n)] => (Some(*hour), *n),
+            other => panic!("unexpected hour group {other:?}"),
+        })
+        .collect();
+    groups.sort_unstable();
+    groups
+}
+
+/// The same groups, read directly from the columnar GROUP BY engine of the store.
+fn columnar_hour_groups(db: &TrajectDb, table: &str, col: &str) -> Vec<(Option<i64>, i64)> {
+    use trajectdb::storage::custom_tables::{CustomFastAgg, CustomGroupKey};
+
+    let groups = db
+        .custom_tables()
+        .aggregate_columnar_fast_keys_topk(
+            table,
+            false,
+            &[],
+            &[CustomGroupKey::ExtractHour(col.into())],
+            &[CustomFastAgg::CountStar],
+            None,
+        )
+        .expect("columnar GROUP BY hour")
+        .expect("the columnar engine groups text by hour");
+    let rows: Vec<Vec<JsonValue>> = groups
+        .into_iter()
+        .map(|(keys, aggs)| keys.into_iter().chain(aggs).collect())
+        .collect();
+    sorted_hour_groups(&rows)
+}
+
+/// Table `t` with an offset, a malformed text, a date without a time, and UTC text with a fraction.
+fn open_hour_text_table(dir: &TestDir) -> TrajectDb {
+    let db = dir.open();
+    db.query("CREATE TABLE t (id Int64, ts String) ENGINE = MergeTree() ORDER BY id")
+        .expect("create table");
+    db.query(
+        "INSERT INTO t VALUES (1, '2026-01-01T01:02:03+02:00'), (2, 'xxxx-01-01T12:99:99'), \
+         (3, '2026-01-01'), (4, '2026-01-01 05:06:07.123Z')",
+    )
+    .expect("insert rows");
+    db
+}
+
+#[test]
+fn group_by_extract_hour_applies_offset_and_rejects_malformed() {
+    let dir = TestDir::new("hour_offset");
+    let db = open_hour_text_table(&dir);
+    let expected = vec![(None, 1), (Some(0), 1), (Some(5), 1), (Some(23), 1)];
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("t").expect("flush table");
+        }
+        for sql in [
+            "SELECT EXTRACT(HOUR FROM ts) AS h, count(*) FROM t GROUP BY h",
+            "SELECT toHour(ts) AS h, count(*) FROM t GROUP BY h",
+        ] {
+            let rows = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+            assert_eq!(sorted_hour_groups(&rows), expected, "flushed={flushed}: {sql}");
+        }
+        assert_eq!(
+            columnar_hour_groups(&db, "t", "ts"),
+            expected,
+            "flushed={flushed}: columnar engine"
+        );
+        assert_eq!(
+            db.query("SELECT id, EXTRACT(HOUR FROM ts) FROM t ORDER BY id")
+                .expect("select the hour of each row")
+                .rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(23)],
+                vec![JsonValue::Int(2), JsonValue::Null],
+                vec![JsonValue::Int(3), JsonValue::Int(0)],
+                vec![JsonValue::Int(4), JsonValue::Int(5)],
+            ],
+            "flushed={flushed}: the row evaluator gives the same hours"
+        );
+    }
+}
+
+#[test]
+fn extract_hour_text_rule_is_frozen_in_replicated_apply() {
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+
+    let dir = TestDir::new("hour_apply");
+    let db = open_hour_text_table(&dir);
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("t").expect("flush table");
+        }
+        let groups =
+            with_ct_int_expr_legacy_for_test(true, || columnar_hour_groups(&db, "t", "ts"));
+        assert_eq!(
+            groups,
+            vec![(None, 1), (Some(1), 1), (Some(5), 1), (Some(12), 1)],
+            "flushed={flushed}: a replicated statement groups by the written hour"
+        );
+    }
+}
+
+#[test]
+fn group_by_extract_hour_keeps_far_utc_dates() {
+    let dir = TestDir::new("hour_far_dates");
+    let db = dir.open();
+    db.query("CREATE TABLE f (id Int64, ts String) ENGINE = MergeTree() ORDER BY id")
+        .expect("create table");
+    db.query("INSERT INTO f VALUES (1, '9999-12-31 23:59:59'), (2, '9999-02-30 11:00:00')")
+        .expect("insert rows");
+    let expected = vec![(None, 1), (Some(23), 1)];
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("f").expect("flush table");
+        }
+        let rows = db
+            .query("SELECT toHour(ts) AS h, count(*) FROM f GROUP BY h")
+            .expect("group by hour")
+            .rows;
+        assert_eq!(sorted_hour_groups(&rows), expected, "flushed={flushed}");
+        assert_eq!(
+            columnar_hour_groups(&db, "f", "ts"),
+            expected,
+            "flushed={flushed}: columnar engine"
+        );
+    }
+}
+
+#[test]
+fn group_by_extract_hour_keeps_far_dates_with_zero_offset() {
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+
+    let dir = TestDir::new("hour_zero_offset");
+    let db = dir.open();
+    db.query("CREATE TABLE z (id Int64, ts String) ENGINE = MergeTree() ORDER BY id")
+        .expect("create table");
+    // A zero offset is UTC. The last row has two zone markers, so it is not a timestamp.
+    db.query(
+        "INSERT INTO z VALUES (1, '9999-12-31T23:59:59+00:00'), (2, '0001-01-01T00:00:00+00:00'), \
+         (3, '9999-12-31 23:59:59+00'), (4, '2026-01-01 07:08:09.5-0000'), \
+         (5, '9999-12-31T22:00:00Z+00:00')",
+    )
+    .expect("insert rows");
+    let expected = vec![(None, 1), (Some(0), 1), (Some(7), 1), (Some(23), 2)];
+    let written = vec![(Some(0), 1), (Some(7), 1), (Some(22), 1), (Some(23), 2)];
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("z").expect("flush table");
+        }
+        let rows = db
+            .query("SELECT toHour(ts) AS h, count(*) FROM z GROUP BY h")
+            .expect("group by hour")
+            .rows;
+        assert_eq!(sorted_hour_groups(&rows), expected, "flushed={flushed}");
+        assert_eq!(
+            columnar_hour_groups(&db, "z", "ts"),
+            expected,
+            "flushed={flushed}: columnar engine"
+        );
+        assert_eq!(
+            with_ct_int_expr_legacy_for_test(true, || columnar_hour_groups(&db, "z", "ts")),
+            written,
+            "flushed={flushed}: a replicated statement groups by the written hour"
+        );
+    }
+}
