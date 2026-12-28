@@ -41,7 +41,7 @@ For the examples, both release and namespace are `trajectdb`. In the DNS rules, 
 | `raft.tls.clientSecret` → `trajectdb-raft-client-tls` | `ca.crt`, `tls.crt` and `tls.key` for the coordinator client, SAN `R-coordinator.N.svc.cluster.local`. Keep this identity separate from peers. |
 | `auth.existingSecret` → `trajectdb-auth` | `api-keys` with one `role:secret` per line. Use separate random values for admin, ingestion and read roles. |
 | `kms.existingSecret` → `trajectdb-kms` | `kms-keys` in [KeyRing format](key-management.md). Preserve the original keys for existing volumes and backups. |
-| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | With static S3 credentials supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`. |
+| `objectStore.credentialsSecret` → `trajectdb-s3-creds` | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of a long-lived S3 key. Pods read them once at start, so restart the workloads after a change. A temporary `AWS_SESSION_TOKEN` stops working when it expires, so use IRSA or Workload Identity (`objectStore.useIrsa=true`) for short-lived credentials. |
 | `objectStore.caSecret` → unset | Optional. `ca.crt` with the PEM CA that signed a private object-store endpoint, see [MinIO or Ceph](#cloud-overlays). |
 | `objectStore.publishIntervalMs` → `1000` | Timed publication flush interval in ms under `objectStore.primary=true` (`0` disables; each flush rotates a WAL archive segment, see [retention and restore](backup-restore-pitr.md#point-in-time-recovery-limits)). |
 
