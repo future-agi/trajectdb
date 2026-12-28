@@ -62044,6 +62044,15 @@ impl RawScalarRef<'_> {
             RawScalarRef::Bool(_) => None,
         }
     }
+
+    fn to_json(self) -> JsonValue {
+        match self {
+            RawScalarRef::Int(v) => JsonValue::Int(v),
+            RawScalarRef::Float(v) => JsonValue::Float(v),
+            RawScalarRef::Bool(b) => JsonValue::Bool(b),
+            RawScalarRef::Str(s) => JsonValue::String(s.to_string()),
+        }
+    }
 }
 
 enum RawBlockCursor<'a> {
@@ -68082,6 +68091,10 @@ struct CompiledColCmp<'a> {
     op: CtColCmpOp,
     right: PredColTarget<'a>,
     right_is_temporal: bool,
+    /// At least one side is a declared `UInt64` column, and both sides compare as numbers in
+    /// every stored form (see [`compare_uint64_col_cmp_outcome`]). Decided once per compiled plan;
+    /// always `false` inside a Multi-Raft entry.
+    wide_uint: bool,
 }
 
 struct CompiledCtPlan<'a> {
@@ -68280,26 +68293,30 @@ fn compile_ct_pred_plan<'a>(
                 op,
                 right_col,
             } => {
-                let resolve = |name: &'a str| -> Option<(PredColTarget<'a>, bool)> {
+                let resolve = |name: &'a str| -> Option<(PredColTarget<'a>, bool, bool)> {
                     if let Some(ci) = find_schema_col_index(schema, name) {
+                        let col_type = &schema.columns[ci].col_type;
                         Some((
                             PredColTarget::Declared(ci),
-                            schema.columns[ci].col_type.is_temporal(),
+                            col_type.is_temporal(),
+                            col_type_is_uint64(col_type),
                         ))
                     } else if schema.allow_extra_columns {
-                        Some((PredColTarget::Extra(name), false))
+                        Some((PredColTarget::Extra(name), false, false))
                     } else {
                         None
                     }
                 };
-                let (left, left_is_temporal) = resolve(left_col.as_str())?;
-                let (right, right_is_temporal) = resolve(right_col.as_str())?;
+                let (left, left_is_temporal, left_is_uint64) = resolve(left_col.as_str())?;
+                let (right, right_is_temporal, right_is_uint64) = resolve(right_col.as_str())?;
                 col_cmps.push(CompiledColCmp {
                     left,
                     left_is_temporal,
                     op: *op,
                     right,
                     right_is_temporal,
+                    wide_uint: (left_is_uint64 || right_is_uint64)
+                        && crate::cluster::apply_level::forwarded_apply_level().is_none(),
                 });
             }
             _ => {
@@ -68749,6 +68766,93 @@ fn compare_raw_scalar_col_cmp_outcome(
             ColCmpOutcome::Ordered(x.as_bytes().cmp(y.as_bytes()))
         }
         _ => ColCmpOutcome::Null,
+    }
+}
+
+/// Number read from one side of a column comparison that involves a `UInt64` column.
+#[derive(Clone, Copy)]
+enum UInt64CmpNum {
+    Int(i128),
+    Float(f64),
+}
+
+impl UInt64CmpNum {
+    /// A `UInt64` value above `i64::MAX` is stored as a number or as decimal integer text. Both
+    /// forms read as the same number.
+    #[inline]
+    fn from_text(s: &str) -> Option<Self> {
+        s.trim().parse::<i128>().ok().map(Self::Int)
+    }
+
+    #[inline]
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        match v {
+            JsonValue::Int(i) => Some(Self::Int(i128::from(*i))),
+            JsonValue::UInt(u) => Some(Self::Int(i128::from(*u))),
+            JsonValue::Float(f) => Some(Self::Float(*f)),
+            JsonValue::String(s) => Self::from_text(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn from_raw(v: RawScalarRef<'_>) -> Option<Self> {
+        match v {
+            RawScalarRef::Int(i) => Some(Self::Int(i128::from(i))),
+            RawScalarRef::Float(f) => Some(Self::Float(f)),
+            RawScalarRef::Str(s) => Self::from_text(s),
+            RawScalarRef::Bool(_) => None,
+        }
+    }
+
+    /// Exact numeric comparison; `NaN` is unordered against every number.
+    #[inline]
+    fn cmp_outcome(self, other: Self) -> ColCmpOutcome {
+        let ord = match (self, other) {
+            (Self::Int(x), Self::Int(y)) => Some(x.cmp(&y)),
+            (Self::Float(x), Self::Float(y)) => x.partial_cmp(&y),
+            (Self::Int(x), Self::Float(y)) => (!y.is_nan()).then(|| cmp_i128_f64_exact(x, y)),
+            (Self::Float(x), Self::Int(y)) => {
+                (!x.is_nan()).then(|| cmp_i128_f64_exact(y, x).reverse())
+            }
+        };
+        match ord {
+            Some(o) => ColCmpOutcome::Ordered(o),
+            None => ColCmpOutcome::Unordered,
+        }
+    }
+}
+
+/// Compare two column values when at least one column is `UInt64`: every pair that holds numbers,
+/// also as decimal integer text, compares by value. All other pairs follow
+/// [`compare_json_col_cmp_outcome`].
+#[inline]
+fn compare_uint64_col_cmp_outcome(
+    a: &JsonValue,
+    b: &JsonValue,
+    is_temporal: bool,
+) -> ColCmpOutcome {
+    // `Int` and `Float` pairs compare as numbers there already.
+    let is_wide_form = |v: &JsonValue| matches!(v, JsonValue::UInt(_) | JsonValue::String(_));
+    if (is_wide_form(a) || is_wide_form(b))
+        && let (Some(x), Some(y)) = (UInt64CmpNum::from_json(a), UInt64CmpNum::from_json(b))
+    {
+        return x.cmp_outcome(y);
+    }
+    compare_json_col_cmp_outcome(a, b, is_temporal)
+}
+
+/// [`compare_uint64_col_cmp_outcome`] over scalars read from `.ctseg` blocks, so a row compares the
+/// same way in the memtable and in a segment.
+#[inline]
+fn compare_raw_uint64_col_cmp_outcome(
+    a: RawScalarRef<'_>,
+    b: RawScalarRef<'_>,
+    is_temporal: bool,
+) -> ColCmpOutcome {
+    match (UInt64CmpNum::from_raw(a), UInt64CmpNum::from_raw(b)) {
+        (Some(x), Some(y)) => x.cmp_outcome(y),
+        _ => compare_json_col_cmp_outcome(&a.to_json(), &b.to_json(), is_temporal),
     }
 }
 
@@ -73196,7 +73300,21 @@ struct BoundTileColCmp {
     right_view_idx: usize,
     op: CtColCmpOp,
     is_temporal: bool,
+    /// Same flag as [`CompiledColCmp::wide_uint`]. Integer text then compares as a number, and only
+    /// text that is not an integer keeps the text order, so `dict_rank_map` stays empty.
+    wide_uint: bool,
     dict_rank_map: Option<DictRankMap>,
+}
+
+impl BoundTileColCmp {
+    #[inline]
+    fn compare_scalars(&self, a: RawScalarRef<'_>, b: RawScalarRef<'_>) -> ColCmpOutcome {
+        if self.wide_uint {
+            compare_raw_uint64_col_cmp_outcome(a, b, self.is_temporal)
+        } else {
+            compare_raw_scalar_col_cmp_outcome(a, b, self.is_temporal)
+        }
+    }
 }
 
 struct BoundTilePlan<'a> {
@@ -73515,12 +73633,17 @@ impl<'a> BoundTilePlan<'a> {
                 break;
             };
             let is_temporal = c.left_is_temporal || c.right_is_temporal;
-            let dict_rank_map = DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal);
+            let dict_rank_map = if c.wide_uint {
+                None
+            } else {
+                DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal)
+            };
             col_cmps.push(BoundTileColCmp {
                 left_view_idx: lv,
                 right_view_idx: rv,
                 op: c.op,
                 is_temporal,
+                wide_uint: c.wide_uint,
                 dict_rank_map,
             });
         }
@@ -73728,12 +73851,17 @@ impl<'a> BoundTilePlan<'a> {
                 break;
             };
             let is_temporal = c.left_is_temporal || c.right_is_temporal;
-            let dict_rank_map = DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal);
+            let dict_rank_map = if c.wide_uint {
+                None
+            } else {
+                DictRankMap::try_build(&views[lv], &views[rv], c.op, is_temporal)
+            };
             col_cmps.push(BoundTileColCmp {
                 left_view_idx: lv,
                 right_view_idx: rv,
                 op: c.op,
                 is_temporal,
+                wide_uint: c.wide_uint,
                 dict_rank_map,
             });
         }
@@ -75877,13 +76005,15 @@ fn eval_bound_plan_on_tile<'a>(
             }
             continue;
         }
-        if matches!(
-            (lv, rv),
-            (
-                CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
-                CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_)
+        if !cmp.wide_uint
+            && matches!(
+                (lv, rv),
+                (
+                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
+                    CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_)
+                )
             )
-        ) {
+        {
             let l_dict = lv.dict_entries().unwrap();
             let r_dict = rv.dict_entries().unwrap();
             let mut lc_buf = [0u32; 128];
@@ -76028,7 +76158,7 @@ fn eval_bound_plan_on_tile<'a>(
                     (
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
                         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_),
-                    ) => {
+                    ) if !cmp.wide_uint => {
                         match (lv.dict_bytes_at(row)?, rv.dict_bytes_at(row)?) {
                             (Some(bl), Some(br)) => {
                                 if cmp.is_temporal
@@ -76122,7 +76252,7 @@ fn eval_bound_plan_on_tile<'a>(
                         }
                         if same_col {
                             match read_scalar(lv, &mut str_cursors[cmp.left_view_idx], row)? {
-                                Some(a) => compare_raw_scalar_col_cmp_outcome(a, a, cmp.is_temporal),
+                                Some(a) => cmp.compare_scalars(a, a),
                                 None => ColCmpOutcome::Null,
                             }
                         } else if cmp.left_view_idx < cmp.right_view_idx {
@@ -76131,9 +76261,7 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(lv, &mut lo[cmp.left_view_idx], row)?,
                                 read_scalar(rv, &mut hi[0], row)?,
                             ) {
-                                (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
-                                }
+                                (Some(a), Some(b)) => cmp.compare_scalars(a, b),
                                 _ => ColCmpOutcome::Null,
                             }
                         } else {
@@ -76142,9 +76270,7 @@ fn eval_bound_plan_on_tile<'a>(
                                 read_scalar(lv, &mut hi[0], row)?,
                                 read_scalar(rv, &mut lo[cmp.right_view_idx], row)?,
                             ) {
-                                (Some(a), Some(b)) => {
-                                    compare_raw_scalar_col_cmp_outcome(a, b, cmp.is_temporal)
-                                }
+                                (Some(a), Some(b)) => cmp.compare_scalars(a, b),
                                 _ => ColCmpOutcome::Null,
                             }
                         }
@@ -77579,10 +77705,12 @@ fn memtable_row_matches_plan(
         let lv = memtable_row_resolve_target(mr, schema, &cmp.left);
         let rv = memtable_row_resolve_target(mr, schema, &cmp.right);
         let is_ts = cmp.left_is_temporal || cmp.right_is_temporal;
-        let ok = cmp
-            .op
-            .matches_outcome(compare_json_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts));
-        if !ok {
+        let outcome = if cmp.wide_uint {
+            compare_uint64_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts)
+        } else {
+            compare_json_col_cmp_outcome(lv.as_ref(), rv.as_ref(), is_ts)
+        };
+        if !cmp.op.matches_outcome(outcome) {
             return false;
         }
     }
@@ -144102,6 +144230,143 @@ mod tests {
             assert_eq!(got_join, expected_ids, "DictRankMap mismatch on join scan op={op:?}");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uint64_col_cmp_outcome_is_numeric_in_every_stored_form() {
+        let ten_pow_19 = 10_000_000_000_000_000_000u64;
+        let two_pow_63 = 9_223_372_036_854_775_808u64;
+        let ten_text = ten_pow_19.to_string();
+        let two_text = two_pow_63.to_string();
+        let greater = ColCmpOutcome::Ordered(Ordering::Greater);
+        let less = ColCmpOutcome::Ordered(Ordering::Less);
+        let equal = ColCmpOutcome::Ordered(Ordering::Equal);
+
+        // Memtable cells: a number or decimal text on either side.
+        let tens = [JsonValue::UInt(ten_pow_19), JsonValue::String(ten_text.clone())];
+        let twos = [JsonValue::UInt(two_pow_63), JsonValue::String(two_text.clone())];
+        for a in &tens {
+            for b in &twos {
+                assert_eq!(compare_uint64_col_cmp_outcome(a, b, false), greater, "{a:?} {b:?}");
+                assert_eq!(compare_uint64_col_cmp_outcome(b, a, false), less, "{b:?} {a:?}");
+            }
+            let same = compare_uint64_col_cmp_outcome(a, &tens[0], false);
+            assert_eq!(same, equal, "{a:?}");
+            for (b, want) in [
+                (JsonValue::Int(2), greater),
+                (JsonValue::Int(-1), greater),
+                (JsonValue::Float(2.5), greater),
+                (JsonValue::Float(1e19), equal),
+                (JsonValue::Float(f64::INFINITY), less),
+                (JsonValue::Float(f64::NAN), ColCmpOutcome::Unordered),
+                (JsonValue::Null, ColCmpOutcome::Null),
+            ] {
+                assert_eq!(compare_uint64_col_cmp_outcome(a, &b, false), want, "{a:?} {b:?}");
+            }
+        }
+
+        // Segment scalars: a value above `i64::MAX` is text there.
+        let ten = RawScalarRef::Str(&ten_text);
+        let two = RawScalarRef::Str(&two_text);
+        for (a, b, want) in [
+            (ten, two, greater),
+            (two, ten, less),
+            (ten, ten, equal),
+            (ten, RawScalarRef::Int(2), greater),
+            (RawScalarRef::Int(2), ten, less),
+            (ten, RawScalarRef::Float(2.5), greater),
+            (RawScalarRef::Float(2.5), ten, less),
+            (two, RawScalarRef::Float(9_223_372_036_854_775_808.0), equal),
+            (ten, RawScalarRef::Float(f64::NAN), ColCmpOutcome::Unordered),
+        ] {
+            let got = compare_raw_uint64_col_cmp_outcome(a, b, false);
+            assert_eq!(got, want, "{:?} {:?}", a.to_json(), b.to_json());
+        }
+
+        // Text that is not an integer keeps the general rule, the same one for both stored forms.
+        let text = JsonValue::String("n/a".into());
+        assert_eq!(
+            compare_uint64_col_cmp_outcome(&text, &JsonValue::Int(1), false),
+            compare_json_col_cmp_outcome(&text, &JsonValue::Int(1), false)
+        );
+        assert_eq!(
+            compare_raw_uint64_col_cmp_outcome(
+                RawScalarRef::Str("n/a"),
+                RawScalarRef::Int(1),
+                false
+            ),
+            compare_json_col_cmp_outcome(&text, &JsonValue::Int(1), false)
+        );
+    }
+
+    #[test]
+    fn replicated_select_keeps_the_old_uint64_comparison() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = wave_b1_temp_dir("uint64_col_cmp_apply");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for ddl in [
+            "CREATE TABLE t (id Int64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE j (id Int64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE out (id Int64) ENGINE = MergeTree ORDER BY id",
+        ] {
+            db.query(ddl).unwrap();
+        }
+        db.query(
+            "INSERT INTO t VALUES (1, 10000000000000000000, 9223372036854775808), \
+             (2, 18446744073709551615, 2)",
+        )
+        .unwrap();
+        db.query("INSERT INTO out VALUES (1), (2)").unwrap();
+        // The first row again, stored as text in both columns and flushed.
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        row.insert("a".into(), JsonValue::String("10000000000000000000".into()));
+        row.insert("b".into(), JsonValue::String("9223372036854775808".into()));
+        db.custom_tables().insert_rows("j", vec![row]).unwrap();
+        db.custom_tables().flush_table("j").unwrap();
+
+        let schema = db.custom_tables().describe_table("t").unwrap();
+        let preds = [CtColPred::ColCmp {
+            left_col: "a".into(),
+            op: CtColCmpOp::Gt,
+            right_col: "b".into(),
+        }];
+        let plan_is_numeric =
+            || compile_ct_pred_plan(&schema, &preds).unwrap().col_cmps[0].wide_uint;
+        let matched = |table: &str| {
+            db.custom_tables().read_rows_filtered(table, &preds, None, None).unwrap().len()
+        };
+        // The SELECT that a replicated statement runs decides which rows it deletes.
+        let delete_selected = "DELETE FROM out WHERE id IN (SELECT id FROM t WHERE a > b)";
+        let out_rows = || db.query("SELECT count() FROM out").unwrap().rows;
+
+        for level in 1..=3 {
+            let _level = ApplyLevelScope::enter(level);
+            assert!(!plan_is_numeric(), "level {level}");
+            let on_workers = crate::query::morsel::run_scoped_map(4, 16, |_| plan_is_numeric());
+            assert_eq!(on_workers, vec![false; 16], "level {level}: pool workers");
+            assert_eq!(matched("t"), 0, "level {level}: rows in the memtable");
+            assert_eq!(matched("j"), 0, "level {level}: text cells in a segment");
+        }
+        {
+            let _level = ApplyLevelScope::enter(3);
+            db.query(delete_selected).unwrap();
+        }
+        assert_eq!(out_rows(), vec![vec![JsonValue::Int(2)]]);
+
+        // The same statement run directly compares the numbers.
+        assert!(plan_is_numeric());
+        assert_eq!(matched("t"), 2);
+        assert_eq!(matched("j"), 1);
+        db.query(delete_selected).unwrap();
+        assert_eq!(out_rows(), vec![vec![JsonValue::Int(0)]]);
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 

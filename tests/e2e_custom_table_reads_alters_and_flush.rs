@@ -648,3 +648,145 @@ fn collapsing_and_replacing_final_row_policy_order() {
     }
     check("segment");
 }
+
+/// Check `SELECT count() FROM <table> WHERE <condition>` for every `(condition, count)`.
+fn assert_counts(db: &TrajectDb, phase: &str, table: &str, counts: &[(&str, i64)]) {
+    for (condition, count) in counts {
+        let sql = format!("SELECT count() FROM {table} WHERE {condition}");
+        let rows = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+        assert_eq!(rows, vec![vec![JsonValue::Int(*count)]], "{phase}: {sql}");
+    }
+}
+
+/// Number of rows the table scan itself keeps for `left > right`, without the SQL layer.
+fn scanned_rows_greater(db: &TrajectDb, table: &str, left: &str, right: &str) -> usize {
+    use trajectdb::storage::custom_tables::{CtColCmpOp, CtColPred};
+
+    let pred = CtColPred::ColCmp {
+        left_col: left.into(),
+        op: CtColCmpOp::Gt,
+        right_col: right.into(),
+    };
+    db.custom_tables()
+        .read_rows_filtered(table, &[pred], None, None)
+        .expect("scan with a column comparison")
+        .len()
+}
+
+#[test]
+fn uint64_column_comparison_is_numeric() {
+    let dir = TestDir::new("uint64_col_cmp");
+    let db = dir.open();
+    db.query("CREATE TABLE t (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a")
+        .expect("create table");
+    db.query(
+        "INSERT INTO t VALUES (10000000000000000000, 9223372036854775808), \
+         (18446744073709551615, 2)",
+    )
+    .expect("insert rows");
+
+    for phase in ["memtable", "flushed", "optimized"] {
+        match phase {
+            "flushed" => {
+                db.custom_tables().flush_table("t").expect("flush table");
+            }
+            "optimized" => {
+                db.query("OPTIMIZE TABLE t FINAL").expect("optimize table");
+            }
+            _ => {}
+        }
+        assert_counts(
+            &db,
+            phase,
+            "t",
+            &[
+                ("a > b", 2),
+                ("a < b", 0),
+                ("a >= b", 2),
+                ("a <= b", 0),
+                ("a = b", 0),
+                ("a != b", 2),
+                ("b < a", 2),
+                ("a > b OR b > a", 2),
+            ],
+        );
+        assert_eq!(scanned_rows_greater(&db, "t", "a", "b"), 2, "{phase}");
+    }
+}
+
+#[test]
+fn uint64_text_form_and_float_column_compare_as_numbers() {
+    let dir = TestDir::new("uint64_text_and_float");
+    let db = dir.open();
+    for ddl in [
+        "CREATE TABLE j (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a",
+        "CREATE TABLE f (a UInt64, x Float64) ENGINE = MergeTree ORDER BY a",
+        "CREATE TABLE g (a UInt64, x Float64) ENGINE = MergeTree ORDER BY a",
+        "CREATE TABLE d (id Int64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id",
+    ] {
+        db.query(ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    // A quoted JSONEachRow value reaches the table as text, and stays text above `i64::MAX`.
+    let text = |v: u64| JsonValue::String(v.to_string());
+    let row = |cells: Vec<(&str, JsonValue)>| {
+        cells.into_iter().map(|(name, v)| (name.to_string(), v)).collect()
+    };
+    let store = db.custom_tables();
+    store
+        .insert_rows(
+            "j",
+            vec![row(vec![
+                ("a", text(10_000_000_000_000_000_000)),
+                ("b", text(9_223_372_036_854_775_808)),
+            ])],
+        )
+        .expect("insert text cells");
+    let stored = store.scan_rows("j", false).expect("read j");
+    assert_eq!(stored[0].get("a"), Some(&text(10_000_000_000_000_000_000)));
+    assert_eq!(stored[0].get("b"), Some(&text(9_223_372_036_854_775_808)));
+
+    // `f` holds the number form next to a float, `g` the text form.
+    db.query("INSERT INTO f VALUES (18446744073709551615, 2.5)").expect("insert into f");
+    store
+        .insert_rows(
+            "g",
+            vec![row(vec![("a", text(u64::MAX)), ("x", JsonValue::Float(2.5))])],
+        )
+        .expect("insert into g");
+
+    // Few distinct text values, so that both columns of the segment are dictionaries. Byte order
+    // and numeric order differ in the first two pairs.
+    let pairs: [(usize, u64, u64); 3] = [
+        (300, 10_000_000_000_000_000_000, 9_223_372_036_854_775_808),
+        (200, 9_300_000_000_000_000_000, 10_000_000_000_000_000_000),
+        (100, 9_223_372_036_854_775_808, 9_223_372_036_854_775_808),
+    ];
+    let mut dict_rows = Vec::new();
+    for (count, a, b) in pairs {
+        for _ in 0..count {
+            let id = JsonValue::Int(dict_rows.len() as i64);
+            dict_rows.push(row(vec![("id", id), ("a", text(a)), ("b", text(b))]));
+        }
+    }
+    store.insert_rows("d", dict_rows).expect("insert repeated text cells");
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            for table in ["j", "f", "g", "d"] {
+                store.flush_table(table).expect("flush table");
+            }
+        }
+        assert_counts(&db, phase, "j", &[("a > b", 1), ("a < b", 0)]);
+        assert_counts(&db, phase, "f", &[("a > x", 1), ("a < x", 0), ("x < a", 1)]);
+        assert_counts(&db, phase, "g", &[("a > x", 1), ("a < x", 0), ("x < a", 1)]);
+        assert_counts(
+            &db,
+            phase,
+            "d",
+            &[("a > b", 300), ("a < b", 200), ("a = b", 100), ("a != b", 500)],
+        );
+        assert_eq!(scanned_rows_greater(&db, "j", "a", "b"), 1, "{phase}");
+        assert_eq!(scanned_rows_greater(&db, "g", "a", "x"), 1, "{phase}");
+        assert_eq!(scanned_rows_greater(&db, "d", "a", "b"), 300, "{phase}");
+    }
+}
