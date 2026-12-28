@@ -4062,6 +4062,98 @@ fn coordinator_simple_merge_alias_of_total_matches_single_node() {
         "sumIf on built-in spans must not send an extra DESCRIBE scatter query"
     );
 
+    // Each trace has a short critical path even though the two durations sum to 40 ms.
+    for (sdb, ms) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        ingest_both(
+            sdb,
+            trajectdb::Span {
+                trace_id: trajectdb::TraceId::new_random(),
+                span_id: trajectdb::SpanId::new_random(),
+                name: "short_path".into(),
+                user_id: "u_path".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + ms * 1_000_000,
+                ..trajectdb::Span::default()
+            },
+        );
+    }
+    let paths = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT user_id, sum(critical_path_ms) AS critical_path_ms, if(critical_path_ms > 30, 'long', 'short') AS s FROM traces WHERE user_id = 'u_path' GROUP BY user_id",
+        1e-9,
+        "traces_critical_path_alias",
+    );
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0][1].as_f64(), Some(40.0));
+    assert_eq!(paths[0][2].as_str(), Some("short"));
+
+    let cust_ddl = "CREATE TABLE cust (region String) ENGINE = MergeTree ORDER BY region";
+    run_sql_ok(&coord, cust_ddl);
+    run_sql_ok(&single, cust_ddl);
+    for addr in [&a0, &a1, &a2] {
+        let insert = "INSERT INTO cust VALUES ('eu'), ('eu'), ('eu')";
+        run_sql_ok(addr, insert);
+        run_sql_ok(&single, insert);
+    }
+    let cust_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT region AS g, count(*) AS n, if(n > 5, g, 'few') AS s FROM cust WHERE g != 'test' GROUP BY g",
+        1e-9,
+        "customer_where_alias",
+    );
+    assert_eq!(
+        cust_rows,
+        vec![vec![
+            JsonValue::String("eu".into()),
+            JsonValue::Int(9),
+            JsonValue::String("eu".into()),
+        ]]
+    );
+
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, "CREATE DATABASE analytics");
+        run_sql_ok(
+            addr,
+            "CREATE TABLE analytics.traces (k String, tok UInt64) ENGINE = MergeTree ORDER BY k",
+        );
+    }
+    run_sql_ok(&a0, "INSERT INTO analytics.traces VALUES ('x', 15)");
+    run_sql_ok(&a1, "INSERT INTO analytics.traces VALUES ('x', 25)");
+    run_sql_ok(
+        &single,
+        "INSERT INTO analytics.traces VALUES ('x', 15), ('x', 25)",
+    );
+    let analytics_sql =
+        "SELECT k, sum(tok) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM traces GROUP BY k";
+    let analytics_body = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(analytics_sql.into()).to_canonical_string()
+    );
+    let query_with_db = |addr: &str| {
+        let (st, body) = http_request_with_headers(
+            addr,
+            "POST",
+            "/api/v1/query",
+            &[("X-ClickHouse-Database", "analytics")],
+            &analytics_body,
+        );
+        assert_eq!(st, 200, "analytics query on {addr} failed ({st}): {body}");
+        extract_rows(&json::parse(&body).unwrap(), analytics_sql)
+    };
+    let coord_analytics = query_with_db(&coord);
+    let single_analytics = query_with_db(&single);
+    assert_eq!(coord_analytics, single_analytics);
+    assert_eq!(
+        coord_analytics,
+        vec![vec![
+            JsonValue::String("x".into()),
+            JsonValue::Int(40),
+            JsonValue::String("big".into()),
+        ]]
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

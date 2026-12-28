@@ -31190,9 +31190,11 @@ struct AliasSchemaInfo {
 fn build_alias_schema_info(
     tables: &[DescribedTableTypes],
     sel: &crate::query::ast::SelectStmt,
+    request_db: &str,
 ) -> AliasSchemaInfo {
     let mut stored_or_aj_lower: HashSet<String> = HashSet::new();
     let mut temporal_cols_lower: HashSet<String> = HashSet::new();
+    let mut table_qualifiers: HashSet<String> = HashSet::new();
     for tbl_info in tables {
         let tbl_low = tbl_info
             .table
@@ -31205,11 +31207,16 @@ fn build_alias_schema_info(
             .collect::<Vec<_>>()
             .join(".");
         let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        table_qualifiers.insert(tbl_low.clone());
+        table_qualifiers.insert(tbl_bare.to_string());
         let alias_low = tbl_info.alias.as_deref().map(|a| {
             a.trim()
                 .trim_matches(|c| c == '`' || c == '"')
                 .to_ascii_lowercase()
         });
+        if let Some(ref al) = alias_low {
+            table_qualifiers.insert(al.clone());
+        }
         for (cname, cty) in &tbl_info.columns {
             let clow = cname.to_ascii_lowercase();
             stored_or_aj_lower.insert(clow.clone());
@@ -31234,11 +31241,30 @@ fn build_alias_schema_info(
         });
         stored_or_aj_lower.insert(target_name.to_ascii_lowercase());
     }
+
+    // Only explicitly qualified default tables ignore the request database.
+    let is_builtin_for_request = |tref: &crate::query::ast::TableRef, raw: Option<&str>| {
+        is_builtin_ns_table_ref(tref, raw)
+            && (request_db.eq_ignore_ascii_case("default") || raw.is_some_and(|r| r.contains('.')))
+    };
+    // DESCRIBE covers all columns written by span_to_row, including added columns.
+    if matches!(sel.from, crate::query::ast::TableRef::Spans)
+        && is_builtin_for_request(&sel.from, sel.from_raw_name.as_deref())
+        && sel.joins.iter().all(|j| {
+            matches!(j.table, crate::query::ast::TableRef::Spans)
+                && is_builtin_for_request(&j.table, j.table_raw_name.as_deref())
+        })
+    {
+        return AliasSchemaInfo {
+            stored_or_aj_lower,
+            temporal_cols_lower,
+        };
+    }
     // Fixed list of columns written by built-in row builders that DESCRIBE TABLE
     // may omit (including on shards running older releases).
     let mut add_builtin_row_builder_cols =
         |tref: &crate::query::ast::TableRef, raw: Option<&str>| {
-            if !is_builtin_ns_table_ref(tref, raw) {
+            if !is_builtin_for_request(tref, raw) {
                 return;
             }
             let extra: &[&str] = match tref {
@@ -31254,6 +31280,10 @@ fn build_alias_schema_info(
                     "output_tokens",
                     "cache_read_tokens",
                     "total_tokens",
+                    "max_depth",
+                    "critical_path_ms",
+                    "dataset_item_id",
+                    "pass",
                 ],
                 crate::query::ast::TableRef::Scores => &[
                     "score_name",
@@ -31275,26 +31305,22 @@ fn build_alias_schema_info(
     for j in &sel.joins {
         add_builtin_row_builder_cols(&j.table, j.table_raw_name.as_deref());
     }
-    // Any column name (any letter case, last part after a dot) read inside an
-    // aggregate, in WHERE, or in GROUP BY of this SELECT is also a stored name.
-    let mut query_col_refs: Vec<String> = Vec::new();
+
+    // Other tables can expose stored names missing from DESCRIBE.
+    let mut query_col_refs = Vec::new();
     for proj in &sel.projections {
         if let crate::query::ast::SelectItem::Expr { expr, .. } = proj {
             collect_agg_arg_col_refs(expr, &mut query_col_refs);
         }
     }
+    let mut clause_refs = Vec::new();
     if let Some(ref w) = sel.where_clause {
-        crate::query::executor::collect_col_refs_deep_expr(w, &mut query_col_refs);
+        crate::query::executor::collect_col_refs_deep_expr(w, &mut clause_refs);
     }
-    let raw_gb: Vec<crate::query::ast::Expr> = if !sel.group_by_exprs.is_empty() {
-        sel.group_by_exprs.clone()
-    } else {
-        sel.group_by
-            .iter()
-            .map(|g| crate::query::ast::Expr::Column(g.clone()))
-            .collect()
-    };
-    for ge in &raw_gb {
+    if sel.group_by_exprs.is_empty() {
+        clause_refs.extend(sel.group_by.iter().cloned());
+    }
+    for ge in &sel.group_by_exprs {
         match ge {
             crate::query::ast::Expr::Ordinal(ord) if *ord >= 1 => {
                 if let Some(crate::query::ast::SelectItem::Expr { expr, .. }) =
@@ -31304,35 +31330,41 @@ fn build_alias_schema_info(
                     crate::query::executor::collect_col_refs_deep_expr(expr, &mut query_col_refs);
                 }
             }
-            crate::query::ast::Expr::Column(name) => {
-                if let Some(crate::query::ast::SelectItem::Expr { expr, .. }) =
-                    sel.projections.iter().find(|p| {
-                        matches!(
-                            p,
-                            crate::query::ast::SelectItem::Expr {
-                                expr,
-                                alias: Some(al),
-                            } if !expr_contains_any_agg(expr) && al.eq_ignore_ascii_case(name)
-                        )
-                    })
-                {
-                    crate::query::executor::collect_col_refs_deep_expr(expr, &mut query_col_refs);
-                } else {
-                    query_col_refs.push(name.clone());
-                }
-            }
-            other => {
-                crate::query::executor::collect_col_refs_deep_expr(other, &mut query_col_refs);
-            }
+            other => crate::query::executor::collect_col_refs_deep_expr(other, &mut clause_refs),
+        }
+    }
+    // WHERE and GROUP BY can read a non-aggregate projection by its alias.
+    for name in clause_refs {
+        if !name.contains('.')
+            && !stored_or_aj_lower.contains(&name.to_ascii_lowercase())
+            && let Some(crate::query::ast::SelectItem::Expr { expr, .. }) =
+                sel.projections.iter().find(|p| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr {
+                            expr,
+                            alias: Some(al),
+                        } if al.eq_ignore_ascii_case(&name) && !expr_contains_any_agg(expr)
+                    )
+                })
+        {
+            crate::query::executor::collect_col_refs_deep_expr(expr, &mut query_col_refs);
+        } else {
+            query_col_refs.push(name);
         }
     }
     for col in query_col_refs {
-        let bare = col
-            .rsplit('.')
-            .next()
-            .unwrap_or(&col)
-            .trim()
-            .trim_matches(|c| c == '`' || c == '"');
+        // A path like attributes.tokens does not imply a stored column named tokens.
+        let bare = if let Some((prefix, bare)) = col.rsplit_once('.') {
+            let prefix = prefix.trim().trim_matches(|c| c == '`' || c == '"');
+            if !table_qualifiers.contains(&prefix.to_ascii_lowercase()) {
+                continue;
+            }
+            bare
+        } else {
+            col.as_str()
+        };
+        let bare = bare.trim().trim_matches(|c| c == '`' || c == '"');
         if !bare.is_empty() && bare != "*" {
             stored_or_aj_lower.insert(bare.to_ascii_lowercase());
         }
@@ -31786,7 +31818,12 @@ fn resolve_simple_agg_marked_items(
                                 state, sel, fwd_hdrs, cancelled,
                             ) {
                                 Ok(tables) if tables.len() == expected_tables => {
-                                    let schema = build_alias_schema_info(&tables, sel);
+                                    let schema = build_alias_schema_info(
+                                        &tables,
+                                        sel,
+                                        extract_header_value(fwd_hdrs, "x-clickhouse-database")
+                                            .unwrap_or("default"),
+                                    );
                                     marked_items
                                         .iter()
                                         .enumerate()
@@ -66730,7 +66767,7 @@ mod edge_sync_idempotency_tests {
                 ("user_id".into(), CustomColType::String),
             ],
         }];
-        let t_schema = build_alias_schema_info(&minimal_traces_desc, &traces_sel);
+        let t_schema = build_alias_schema_info(&minimal_traces_desc, &traces_sel, "default");
         for col in [
             "name",
             "session_id",
@@ -66743,6 +66780,10 @@ mod edge_sync_idempotency_tests {
             "output_tokens",
             "cache_read_tokens",
             "total_tokens",
+            "max_depth",
+            "critical_path_ms",
+            "dataset_item_id",
+            "pass",
         ] {
             assert!(
                 t_schema.stored_or_aj_lower.contains(col),
@@ -66766,7 +66807,7 @@ mod edge_sync_idempotency_tests {
             alias: None,
             columns: vec![("trace_id".into(), CustomColType::String)],
         }];
-        let sc_schema = build_alias_schema_info(&minimal_scores_desc, &scores_sel);
+        let sc_schema = build_alias_schema_info(&minimal_scores_desc, &scores_sel, "default");
         for col in [
             "score_name",
             "score",
@@ -66803,7 +66844,7 @@ mod edge_sync_idempotency_tests {
             let (ks, ms) = classify_simple_agg_projections(&sel, true);
             let ks = ks.expect("custom simple agg");
             let midx: HashSet<usize> = ms.iter().map(|m| m.col_idx).collect();
-            let sch = build_alias_schema_info(&cust_desc, &sel);
+            let sch = build_alias_schema_info(&cust_desc, &sel, "default");
             assert!(
                 !item_rule_b_schema_checks_pass(&ms[0], &sel, &ks, &midx, &sch),
                 "undeclared stored column must block rule b for `{sql}`"
@@ -66822,7 +66863,7 @@ mod edge_sync_idempotency_tests {
             alias: None,
             columns: vec![("model".into(), CustomColType::String)],
         }];
-        let ag_schema = build_alias_schema_info(&spans_desc, &alias_gb_sel);
+        let ag_schema = build_alias_schema_info(&spans_desc, &alias_gb_sel, "default");
         assert!(
             !ag_schema.stored_or_aj_lower.contains("m"),
             "projection alias `m` in GROUP BY must not be added as a stored column"
