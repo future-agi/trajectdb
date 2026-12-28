@@ -1298,6 +1298,94 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_lost_its_end_is_sent_again_unless_the_voter_is_alone() -> Result<()> {
+        // Step 1 stops between the sidecars.
+        for sealed in [false, true] {
+            for in_parts in [false, true] {
+                let root = temp_dir("ownership_short_log");
+                let leader = Replica::new(&root, 1).open()?;
+                let term = lead(&leader)?;
+                let (gone, kept) = (TraceId::new_random(), TraceId::new_random());
+                let first = commit(&leader, &MultiRaftCmd::from_spans(term, &[span(gone)]))?;
+                let mut replica = Replica::new(&root, 2);
+                replica.key = sealed.then(|| KeyRing::new(1, [23; 32]));
+                let follower = replica.open()?;
+                deliver(&leader, &follower)?;
+                let log = follower.persist_dir.join("raft_log.bin");
+                let len = fs::metadata(&log)?.len();
+                commit(&leader, &delete_of(term, gone))?;
+                let last = commit(&leader, &MultiRaftCmd::from_spans(term, &[span(kept)]))?;
+                deliver(&leader, &follower)?;
+                FAIL_STEP.set(1);
+                assert!(follower.apply_committed().is_err());
+                assert_eq!(FAIL_STEP.get(), 0);
+                drop(follower);
+                OpenOptions::new().write(true).open(&log)?.set_len(len)?;
+
+                let follower = replica.open()?;
+                assert!(!follower.is_snapshot_install_pending());
+                assert_eq!(follower.last_applied_index(), 0);
+                {
+                    let rt = follower.runtime.lock().unwrap();
+                    assert_eq!(rt.node.last_log_index(), first);
+                    assert_eq!(rt.ownership_pending_through, last);
+                    assert!(check_compaction(&rt).is_err());
+                }
+                if in_parts {
+                    let heartbeat = AppendEntriesReq {
+                        term,
+                        leader_id: 1,
+                        prev_log_index: first,
+                        prev_log_term: term,
+                        entries: Vec::new(),
+                        leader_commit: first,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&heartbeat)?.0.success);
+                    follower.apply_committed()?;
+                    assert_eq!(follower.last_applied_index(), first);
+                    let rt = follower.runtime.lock().unwrap();
+                    assert_eq!(rt.ownership_pending_through, last);
+                    assert!(check_compaction(&rt).is_err());
+                }
+                deliver(&leader, &follower)?;
+                follower.apply_committed()?;
+                let mut follower = follower;
+                for reopened in [false, true] {
+                    if reopened {
+                        drop(follower);
+                        follower = replica.open()?;
+                    }
+                    assert_eq!(follower.last_applied_index(), last);
+                    assert!(follower.db.get_trace_spans(&gone)?.is_empty());
+                    assert_eq!(follower.db.get_trace_spans(&kept)?.len(), 1);
+                    assert_eq!(follower.owned_traces(), HashSet::from([kept]));
+                    assert!(!follower.persist_dir.join(PENDING).exists());
+                    check_compaction(&follower.runtime.lock().unwrap())?;
+                }
+                drop((leader, follower));
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+
+        // Nobody can send the entries to a voter without peers.
+        let root = temp_dir("ownership_short_log_alone");
+        let mut replica = Replica::new(&root, 1);
+        replica.alone = true;
+        let g = replica.open()?;
+        let term = lead(&g)?;
+        let log = g.persist_dir.join("raft_log.bin");
+        let len = fs::metadata(&log)?.len();
+        commit(&g, &MultiRaftCmd::from_spans(term, &[span(TraceId::new_random())]))?;
+        FAIL_STEP.set(1);
+        assert!(g.apply_committed().is_err());
+        drop(g);
+        OpenOptions::new().write(true).open(&log)?.set_len(len)?;
+        assert!(matches!(replica.open(), Err(DbError::Corruption(_))));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
     fn ownership_partial_append_rewinds_and_ambiguous_records_fail_closed() -> Result<()> {
         let dir = temp_dir("ownership_partial");
         fs::create_dir_all(&dir)?;

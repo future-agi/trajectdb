@@ -12372,11 +12372,19 @@ impl ShardRaftGroup {
             load_key_ring.as_ref(),
             persisted_applied,
         )?;
-        // An unfinished install may already have replaced the log that held these entries.
+        // An unfinished install may already have replaced the log that held these entries. A
+        // replica with peers gets them from its leader again. Until it has applied them, their
+        // effects stay in the journal and it makes no snapshot.
         if ownership_pending_through > max_known && load_install_pending(&install_marker).is_none() {
-            return Err(DbError::Corruption(
-                "ownership recovery requires unavailable committed log entries".into(),
-            ));
+            if raft_node.peers.is_empty() {
+                return Err(DbError::Corruption(
+                    "ownership recovery requires unavailable committed log entries".into(),
+                ));
+            }
+            eprintln!(
+                "[trajectdb][multi-raft][shard={}] the log ends at entry {max_known}, but entries up to {ownership_pending_through} ran here; waiting for the leader to send them again",
+                cfg.shard_id
+            );
         }
         let ownership_unpublished =
             ownership::journal_effects(&persist_dir, cfg.shard_id, load_key_ring.as_ref())?;
