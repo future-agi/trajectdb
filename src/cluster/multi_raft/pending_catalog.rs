@@ -1,5 +1,5 @@
-//! The views and column defaults that later statements of one request will meet: the stored
-//! ones, changed by the statements before them that have not run yet.
+//! The relations and column defaults that later statements of one request will meet: the
+//! stored ones, changed by the statements before them that have not run yet.
 use super::*;
 use crate::query::ast::{AlterColumnPosition, AlterTableAction, Expr, Statement};
 use crate::query::executor;
@@ -72,6 +72,20 @@ pub(super) struct PendingCatalog {
     /// Every definition of the request. A `down` statement runs after a failure at an unknown
     /// point, so it can meet any of them.
     seen: HashMap<String, Vec<View>>,
+    /// Tables that earlier statements create (`true`) or remove.
+    tables: HashMap<String, bool>,
+    /// Names that earlier statements drop or rename away.
+    removed: HashSet<String>,
+    dropped_databases: HashSet<String>,
+    external: HashSet<String>,
+}
+
+/// What a query of a table name runs or reads besides replicated rows.
+pub(super) struct Reads {
+    /// The bodies of the live views behind the name. Snapshot views hold their rows.
+    pub(super) bodies: Vec<ViewBody>,
+    /// The name can reach a registered external table.
+    pub(super) external: bool,
 }
 
 impl PendingCatalog {
@@ -83,32 +97,129 @@ impl PendingCatalog {
         dialect: SqlDialect,
         down: bool,
     ) -> Result<()> {
-        let (name, view) = match stmt {
+        let (name, sql, live) = match stmt {
             Statement::CreateView {
                 name, query_sql, ..
-            } => (name, Some((query_sql, true))),
-            Statement::CreateMaterializedView { name, query_sql } => {
-                (name, Some((query_sql, false)))
-            }
-            Statement::DropMaterializedView { name, .. } => (name, None),
-            _ => return Ok(()),
+            } => (name, query_sql, true),
+            Statement::CreateMaterializedView { name, query_sql } => (name, query_sql, false),
+            _ => return self.note_table(db, stmt),
         };
         let name = bare_name(name);
-        let view = view.map(|(sql, live)| View {
+        let view = View {
             body: ViewBody::new(sql, dialect),
             live,
-        });
-        if let Some(view) = &view {
-            self.seen.entry(name.clone()).or_default().push(view.clone());
-        }
+        };
+        self.seen.entry(name.clone()).or_default().push(view.clone());
         let keeps_existing = matches!(
             stmt,
             Statement::CreateView { or_replace: false, if_not_exists: true, .. }
         ) && self.current(db, &name)?.is_some();
         if !down && !keeps_existing {
-            self.views.insert(name, view);
+            self.views.insert(name, Some(view));
         }
         Ok(())
+    }
+
+    fn note_table(&mut self, db: &TrajectDb, stmt: &Statement) -> Result<()> {
+        match stmt {
+            // With IF NOT EXISTS a view of that name stays in place.
+            Statement::CreateCustomTable {
+                name,
+                if_not_exists,
+                ..
+            } => {
+                let name = bare_name(name);
+                if !*if_not_exists || self.current(db, &name)?.is_none() {
+                    self.tables.insert(name, true);
+                }
+            }
+            Statement::CreateTable { name, .. } | Statement::CreateClickHouseMv { name, .. } => {
+                self.tables.insert(bare_name(name), true);
+            }
+            Statement::RenameTable {
+                old_name, new_name, ..
+            } => {
+                self.remove_table(old_name);
+                self.tables.insert(bare_name(new_name), true);
+            }
+            Statement::DropTable { name, .. } => self.remove_table(name),
+            // The statement also drops an incremental view, which is read like a table.
+            Statement::DropMaterializedView { name, .. } => {
+                self.remove_table(name);
+                self.views.insert(bare_name(name), None);
+            }
+            Statement::DropDatabase { name, .. } => {
+                self.dropped_databases.insert(name.trim().to_ascii_lowercase());
+            }
+            Statement::CreateExternalTable { name, .. } => {
+                self.external.insert(bare_name(name));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn remove_table(&mut self, name: &str) {
+        let name = bare_name(name);
+        self.tables.insert(name.clone(), false);
+        self.removed.insert(name);
+    }
+
+    fn stored_table(&self, db: &TrajectDb, name: &str) -> Result<bool> {
+        let custom = db.custom_tables().table_temporal_columns_with_database(name);
+        if db.mv_catalog().has_mv(name)
+            || custom.is_some_and(|(database, _)| {
+                !self.dropped_databases.contains(&database.to_ascii_lowercase())
+            })
+        {
+            return Ok(true);
+        }
+        let inner = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        inner.eval_lsm.user_table_exists(name)
+    }
+
+    fn has_external(&self, db: &TrajectDb, name: &str) -> Result<bool> {
+        Ok(self.external.contains(name)
+            || db.external_tables().get(name)?.is_some()
+            || db
+                .migration_catalog_external_lake_tables()?
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(name)))
+    }
+
+    /// Look `name` up in the order of the executor: built-in, replicated table, view, and only
+    /// then an external table. The external catalogs are not keyed by database, and an entry of
+    /// another tenant can have the name of a replicated table.
+    pub(super) fn resolve(&self, db: &TrajectDb, name: &str, down: bool) -> Result<Reads> {
+        let hidden = Reads {
+            bodies: Vec::new(),
+            external: false,
+        };
+        // Only the built-in `system` tables keep their qualifier in a collected name.
+        if name.contains('.') || crate::query::parser::is_builtin_table_name_lower(name) {
+            return Ok(hidden);
+        }
+        let is_table = match self.tables.get(name) {
+            _ if down => !self.removed.contains(name) && self.stored_table(db, name)?,
+            Some(exists) => *exists,
+            None => self.stored_table(db, name)?,
+        };
+        if is_table {
+            return Ok(hidden);
+        }
+        let views = self.definitions(db, name, down)?;
+        let hides_external = if down {
+            !self.removed.contains(name) && View::stored(db, name)?.is_some()
+        } else {
+            !views.is_empty()
+        };
+        Ok(Reads {
+            bodies: views.into_iter().filter(|v| v.live).map(|v| v.body).collect(),
+            external: !hides_external && self.has_external(db, name)?,
+        })
     }
 
     fn current(&self, db: &TrajectDb, name: &str) -> Result<Option<View>> {
@@ -125,17 +236,6 @@ impl PendingCatalog {
             views.extend(self.seen.get(name).into_iter().flatten().cloned());
         }
         Ok(views)
-    }
-
-    /// The bodies that run when a statement reads `name`. Snapshot views hold their rows.
-    pub(super) fn live_bodies(
-        &self,
-        db: &TrajectDb,
-        name: &str,
-        down: bool,
-    ) -> Result<Vec<ViewBody>> {
-        let views = self.definitions(db, name, down)?;
-        Ok(views.into_iter().filter(|v| v.live).map(|v| v.body).collect())
     }
 
     /// The bodies that `REFRESH MATERIALIZED VIEW name` can run.

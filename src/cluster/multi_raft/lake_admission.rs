@@ -1,26 +1,88 @@
 //! Resolve external reads at admission. Existing log entries keep their original meaning.
+//!
+//! A replicated statement that reads a Parquet or Iceberg source would make every replica read
+//! it, each at its own time and with its own access. The leader reads the source once instead
+//! and proposes the values. This covers a request with one DELETE or UPDATE whose WHERE is
+//! `column [NOT] IN (SELECT column FROM <source>)`. Other statements that read one are refused.
+//!
+//! The values are proposed as `SELECT arrayJoin([...]) AS v`:
+//! - It stays a subquery, so each apply level keeps its IN, NOT IN, NULL and numeric rules. An
+//!   IN list of literals has other rules: it coerces text and fails on a type mismatch.
+//! - A `UNION ALL` of literals keeps the rules too, but the parser accepts only 32 set
+//!   operations per SELECT.
+//! - Replicas compare against a set, so each distinct cell is sent once, NULL included.
+//!
+//! The list is limited to [`MAX_SOURCE_SQL`] bytes, and the source to [`MAX_SOURCE_ROWS`] rows.
+//! Apply formats the subquery again for every row it checks, so a longer list would hold up the
+//! shard. For the same reason a list above [`SHORT_SOURCE_SQL`] bytes is refused when its length
+//! times the rows of the target is above [`MAX_APPLY_BYTES`]. A larger source has to be split,
+//! for example by key range, or stored in a replicated table that the statement then reads.
+//!
+//! The read happens between two passes of the proposal, without any shard lock and with its own
+//! deadline. The second pass uses the values only at the same term, apply level and catalog.
 use super::pending_catalog::{bare_name, parse_as_applied, PendingCatalog, ViewBody};
 use super::*;
 use crate::cluster::geo_replication::{
     collect_referenced_tables_from_select, collect_tables_from_expr, collect_tables_from_ref,
 };
 use crate::query::ast::{
-    AlterTableAction, ClickHouseColSpec, Expr, Literal, SelectItem, SelectStmt, SetOpKind,
-    Statement, TableRef,
+    AlterTableAction, ClickHouseColSpec, Expr, Literal, SelectItem, SelectStmt, Statement,
+    TableRef,
 };
 use crate::query::executor;
-use crate::query::lexer::SqlDialect;
-use crate::query::parser::parse_query_with_dialect;
+use crate::query::lexer::{LegacyClickHouseEscapes, SqlDialect};
+use crate::query::parser::{parse_query, parse_query_with_dialect};
 use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::mpsc::{self, RecvTimeoutError};
 
-// A nested SELECT permits 32 set operations. Keep the subquery shape, including for the
-// empty set, so each level retains its own IN, NOT IN, NULL and numeric comparison rules.
-const MAX_SOURCE_ROWS: usize = 33;
-const MAX_SOURCE_SQL: usize = 1024 * 1024;
-const REFUSAL: &str = "cannot freeze this external SQL source for replication, stage it into a replicated table first";
+/// Rows read from one source, duplicates included.
+const MAX_SOURCE_ROWS: usize = 65_536;
+/// Encoded length of the distinct values.
+const MAX_SOURCE_SQL: usize = 64 * 1024;
+/// A list up to this length is accepted for a target of any size.
+const SHORT_SOURCE_SQL: usize = 1024;
+/// Bytes of values that apply may format for all rows of the target together.
+const MAX_APPLY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_SOURCE_MEMORY: usize = 16 * 1024 * 1024;
+/// Opening parentheses that are tried as the start of the subquery.
+const MAX_SOURCE_STARTS: usize = 64;
+/// Reads in progress per shard, including those that a proposal no longer waits for.
+const MAX_SOURCE_READS: usize = 4;
+const EMPTY_SOURCE: &str = "SELECT NULL WHERE 1 = 0";
+const REFUSAL: &str = "this replicated statement reads an external source, which every replica would read for itself; the leader resolves only a single DELETE or UPDATE with WHERE column [NOT] IN (SELECT column FROM source); otherwise SELECT the values first and pass them as literals, or insert them into a replicated table";
+const TOO_LARGE: &str = "the external source has too many values for one replicated statement (at most 64 KiB of distinct values from 65536 rows); split the statement, for example by key range, or insert the values into a replicated table and read that table";
+const TARGET_TOO_LARGE: &str = "the external source has too many values for a target table of this size, because every replica compares each row with all of them; split the statement, for example by key range, or insert the values into a replicated table and read that table";
+const READ_FAILED: &str = "the leader could not read the external source of this statement; check its location, its columns and the access of the leader";
+const READ_TIMED_OUT: &str = "the leader did not finish reading the external source in time; nothing was written";
 
 fn refuse() -> DbError {
     DbError::InvalidArgument(REFUSAL.into())
+}
+
+fn too_large() -> DbError {
+    DbError::InvalidArgument(TOO_LARGE.into())
+}
+
+/// `false` for a plain INSERT, which can carry a large body and reads no table without a
+/// subquery.
+pub(super) fn may_read_table(sql: &str) -> bool {
+    !sql_starts_with_insert(sql)
+        || sql
+            .as_bytes()
+            .windows(6)
+            .any(|w| w[0] | 0x20 == b's' && w.eq_ignore_ascii_case(b"select"))
+}
+
+/// Whether a proposal of `cmd` can need a second pass, which starts from the original command.
+pub(super) fn may_need_read(cmd: &MultiRaftCmd) -> bool {
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { sql, .. } => may_read_table(sql),
+        MultiRaftCmd::ApplyLocalHttpWrite { path, .. } => {
+            is_migration_path(path) || path.trim_end_matches('/') == "/api/v1/query"
+        }
+        _ => false,
+    }
 }
 
 fn is_direct_uri(name: &str) -> bool {
@@ -324,48 +386,31 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
 struct Sources<'a> {
     db: &'a TrajectDb,
     role: Option<&'a str>,
+    /// The role that the handler of this route looks prepared statements up with.
+    prepared_role: Option<&'a str>,
     level: u32,
     prepared: HashMap<String, Option<(String, SqlDialect)>>,
-    external: Option<HashSet<String>>,
     catalog: PendingCatalog,
     /// The statement is a `down` entry, which runs only after a failed migration.
     down: bool,
 }
 
 impl<'a> Sources<'a> {
-    fn new(db: &'a TrajectDb, role: Option<&'a str>, level: u32) -> Self {
+    fn new(
+        db: &'a TrajectDb,
+        role: Option<&'a str>,
+        prepared_role: Option<&'a str>,
+        level: u32,
+    ) -> Self {
         Self {
             db,
             role,
+            prepared_role,
             level,
             prepared: HashMap::new(),
-            external: None,
             catalog: PendingCatalog::default(),
             down: false,
         }
-    }
-
-    fn is_external(&mut self, name: &str) -> Result<bool> {
-        if is_direct_uri(name) {
-            return Ok(true);
-        }
-        if self.external.is_none() {
-            let mut names: HashSet<_> = self
-                .db
-                .migration_catalog_external_lake_tables()?
-                .into_iter()
-                .map(|t| t.name.to_ascii_lowercase())
-                .collect();
-            names.extend(
-                self.db
-                    .external_tables()
-                    .list_all_tables()?
-                    .into_iter()
-                    .map(|t| t.name.to_ascii_lowercase()),
-            );
-            self.external = Some(names);
-        }
-        Ok(self.external.as_ref().is_some_and(|n| n.contains(name)))
     }
 
     fn reads_lake(&mut self, stmt: &Statement, dialect: SqlDialect, depth: usize) -> Result<bool> {
@@ -400,13 +445,11 @@ impl<'a> Sources<'a> {
                 return Ok(false);
             }
             Statement::ExecutePrepared { name, params } => {
+                let role = self.prepared_role;
                 let pair = match self.prepared.get(&name.to_ascii_lowercase()) {
                     Some(v) => v.clone(),
-                    None => match self
-                        .db
-                        .get_prepared_statement_with_dialect(self.role, name)?
-                    {
-                        None if self.role.is_some() && self.db.is_role_superuser(self.role) => {
+                    None => match self.db.get_prepared_statement_with_dialect(role, name)? {
+                        None if role.is_some() && self.db.is_role_superuser(role) => {
                             self.db.get_prepared_statement_with_dialect(None, name)?
                         }
                         other => other,
@@ -426,12 +469,6 @@ impl<'a> Sources<'a> {
                 };
                 let bound = parse_as_applied(&text, d)?;
                 return self.reads_lake(&bound, d, depth + 1);
-            }
-            Statement::CreateExternalTable { name, .. } => {
-                let name = name.to_ascii_lowercase();
-                self.is_external(&name)?;
-                self.external.get_or_insert_default().insert(name);
-                return Ok(false);
             }
             // Creating a live view stores its text and reads nothing. The body counts
             // for the later statements that read the view.
@@ -455,13 +492,20 @@ impl<'a> Sources<'a> {
             && !self.db.is_role_superuser(self.role);
         let mut visited = HashSet::new();
         while let Some(name) = names.pop_first() {
-            if !visited.insert(name.clone()) || (uri_denied && is_direct_uri(&name)) {
+            if !visited.insert(name.clone()) {
                 continue;
             }
-            if self.is_external(&name)? {
+            if is_direct_uri(&name) {
+                if uri_denied {
+                    continue;
+                }
                 return Ok(true);
             }
-            for body in self.catalog.live_bodies(self.db, &name, self.down)? {
+            let reads = self.catalog.resolve(self.db, &name, self.down)?;
+            if reads.external {
+                return Ok(true);
+            }
+            for body in reads.bodies {
                 names.extend(source_names(&body.parse()?));
             }
         }
@@ -490,7 +534,8 @@ fn render_value(v: &JsonValue, dialect: SqlDialect) -> Result<String> {
         JsonValue::Int(i) => Ok(i.to_string()),
         JsonValue::UInt(u) => Ok(u.to_string()),
         JsonValue::Float(f) if f.is_finite() => Ok(format!("{f:?}")),
-        JsonValue::String(s) if s.len() <= MAX_SOURCE_SQL && !s.contains('\0') => {
+        JsonValue::String(s) if s.len() > MAX_SOURCE_SQL => Err(too_large()),
+        JsonValue::String(s) if !s.contains('\0') => {
             let mut escaped = s.replace('\'', "''");
             if dialect == SqlDialect::ClickHouse {
                 escaped = escaped.replace('\\', "\\\\");
@@ -519,59 +564,141 @@ fn matches_value(expr: &Expr, value: &JsonValue) -> bool {
     }
 }
 
-fn literal_query(rows: &[Vec<JsonValue>], dialect: SqlDialect) -> Result<String> {
+/// The distinct cells of `rows` and the subquery that returns them. Two cells are the same only
+/// with the same type and value, so `1`, `1.0` and `'1'` are all kept.
+fn literal_query(
+    rows: &[Vec<JsonValue>],
+    dialect: SqlDialect,
+) -> Result<(Vec<&JsonValue>, String)> {
     if rows.len() > MAX_SOURCE_ROWS {
-        return Err(refuse());
+        return Err(too_large());
     }
-    if rows.is_empty() {
-        return Ok("SELECT NULL WHERE 1 = 0".into());
-    }
-    let mut result = String::new();
+    let mut seen = HashSet::new();
+    let (mut cells, mut list) = (Vec::new(), String::new());
     for row in rows {
         let [cell] = row.as_slice() else {
             return Err(refuse());
         };
-        if !result.is_empty() {
-            result.push_str(" UNION ALL ");
+        let text = render_value(cell, dialect)?;
+        let start = list.len();
+        if start > 0 {
+            list.push_str(", ");
         }
-        result.push_str("SELECT ");
-        result.push_str(&render_value(cell, dialect)?);
-        if result.len() > MAX_SOURCE_SQL {
-            return Err(refuse());
+        list.push_str(&text);
+        if !seen.insert((std::mem::discriminant(cell), text)) {
+            list.truncate(start);
+            continue;
         }
+        if list.len() > MAX_SOURCE_SQL {
+            return Err(too_large());
+        }
+        cells.push(cell);
     }
-    Ok(result)
+    let query = if cells.is_empty() {
+        EMPTY_SOURCE.into()
+    } else {
+        format!("SELECT arrayJoin([{list}]) AS v")
+    };
+    Ok((cells, query))
 }
 
-fn check_literals(s: &SelectStmt, rows: &[Vec<JsonValue>]) -> bool {
-    if rows.is_empty() {
-        return matches!(crate::query::parser::parse_query("SELECT NULL WHERE 1 = 0"), Ok(Statement::Select(empty)) if &empty == s);
+fn array_values(s: &SelectStmt) -> Option<&Vec<Expr>> {
+    let [SelectItem::Expr { expr: Expr::Function { args: joined, .. }, .. }] =
+        s.projections.as_slice()
+    else {
+        return None;
+    };
+    match joined.as_slice() {
+        [Expr::Function { args: values, .. }] => Some(values),
+        _ => None,
     }
-    if s.set_ops.len() + 1 != rows.len()
-        || s.set_ops.iter().any(|(op, _)| *op != SetOpKind::UnionAll)
+}
+
+fn check_literals(s: &SelectStmt, cells: &[&JsonValue]) -> bool {
+    let shape = if cells.is_empty() {
+        EMPTY_SOURCE
+    } else {
+        "SELECT arrayJoin([NULL]) AS v"
+    };
+    let Ok(Statement::Select(mut expected)) = parse_query(shape) else {
+        return false;
+    };
+    if cells.is_empty() {
+        return &expected == s;
+    }
+    let Some(values) = array_values(s) else {
+        return false;
+    };
+    if values.len() != cells.len()
+        || !values.iter().zip(cells).all(|(expr, cell)| matches_value(expr, cell))
     {
         return false;
     }
-    std::iter::once(s).chain(s.set_ops.iter().map(|(_, arm)|arm))
-        .zip(rows).all(|(arm, row)| {
-            matches!(&arm.from, TableRef::MaterializedView(name) if name == "__dual__")
-            && arm.where_clause.is_none()
-            && matches!(arm.projections.as_slice(), [SelectItem::Expr{expr, alias: None}] if matches_value(expr, &row[0]))
-        })
+    // Apart from the values, the subquery must be exactly the one that was written.
+    if let [SelectItem::Expr { expr: Expr::Function { args: joined, .. }, .. }] =
+        expected.projections.as_mut_slice()
+        && let [Expr::Function { args, .. }] = joined.as_mut_slice()
+    {
+        args.clone_from(values);
+    }
+    &expected == s
 }
 
-// Only the entire RHS of a single membership predicate can be replaced without a
-// general SQL printer. Check its AST against the exact byte range first and reparse
-// the result to verify target, assignments, operator, and literal types.
-fn freeze(
+/// The byte range of the subquery text. Only the entire RHS of a single membership predicate can
+/// be replaced without a general SQL printer, so the text must parse to exactly that subquery.
+/// An assignment can have parentheses before it.
+fn source_range(sql: &str, source: &SelectStmt, dialect: SqlDialect) -> Result<Range<usize>> {
+    let end = sql.rfind(')').ok_or_else(refuse)?;
+    sql.match_indices('(')
+        .take(MAX_SOURCE_STARTS)
+        .map(|(open, _)| open + 1..end)
+        .find(|range| {
+            let text = sql.get(range.clone()).unwrap_or_default();
+            matches!(parse_as_applied(text, dialect), Ok(Statement::Select(s)) if &s == source)
+        })
+        .ok_or_else(refuse)
+}
+
+/// A source that the leader has to read before the statement can be proposed.
+#[derive(Debug, Clone)]
+pub(super) struct SourceRead {
+    /// The statement with its volatile calls already replaced. The second pass proposes this
+    /// text, because replacing them again would give other values.
+    sql: String,
+    dialect: SqlDialect,
+    role: Option<String>,
+    level: u32,
+    source: SelectStmt,
+}
+
+/// The rows of a source, with the term and the last schema change of the catalog that gave the
+/// source its meaning.
+pub(super) struct SourceRows {
+    read: SourceRead,
+    rows: Vec<Vec<JsonValue>>,
+    pub(super) epoch: (u64, u64),
+}
+
+/// What a request needs before it can enter the log.
+#[derive(Debug)]
+pub(super) enum Admission<T> {
+    /// It reads no external source.
+    Local,
+    Read(Box<SourceRead>),
+    /// The request with the values in place of the source.
+    Frozen(T),
+}
+
+/// Check the shape and the rights of a statement that reads a source, without reading it.
+fn plan(
     db: &TrajectDb,
     sql: &str,
     stmt: &Statement,
     dialect: SqlDialect,
     role: Option<&str>,
-    deadline: Instant,
-) -> Result<String> {
-    let (lhs, source, negated) = membership(stmt).ok_or_else(refuse)?;
+    level: u32,
+) -> Result<SourceRead> {
+    let (lhs, source, _) = membership(stmt).ok_or_else(refuse)?;
     if !matches!(lhs, Expr::Column(_))
         || !matches!(
             &source.from,
@@ -596,71 +723,186 @@ fn freeze(
     {
         return Err(refuse());
     }
-    let start = sql.find('(').ok_or_else(refuse)? + 1;
-    let end = sql.rfind(')').ok_or_else(refuse)?;
-    let Some(text) = sql.get(start..end) else {
-        return Err(refuse());
-    };
-    if !matches!(parse_query_with_dialect(text, dialect), Ok(Statement::Select(ref parsed)) if parsed == source)
-    {
-        return Err(refuse());
-    }
+    source_range(sql, source, dialect)?;
     if matches!(
         &source.from,
         TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. }
     ) && !db.is_role_superuser(role)
     {
-        return Err(DbError::PermissionDenied(
-            "external source access denied".into(),
-        ));
+        return Err(access_denied());
     }
     executor::pre_check_dml_correlation(db, stmt, role).map_err(|e| match e {
-        DbError::PermissionDenied(_) => {
-            DbError::PermissionDenied("external source access denied".into())
-        }
+        DbError::PermissionDenied(_) => access_denied(),
         _ => refuse(),
     })?;
-    let mut bounded = source.clone();
-    bounded.limit = Some(bounded.limit.unwrap_or(usize::MAX).min(MAX_SOURCE_ROWS + 1));
+    Ok(SourceRead {
+        sql: sql.to_owned(),
+        dialect,
+        role: role.map(str::to_owned),
+        level,
+        source: source.clone(),
+    })
+}
+
+fn access_denied() -> DbError {
+    DbError::PermissionDenied("external source access denied".into())
+}
+
+/// Run the source query with the caller's rights. An error text can name the location, so it is
+/// not passed on.
+fn run_source(
+    db: &TrajectDb,
+    read: &SourceRead,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<Vec<JsonValue>>> {
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(read.level);
+    let _legacy = LegacyClickHouseEscapes::enter();
+    let mut source = read.source.clone();
+    source.limit = Some(source.limit.unwrap_or(usize::MAX).min(MAX_SOURCE_ROWS + 1));
     let mut context = db
-        .default_query_ctx(None)
-        .with_clickhouse_dialect(dialect == SqlDialect::ClickHouse)
+        .default_query_ctx(Some(cancel))
+        .with_clickhouse_dialect(read.dialect == SqlDialect::ClickHouse)
         .with_read_only(true);
     context.deadline = Some(context.deadline.unwrap_or(deadline).min(deadline));
-    let cap = 16 * 1024 * 1024;
     context.max_memory_bytes = match context.max_memory_bytes {
-        0 => cap,
-        n => n.min(cap),
+        0 => MAX_SOURCE_MEMORY,
+        n => n.min(MAX_SOURCE_MEMORY),
     };
     let result = executor::execute_statement_with_ctx(
         db,
-        Statement::Select(bounded),
-        role,
+        Statement::Select(source),
+        read.role.as_deref(),
         &crate::engine::next_stateless_tx_session_id("raft_source"),
         &context,
     )
     .map_err(|e| match e {
-        DbError::PermissionDenied(_) => {
-            DbError::PermissionDenied("external source access denied".into())
+        DbError::PermissionDenied(_) => access_denied(),
+        DbError::ResourceExhausted(_) | DbError::PayloadTooLarge(_) => too_large(),
+        DbError::Timeout(_) | DbError::QueryCancelled(_) | DbError::Unavailable { .. } => {
+            DbError::ResourceExhausted(READ_TIMED_OUT.into())
         }
-        DbError::ResourceExhausted(_) | DbError::QueryCancelled(_) => {
-            DbError::ResourceExhausted(REFUSAL.into())
-        }
-        _ => refuse(),
+        _ => DbError::InvalidArgument(READ_FAILED.into()),
     })?;
-    if Instant::now() >= deadline {
-        return Err(DbError::ResourceExhausted(
-            "source read exceeded proposal deadline".into(),
-        ));
-    }
     if result.columns.len() != 1 {
         return Err(refuse());
     }
-    let replacement = literal_query(&result.rows, dialect)?;
-    let mut frozen = sql.to_owned();
-    frozen.replace_range(start..end, &replacement);
-    let parsed = parse_query_with_dialect(&frozen, dialect).map_err(|_| refuse())?;
-    let target_unchanged = match (stmt, &parsed) {
+    Ok(result.rows)
+}
+
+struct ReadSlot(Arc<AtomicUsize>);
+
+impl ReadSlot {
+    fn take(slots: &Arc<AtomicUsize>) -> Result<Self> {
+        let slot = Self(Arc::clone(slots));
+        if slots.fetch_add(1, Ordering::AcqRel) >= MAX_SOURCE_READS {
+            // The dropped slot takes its count back.
+            return Err(DbError::ResourceExhausted(
+                "too many external source reads in progress; nothing was written, retry the write"
+                    .into(),
+            ));
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait for `job` until `deadline` or until `stop`. A scan cannot be interrupted inside a request
+/// to the object store, so it runs on its own thread and keeps its slot until it ends.
+fn run_within<T: Send + 'static>(
+    slots: &Arc<AtomicUsize>,
+    deadline: Instant,
+    stop: impl Fn() -> bool,
+    job: impl FnOnce(Arc<AtomicBool>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let slot = ReadSlot::take(slots)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&cancel);
+    let (done, result) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("raft-source-read".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _slot = slot;
+            let _ = done.send(job(cancelled));
+        })
+        .map_err(DbError::Io)?;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match result.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(DbError::InvalidArgument(READ_FAILED.into()));
+            }
+            Err(RecvTimeoutError::Timeout) if left.is_zero() || stop() => {
+                cancel.store(true, Ordering::Release);
+                return Err(DbError::ResourceExhausted(READ_TIMED_OUT.into()));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Read the source of a planned statement. The caller holds no shard lock.
+pub(super) fn read_source(
+    db: &Arc<TrajectDb>,
+    slots: &Arc<AtomicUsize>,
+    read: SourceRead,
+    epoch: (u64, u64),
+    deadline: Instant,
+    stop: impl Fn() -> bool,
+) -> Result<SourceRows> {
+    let (job_db, job_read) = (Arc::clone(db), read.clone());
+    let rows = run_within(slots, deadline, stop, move |cancel| {
+        run_source(&job_db, &job_read, deadline, cancel)
+    })?;
+    Ok(SourceRows { read, rows, epoch })
+}
+
+/// Stored rows of the target, which apply compares with the values one by one. A target without
+/// a count gives `0`, so its statement is not refused here.
+fn target_rows(db: &TrajectDb, stmt: &Statement) -> u64 {
+    let (Statement::DeleteFrom { table, .. } | Statement::UpdateTable { table, .. }) = stmt else {
+        return 0;
+    };
+    let is_spans = table.eq_ignore_ascii_case("spans");
+    if !is_spans && let Some(name) = db.custom_tables().sql_table_name(table) {
+        let count = db.custom_tables().count_rows_fast(&name, false);
+        return count.ok().flatten().unwrap_or(0);
+    }
+    let Ok(inner) = db.inner.read() else {
+        return 0;
+    };
+    let rows = if is_spans {
+        inner.columnar.total_rows() + inner.total_memtable_len()
+    } else {
+        inner.eval_lsm.user_table_row_count(table).ok().flatten().unwrap_or(0)
+    };
+    rows as u64
+}
+
+/// Put the values in place of the source and reparse the result to verify the target, the
+/// assignments, the operator and the literal types.
+fn freeze(db: &TrajectDb, rows: &SourceRows) -> Result<String> {
+    let SourceRead { sql, dialect, .. } = &rows.read;
+    let stmt = parse_as_applied(sql, *dialect)?;
+    let (lhs, source, negated) = membership(&stmt).ok_or_else(refuse)?;
+    let (cells, replacement) = literal_query(&rows.rows, *dialect)?;
+    let length = replacement.len();
+    if length > SHORT_SOURCE_SQL
+        && target_rows(db, &stmt).saturating_mul(length as u64) > MAX_APPLY_BYTES
+    {
+        return Err(DbError::InvalidArgument(TARGET_TOO_LARGE.into()));
+    }
+    let mut frozen = sql.clone();
+    frozen.replace_range(source_range(sql, source, *dialect)?, &replacement);
+    let parsed = parse_as_applied(&frozen, *dialect).map_err(|_| refuse())?;
+    let target_unchanged = match (&stmt, &parsed) {
         (
             Statement::DeleteFrom {
                 database: a,
@@ -694,11 +936,34 @@ fn freeze(
         || new_lhs != lhs
         || new_negated != negated
         || !source_names(&parsed).is_empty()
-        || !check_literals(constants, &result.rows)
+        || !check_literals(constants, &cells)
     {
         return Err(refuse());
     }
     Ok(frozen)
+}
+
+/// Freeze the statement with `rows` when they were read for the same dialect, caller and level.
+/// Otherwise ask for a read.
+fn plan_or_freeze(
+    db: &TrajectDb,
+    sql: &str,
+    stmt: &Statement,
+    dialect: SqlDialect,
+    role: Option<&str>,
+    level: u32,
+    rows: Option<&SourceRows>,
+) -> Result<Admission<String>> {
+    let usable = rows.filter(|r| {
+        r.read.dialect == dialect && r.read.role.as_deref() == role && r.read.level == level
+    });
+    match usable {
+        Some(rows) => freeze(db, rows).map(Admission::Frozen),
+        None => {
+            let read = plan(db, sql, stmt, dialect, role, level)?;
+            Ok(Admission::Read(Box::new(read)))
+        }
+    }
 }
 
 pub(super) fn ddl(
@@ -706,14 +971,18 @@ pub(super) fn ddl(
     sql: &str,
     role: Option<&str>,
     level: u32,
-    deadline: Instant,
-) -> Result<Option<String>> {
-    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
-    let stmt = crate::query::parser::parse_query(sql)?;
-    if Sources::new(db, role, level).reads_lake(&stmt, SqlDialect::Standard, 0)? {
-        return freeze(db, sql, &stmt, SqlDialect::Standard, role, deadline).map(Some);
+    rows: Option<&SourceRows>,
+) -> Result<Admission<String>> {
+    if !may_read_table(sql) {
+        return Ok(Admission::Local);
     }
-    Ok(None)
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+    let stmt = parse_query(sql)?;
+    let dialect = SqlDialect::Standard;
+    if !Sources::new(db, role, role, level).reads_lake(&stmt, dialect, 0)? {
+        return Ok(Admission::Local);
+    }
+    plan_or_freeze(db, sql, &stmt, dialect, role, level, rows)
 }
 
 fn replace_body(req: &HttpRequest, sql: &str, replacement: String) -> Result<Vec<u8>> {
@@ -784,8 +1053,8 @@ pub(super) fn http(
     req: &HttpRequest,
     principal: &crate::engine::AuthenticatedPrincipal,
     level: u32,
-    deadline: Instant,
-) -> Result<Option<Vec<u8>>> {
+    rows: Option<&SourceRows>,
+) -> Result<Admission<Vec<u8>>> {
     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
     let texts: Vec<(String, SqlDialect, bool)> = if is_migration_path(&req.path) {
         let (texts, dialect) = replicated_http_write_sql_texts_tagged(db, req, level)?;
@@ -797,11 +1066,15 @@ pub(super) fn http(
             .collect()
     };
     let role = principal.resolved_role.as_deref();
-    let mut sources = Sources::new(db, role, level);
+    let prepared_role = crate::server::routes::http_write_prepared_stmt_role(db, req, principal);
+    let mut sources = Sources::new(db, role, prepared_role, level);
     for (sql, dialect, down) in &texts {
+        if !may_read_table(sql) {
+            continue;
+        }
         sources.down = *down;
-        let _legacy = (*dialect == SqlDialect::ClickHouse)
-            .then(crate::query::lexer::LegacyClickHouseEscapes::enter);
+        let _legacy =
+            (*dialect == SqlDialect::ClickHouse).then(LegacyClickHouseEscapes::enter);
         let stmt = match parse_query_with_dialect(sql, *dialect) {
             Ok(stmt) => stmt,
             Err(_) => {
@@ -833,14 +1106,18 @@ pub(super) fn http(
         {
             return Err(refuse());
         }
-        let replacement = freeze(db, sql, &stmt, *dialect, role, deadline)?;
+        let replacement = match plan_or_freeze(db, sql, &stmt, *dialect, role, level, rows)? {
+            Admission::Frozen(sql) => sql,
+            Admission::Read(read) => return Ok(Admission::Read(read)),
+            Admission::Local => continue,
+        };
         let body = replace_body(req, sql, replacement)?;
         if body.len() > MAX_RPC_BODY_BYTES {
-            return Err(refuse());
+            return Err(too_large());
         }
-        return Ok(Some(body));
+        return Ok(Admission::Frozen(body));
     }
-    Ok(None)
+    Ok(Admission::Local)
 }
 
 #[cfg(test)]
@@ -860,16 +1137,17 @@ mod tests {
                 vec![vec![JsonValue::Float(1.25)]],
                 vec![vec![JsonValue::String("O'Reilly \\ 東京".into())]],
             ] {
-                let text = literal_query(&rows, d).unwrap();
+                let (cells, text) = literal_query(&rows, d).unwrap();
                 let sql = format!("DELETE FROM t WHERE id NOT IN ({text})");
                 let stmt = parse_query_with_dialect(&sql, d).unwrap();
                 let (_, sub, negated) = membership(&stmt).unwrap();
-                assert!(negated && check_literals(sub, &rows), "{sql}");
+                assert!(negated && check_literals(sub, &cells), "{sql}");
                 assert!(source_names(&stmt).is_empty());
             }
         }
         for bad in [
-            vec![vec![JsonValue::Int(1)]; MAX_SOURCE_ROWS + 1],
+            vec![vec![JsonValue::Null]; MAX_SOURCE_ROWS + 1],
+            (0..MAX_SOURCE_ROWS as i64).map(|i| vec![JsonValue::Int(i)]).collect(),
             vec![vec![JsonValue::String("x".repeat(MAX_SOURCE_SQL))]],
             vec![vec![JsonValue::Float(f64::NAN)]],
             vec![vec![JsonValue::Array(Vec::new())]],
@@ -877,6 +1155,175 @@ mod tests {
         ] {
             assert!(literal_query(&bad, SqlDialect::Standard).is_err());
         }
+    }
+
+    #[test]
+    fn frozen_values_are_distinct_typed_cells_and_nothing_else() {
+        let row = |v: JsonValue| vec![v];
+        let distinct = [
+            JsonValue::Int(1),
+            JsonValue::Float(1.0),
+            JsonValue::Bool(true),
+            JsonValue::String("1".into()),
+            JsonValue::String("a', 'b".into()),
+            JsonValue::Null,
+            JsonValue::Int(-7),
+            JsonValue::Float(-0.0),
+            JsonValue::Float(0.0),
+        ];
+        let rows: Vec<_> = distinct.iter().chain(&distinct).cloned().map(row).collect();
+        let subquery = |text: &str| match parse_query(text).unwrap() {
+            Statement::Select(s) => s,
+            other => panic!("{other:?}"),
+        };
+        for d in [SqlDialect::Standard, SqlDialect::ClickHouse] {
+            let (cells, text) = literal_query(&rows, d).unwrap();
+            assert_eq!(cells.len(), distinct.len(), "{text}");
+            assert!(check_literals(&subquery(&text), &cells), "{text}");
+            assert!(!check_literals(&subquery(&text), &cells[1..]));
+        }
+        let one = [&JsonValue::Int(1)];
+        assert!(check_literals(&subquery("SELECT arrayJoin([1]) AS v"), &one));
+        for other in [
+            "SELECT arrayJoin([1.0]) AS v",
+            "SELECT arrayJoin(['1']) AS v",
+            "SELECT arrayJoin([2]) AS v",
+            "SELECT arrayMax([1]) AS v",
+            "SELECT arrayJoin(tuple(1)) AS v",
+            "SELECT arrayJoin([1]) AS v LIMIT 0",
+            "SELECT arrayJoin([1]) AS v FROM t",
+            "SELECT 1 AS v",
+        ] {
+            assert!(!check_literals(&subquery(other), &one), "{other}");
+        }
+    }
+
+    /// The values are proposed in another form than the earlier `UNION ALL` of literals. Both
+    /// forms must delete the same rows at every apply level.
+    #[test]
+    fn frozen_values_keep_the_membership_rules_of_a_subquery() {
+        let (dir, db) = open_db("lake_values");
+        let mut table = 0u64;
+        let mut delete = |level: u32, column: &str, op: &str, subquery: &str| {
+            table += 1;
+            for sql in [
+                format!("CREATE TABLE t{table} (id Int64, n Nullable(Int64), f Nullable(Float64), s Nullable(String)) ENGINE = MergeTree ORDER BY id"),
+                format!("INSERT INTO t{table} VALUES (1, 1, 1.0, '1'), (2, 2, 1.5, 'x'), (3, 3, 2.0, '1.5'), (4, NULL, NULL, NULL)"),
+            ] {
+                db.query(&sql).unwrap();
+            }
+            let sql = format!("DELETE FROM t{table} WHERE {column} {op} ({subquery})");
+            let outcome = {
+                let _entry = ScopedRaftApplyEntry::enter(0, table);
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                db.query_as_role_replicated_apply(&sql, None).map(|_| ()).map_err(|e| e.http_status())
+            };
+            let left = db.query(&format!("SELECT id FROM t{table} ORDER BY id")).unwrap().rows;
+            (outcome, left)
+        };
+        let sets = [
+            vec![JsonValue::Int(1), JsonValue::Int(1), JsonValue::Int(3)],
+            vec![JsonValue::Float(1.5), JsonValue::Float(2.0), JsonValue::Null],
+            vec![JsonValue::String("1".into()), JsonValue::String("x".into())],
+            vec![JsonValue::Null],
+        ];
+        for level in 1..=3 {
+            for set in &sets {
+                let rows: Vec<_> = set.iter().cloned().map(|v| vec![v]).collect();
+                let (_, frozen) = literal_query(&rows, SqlDialect::Standard).unwrap();
+                let union = set
+                    .iter()
+                    .map(|v| format!("SELECT {}", render_value(v, SqlDialect::Standard).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                for column in ["n", "f", "s"] {
+                    for op in ["IN", "NOT IN"] {
+                        assert_eq!(
+                            delete(level, column, op, &frozen),
+                            delete(level, column, op, &union),
+                            "level={level} {column} {op} ({frozen})"
+                        );
+                    }
+                }
+            }
+        }
+        let kept = |rows: &[i64]| rows.iter().map(|i| vec![JsonValue::Int(*i)]).collect::<Vec<_>>();
+        let (outcome, left) = delete(3, "n", "IN", "SELECT arrayJoin([1, 3, NULL]) AS v");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(left, kept(&[2, 4]));
+        assert_eq!(delete(3, "n", "NOT IN", "SELECT arrayJoin([1, NULL]) AS v").1, kept(&[1, 2, 3, 4]));
+        assert_eq!(delete(3, "n", "NOT IN", EMPTY_SOURCE).1, kept(&[]));
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn source_rows(sql: &str, rows: Vec<Vec<JsonValue>>) -> SourceRows {
+        let stmt = parse_query(sql).unwrap();
+        let read = SourceRead {
+            sql: sql.into(),
+            dialect: SqlDialect::Standard,
+            role: None,
+            level: 1,
+            source: membership(&stmt).unwrap().1.clone(),
+        };
+        SourceRows { read, rows, epoch: (1, 1) }
+    }
+
+    /// Apply compares every row of the target with the whole list, so the accepted length also
+    /// depends on the number of rows.
+    #[test]
+    fn long_value_list_is_refused_only_for_a_large_target() {
+        let (dir, db) = open_db("lake_target");
+        let insert = |table: &str, ids: Range<i64>| {
+            let values: Vec<String> = ids.map(|i| format!("({i}, 1)")).collect();
+            db.query(&format!("INSERT INTO {table} VALUES {}", values.join(", "))).unwrap();
+        };
+        for table in ["small", "large"] {
+            db.query(&format!(
+                "CREATE TABLE {table} (id Int64, n Int64) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+        }
+        for chunk in 0..7 {
+            insert("large", chunk * 10_000..(chunk + 1) * 10_000);
+        }
+        let first = 100_000_000;
+        let values: Vec<_> = (0..5_900).map(|i| vec![JsonValue::Int(first + i)]).collect();
+        let delete = |table: &str| format!("DELETE FROM {table} WHERE id IN (SELECT id FROM src)");
+        assert_eq!(target_rows(&db, &parse_query(&delete("large")).unwrap()), 70_000);
+        assert_eq!(target_rows(&db, &parse_query(&delete("spans")).unwrap()), 0);
+
+        let few = source_rows(&delete("large"), values[..50].to_vec());
+        assert!(freeze(&db, &few).is_ok());
+        let refused = freeze(&db, &source_rows(&delete("large"), values.clone()));
+        assert!(
+            matches!(&refused, Err(DbError::InvalidArgument(m)) if m == TARGET_TOO_LARGE),
+            "{refused:?}"
+        );
+
+        // The same list is close to the longest one and still parses and applies.
+        let frozen = freeze(&db, &source_rows(&delete("small"), values.clone())).unwrap();
+        assert!(frozen.len() > MAX_SOURCE_SQL - 1024, "{}", frozen.len());
+        for level in 1..=3u32 {
+            insert("small", first - 2..first + 2);
+            {
+                let _entry = ScopedRaftApplyEntry::enter(0, u64::from(level));
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                db.query_as_role_replicated_apply(&frozen, None).unwrap();
+            }
+            let left = db.query("SELECT DISTINCT id FROM small ORDER BY id").unwrap().rows;
+            let kept = [first - 2, first - 1].map(|i| vec![JsonValue::Int(i)]);
+            assert_eq!(left, kept, "level={level}");
+        }
+        // Parentheses in an assignment are not taken for the subquery.
+        let update = "UPDATE small SET n = abs(n) WHERE id NOT IN (SELECT id FROM src)";
+        let frozen = freeze(&db, &source_rows(update, values[..2].to_vec())).unwrap();
+        assert_eq!(
+            frozen,
+            "UPDATE small SET n = abs(n) WHERE id NOT IN (SELECT arrayJoin([100000000, 100000001]) AS v)"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -890,27 +1337,25 @@ mod tests {
         let sql = "DELETE FROM dst WHERE id IN (SELECT p.id FROM parquet('missing.parquet') p)";
         db.prepare_statement("external_delete", sql).unwrap();
         for level in 1..=3 {
-            let deadline = Instant::now() + Duration::from_secs(5);
             for query in [
                 "EXECUTE external_delete".to_owned(),
                 format!("EXPLAIN ANALYZE {sql}"),
                 "DELETE FROM dst WHERE id IN (SELECT y.id FROM (SELECT p.id FROM parquet('missing.parquet') p) y)".to_owned(),
             ] {
-                let err = ddl(&db, &query, None, level, deadline).unwrap_err();
+                let err = ddl(&db, &query, None, level, None).unwrap_err();
                 assert!(err.to_string().contains("replicated table"), "{err}");
                 assert!(!err.to_string().contains("missing.parquet"));
             }
-            assert!(
+            assert!(matches!(
                 ddl(
                     &db,
                     "DELETE FROM dst WHERE id IN (SELECT 1)",
                     None,
                     level,
-                    deadline
-                )
-                .unwrap()
-                .is_none()
-            );
+                    None
+                ),
+                Ok(Admission::Local)
+            ));
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);
@@ -957,7 +1402,7 @@ mod tests {
         )
     }
 
-    /// Admission result of `req` for a superuser. `Ok(true)` when a source was frozen.
+    /// Admission result of `req` for a superuser. `Ok(true)` when a source has to be read.
     fn admit(db: &TrajectDb, req: &HttpRequest, level: u32) -> Result<bool> {
         admit_as(db, req, level, None)
     }
@@ -979,8 +1424,7 @@ mod tests {
             auth_method: "api_key",
             forwarding_credential: None,
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        http(db, req, &principal, level, deadline).map(|body| body.is_some())
+        http(db, req, &principal, level, None).map(|a| !matches!(a, Admission::Local))
     }
 
     fn assert_refused(result: Result<bool>, label: &str) {
@@ -1043,10 +1487,134 @@ mod tests {
                 &format!("{level} down"),
             );
             assert!(matches!(admit(&db, &migration(&[local], &[read]), level), Ok(false)));
-            assert!(ddl(&db, &create, None, level, Instant::now()).unwrap().is_none());
+            assert!(matches!(ddl(&db, &create, None, level, None), Ok(Admission::Local)));
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_relation_hides_an_external_table_of_the_same_name() {
+        use crate::storage::external_lake::{ExternalAccessPolicy, ExternalTableFormat};
+        let (dir, db) = open_db("lake_names");
+        let root = dir.join("lake_root");
+        let file = root.join("ids.parquet");
+        routed_replication_tests::write_test_parquet_i64(&file, "id", &[1]);
+        let uri = crate::storage::iceberg::local_file_uri(&file);
+        db.set_external_access_policy(ExternalAccessPolicy::with_local_root(&root)).unwrap();
+        db.query("CREATE DATABASE analytics").unwrap();
+        for sql in [
+            "CREATE TABLE orders (id Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE analytics.events (id Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE VIEW seen AS SELECT 1 AS id",
+            "CREATE MATERIALIZED VIEW stored_rows AS SELECT 1 AS id",
+        ] {
+            db.query(sql).unwrap();
+        }
+        for name in ["orders", "events", "seen", "stored_rows", "fresh", "only_lake"] {
+            db.register_external_lake_table(
+                "acme", name, ExternalTableFormat::Parquet, &uri, false, BTreeMap::new(),
+            )
+            .unwrap();
+        }
+        let read = |name: &str| format!("DELETE FROM dst WHERE id IN (SELECT id FROM {name})");
+        let table = |name: &str| format!("CREATE TABLE {name} (id Int64) ENGINE = MergeTree ORDER BY id");
+        for level in 1..=3 {
+            let local: Vec<Vec<String>> = vec![
+                vec![read("orders")],
+                vec![read("ORDERS")],
+                vec![read("analytics.events")],
+                vec![read("seen")],
+                vec![read("stored_rows")],
+                vec![read("spans")],
+                vec![read("nothing_here")],
+                vec![table("fresh"), read("fresh")],
+                vec!["RENAME TABLE orders TO fresh".into(), read("fresh")],
+                vec!["CREATE VIEW fresh AS SELECT id FROM orders".into(), read("fresh")],
+            ];
+            for statements in &local {
+                let sqls: Vec<&str> = statements.iter().map(String::as_str).collect();
+                let result = admit(&db, &migration(&sqls, &[]), level);
+                assert!(matches!(result, Ok(false)), "{level} {sqls:?}: {result:?}");
+            }
+            let external: Vec<Vec<String>> = vec![
+                vec![read("orders"), read("only_lake")],
+                vec!["DROP TABLE orders".into(), read("orders")],
+                vec!["RENAME TABLE orders TO fresh".into(), read("orders")],
+                vec!["DROP VIEW seen".into(), read("seen")],
+                vec!["DROP DATABASE analytics".into(), read("events")],
+                vec!["CREATE EXTERNAL TABLE added FORMAT PARQUET LOCATION 'x.parquet'".into(), read("added")],
+            ];
+            for statements in &external {
+                let sqls: Vec<&str> = statements.iter().map(String::as_str).collect();
+                let label = format!("{level} {sqls:?}");
+                assert_refused(admit(&db, &migration(&sqls, &[]), level), &label);
+            }
+            // `down` can run before and after the statement that drops the table.
+            let undo = migration(&["DROP TABLE orders"], &[&read("orders")]);
+            assert_refused(admit(&db, &undo, level), &format!("{level} down"));
+            let undo = migration(&[&table("fresh")], &[&read("orders")]);
+            assert!(matches!(admit(&db, &undo, level), Ok(false)));
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_read_ends_at_its_deadline_and_keeps_its_slot_until_it_stops() {
+        let slots = Arc::new(AtomicUsize::new(0));
+        let soon = || Instant::now() + Duration::from_millis(100);
+        let late = || Instant::now() + Duration::from_secs(10);
+        let is_refusal = |result: Result<u32>, text: &str| {
+            assert!(
+                matches!(&result, Err(DbError::ResourceExhausted(m)) if m.contains(text)),
+                "{result:?}"
+            );
+        };
+        let mut blocked = Vec::new();
+        for _ in 0..MAX_SOURCE_READS {
+            let (release, wait) = mpsc::channel::<()>();
+            let started = Instant::now();
+            let result = run_within(&slots, soon(), || false, move |cancel| {
+                let _ = wait.recv();
+                assert!(cancel.load(Ordering::Acquire));
+                Ok(1)
+            });
+            is_refusal(result, READ_TIMED_OUT);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            blocked.push(release);
+        }
+        assert_eq!(slots.load(Ordering::Acquire), MAX_SOURCE_READS);
+        is_refusal(run_within(&slots, late(), || false, |_| Ok(1)), "too many external source reads");
+        drop(blocked);
+        let end = late();
+        while slots.load(Ordering::Acquire) > 0 {
+            assert!(Instant::now() < end, "a finished read must free its slot");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run_within(&slots, late(), || false, |_| Ok(7)).unwrap(), 7);
+        // A shutdown ends the wait before the deadline.
+        let (release, wait) = mpsc::channel::<()>();
+        let stopped = run_within(&slots, late(), || true, move |_| {
+            let _ = wait.recv();
+            Ok(1)
+        });
+        is_refusal(stopped, READ_TIMED_OUT);
+        drop(release);
+    }
+
+    #[test]
+    fn plain_insert_is_not_parsed_again() {
+        for sql in ["INSERT INTO t VALUES (1, 'x')", "insert into t FORMAT JSONEachRow {\"id\":1}"] {
+            assert!(!may_read_table(sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES ((SeLeCt max(id) FROM v))",
+            "DELETE FROM t WHERE id = 1",
+            "EXECUTE p",
+        ] {
+            assert!(may_read_table(sql), "{sql}");
+        }
     }
 
     #[test]
