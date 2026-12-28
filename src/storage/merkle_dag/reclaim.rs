@@ -11,6 +11,9 @@ const REPACKED: &str = "repacked";
 /// Sibling journals stored next to `chunks/` (outside the Merkle directory, like
 /// `edge_chunk_owners.refs` and tape inventories) so earlier builds ignore them on rollback.
 const RECLAIM_PENDING: &str = "lww_reclaim.pending";
+/// Retention adds no payload hash to a queue that already holds this many (about 151 MB on
+/// disk). Only VACUUM empties the queue.
+pub(crate) const MAX_EXPIRED_RECLAIM_QUEUE: usize = 4_194_304;
 const LWW_REPACKED: &str = "lww_reclaim.repacked";
 const LWW_EPOCH: &str = "lww_reclaim.epoch";
 const LWW_SEAL: &str = "lww_reclaim.seal";
@@ -79,6 +82,8 @@ pub(super) struct ReclaimState {
     // while still referenced by retained WAL, `wal_archive`, `pitr_base`, backups, or ACLs.
     reclaim_pending: HashSet<Hash256>,
     new_reclaim_pending: Vec<u8>,
+    #[cfg(test)]
+    expired_queue_limit: Option<usize>,
     // Exact candidate set dropped by an in-flight off-lock routine LWW repack. Installed
     // briefly between the off-lock delta scan and publication so concurrent writes that
     // reuse a dropped hash are rescued in O(1) without scanning eval-LSM under the write lock.
@@ -741,6 +746,49 @@ impl MerkleDagStore {
             self.flush_pins()?;
         }
         Ok(())
+    }
+
+    /// [`Self::queue_reclaim_hashes`] for the payloads of expired spans, up to
+    /// [`MAX_EXPIRED_RECLAIM_QUEUE`] queued hashes, and written to disk. Returns how many did not
+    /// fit. Those payloads stay on disk, which is safe but never freed.
+    pub(crate) fn queue_expired_hashes(&mut self, hashes: HashSet<Hash256>) -> Result<usize> {
+        let mut room = self
+            .expired_queue_limit()
+            .saturating_sub(self.reclaim_queue_len());
+        let mut left_out = 0usize;
+        let mut fitting = Vec::new();
+        for hash in hashes {
+            if self.reclaim.reclaim_pending.contains(&hash) {
+                continue;
+            }
+            if room == 0 {
+                left_out += 1;
+            } else {
+                room -= 1;
+                fitting.push(hash);
+            }
+        }
+        self.queue_reclaim_hashes(fitting)?;
+        self.flush_pins()?;
+        Ok(left_out)
+    }
+
+    fn expired_queue_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reclaim.expired_queue_limit {
+            return limit;
+        }
+        MAX_EXPIRED_RECLAIM_QUEUE
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_expired_queue_limit(&mut self, limit: usize) {
+        self.reclaim.expired_queue_limit = Some(limit);
+    }
+
+    /// Payload hashes of expired and superseded spans that wait for VACUUM.
+    pub(crate) fn reclaim_queue_len(&self) -> usize {
+        self.reclaim.reclaim_pending.len()
     }
 
     pub(crate) fn flush_pins(&mut self) -> Result<()> {

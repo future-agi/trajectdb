@@ -2045,6 +2045,8 @@ pub(crate) struct DbInner {
     pub ingests_total: AtomicU64,
     pub wal_errors_total: AtomicU64,
     pub flush_errors_total: AtomicU64,
+    /// Payloads of expired spans that did not fit into the reclaim queue since the start.
+    pub(crate) retention_payloads_not_queued_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
     pub query_cache: Mutex<HashMap<String, ShardQueryCacheEntry>>,
@@ -10818,6 +10820,7 @@ impl TrajectDb {
                 ingests_total: AtomicU64::new(0),
                 wal_errors_total: AtomicU64::new(0),
                 flush_errors_total: AtomicU64::new(0),
+                retention_payloads_not_queued_total: AtomicU64::new(0),
                 s3_errors_total: AtomicU64::new(0),
                 scrub_corrupted_objects: AtomicU64::new(0),
                 query_cache: Mutex::new(HashMap::new()),
@@ -26320,6 +26323,11 @@ impl TrajectDb {
         // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
         // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        // Prompt and message payloads of the expired spans, for the next VACUUM to check against
+        // the rows that are left. Only VACUUM empties the queue, and never while packs are in a
+        // bucket, so nothing is queued for such a store.
+        let queue_payloads = !merkle_purge::packs_are_never_reclaimed(&db);
+        let mut expired_refs: HashSet<Hash256> = HashSet::new();
         let mut full_expire_drop_ids: HashMap<(u64, PathBuf), Vec<[u8; 24]>> = HashMap::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
@@ -26399,9 +26407,19 @@ impl TrajectDb {
                     continue;
                 }
                 let mut seg_full_ids = Vec::new();
+                let mut seg_refs: Vec<Hash256> = Vec::new();
+                let mut undecodable_rows = 0usize;
                 let visit_res = seg.visit_live_span_bytes(|_, row| {
+                    #[cfg(test)]
+                    retention_test_fault::check_segment(&seg.path)?;
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
+                        if queue_payloads {
+                            match expired_row_refs(row) {
+                                Some(refs) => seg_refs.extend(refs),
+                                None => undecodable_rows += 1,
+                            }
+                        }
                         expire_plan.add_row(row_key, row);
                         if is_full {
                             seg_full_ids.push(row_key);
@@ -26423,21 +26441,50 @@ impl TrajectDb {
                         .as_deref()
                         .map(str::to_string)
                         .unwrap_or_else(|| seg.path.display().to_string());
-                    eprintln!(
-                        "[trajectdb] warning: skipping unreadable expired segment '{loc}' while collecting expired span IDs; keeping existing secondary index entries: {err}"
-                    );
+                    warn_retention(&format!(
+                        "skipping unreadable expired segment '{loc}' while collecting expired span IDs; keeping existing secondary index entries, and prompt and message payloads of this segment stay on disk: {err}"
+                    ));
                     continue;
                 }
+                if undecodable_rows > 0 {
+                    warn_retention(&format!(
+                        "{undecodable_rows} expired spans of segment '{}' could not be decoded; their prompt and message payloads stay on disk",
+                        seg.path.display()
+                    ));
+                }
+                expired_refs.extend(seg_refs);
                 if is_full && !seg_full_ids.is_empty() {
                     full_expire_drop_ids.insert(seg_key, seg_full_ids);
                 }
             }
             expired_spans_count = expire_plan.ids.len();
+            // Queue before the rows are logged as deleted: after a crash in between, VACUUM finds
+            // the payloads still in use and keeps them, while the other order would lose them.
+            if !expired_refs.is_empty() {
+                match db.merkle.queue_expired_hashes(expired_refs) {
+                    Ok(0) => {}
+                    Ok(left_out) => {
+                        db.retention_payloads_not_queued_total
+                            .fetch_add(left_out as u64, Ordering::Relaxed);
+                        warn_retention(&format!(
+                            "the reclaim queue is full; {left_out} prompt and message payloads of expired spans stay on disk. Run VACUUM to empty the queue"
+                        ));
+                    }
+                    Err(e) if in_replicated => {
+                        eprintln!("[trajectdb] non-fatal retention reclaim queue error: {e}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(test)]
+            retention_test_fault::check(retention_test_fault::Point::AfterQueue)?;
             if !expire_plan.ids.is_empty() {
                 let db_ref = &mut *db;
                 expire_plan.persist(&mut db_ref.wal, &db_ref.config)?;
                 prev_ivf_journal_snap = expire_plan.prev_journal_snap.take();
             }
+            #[cfg(test)]
+            retention_test_fault::check(retention_test_fault::Point::AfterWalRecord)?;
         }
 
         // Commit manifest-backed remote segment rewrites and removals through one manifest-aware
@@ -45531,6 +45578,18 @@ impl TrajectDb {
             crate::cluster::multi_raft::raft_snapshot_install_refused_total(),
             crate::cluster::multi_raft::raft_snapshot_span_export_conflicts_total(),
         );
+        out.push_str(&format!(
+            "# HELP trajectdb_merkle_reclaim_queue_hashes Payload hashes of expired and superseded spans that wait for VACUUM\n\
+             # TYPE trajectdb_merkle_reclaim_queue_hashes gauge\n\
+             trajectdb_merkle_reclaim_queue_hashes {}\n\
+             # TYPE trajectdb_merkle_reclaim_queue_retention_limit gauge\n\
+             trajectdb_merkle_reclaim_queue_retention_limit {}\n\
+             # TYPE trajectdb_retention_payloads_not_queued_total counter\n\
+             trajectdb_retention_payloads_not_queued_total {}\n",
+            db.merkle.reclaim_queue_len(),
+            crate::storage::merkle_dag::MAX_EXPIRED_RECLAIM_QUEUE,
+            db.retention_payloads_not_queued_total.load(Ordering::Relaxed),
+        ));
         out.push_str(&self.rollup_durability_metrics());
         out.push_str(&self.stateless_rollup_checkpoint_metrics());
         out.push_str(&build_info_prometheus());
@@ -55665,6 +55724,82 @@ fn check_json_row_scope_against_policies(
         }
     }
     Ok(())
+}
+
+/// Stops retention at a chosen point, as a crash there would.
+#[cfg(test)]
+mod retention_test_fault {
+    use super::{DbError, Path, PathBuf, Result};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        AfterQueue,
+        AfterWalRecord,
+    }
+
+    thread_local! {
+        static STOP_AT: Cell<Option<Point>> = const { Cell::new(None) };
+        static DAMAGED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static REFUSE_ROWS: Cell<bool> = const { Cell::new(false) };
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn stop_at(point: Option<Point>) {
+        STOP_AT.with(|c| c.set(point));
+    }
+
+    pub(super) fn check(point: Point) -> Result<()> {
+        if STOP_AT.with(Cell::get) == Some(point) {
+            return Err(DbError::Storage("retention stopped by the test".into()));
+        }
+        Ok(())
+    }
+
+    /// Fail the read of one segment.
+    pub(super) fn damage_segment(path: Option<PathBuf>) {
+        DAMAGED.with(|c| *c.borrow_mut() = path);
+    }
+
+    pub(super) fn check_segment(path: &Path) -> Result<()> {
+        if DAMAGED.with(|c| c.borrow().as_deref() == Some(path)) {
+            return Err(DbError::Corruption("segment damaged by the test".into()));
+        }
+        Ok(())
+    }
+
+    /// Treat every expired row as one that does not decode.
+    pub(super) fn refuse_rows(refuse: bool) {
+        REFUSE_ROWS.with(|c| c.set(refuse));
+    }
+
+    pub(super) fn rows_refused() -> bool {
+        REFUSE_ROWS.with(Cell::get)
+    }
+
+    pub(super) fn note_warning(text: &str) {
+        WARNINGS.with(|c| c.borrow_mut().push(text.to_string()));
+    }
+
+    pub(super) fn take_warnings() -> Vec<String> {
+        WARNINGS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
+fn warn_retention(text: &str) {
+    #[cfg(test)]
+    retention_test_fault::note_warning(text);
+    eprintln!("[trajectdb] warning: {text}");
+}
+
+/// Payload references of an expired row, or `None` when the row does not decode.
+fn expired_row_refs(row: &[u8]) -> Option<Vec<Hash256>> {
+    #[cfg(test)]
+    if retention_test_fault::rows_refused() {
+        return None;
+    }
+    let span = Span::decode_bin(row).ok()?;
+    Some(crate::storage::merkle_dag::span_merkle_refs(&span))
 }
 
 fn purge_trace_aux_in_eval_lsm(
@@ -102849,5 +102984,232 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    mod retention_payload_queue {
+        use super::*;
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::storage::tiering::RetentionPolicy;
+
+        const BASE_NS: u64 = 1_700_000_000_000_000_000;
+        const LATER_NS: u64 = BASE_NS + 21 * 86_400 * 1_000_000_000;
+
+        fn config(dir: &Path) -> DbConfig {
+            let mut cfg = DbConfig::new(dir);
+            cfg.block_cache_bytes = 0;
+            cfg.disable_inmem_secondary_indexes = true;
+            cfg
+        }
+
+        fn open(name: &str) -> (PathBuf, TrajectDb) {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_retention_queue_{name}_{}",
+                TraceId::new_random().to_hex()
+            ));
+            let db = TrajectDb::open(config(&dir)).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                expire_after_secs: Some(7 * 86_400),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+            (dir, db)
+        }
+
+        /// Flush one old span into its own segment and return its stored output payload.
+        fn old_span(db: &TrajectDb, text: &str) -> (TraceId, Hash256) {
+            let tid = TraceId::new_random();
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "old".into(),
+                input_messages: vec![ChatMessage::new("user", format!("prompt {text}"))],
+                output_text: text.repeat(200),
+                start_ns: BASE_NS,
+                end_ns: BASE_NS + 1,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+            let payload = db.get_trace_spans(&tid).unwrap()[0].output_blob_ref.unwrap();
+            (tid, payload)
+        }
+
+        /// VACUUM once the kept WAL does not name the old payloads any more. Before that VACUUM
+        /// waits, because a restore to an earlier point may need them.
+        fn vacuum_without_history(dir: &Path, db: &TrajectDb) {
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "later".into(),
+                start_ns: LATER_NS,
+                end_ns: LATER_NS + 1,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+            let mut logs: Vec<PathBuf> = fs::read_dir(dir.join("wal_archive"))
+                .map(|entries| entries.filter_map(|e| Some(e.ok()?.path())).collect())
+                .unwrap_or_default();
+            logs.sort();
+            logs.pop();
+            for log in logs {
+                fs::remove_file(log).unwrap();
+            }
+            let _ = fs::remove_dir_all(dir.join("pitr_base"));
+            db.vacuum().unwrap();
+        }
+
+        fn pending(db: &TrajectDb) -> u64 {
+            fs::metadata(db.storage_root.join("lww_reclaim.pending")).map_or(0, |m| m.len())
+        }
+
+        fn gauge(db: &TrajectDb, name: &str) -> u64 {
+            let text = db.prometheus_metrics().unwrap();
+            let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+            line.unwrap_or_else(|| panic!("{name} is missing")).parse().unwrap()
+        }
+
+        #[test]
+        fn repeated_retention_cycles_keep_the_local_queue_bounded() {
+            const RECORD: u64 = 36;
+            const QUEUED: &str = "trajectdb_merkle_reclaim_queue_hashes";
+            const LEFT_OUT: &str = "trajectdb_retention_payloads_not_queued_total";
+            let (dir, db) = open("cycles");
+            let expire = |text: &str| {
+                let (tid, payload) = old_span(&db, text);
+                let out = db.apply_retention(None, None, Some(LATER_NS)).unwrap();
+                assert_eq!(out.get("expired_spans").and_then(JsonValue::as_i64), Some(1));
+                assert!(db.get_trace_spans(&tid).unwrap().is_empty(), "a full queue expires too");
+                payload
+            };
+            // Each span has two payloads: its prompt and its output.
+            let limit = 7;
+            db.inner.write().unwrap().merkle.set_expired_queue_limit(limit as usize);
+            let mut payloads = Vec::new();
+            for cycle in 1..=6u64 {
+                payloads.push(expire(&format!("cycle {cycle}")));
+                assert_eq!(gauge(&db, QUEUED), (2 * cycle).min(limit), "cycle {cycle}");
+                assert_eq!(pending(&db), RECORD * (2 * cycle).min(limit), "cycle {cycle}");
+                assert_eq!(gauge(&db, LEFT_OUT), (2 * cycle).saturating_sub(limit));
+                let warnings = retention_test_fault::take_warnings();
+                assert_eq!(warnings.len(), usize::from(2 * cycle > limit), "{warnings:?}");
+                assert!(warnings.iter().all(|w| w.contains("Run VACUUM")), "{warnings:?}");
+            }
+            // A run without expired spans, and payloads that are queued already, add nothing.
+            db.apply_retention(None, None, Some(LATER_NS)).unwrap();
+            assert_eq!(expire("cycle 1"), payloads[0]);
+            assert_eq!(gauge(&db, QUEUED), limit);
+            assert_eq!(gauge(&db, LEFT_OUT), 12 - limit);
+
+            // VACUUM is what empties the queue. It frees the queued payloads only.
+            vacuum_without_history(&dir, &db);
+            assert_eq!((gauge(&db, QUEUED), pending(&db)), (0, 0));
+            let stored = |payload: Hash256| {
+                db.inner.read().unwrap().merkle.read_handle().read_blob(payload).is_ok()
+            };
+            assert_eq!(payloads[..3].iter().filter(|p| stored(**p)).count(), 0);
+            assert!(stored(payloads[4]) && stored(payloads[5]), "never queued, so never freed");
+            let next = expire("after VACUUM");
+            assert_eq!(gauge(&db, QUEUED), 2, "the queue takes payloads again");
+            vacuum_without_history(&dir, &db);
+            assert!(!stored(next));
+            assert_eq!(gauge(&db, QUEUED), 0);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        struct StopAt;
+        impl StopAt {
+            fn new(point: retention_test_fault::Point) -> Self {
+                retention_test_fault::stop_at(Some(point));
+                Self
+            }
+        }
+        impl Drop for StopAt {
+            fn drop(&mut self) {
+                retention_test_fault::stop_at(None);
+            }
+        }
+
+        #[test]
+        fn retention_queues_payload_hashes_before_wal_record() {
+            use retention_test_fault::Point;
+            for point in [Point::AfterQueue, Point::AfterWalRecord] {
+                let (dir, db) = open("crash");
+                let (tid, payload) = old_span(&db, "secret");
+                {
+                    let _stop = StopAt::new(point);
+                    db.apply_retention(None, None, Some(LATER_NS)).unwrap_err();
+                }
+                assert!(pending(&db) > 0, "the payloads are queued before the rows are logged");
+                drop(db);
+
+                let db = TrajectDb::open(config(&dir)).unwrap();
+                vacuum_without_history(&dir, &db);
+                let stored = db.inner.read().unwrap().merkle.read_handle().read_blob(payload);
+                let rows = db.get_trace_spans(&tid).unwrap().len();
+                if point == Point::AfterWalRecord {
+                    assert_eq!(rows, 0);
+                    assert!(stored.is_err(), "VACUUM frees the payload of the expired span");
+                } else {
+                    assert_eq!(rows, 1, "nothing was logged, so the span is still there");
+                    assert!(stored.is_ok(), "VACUUM keeps a payload that a row still uses");
+                }
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn retention_skips_damaged_file_without_rules_or_index_and_goes_on() {
+            let (dir, db) = open("damaged");
+            let (_, damaged_payload) = old_span(&db, "damaged");
+            let (good, good_payload) = old_span(&db, "readable");
+            let damaged = db.inner.read().unwrap().columnar.segments[0].path.clone();
+            retention_test_fault::damage_segment(Some(damaged.clone()));
+            let out = db.apply_retention(None, None, Some(LATER_NS));
+            retention_test_fault::damage_segment(None);
+            out.unwrap();
+
+            let warnings = retention_test_fault::take_warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(damaged.to_str().unwrap()), "{warnings:?}");
+            assert!(warnings[0].contains("payloads of this segment stay on disk"), "{warnings:?}");
+            assert!(db.get_trace_spans(&good).unwrap().is_empty());
+            vacuum_without_history(&dir, &db);
+            let handle = db.inner.read().unwrap().merkle.read_handle();
+            assert!(handle.read_blob(good_payload).is_err(), "the other file is cleaned up");
+            assert!(handle.read_blob(damaged_payload).is_ok());
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn retention_entry_with_undecodable_row_same_result_levels_1_to_3() {
+            for level in [1, 2, 3] {
+                let mut results = Vec::new();
+                for undecodable in [false, true] {
+                    let (dir, db) = open("undecodable_row");
+                    let (tid, _) = old_span(&db, "old");
+                    db.flush().unwrap();
+                    retention_test_fault::refuse_rows(undecodable);
+                    let out = with_raft_apply_entry_for_test(0, 7, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        db.apply_retention(None, None, Some(LATER_NS))
+                    });
+                    retention_test_fault::refuse_rows(false);
+                    let out = out.unwrap_or_else(|e| panic!("level {level}: {e}"));
+                    let warnings = retention_test_fault::take_warnings();
+                    assert_eq!(warnings.len(), usize::from(undecodable), "{warnings:?}");
+                    assert_eq!(pending(&db) == 0, undecodable, "level {level}");
+                    assert!(db.get_trace_spans(&tid).unwrap().is_empty());
+                    results.push(out.get("expired_spans").and_then(JsonValue::as_i64));
+                    drop(db);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                assert_eq!(results, [Some(1), Some(1)], "level {level}");
+            }
+        }
     }
 }

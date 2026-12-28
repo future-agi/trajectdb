@@ -41,7 +41,7 @@ use crate::storage::object_store::{
 };
 
 mod reclaim;
-pub(crate) use reclaim::{span_merkle_refs, MerkleRoots};
+pub(crate) use reclaim::{span_merkle_refs, MerkleRoots, MAX_EXPIRED_RECLAIM_QUEUE};
 
 #[inline]
 fn read_u32_le_opt(slice: &[u8]) -> Option<u32> {

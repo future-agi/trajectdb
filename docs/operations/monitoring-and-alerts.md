@@ -58,6 +58,9 @@ Every `trajectdb serve` instance exports the following metrics at `GET /metrics`
 | `trajectdb_columnar_segments` | `gauge` | Active `.tseg` columnar segment count (alert if unbounded bloat occurs) |
 | `trajectdb_columnar_disk_bytes` | `gauge` | Total bytes on disk across active `.tseg` columnar segments |
 | `trajectdb_merkle_dedup_ratio` | `gauge` | Merkle-DAG content-addressed prompt/prefix deduplication savings multiplier (e.g., `4.2500`) |
+| `trajectdb_merkle_reclaim_queue_hashes` | `gauge` | Prompt and message payloads of expired and superseded spans that wait for `VACUUM`. Only `VACUUM` lowers it. It uses 36 bytes on disk per payload |
+| `trajectdb_merkle_reclaim_queue_retention_limit` | `gauge` | Queue size (4,194,304) at which `APPLY RETENTION` stops adding payloads. Run `VACUUM` well before this |
+| `trajectdb_retention_payloads_not_queued_total` | `counter` | Payloads of expired spans that did not fit into the queue since the start. The spans are gone, but these payloads stay on disk (**should remain `0`**) |
 | `trajectdb_tape_segments_total` | `gauge` | Segments archived to sequential WORM `.ttape` containers |
 
 #### Throughput, WAL Group Commit & Query Counters

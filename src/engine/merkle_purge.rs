@@ -349,6 +349,14 @@ fn mark_span(roots: &mut MerkleRoots, span: &Span) -> Result<()> {
     Ok(())
 }
 
+/// `true` when VACUUM can never free payloads of this store, so queueing them is useless. The
+/// other reasons to defer a VACUUM end by themselves and must not keep payloads out of the queue.
+pub(super) fn packs_are_never_reclaimed(db: &DbInner) -> bool {
+    // These immutable packs are shared across writers, outside the
+    // segment manifest CAS. Local roots cannot authorize their deletion.
+    db.merkle.read_handle().has_remote_store()
+}
+
 fn mark_track(roots: &mut MerkleRoots, track: &MediaTrack) {
     roots.chunks.extend(track.last_keyframe_hash);
     for chunk in &track.chunks {
@@ -1367,9 +1375,7 @@ impl TrajectDb {
             Some("deferred_detached")
         } else if self.branches.branch_count() != 0 {
             Some("deferred_branch")
-        } else if db.merkle.read_handle().has_remote_store() {
-            // These immutable packs are shared across writers, outside the
-            // segment manifest CAS. Local roots cannot authorize their deletion.
+        } else if packs_are_never_reclaimed(db) {
             Some("deferred_remote")
         } else {
             None
