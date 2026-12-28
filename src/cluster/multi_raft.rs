@@ -19831,7 +19831,9 @@ impl ShardRaftGroup {
             // leader that has not applied them refuses the write with a retryable error instead
             // of proposing it unchecked.
             if is_clickhouse_sql && method == "POST" && self.leader_ready_for_catalog_check()? {
-                crate::server::routes::precheck_clickhouse_http_insert_target(&self.db, req)?;
+                crate::server::routes::precheck_clickhouse_http_insert_target(
+                    &self.db, req, principal,
+                )?;
             }
             if matches!(
                 ddl_outcome,
@@ -20547,6 +20549,22 @@ impl ShardRaftGroup {
         let is_known_builtin_or_mv = |name: &str| -> Result<bool> {
             crate::query::executor::is_known_builtin_or_mv(&self.db, name)
         };
+        // The executor finds a custom table by its exact name, then by the lowercase spelling, and
+        // never by another spelling. These checks must find the same table.
+        let sql_schema = |name: &str| -> Result<Option<crate::storage::custom_tables::CustomTableSchema>> {
+            Ok(match self.db.custom_tables().sql_table_name_checked(name)? {
+                Some(actual) => self.db.custom_tables().describe_table(&actual).ok(),
+                None => None,
+            })
+        };
+        // A statement that names an existing table in another spelling gets the executor's text.
+        let missing_dml_table = |name: &str| {
+            DbError::NotFound(if self.db.custom_tables().resolve_table_name(name).is_some() {
+                format!("table '{name}' not found")
+            } else {
+                format!("table '{name}' does not exist")
+            })
+        };
 
         match stmt {
             Statement::AnalyzeTable { .. }
@@ -20603,6 +20621,11 @@ impl ShardRaftGroup {
                     analyze_prechecked = true;
                 }
             }
+            _ => {}
+        }
+        // Check the statement that runs, so `EXECUTE` and `EXPLAIN ANALYZE` are refused before the
+        // append wherever the direct form is.
+        match target {
             Statement::AlterTable {
                 database,
                 table,
@@ -20612,9 +20635,11 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if let Ok(schema) = self.db.custom_tables().describe_table(table) {
+                if let Some(schema) = sql_schema(table)? {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                     schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
+                    // Columns that an earlier action of this statement brings in.
+                    let mut added: Vec<&str> = Vec::new();
                     for act in actions {
                         match act {
                             AlterTableAction::DropColumn {
@@ -20637,7 +20662,9 @@ impl ShardRaftGroup {
                             } if !schema
                                 .columns
                                 .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(name)) =>
+                                .map(|c| c.name.as_str())
+                                .chain(added.iter().copied())
+                                .any(|c| c.eq_ignore_ascii_case(name)) =>
                             {
                                 return Err(DbError::NotFound(format!(
                                     "column '{name}' does not exist in table '{table}'"
@@ -20646,6 +20673,10 @@ impl ShardRaftGroup {
                             AlterTableAction::RenameColumn {
                                 old_name, new_name, ..
                             } if old_name != new_name
+                                // Below this level a prepared rename still applies.
+                                && (std::ptr::eq(target, stmt)
+                                    || apply_level
+                                        >= crate::cluster::apply_level::LEVEL_MV_RENAME_COLUMN_GUARD)
                                 && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
                                 let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
@@ -20663,6 +20694,11 @@ impl ShardRaftGroup {
                                     )));
                                 }
                             }
+                            _ => {}
+                        }
+                        match act {
+                            AlterTableAction::AddColumn { column, .. } => added.push(&column.name),
+                            AlterTableAction::RenameColumn { new_name, .. } => added.push(new_name),
                             _ => {}
                         }
                     }
@@ -20693,7 +20729,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if let Ok(schema) = self.db.custom_tables().describe_table(name) {
+                if let Some(schema) = sql_schema(name)? {
                     match self.db.custom_tables().check_table_database(name, eff_db) {
                         Ok(()) => {
                             schema.check_owner_access(
@@ -20712,7 +20748,7 @@ impl ShardRaftGroup {
                         .ensure_not_unavailable(name, "DROP TABLE")
                         .is_ok()
                     && self.leader_ready_for_catalog_check()?
-                    && self.db.custom_tables().describe_table(name).is_err()
+                    && sql_schema(name)?.is_none()
                     && !{
                         let low = name.trim().to_ascii_lowercase();
                         crate::storage::custom_tables::is_reserved_table_name(&low)
@@ -20788,10 +20824,12 @@ impl ShardRaftGroup {
             }
             Statement::DropDictionary { name, if_exists } => {
                 let dicts = self.db.dictionaries();
+                // The executor removes a `default.` qualifier before it looks the name up.
+                let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
                 let lookup = || -> Result<Option<crate::storage::dictionaries::DictionaryDef>> {
                     Ok(dicts
-                        .get_dictionary(name)?
-                        .or_else(|| dicts.get_dictionary(&name.to_ascii_lowercase()).ok().flatten()))
+                        .get_dictionary(bare)?
+                        .or_else(|| dicts.get_dictionary(&bare.to_ascii_lowercase()).ok().flatten()))
                 };
                 if let Some(def) = lookup()? {
                     if !is_admin
@@ -20830,7 +20868,8 @@ impl ShardRaftGroup {
             Statement::ReloadDictionary { name } => {
                 if self.leader_ready_for_catalog_check()? {
                     let dicts = self.db.dictionaries();
-                    if let Some(def) = dicts.get_dictionary(name)? {
+                    let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
+                    if let Some(def) = dicts.get_dictionary(bare)? {
                         if def
                             .check_owner_access(active_role, is_admin, tenant_scope.as_deref())
                             .is_err()
@@ -20869,16 +20908,23 @@ impl ShardRaftGroup {
                     }
                 }
             }
-            Statement::DropMaterializedView {
-                name,
-                if_exists: false,
-            } => {
+            Statement::DropMaterializedView { name, if_exists } => {
+                // Apply refuses to drop another role's incremental view, also with `IF EXISTS`.
+                let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
+                let mvs = self.db.mv_catalog();
+                let def = match mvs.get_mv(bare)? {
+                    Some(def) => Some(def),
+                    None => mvs.get_mv(&bare.to_ascii_lowercase())?,
+                };
+                if let Some(def) = def {
+                    def.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
+                }
                 // `DROP VIEW` and `DROP MATERIALIZED VIEW` both parse to this statement. Apply
                 // looks in the materialized-view catalog first, then in the view store, and
                 // reports success when neither has the name, so refuse here instead. The
                 // unqualified tail is also looked up, so a qualified name is never refused
                 // while some form of it exists.
-                if self.leader_ready_for_catalog_check()? {
+                if !*if_exists && self.leader_ready_for_catalog_check()? {
                     let mut candidates = vec![name.clone(), name.to_ascii_lowercase()];
                     if let Some((_, tail)) = name.rsplit_once('.')
                         && !tail.is_empty()
@@ -20920,7 +20966,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if let Ok(schema) = self.db.custom_tables().describe_table(name) {
+                if let Some(schema) = sql_schema(name)? {
                     match self.db.custom_tables().check_table_database(name, eff_db) {
                         Ok(()) => {
                             schema.check_owner_access(
@@ -20957,7 +21003,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if let Ok(schema) = self.db.custom_tables().describe_table(old_name) {
+                if let Some(schema) = sql_schema(old_name)? {
                     self.db
                         .custom_tables()
                         .check_table_database(old_name, eff_db)?;
@@ -20983,7 +21029,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                if self.db.custom_tables().sql_table_name_checked(table)?.is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if has_legacy_user_table(table)? {
                     // Legacy relational user table: preserve dev pre-check behavior across databases.
@@ -20999,9 +21045,7 @@ impl ShardRaftGroup {
                         "DELETE FROM is not supported on table '{table}'; use the table-specific API or /api/v1/admin/delete-by-filter"
                     )));
                 } else {
-                    return Err(DbError::NotFound(format!(
-                        "table '{table}' does not exist"
-                    )));
+                    return Err(missing_dml_table(table));
                 }
             }
             Statement::UpdateTable {
@@ -21011,7 +21055,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                if self.db.custom_tables().sql_table_name_checked(table)?.is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if has_legacy_user_table(table)? {
                     // Legacy relational user table: preserve dev pre-check behavior across databases.
@@ -21025,9 +21069,7 @@ impl ShardRaftGroup {
                         "UPDATE is not supported on table '{table}'"
                     )));
                 } else {
-                    return Err(DbError::NotFound(format!(
-                        "table '{table}' does not exist"
-                    )));
+                    return Err(missing_dml_table(table));
                 }
             }
             Statement::InsertInto {
@@ -21037,7 +21079,7 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
-                if self.db.custom_tables().resolve_table_name(table).is_some() {
+                if self.db.custom_tables().sql_table_name_checked(table)?.is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                 } else if has_legacy_user_table(table)? {
                     // Legacy relational user table: preserve dev pre-check behavior across databases.
@@ -21090,9 +21132,7 @@ impl ShardRaftGroup {
                                 "INSERT INTO is not supported on table '{table}'"
                             )));
                         } else {
-                            return Err(DbError::NotFound(format!(
-                                "table '{table}' does not exist"
-                            )));
+                            return Err(missing_dml_table(table));
                         }
                     } else {
                         let norm_tbl = table
@@ -21143,9 +21183,7 @@ impl ShardRaftGroup {
                                 "INSERT INTO is not supported on table '{table}'"
                             )));
                         } else {
-                            return Err(DbError::NotFound(format!(
-                                "table '{table}' does not exist"
-                            )));
+                            return Err(missing_dml_table(table));
                         }
                     }
                 }
@@ -21153,7 +21191,7 @@ impl ShardRaftGroup {
             _ => {}
         }
         if matches!(
-            stmt,
+            target,
             Statement::DropTable { .. }
                 | Statement::TruncateTable { .. }
                 | Statement::AlterTable { .. }
@@ -21162,7 +21200,7 @@ impl ShardRaftGroup {
         {
             crate::query::executor::pre_check_statement_rights(
                 &self.db,
-                stmt,
+                target,
                 active_role,
                 active_database,
             )?;
@@ -93589,6 +93627,9 @@ mod tests {
             "GRANT WRITE ON * TO writer_b",
             "CREATE POLICY scope_a ON spans FOR writer_a USING (tenant_id = 'a')",
             "CREATE POLICY scope_b ON spans FOR writer_b USING (tenant_id = 'b')",
+            "CREATE ROLE items_only API_KEY 'i_test_key'",
+            "GRANT WRITE ON shared_items TO items_only",
+            "CREATE DICTIONARY shared_dict (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
         ] {
             db.query_as_role(sql, Some("root_owner")).unwrap();
         }
@@ -93651,6 +93692,48 @@ mod tests {
         group.pre_check_leader_sql_objects(
             &insert, Some("writer_b"), Some(false), Some("b"), None, SqlDialect::Standard,
         ).unwrap();
+
+        // `INSERT ... FORMAT` meets the owner, tenant and grant rules of the ClickHouse handler.
+        let format_insert = |table: &str, role: &str, tenant: &str| {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!("INSERT INTO {table} FORMAT JSONEachRow\n{{\"id\":1}}").into_bytes(),
+            };
+            let principal = ReplicatedPrincipal {
+                actor: role.into(),
+                resolved_role: Some(role.into()),
+                is_admin: false,
+                is_superuser: false,
+                can_write: true,
+                tenant_scopes: vec![format!("rls:tenant_id={tenant}")],
+                unscoped_single_tenant: false,
+                auth_method: "rbac_role".into(),
+            }
+            .into_principal();
+            crate::server::routes::precheck_clickhouse_http_insert_target(&db, &req, &principal)
+        };
+        for (table, role, tenant) in [
+            ("owned_items", "writer_a", "b"),
+            ("owned_items", "writer_b", "b"),
+            ("shared_dict", "writer_b", "b"),
+            ("spans", "items_only", "b"),
+            ("scores", "items_only", "b"),
+        ] {
+            let res = format_insert(table, role, tenant);
+            assert!(matches!(res, Err(DbError::PermissionDenied(_))), "{role} into {table}: {res:?}");
+        }
+        for (table, role, tenant) in [
+            ("owned_items", "writer_a", "a"),
+            ("shared_items", "writer_b", "b"),
+            ("shared_items", "items_only", "b"),
+            ("spans", "writer_b", "b"),
+        ] {
+            let res = format_insert(table, role, tenant);
+            assert!(res.is_ok(), "{role} into {table}: {res:?}");
+        }
         assert!(!db.is_multi_raft_apply_halted());
         drop(group);
         drop(db);
@@ -95063,6 +95146,200 @@ mod tests {
                 assert_eq!(db.iceberg_catalog().get_namespace("present").0, 404);
             }
             drop((leader, f1, f2, dbs));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Every form of a change to another role's table or view is refused before the append:
+    /// wrapped and prepared statements, and ClickHouse `INSERT ... FORMAT`. So is DML that names a
+    /// table in a spelling the executor does not find. The forms that apply accepts commit on
+    /// every replica.
+    #[test]
+    fn mutation_targets_are_checked_before_append_across_levels() {
+        let token = "mutation-target-admin";
+        let mixed = "CREATE TABLE MixedItems (id Int64, n Int64) ENGINE = MergeTree ORDER BY id";
+        let changes = [
+            ("p_delete", "ALTER TABLE owned_items DELETE WHERE id = 1"),
+            ("p_update", "ALTER TABLE owned_items UPDATE n = 2 WHERE id = 1"),
+            ("p_truncate", "TRUNCATE TABLE owned_items"),
+            ("p_rename", "RENAME TABLE owned_items TO other_items"),
+            ("p_drop", "DROP TABLE owned_items"),
+            ("p_drop_view", "DROP VIEW owned_counts"),
+        ];
+        let gzip = |raw: &[u8]| {
+            use std::io::Write;
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        let insert = |key: &str, query: &str, body: &[u8], encoding: Option<&str>| {
+            let mut cmd = admin_http_post(key, "/", "");
+            if let MultiRaftCmd::ApplyLocalHttpWrite { query: q, body_b64, headers, .. } = &mut cmd {
+                *q = query.into();
+                *body_b64 = base64_encode(body);
+                if let Some(encoding) = encoding {
+                    headers.insert("content-encoding".into(), encoding.into());
+                }
+            }
+            cmd
+        };
+        let sql_http = |key: &str, sql: &str| {
+            let sql = JsonValue::String(sql.into()).to_canonical_string();
+            admin_http_post(key, "/api/v1/query", &format!(r#"{{"query":{sql}}}"#))
+        };
+        let count = |db: &TrajectDb, table: &str| {
+            db.query(&format!("SELECT count() FROM {table}")).unwrap().rows[0][0].as_i64()
+        };
+        let row = br#"{"id":7,"n":7}"#;
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("mutation_targets_l{level}"));
+            let plain = TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap();
+            plain.query(mixed).unwrap();
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let ddl = |sql: &str, role: Option<&str>| {
+                MultiRaftCmd::execute_ddl(0, sql.into(), role.map(str::to_string))
+            };
+            let commits = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(cmd, None)
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt = leader
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"));
+                assert!(
+                    receipt.http_status.is_none_or(|s| s == 200),
+                    "{label} at level {level}: {receipt:?}"
+                );
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{label} at level {level}");
+                }
+            };
+            let refused = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let before = last_index();
+                let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                assert_eq!(last_index(), before, "{label} at level {level}: {err:?}");
+                err
+            };
+            for (sql, role) in [
+                ("CREATE ROLE table_owner WRITE API_KEY 'table_owner_key'", None),
+                ("CREATE ROLE other_writer WRITE API_KEY 'other_writer_key'", None),
+                ("GRANT WRITE ON * TO table_owner", None),
+                ("GRANT WRITE ON * TO other_writer", None),
+                ("CREATE TABLE shared_items (id Int64, n Int64) ENGINE = MergeTree ORDER BY id", None),
+                (mixed, None),
+                (
+                    "CREATE TABLE owned_items (id Int64, n Int64) ENGINE = MergeTree ORDER BY id",
+                    Some("table_owner"),
+                ),
+                ("INSERT INTO owned_items (id, n) VALUES (1, 1)", Some("table_owner")),
+                (
+                    "CREATE MATERIALIZED VIEW owned_counts ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    Some("table_owner"),
+                ),
+            ] {
+                commits(ddl(sql, role), sql);
+            }
+            for db in &dbs {
+                for role in ["table_owner", "other_writer"] {
+                    for (name, sql) in changes {
+                        db.prepare_statement_as_role(name, sql, Some(role)).unwrap();
+                    }
+                    db.prepare_statement_as_role(
+                        "p_add_drop",
+                        "ALTER TABLE owned_items ADD COLUMN extra Int64, DROP COLUMN extra",
+                        Some(role),
+                    )
+                    .unwrap();
+                }
+            }
+
+            for (name, sql) in changes {
+                for form in [
+                    sql.to_string(),
+                    format!("EXECUTE {name}"),
+                    format!("EXPLAIN ANALYZE {sql}"),
+                    format!("EXPLAIN ANALYZE EXECUTE {name}"),
+                ] {
+                    for cmd in [ddl(&form, Some("other_writer")), sql_http("other_writer_key", &form)] {
+                        let err = refused(cmd, &form);
+                        assert!(
+                            matches!(&err, DbError::PermissionDenied(m) if m.contains("object access denied")),
+                            "{form} at level {level}: {err:?}"
+                        );
+                    }
+                }
+            }
+            let text = |target: &str, format: &str, rows: &[u8]| {
+                let mut body = format!("INSERT INTO {target} FORMAT {format}\n").into_bytes();
+                body.extend_from_slice(rows);
+                body
+            };
+            let json_body = text("owned_items", "JSONEachRow", row);
+            for (label, query, body, encoding) in [
+                ("rows after the statement", "", json_body.clone(), None),
+                (
+                    "statement in the query string",
+                    "query=INSERT%20INTO%20owned_items%20FORMAT%20JSONEachRow",
+                    row.to_vec(),
+                    None,
+                ),
+                ("other spelling", "", text("OWNED_ITEMS", "JSONEachRow", row), None),
+                ("native rows", "", text("default.owned_items", "Native", &[1]), None),
+                ("compressed body", "", gzip(&json_body), Some("gzip")),
+            ] {
+                let err = refused(insert("other_writer_key", query, &body, encoding), label);
+                assert!(
+                    matches!(&err, DbError::PermissionDenied(m) if m.contains("object access denied")),
+                    "{label} at level {level}: {err:?}"
+                );
+            }
+            for sql in [
+                "DELETE FROM mixeditems WHERE id = 1",
+                "UPDATE mixeditems SET n = 2 WHERE id = 1",
+                "INSERT INTO mixeditems (id, n) VALUES (1, 2)",
+            ] {
+                let expected = plain.query(sql).unwrap_err().to_string();
+                for cmd in [ddl(sql, None), sql_http(token, sql)] {
+                    let err = refused(cmd, sql);
+                    assert!(matches!(err, DbError::NotFound(_)), "{sql} at level {level}: {err:?}");
+                    assert_eq!(err.to_string(), expected, "{sql} at level {level}");
+                }
+            }
+
+            commits(insert("table_owner_key", "", &json_body, None), "owner insert");
+            let gzip_body = gzip(&text("owned_items", "JSONEachRow", br#"{"id":8,"n":8}"#));
+            commits(insert("table_owner_key", "", &gzip_body, Some("gzip")), "owner gzip insert");
+            commits(
+                insert("other_writer_key", "", &text("shared_items", "JSONEachRow", row), None),
+                "insert into an unowned table",
+            );
+            for db in &dbs {
+                assert_eq!(count(db, "owned_items"), Some(3), "level {level}");
+                assert_eq!(count(db, "shared_items"), Some(1), "level {level}");
+            }
+            for (sql, role) in [
+                ("INSERT INTO MixedItems (id, n) VALUES (1, 1)", None),
+                ("DELETE FROM MixedItems WHERE id = 1", None),
+                ("ALTER TABLE OWNED_ITEMS UPDATE n = 3 WHERE id = 1", Some("table_owner")),
+                ("EXECUTE p_update", Some("table_owner")),
+                ("EXECUTE p_add_drop", Some("table_owner")),
+                ("EXECUTE p_truncate", Some("table_owner")),
+                ("EXECUTE p_drop_view", Some("table_owner")),
+            ] {
+                commits(ddl(sql, role), sql);
+            }
+            for db in &dbs {
+                assert!(db.mv_catalog().get_mv("owned_counts").unwrap().is_none(), "level {level}");
+                assert_eq!(count(db, "owned_items"), Some(0), "level {level}");
+                assert_eq!(count(db, "MixedItems"), Some(0), "level {level}");
+            }
+            drop((leader, f1, f2, dbs, plain));
             let _ = fs::remove_dir_all(dir);
         }
     }

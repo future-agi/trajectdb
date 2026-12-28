@@ -13781,7 +13781,7 @@ fn resolve_clickhouse_http_insert_target(
     (None, target_low.to_string())
 }
 
-/// Leader-side existence check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
+/// Leader-side target check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
 /// proposed to Multi-Raft as `ApplyLocalHttpWrite`. It resolves the table exactly as
 /// `handle_clickhouse_http` does at apply time and returns `InvalidArgument` when it is missing on
 /// the leader, so the write never enters the Raft log:
@@ -13793,34 +13793,77 @@ fn resolve_clickhouse_http_insert_target(
 /// every replica until the proposal deadline, so the client would wait out the whole timeout and
 /// then get a retryable 503 instead of this deterministic client error (HTTP 400).
 ///
-/// A request it cannot recognise as such an insert (other SQL, a compressed body, an invalid
-/// database name) returns `Ok(())`, and the apply-time handler stays authoritative.
+/// A caller who may not write an existing target gets `PermissionDenied` with the handler's text.
+/// The handler runs the same grant, owner and tenant checks at apply, where a follower halts on
+/// that refusal. A value in the rows that belongs to another tenant is left to the handler, whose
+/// refusal every replica records alike.
+///
+/// A request it cannot recognise as such an insert (other SQL, a body that does not decompress, an
+/// invalid database name) returns `Ok(())`, and the apply-time handler stays authoritative.
 pub(crate) fn precheck_clickhouse_http_insert_target(
     db: &TrajectDb,
     req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<()> {
     use crate::error::DbError;
-    if req.method != "POST" || req.headers.contains_key("content-encoding") {
+    use crate::server::clickhouse_tcp::CH_ERR_ACCESS_DENIED;
+    if req.method != "POST" {
         return Ok(());
     }
     let Ok((active_db, _)) = resolve_clickhouse_http_database(req) else {
         return Ok(());
     };
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => {
+            let Ok(decompressed) = crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            ) else {
+                return Ok(());
+            };
+            std::borrow::Cow::Owned(decompressed)
+        }
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
     let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
-    let Some(parsed) = parse_clickhouse_http_insert(&q_param, &req.body) else {
+    let Some(parsed) = parse_clickhouse_http_insert(&q_param, &body) else {
         return Ok(());
     };
     let (resolved, target) =
         resolve_clickhouse_http_insert_target(db, &parsed.target, &parsed.table_name);
     let (database, _) = crate::query::namespace::split_name(&parsed.raw_target, &active_db);
-    if resolved.is_none() || db.custom_tables().check_table_database(&target, database).is_err() {
+    let Some(kind) = resolved
+        .filter(|_| db.custom_tables().check_table_database(&target, database).is_ok())
+    else {
         return Err(DbError::InvalidArgument(format!(
             "Code: {}. DB::Exception: Table {} does not exist in database {database}",
             crate::server::clickhouse_tcp::CH_ERR_UNKNOWN_TABLE,
             parsed.raw_target
         )));
+    };
+    let role = principal.resolved_role.as_deref();
+    let denied = |msg: String| {
+        DbError::PermissionDenied(format!("Code: {CH_ERR_ACCESS_DENIED}. DB::Exception: {msg}"))
+    };
+    // A failure that is not a refusal, such as a write fault of this server, keeps its own type.
+    let rbac = |res: crate::error::Result<()>| match res {
+        Err(e @ DbError::PermissionDenied(_)) => Err(denied(e.to_string())),
+        other => other,
+    };
+    match kind {
+        ClickHouseHttpInsertTarget::CustomTable => {
+            validate_custom_row_write_scope(db, principal, &target, &mut []).map_err(denied)
+        }
+        ClickHouseHttpInsertTarget::Dictionary => {
+            validate_dictionary_write_scope(db, principal, &target, &mut []).map_err(denied)
+        }
+        ClickHouseHttpInsertTarget::Spans => {
+            rbac(db.check_span_write_rbac(role))?;
+            check_span_write_rls_scope(db, principal, &mut []).map_err(denied)
+        }
+        ClickHouseHttpInsertTarget::Scores => rbac(db.check_score_write_rbac(role)),
     }
-    Ok(())
 }
 
 fn normalize_custom_table_datetime_int_cells(

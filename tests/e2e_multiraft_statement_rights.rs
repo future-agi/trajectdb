@@ -333,6 +333,16 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             "object access denied",
         ),
         (
+            "explain_analyze_alter_other_owner",
+            "EXPLAIN ANALYZE ALTER TABLE priv DELETE WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "explain_analyze_truncate_other_owner",
+            "EXPLAIN ANALYZE TRUNCATE TABLE priv",
+            "object access denied",
+        ),
+        (
             "case3_alter_spans_add_column",
             "ALTER TABLE spans ADD COLUMN c Int64",
             "only an admin may alter built-in table 'spans'",
@@ -384,6 +394,20 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             .expect_err(&format!("{label} (HTTP) must be refused"));
         assert_permission_denied_contains(http_err, expected_msg, &format!("{label} HTTP"));
     }
+
+    let format_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/".into(),
+            String::new(),
+            b"INSERT INTO priv FORMAT JSONEachRow\n{\"id\":1}",
+            BTreeMap::new(),
+            Some(WRITER_KEY.into()),
+            Duration::from_secs(5),
+        )
+        .expect_err("an INSERT ... FORMAT into another role's table must be refused");
+    assert_permission_denied_contains(format_err, "object access denied", "INSERT ... FORMAT");
 
     // An admin role granted only `observations` must be refused on all five built-in column
     // actions because built-in schema writes check canonical `spans`.
