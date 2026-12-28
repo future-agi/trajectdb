@@ -449,6 +449,14 @@ struct JoinEval {
     push_bloom_to_probe: bool,
 }
 
+/// Output estimate of a semi or anti join: at least one row, but never more than the probe side.
+/// A selective filter on a small table can estimate the probe side itself below one row, so the
+/// two limits are applied one after the other (`f64::clamp` panics when `min > max`).
+#[inline]
+fn semi_anti_output_rows(probe_rows: f64, kept_rows: f64) -> f64 {
+    kept_rows.max(1.0).min(probe_rows)
+}
+
 fn evaluate_join_pair(
     tables: &[TableStats],
     s1_rows: f64,
@@ -539,7 +547,7 @@ fn evaluate_join_pair(
                 0.0
             } else {
                 let match_prob = (build_rows * combined_sel).clamp(0.0, 1.0);
-                (probe_rows * match_prob).clamp(1.0, probe_rows)
+                semi_anti_output_rows(probe_rows, probe_rows * match_prob)
             }
         }
         CboJoinType::Anti => {
@@ -549,7 +557,7 @@ fn evaluate_join_pair(
                 probe_rows
             } else {
                 let match_prob = (build_rows * combined_sel).clamp(0.0, 0.99);
-                (probe_rows * (1.0 - match_prob)).clamp(1.0, probe_rows)
+                semi_anti_output_rows(probe_rows, probe_rows * (1.0 - match_prob))
             }
         }
     };

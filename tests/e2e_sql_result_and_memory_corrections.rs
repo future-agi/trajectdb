@@ -947,3 +947,18 @@ fn rows_frame_accepts_any_offset() {
     let kept: Vec<JsonValue> = sums(&following).into_iter().map(|r| r[1].clone()).collect();
     assert_eq!(kept, [JsonValue::Int(60), JsonValue::Null, JsonValue::Null]);
 }
+
+#[test]
+fn explain_of_semi_and_anti_joins_with_a_small_probe_side() {
+    let (_dir, db) = open("explain_semi");
+    three_rows(&db);
+    run(&db, "CREATE TABLE u (id Int64) ENGINE=MergeTree ORDER BY id");
+    run(&db, "INSERT INTO u VALUES (1), (2), (3)");
+    for kind in ["LEFT SEMI", "LEFT ANTI"] {
+        let plan = cell(
+            &db,
+            &format!("EXPLAIN SELECT a.id FROM t a {kind} JOIN u b ON a.id = b.id WHERE a.id = 1"),
+        );
+        assert!(!plan.as_str().unwrap().is_empty(), "{kind}");
+    }
+}
