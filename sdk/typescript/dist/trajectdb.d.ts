@@ -11,6 +11,7 @@
  */
 export interface BatchSpanProcessorOptions {
     maxBatchSize?: number;
+    maxBatchBytes?: number;
     flushIntervalMs?: number;
     maxQueueSize?: number;
     maxBatchAgeMs?: number;
@@ -38,6 +39,7 @@ export interface TrajectClientOptions {
     rejectUnauthorized?: boolean;
     batchExport?: boolean;
     batchSize?: number;
+    batchMaxBytes?: number;
     batchFlushMs?: number;
     maxQueueSize?: number;
     maxBatchAgeMs?: number;
@@ -414,16 +416,18 @@ export declare class AmbiguousWriteError extends Error {
 export declare class BatchSpanProcessor {
     private readonly client;
     private readonly maxBatchSize;
+    private readonly maxBatchBytes;
     private readonly flushIntervalMs;
     private readonly maxQueueSize;
     private readonly maxBatchAgeMs;
     private readonly onDrop?;
     private readonly onExportError?;
     private readonly queue;
+    private queuedBytes;
     private enqueuedCount;
     private finishedCount;
     private readonly flushWaiters;
-    private pendingBatch?;
+    private pendingBatches;
     private outageAttempt;
     private outageUntilMs;
     private timer?;
@@ -445,6 +449,7 @@ export declare class BatchSpanProcessor {
     private notifyDrop;
     private notifyExportError;
     enqueue(span: SpanPayload): boolean;
+    private drainQueueBatch;
     private triggerDrain;
     flush(timeoutMs?: number): Promise<boolean>;
     close(timeoutMs?: number): Promise<void>;
@@ -629,12 +634,6 @@ export interface EmbeddedDbOptions {
     /** Path to `trajectdb` CLI binary (defaults to `TRAJECTDB_BIN` or `trajectdb` on PATH). */
     binaryPath?: string;
 }
-/**
- * Zero-server embedded TrajectDB wrapper for Node.js/TypeScript ("SQLite for AI Agents").
- * Supports `":memory:"`, native directories, and single-file portable `.tdb` containers.
- * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
- * Failed packing keeps this handle open and reports the retained working directory.
- */
 export declare class EmbeddedTrajectDb {
     private readonly targetPath;
     private readonly isMemory;
@@ -662,3 +661,4 @@ export declare class EmbeddedTrajectDb {
     close(): void;
 }
 export declare function openEmbedded(targetPath: string, opts?: EmbeddedDbOptions): EmbeddedTrajectDb;
+//# sourceMappingURL=trajectdb.d.ts.map

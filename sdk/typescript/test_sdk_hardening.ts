@@ -7,8 +7,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { TrajectClient, TrajectHttpError, type SpanPayload } from "./trajectdb.ts";
-import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
+import {
+  AmbiguousWriteError,
+  TrajectClient,
+  TrajectHttpError,
+  type SpanPayload,
+} from "./trajectdb.ts";
+import {
+  AmbiguousWriteError as DistAmbiguousWriteError,
+  TrajectClient as DistTrajectClient,
+  TrajectHttpError as DistTrajectHttpError,
+} from "./dist/trajectdb.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1531,6 +1540,245 @@ async function testShutdownReportsLargeUnsentQueueWithoutStackOverflow(): Promis
   }
 }
 
+async function testServerReportedAmbiguousWriteAndRetriedDelete(): Promise<void> {
+  for (const [label, ClientCtor, AmbigErrCtor, HttpErrCtor] of [
+    ["ts", TrajectClient, AmbiguousWriteError, TrajectHttpError],
+    ["dist", DistTrajectClient, DistAmbiguousWriteError, DistTrajectHttpError],
+  ] as const) {
+    // 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true throws AmbiguousWriteError.
+    {
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        const body = Buffer.from(
+          '{"error":"SQLSTATE 40003: propose outcome unknown","outcome_unknown":true,"retryable":false}'
+        );
+        res.writeHead(500, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.query("UPDATE t SET x = 1"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 500
+        );
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 2. Nested shard error with SQLSTATE 40003 throws AmbiguousWriteError.
+    {
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        const body = Buffer.from(
+          '{"error":"shard_insert_failure","shards":[{"shard":1,"error":"SQLSTATE 40003: unknown"}]}'
+        );
+        res.writeHead(500, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 0 });
+      try {
+        await assert.rejects(
+          () => client.query("INSERT INTO t VALUES (1)"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 500
+        );
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 3. First 503 with ambiguous=true then 503 with ambiguous=false retains AmbiguousWriteError.
+    {
+      let calls = 0;
+      const mock = await startServer(async (req, res) => {
+        await readBody(req);
+        calls += 1;
+        const body = Buffer.from(
+          calls === 1
+            ? '{"error":"wal fsync failed","ambiguous":true}'
+            : '{"error":"wal latched","ambiguous":false}'
+        );
+        res.writeHead(503, {
+          "Content-Type": "application/json",
+          "Retry-After": "0",
+          "Content-Length": body.length,
+        });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.ingestSpans([{ trace_id: "1".repeat(32), span_id: "2".repeat(16), name: "a" }]),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 503
+        );
+        assert.equal(calls, 3, `${label}: expected 3 attempts`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 4. Retried DELETE returning 404 after lost reply throws AmbiguousWriteError(404).
+    {
+      let calls = 0;
+      const mock = await startServer((req, res) => {
+        calls += 1;
+        if (calls === 1) {
+          req.socket.destroy();
+          return;
+        }
+        const body = Buffer.from('{"error":"not found"}');
+        res.writeHead(404, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client = new ClientCtor({ baseUrl: mock.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client.dropStreamSource("src-lost-reply"),
+          (err: unknown) => err instanceof AmbigErrCtor && err.status === 404
+        );
+        assert.equal(calls, 2, `${label}: expected 2 attempts on retried DELETE -> 404`);
+      } finally {
+        client.close();
+        await mock.close();
+      }
+    }
+
+    // 5. Retried DELETE exhausting transport failures throws AmbiguousWriteError; direct 404 stays TrajectHttpError.
+    {
+      const mockDrop = await startServer((req) => {
+        req.socket.destroy();
+      });
+      const clientDrop = new ClientCtor({ baseUrl: mockDrop.url, maxRetries: 1, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => clientDrop.dropCdcSink("sink-lost"),
+          (err: unknown) => err instanceof AmbigErrCtor
+        );
+      } finally {
+        clientDrop.close();
+        await mockDrop.close();
+      }
+
+      const mock404 = await startServer((_req, res) => {
+        const body = Buffer.from('{"error":"missing"}');
+        res.writeHead(404, { "Content-Type": "application/json", "Content-Length": body.length });
+        res.end(body);
+      });
+      const client404 = new ClientCtor({ baseUrl: mock404.url, maxRetries: 2, backoffBaseMs: 5 });
+      try {
+        await assert.rejects(
+          () => client404.dropStreamSource("src-missing"),
+          (err: unknown) => err instanceof HttpErrCtor && err.status === 404
+        );
+      } finally {
+        client404.close();
+        await mock404.close();
+      }
+    }
+  }
+}
+
+async function testBatchProcessorByteCapAnd413Split(): Promise<void> {
+  for (const [label, ClientCtor] of [
+    ["ts", TrajectClient],
+    ["dist", DistTrajectClient],
+  ] as const) {
+    // 1. Byte cap keeps every POST body within batchMaxBytes and exports all spans.
+    {
+      const bodySizes: number[] = [];
+      let received = 0;
+      const mock = await startServer(async (req, res) => {
+        const raw = await readBody(req);
+        bodySizes.push(raw.length);
+        const parsed = JSON.parse(raw.toString("utf8")) as { spans: unknown[] };
+        received += parsed.spans.length;
+        const ok = Buffer.from('{"accepted":1}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        batchExport: true,
+        batchSize: 256,
+        batchMaxBytes: 4096,
+        batchFlushMs: 60_000,
+        maxRetries: 0,
+      });
+      try {
+        const payloadText = "x".repeat(1200);
+        for (let i = 0; i < 12; i++) {
+          assert.equal(
+            client.enqueueSpan({
+              trace_id: "a".repeat(32),
+              span_id: i.toString(16).padStart(16, "0"),
+              name: `large_${i}`,
+              output_text: payloadText,
+            }),
+            true
+          );
+        }
+        const ok = await client.batchProcessor!.flush(5_000);
+        assert.equal(ok, true, `${label}: flush must succeed`);
+        assert.equal(received, 12, `${label}: all 12 spans must be exported`);
+        assert.equal(client.failedSpans, 0);
+        assert.ok(bodySizes.length >= 4, `${label}: expected byte cap to split into >=4 batches, got ${bodySizes.length}`);
+        assert.ok(
+          bodySizes.every((sz) => sz <= 4096),
+          `${label}: every batch must respect batchMaxBytes=4096, got ${JSON.stringify(bodySizes)}`
+        );
+      } finally {
+        await client.closeAsync(5_000);
+        await mock.close();
+      }
+    }
+
+    // 2. HTTP 413 splits batch with distinct Idempotency-Key values and exports all spans.
+    {
+      const seenKeys = new Set<string>();
+      const receivedNames: string[] = [];
+      const mock = await startServer(async (req, res) => {
+        const raw = await readBody(req);
+        const key = String(req.headers["idempotency-key"] ?? "");
+        assert.ok(key.length > 0 && !seenKeys.has(key), `${label}: split batches must use distinct Idempotency-Key`);
+        seenKeys.add(key);
+        const parsed = JSON.parse(raw.toString("utf8")) as { spans: Array<{ name: string }> };
+        if (parsed.spans.length > 2) {
+          const errBody = Buffer.from('{"error":"payload too large"}');
+          res.writeHead(413, { "Content-Type": "application/json", "Content-Length": errBody.length });
+          res.end(errBody);
+          return;
+        }
+        for (const s of parsed.spans) receivedNames.push(s.name);
+        const ok = Buffer.from('{"accepted":1}');
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": ok.length });
+        res.end(ok);
+      });
+      const client = new ClientCtor({
+        baseUrl: mock.url,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        maxRetries: 0,
+      });
+      try {
+        for (const name of ["a", "b", "c", "d", "e"]) {
+          client.enqueueSpan({ trace_id: "b".repeat(32), name });
+        }
+        const ok = await client.batchProcessor!.flush(5_000);
+        assert.equal(ok, true, `${label}: 413 split flush must succeed`);
+        assert.deepEqual(receivedNames, ["a", "b", "c", "d", "e"]);
+        assert.equal(client.failedSpans, 0);
+      } finally {
+        await client.closeAsync(5_000);
+        await mock.close();
+      }
+    }
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -1552,6 +1800,8 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testOnExportErrorPreservesNumberAndBigIntTypes();
   await testDoubleSlashBasePathKeepsConfiguredOrigin();
   await testShutdownReportsLargeUnsentQueueWithoutStackOverflow();
+  await testServerReportedAmbiguousWriteAndRetriedDelete();
+  await testBatchProcessorByteCapAnd413Split();
 }
 
 const isMain =

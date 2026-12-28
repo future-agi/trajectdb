@@ -41,6 +41,7 @@ function encodePathSegment(value: string, label = "path segment"): string {
 
 export interface BatchSpanProcessorOptions {
   maxBatchSize?: number;
+  maxBatchBytes?: number;
   flushIntervalMs?: number;
   maxQueueSize?: number;
   maxBatchAgeMs?: number;
@@ -69,6 +70,7 @@ export interface TrajectClientOptions {
   rejectUnauthorized?: boolean;
   batchExport?: boolean;
   batchSize?: number;
+  batchMaxBytes?: number;
   batchFlushMs?: number;
   maxQueueSize?: number;
   maxBatchAgeMs?: number;
@@ -1022,6 +1024,7 @@ export class AmbiguousWriteError extends Error {
 
 interface QueuedSpanItem {
   json: string;
+  byteLength: number;
   hasBigInt: boolean;
 }
 
@@ -1033,6 +1036,52 @@ interface PendingBatchState {
 }
 
 const DEFAULT_MAX_BATCH_AGE_MS = 15 * 60_000;
+const DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024;
+const BATCH_ENVELOPE_OVERHEAD = 12;
+
+function jsonIndicatesAmbiguousWrite(val: unknown, depth = 0): boolean {
+  if (depth > 6 || val === null || val === undefined) {
+    return false;
+  }
+  if (typeof val === "string") {
+    return val.includes("SQLSTATE 40003");
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (jsonIndicatesAmbiguousWrite(item, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    if (rec.ambiguous === true || rec.outcome_unknown === true) {
+      return true;
+    }
+    for (const v of Object.values(rec)) {
+      if (jsonIndicatesAmbiguousWrite(v, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function responseIndicatesAmbiguousWrite(data: Buffer): boolean {
+  if (!data || data.length === 0) {
+    return false;
+  }
+  if (data.includes("SQLSTATE 40003")) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(data.toString("utf8"));
+    return jsonIndicatesAmbiguousWrite(parsed);
+  } catch {
+    return false;
+  }
+}
 
 const RETRYABLE_OUTAGE_ERROR_CODES = new Set([
   "EAI_AGAIN",
@@ -1282,16 +1331,18 @@ function writeParquetAtomic(outPath: string, data: Buffer): void {
 export class BatchSpanProcessor {
   private readonly client: TrajectClient;
   private readonly maxBatchSize: number;
+  private readonly maxBatchBytes: number;
   private readonly flushIntervalMs: number;
   private readonly maxQueueSize: number;
   private readonly maxBatchAgeMs: number;
   private readonly onDrop?: (span: SpanPayload) => void;
   private readonly onExportError?: (batch: SpanPayload[], error: unknown) => void;
   private readonly queue: QueuedSpanItem[] = [];
+  private queuedBytes = 0;
   private enqueuedCount = 0;
   private finishedCount = 0;
   private readonly flushWaiters: Array<{ target: number; resolve: () => void }> = [];
-  private pendingBatch?: PendingBatchState;
+  private pendingBatches: PendingBatchState[] = [];
   private outageAttempt = 0;
   private outageUntilMs = 0;
   private timer?: ReturnType<typeof setInterval>;
@@ -1306,6 +1357,7 @@ export class BatchSpanProcessor {
   constructor(client: TrajectClient, opts: BatchSpanProcessorOptions = {}) {
     this.client = client;
     this.maxBatchSize = Math.max(1, opts.maxBatchSize ?? 256);
+    this.maxBatchBytes = Math.max(1, opts.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES);
     this.flushIntervalMs = Math.max(50, opts.flushIntervalMs ?? 2_000);
     this.maxQueueSize = Math.max(1, opts.maxQueueSize ?? 10_000);
     this.maxBatchAgeMs =
@@ -1316,7 +1368,7 @@ export class BatchSpanProcessor {
     this.onExportError = opts.onExportError;
     this.timer = setInterval(() => {
       this.expirePendingBatchIfAgedOut();
-      if (this.pendingBatch && Date.now() < this.outageUntilMs) {
+      if (this.pendingBatches.length > 0 && Date.now() < this.outageUntilMs) {
         return;
       }
       void this.triggerDrain();
@@ -1350,22 +1402,36 @@ export class BatchSpanProcessor {
   }
 
   private expirePendingBatchIfAgedOut(nowMs = Date.now()): boolean {
-    if (!this.pendingBatch) {
+    if (this.pendingBatches.length === 0) {
       return false;
     }
-    if (nowMs - this.pendingBatch.retainedAtMs < this.maxBatchAgeMs) {
+    let expiredAny = false;
+    const kept: PendingBatchState[] = [];
+    const expired: PendingBatchState[] = [];
+    for (const pb of this.pendingBatches) {
+      if (nowMs - pb.retainedAtMs >= this.maxBatchAgeMs) {
+        expired.push(pb);
+        expiredAny = true;
+      } else {
+        kept.push(pb);
+      }
+    }
+    if (!expiredAny) {
       return false;
     }
-    const pb = this.pendingBatch;
-    this.pendingBatch = undefined;
-    this.outageAttempt = 0;
-    this.outageUntilMs = 0;
-    this.failedSpans += pb.items.length;
-    this.markFinished(pb.items.length);
-    this.notifyExportErrorRaw(
-      pb.items,
-      pb.lastErr ?? new Error("TrajectDB pending batch exceeded maximum retention age")
-    );
+    this.pendingBatches = kept;
+    if (this.pendingBatches.length === 0) {
+      this.outageAttempt = 0;
+      this.outageUntilMs = 0;
+    }
+    for (const pb of expired) {
+      this.failedSpans += pb.items.length;
+      this.markFinished(pb.items.length);
+      this.notifyExportErrorRaw(
+        pb.items,
+        pb.lastErr ?? new Error("TrajectDB pending batch exceeded maximum retention age")
+      );
+    }
     return true;
   }
 
@@ -1435,13 +1501,45 @@ export class BatchSpanProcessor {
       this.notifyExportError([span], err);
       return false;
     }
-    this.queue.push({ json: frozenJson, hasBigInt });
+    const byteLength = Buffer.byteLength(frozenJson, "utf8");
+    this.queue.push({ json: frozenJson, byteLength, hasBigInt });
+    this.queuedBytes += byteLength;
     this.enqueuedCount += 1;
     this.expirePendingBatchIfAgedOut();
-    if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
+    if (
+      (this.queue.length >= this.maxBatchSize ||
+        BATCH_ENVELOPE_OVERHEAD + this.queuedBytes >= this.maxBatchBytes) &&
+      (this.pendingBatches.length === 0 || Date.now() >= this.outageUntilMs)
+    ) {
       void this.triggerDrain();
     }
     return true;
+  }
+
+  private drainQueueBatch(): QueuedSpanItem[] {
+    if (this.queue.length === 0) {
+      return [];
+    }
+    const limit = Math.min(this.maxBatchSize, this.queue.length);
+    let count = 0;
+    let totalBytes = BATCH_ENVELOPE_OVERHEAD;
+    while (count < limit) {
+      const nextBytes = this.queue[count].byteLength;
+      const projected = count === 0 ? totalBytes + nextBytes : totalBytes + 1 + nextBytes;
+      if (count > 0 && projected > this.maxBatchBytes) {
+        break;
+      }
+      totalBytes = projected;
+      count += 1;
+      if (totalBytes >= this.maxBatchBytes) {
+        break;
+      }
+    }
+    const items = this.queue.splice(0, Math.max(1, count));
+    for (const item of items) {
+      this.queuedBytes = Math.max(0, this.queuedBytes - item.byteLength);
+    }
+    return items;
   }
 
   private triggerDrain(deadlineMs?: number, allowRequeue = true, enforceRequestTimeout = false): Promise<void> {
@@ -1451,7 +1549,7 @@ export class BatchSpanProcessor {
     const run = (async () => {
       while (!this.aborted) {
         this.expirePendingBatchIfAgedOut();
-        if (this.pendingBatch === undefined && this.queue.length === 0) {
+        if (this.pendingBatches.length === 0 && this.queue.length === 0) {
           break;
         }
         if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
@@ -1460,13 +1558,13 @@ export class BatchSpanProcessor {
         let items: QueuedSpanItem[];
         let idempotencyKey: string;
         let retainedAtMs: number | undefined;
-        if (this.pendingBatch !== undefined) {
-          items = this.pendingBatch.items;
-          idempotencyKey = this.pendingBatch.idempotencyKey;
-          retainedAtMs = this.pendingBatch.retainedAtMs;
-          this.pendingBatch = undefined;
+        if (this.pendingBatches.length > 0) {
+          const nextPending = this.pendingBatches.shift()!;
+          items = nextPending.items;
+          idempotencyKey = nextPending.idempotencyKey;
+          retainedAtMs = nextPending.retainedAtMs;
         } else {
-          items = this.queue.splice(0, this.maxBatchSize);
+          items = this.drainQueueBatch();
           idempotencyKey = crypto.randomUUID();
         }
         const controller = new AbortController();
@@ -1483,12 +1581,40 @@ export class BatchSpanProcessor {
             timeoutMs: remainingMs,
           });
           this.exportedSpans += items.length;
-          this.outageAttempt = 0;
-          this.outageUntilMs = 0;
+          if (this.pendingBatches.length === 0) {
+            this.outageAttempt = 0;
+            this.outageUntilMs = 0;
+          }
           this.markFinished(items.length);
         } catch (err) {
           const nowMs = Date.now();
           const batchRetainedAtMs = retainedAtMs ?? nowMs;
+          if (
+            err instanceof TrajectHttpError &&
+            err.status === 413 &&
+            items.length > 1 &&
+            !this.aborted &&
+            !controller.signal.aborted
+          ) {
+            const mid = Math.floor(items.length / 2);
+            const left = items.slice(0, mid);
+            const right = items.slice(mid);
+            this.pendingBatches.unshift(
+              {
+                items: left,
+                idempotencyKey: crypto.randomUUID(),
+                retainedAtMs: batchRetainedAtMs,
+                lastErr: err,
+              },
+              {
+                items: right,
+                idempotencyKey: crypto.randomUUID(),
+                retainedAtMs: batchRetainedAtMs,
+                lastErr: err,
+              }
+            );
+            continue;
+          }
           if (
             allowRequeue &&
             this.client._maxRetries > 0 &&
@@ -1498,12 +1624,12 @@ export class BatchSpanProcessor {
             isRetryableOutageError(err) &&
             nowMs - batchRetainedAtMs < this.maxBatchAgeMs
           ) {
-            this.pendingBatch = {
+            this.pendingBatches.unshift({
               items,
               idempotencyKey,
               retainedAtMs: batchRetainedAtMs,
               lastErr: err,
-            };
+            });
             const backoffMs = Math.min(
               this.client._backoffMaxMs,
               this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10)
@@ -1512,7 +1638,7 @@ export class BatchSpanProcessor {
             this.outageUntilMs = nowMs + backoffMs;
             break;
           }
-          if (retainedAtMs !== undefined) {
+          if (this.pendingBatches.length === 0) {
             this.outageAttempt = 0;
             this.outageUntilMs = 0;
           }
@@ -1560,11 +1686,11 @@ export class BatchSpanProcessor {
         break;
       }
       const hadActive = Boolean(this.activeDrain);
-      if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+      if (!hadActive && this.queue.length === 0 && this.pendingBatches.length === 0) {
         return this.finishedCount >= target;
       }
-      if (!hadActive && attemptedOwnDrain && this.pendingBatch) {
-        // Outage retained pendingBatch on our own drain; avoid spinning until deadline.
+      if (!hadActive && attemptedOwnDrain && this.pendingBatches.length > 0) {
+        // Outage retained pendingBatches on our own drain; avoid spinning until deadline.
         return false;
       }
       const drain = hadActive ? this.activeDrain! : this.triggerDrain(deadlineMs);
@@ -1634,7 +1760,7 @@ export class BatchSpanProcessor {
           break;
         }
         const hadActive = Boolean(this.activeDrain);
-        if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+        if (!hadActive && this.queue.length === 0 && this.pendingBatches.length === 0) {
           break;
         }
         const drain = hadActive ? this.activeDrain! : this.triggerDrain(deadlineMs, false, true);
@@ -1661,12 +1787,15 @@ export class BatchSpanProcessor {
       }
     }
     let leftover: QueuedSpanItem[] = [];
-    if (this.pendingBatch) {
-      leftover = leftover.concat(this.pendingBatch.items);
-      this.pendingBatch = undefined;
+    if (this.pendingBatches.length > 0) {
+      for (const pb of this.pendingBatches) {
+        leftover = leftover.concat(pb.items);
+      }
+      this.pendingBatches = [];
     }
     if (this.queue.length > 0) {
       leftover = leftover.concat(this.queue.splice(0, this.queue.length));
+      this.queuedBytes = 0;
     }
     if (leftover.length > 0) {
       const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
@@ -1723,6 +1852,7 @@ export class TrajectClient {
     if (opts.batchExport) {
       this.batchProcessor = new BatchSpanProcessor(this, {
         maxBatchSize: opts.batchSize,
+        maxBatchBytes: opts.batchMaxBytes,
         flushIntervalMs: opts.batchFlushMs,
         maxQueueSize: opts.maxQueueSize,
         maxBatchAgeMs: opts.maxBatchAgeMs,
@@ -1894,16 +2024,21 @@ export class TrajectClient {
     const effTimeoutMs =
       extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;
     let outcomeAmbiguous = false;
+    let serverReportedAmbiguous = false;
+    let deleteSentAmbiguous = false;
     let lastErr: unknown;
     const MAX_REDIRECTS = 10;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (signal?.aborted) {
         const abortErr = new Error("TrajectDB request aborted");
-        if (outcomeAmbiguous && idempotencyKey) {
+        if (
+          outcomeAmbiguous &&
+          (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)
+        ) {
           throw new AmbiguousWriteError(
-            `TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey})`,
-            { idempotencyKey, path: reqPath, cause: abortErr }
+            `TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey ?? ""})`,
+            { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr }
           );
         }
         throw abortErr;
@@ -2059,6 +2194,10 @@ export class TrajectClient {
           ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
           : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
         if (retryableStatusAfterSend && attempt < this.maxRetries) {
+          if (responseIndicatesAmbiguousWrite(res.data)) {
+            outcomeAmbiguous = true;
+            serverReportedAmbiguous = true;
+          }
           const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
           const delayMs =
             parsedDelay !== undefined
@@ -2071,6 +2210,10 @@ export class TrajectClient {
 
         if (res.status < 200 || res.status >= 300) {
           let bodyStr = res.data.toString("utf8");
+          if (responseIndicatesAmbiguousWrite(res.data)) {
+            outcomeAmbiguous = true;
+            serverReportedAmbiguous = true;
+          }
           if (res.status >= 300 && res.status < 400) {
             const locRaw = res.headers["location"];
             const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
@@ -2079,11 +2222,23 @@ export class TrajectClient {
               bodyStr = bodyStr ? `${prefix}: ${bodyStr}` : prefix;
             }
           }
-          if (RETRYABLE_STATUS.has(res.status) && outcomeAmbiguous && idempotencyKey) {
+          if (upperMethod === "DELETE" && res.status === 404 && deleteSentAmbiguous) {
+            throw new AmbiguousWriteError(
+              `TrajectDB DELETE outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
+                `(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): ${bodyStr}`,
+              { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr }
+            );
+          }
+          if (
+            serverReportedAmbiguous ||
+            (RETRYABLE_STATUS.has(res.status) &&
+              outcomeAmbiguous &&
+              (Boolean(idempotencyKey) || deleteSentAmbiguous))
+          ) {
             throw new AmbiguousWriteError(
               `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey}): ${bodyStr}`,
-              { idempotencyKey, path: reqPath, status: res.status, body: bodyStr }
+                `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey ?? ""}): ${bodyStr}`,
+              { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr }
             );
           }
           throw new TrajectHttpError(res.status, bodyStr, reqPath);
@@ -2099,8 +2254,13 @@ export class TrajectClient {
           !requestSent ||
           (typeof errCode === "string" && PRESEND_ERROR_CODES.has(errCode)) ||
           isDnsLookupError(err);
-        if (!definitelyPreSend && mutating && idempotencyKey) {
-          outcomeAmbiguous = true;
+        if (!definitelyPreSend && mutating) {
+          if (idempotencyKey) {
+            outcomeAmbiguous = true;
+          } else if (upperMethod === "DELETE" && !retryOnlyExplicitRetryAfter) {
+            outcomeAmbiguous = true;
+            deleteSentAmbiguous = true;
+          }
         }
         const retryableTransport = isRetryableOutageError(err) || isDnsLookupError(err);
         const mayRetry = (definitelyPreSend || canRetryAfterSend) && retryableTransport;
@@ -2111,20 +2271,26 @@ export class TrajectClient {
           const keptGoing = await sleepAbortable(delayMs, signal);
           if (keptGoing) continue;
         }
-        if (outcomeAmbiguous && idempotencyKey) {
+        if (
+          outcomeAmbiguous &&
+          (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)
+        ) {
           throw new AmbiguousWriteError(
             `TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-              `(transport error: ${err instanceof Error ? err.message : String(err)}, Idempotency-Key=${idempotencyKey})`,
-            { idempotencyKey, path: reqPath, cause: err }
+              `(transport error: ${err instanceof Error ? err.message : String(err)}, Idempotency-Key=${idempotencyKey ?? ""})`,
+            { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err }
           );
         }
         throw err;
       }
     }
-    if (outcomeAmbiguous && idempotencyKey) {
+    if (
+      outcomeAmbiguous &&
+      (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)
+    ) {
       throw new AmbiguousWriteError(
-        `TrajectDB write outcome unknown on ${reqPath} (Idempotency-Key=${idempotencyKey})`,
-        { idempotencyKey, path: reqPath, cause: lastErr }
+        `TrajectDB write outcome unknown on ${reqPath} (Idempotency-Key=${idempotencyKey ?? ""})`,
+        { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr }
       );
     }
     throw lastErr instanceof Error ? lastErr : new Error("TrajectDB request retries exhausted");
@@ -3281,6 +3447,29 @@ export interface EmbeddedDbOptions {
  * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
  * Failed packing keeps this handle open and reports the retained working directory.
  */
+function parseEmbeddedQueryOutput<Row = unknown[]>(out: string): QueryResponse<Row> {
+  const trimmed = out.trim();
+  try {
+    return parseJsonLossless(trimmed) as QueryResponse<Row>;
+  } catch (singleErr) {
+    if (!(singleErr instanceof SyntaxError)) {
+      throw singleErr;
+    }
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length <= 1) {
+      throw singleErr;
+    }
+    let lastParsed: unknown;
+    for (const line of lines) {
+      lastParsed = parseJsonLossless(line);
+    }
+    return lastParsed as QueryResponse<Row>;
+  }
+}
+
 export class EmbeddedTrajectDb {
   private readonly targetPath: string;
   private readonly isMemory: boolean;
@@ -3456,7 +3645,7 @@ export class EmbeddedTrajectDb {
     // SQL also accepts writes, so retain the workspace on any failed publish.
     this.dirty = true;
     const out = this.runCli(["query", "--data", this.workDir, "--format", "json", "--sql-stdin"], undefined, sql);
-    return parseJsonLossless(out) as QueryResponse<Row>;
+    return parseEmbeddedQueryOutput<Row>(out);
   }
 
   stats(): QueryResponse<unknown[]> {
