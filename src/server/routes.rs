@@ -9758,6 +9758,30 @@ fn handle_query_get(
     })
 }
 
+/// Record a ClickHouse read-only refusal using the same safe, redacted preview as SQL execution.
+fn record_clickhouse_readonly_denial(db: &TrajectDb, sql: &str) {
+    let trimmed = sql.trim();
+    let text = match crate::query::parser::parse_query_with_dialect(
+        trimmed,
+        crate::query::lexer::SqlDialect::ClickHouse,
+    ) {
+        Ok(stmt) => format_safe_stmt_for_audit(&stmt, trimmed),
+        Err(_) => "[UNPARSEABLE SQL REDACTED]".to_string(),
+    };
+    let preview = db
+        .sql_audit_resource(text)
+        .chars()
+        .take(256)
+        .collect::<String>();
+    crate::engine::audit::AuditLabels::current(None, None).record(
+        db,
+        "sql.query",
+        &preview,
+        "deny",
+        false,
+    );
+}
+
 /// Reconstruct a credential-safe SQL string for SIEM HTTP audit logs from the parsed AST
 /// (unwrapping `EXPLAIN` / `EXPLAIN ANALYZE` recursively and scrubbing `CREATE ROLE`,
 /// `CREATE/ROTATE ENCRYPTION KEY`, `PREPARE`, and `EXECUTE` parameters), with a hardened
@@ -16722,13 +16746,7 @@ fn handle_clickhouse_http(
         Ok(mode) => mode,
         Err((status, code, msg)) => {
             if status == 403 {
-                crate::engine::audit::AuditLabels::current(None, None).record(
-                    db,
-                    "sql.query",
-                    &redact_sql_for_audit(&sql),
-                    "deny",
-                    false,
-                );
+                record_clickhouse_readonly_denial(db, &sql);
             }
             let eff_code = if status == 403 && !is_clickhouse_readonly {
                 CH_ERR_ACCESS_DENIED
@@ -16749,13 +16767,7 @@ fn handle_clickhouse_http(
         ParsedClickHouseSet::NotSet => {}
         ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
             if effective_ro.is_active() {
-                crate::engine::audit::AuditLabels::current(None, None).record(
-                    db,
-                    "sql.query",
-                    &redact_sql_for_audit(&sql),
-                    "deny",
-                    false,
-                );
+                record_clickhouse_readonly_denial(db, &sql);
                 let msg = if is_clickhouse_readonly {
                     "Cannot modify settings in read-only mode (READONLY)"
                 } else {
@@ -16776,13 +16788,7 @@ fn handle_clickhouse_http(
         ParsedClickHouseSet::Settings(assignments) => {
             if req.method == "GET" {
                 if effective_ro.is_active() {
-                    crate::engine::audit::AuditLabels::current(None, None).record(
-                        db,
-                        "sql.query",
-                        &redact_sql_for_audit(&sql),
-                        "deny",
-                        false,
-                    );
+                    record_clickhouse_readonly_denial(db, &sql);
                     let msg = if is_clickhouse_readonly {
                         "Cannot modify settings in read-only mode (READONLY)"
                     } else {
@@ -16800,13 +16806,7 @@ fn handle_clickhouse_http(
             }
             match effective_ro {
                 ClickHouseReadOnlyMode::Strict => {
-                    crate::engine::audit::AuditLabels::current(None, None).record(
-                        db,
-                        "sql.query",
-                        &redact_sql_for_audit(&sql),
-                        "deny",
-                        false,
-                    );
+                    record_clickhouse_readonly_denial(db, &sql);
                     let msg = if is_clickhouse_readonly {
                         "Cannot modify settings in read-only mode (READONLY)"
                     } else {
@@ -16819,13 +16819,7 @@ fn handle_clickhouse_http(
                         .iter()
                         .any(|a| a.key.eq_ignore_ascii_case("readonly"))
                     {
-                        crate::engine::audit::AuditLabels::current(None, None).record(
-                            db,
-                            "sql.query",
-                            &redact_sql_for_audit(&sql),
-                            "deny",
-                            false,
-                        );
+                        record_clickhouse_readonly_denial(db, &sql);
                         return clickhouse_http_error(
                             403,
                             CH_ERR_READONLY,
@@ -16886,13 +16880,7 @@ fn handle_clickhouse_http(
 
     if effective_ro.is_active() {
         if let Err(msg) = check_clickhouse_readonly_sql(&sql) {
-            crate::engine::audit::AuditLabels::current(None, None).record(
-                db,
-                "sql.query",
-                &redact_sql_for_audit(&sql),
-                "deny",
-                false,
-            );
+            record_clickhouse_readonly_denial(db, &sql);
             let eff_msg = if is_clickhouse_readonly {
                 msg
             } else {
@@ -16996,13 +16984,7 @@ fn handle_clickhouse_http(
         if effective_ro.is_active()
             && let Err(msg) = check_clickhouse_readonly_sql(&exec_sql)
         {
-            crate::engine::audit::AuditLabels::current(None, None).record(
-                db,
-                "sql.query",
-                &redact_sql_for_audit(&exec_sql),
-                "deny",
-                false,
-            );
+            record_clickhouse_readonly_denial(db, &exec_sql);
             let eff_msg = if is_clickhouse_readonly {
                 msg
             } else {
