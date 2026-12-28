@@ -1342,3 +1342,193 @@ mod rollup_owner_tenant {
         });
     }
 }
+
+/// A filter that casts or truncates `start_time` (`toDate(start_time) = '2026-06-01'`) skips the
+/// same span segments as a filter on the bare column, and never a row that matches.
+mod truncated_time_filters {
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::query::ast::Statement;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::query::planner::{PushdownHints, extract_pushdown_hints};
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+    use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+
+    const SEC: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400 * SEC;
+    /// 2026-06-01 00:00:00 UTC.
+    const JUNE_1: u64 = 1_780_272_000 * SEC;
+
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir =
+            std::env::temp_dir().join(format!("truncated-time-{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn count(db: &TrajectDb, from: &str, filter: &str) -> i64 {
+        let sql = format!("SELECT count() FROM {from} WHERE {filter}");
+        let res = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        match res.rows[0][0] {
+            JsonValue::Int(n) => n,
+            ref other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// Segments the plan skips for `filter`.
+    fn pruned(db: &TrajectDb, from: &str, filter: &str) -> usize {
+        let sql = format!("EXPLAIN SELECT count() FROM {from} WHERE {filter}");
+        let res = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let JsonValue::String(plan) = &res.rows[0][0] else {
+            panic!("{sql}: {:?}", res.rows);
+        };
+        let (_, tail) = plan
+            .split_once("pruned_by_zonemap_or_bloom=")
+            .unwrap_or_else(|| panic!("{sql}: {plan}"));
+        let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap()
+    }
+
+    /// Store one span per start time in one flushed segment.
+    fn span_segment(db: &TrajectDb, starts: &[u64]) {
+        let spans = starts
+            .iter()
+            .map(|&start_ns| Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "step".into(),
+                start_ns,
+                end_ns: start_ns + 1,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+
+    fn start_hints(filter: &str) -> PushdownHints {
+        let sql = format!("SELECT count() FROM spans WHERE {filter}");
+        let Statement::Select(stmt) = parse_query(&sql).unwrap() else {
+            panic!("{sql}: not a SELECT");
+        };
+        let mut hints = PushdownHints::default();
+        extract_pushdown_hints(stmt.where_clause.as_ref().unwrap(), &mut hints);
+        hints
+    }
+
+    #[test]
+    fn truncated_start_time_skips_span_segments() {
+        with_db(|db| {
+            // One segment per day from 1 to 6 June: midnight, noon and the last nanosecond.
+            for day in 0..6 {
+                let midnight = JUNE_1 + day * DAY;
+                span_segment(db, &[midnight, midnight + DAY / 2, midnight + DAY - 1]);
+            }
+            for (filter, matching, skipped) in [
+                ("toDate(start_time) = '2026-06-04'", 3, 5),
+                ("toDate(start_time) >= '2026-06-04'", 9, 3),
+                ("toDateTime64(start_time, 3) >= '2026-06-04 00:00:00'", 9, 3),
+                // The midnight span of 4 June could still truncate to a smaller value.
+                ("toDateTime(start_time) < '2026-06-04'", 9, 2),
+                ("start_time::date <= '2026-06-03'", 9, 3),
+                (
+                    "CAST(start_ns AS DateTime) BETWEEN '2026-06-02' AND '2026-06-03'",
+                    4,
+                    4,
+                ),
+                ("'2026-06-03' < toStartOfDay(start_time)", 9, 2),
+                (
+                    "toStartOfHour(toDateTime(start_time, 'UTC')) = '2026-06-05 12:00:00'",
+                    1,
+                    5,
+                ),
+                (
+                    "date_trunc('day', start_time) = toDate('2026-06-05 09:00:00')",
+                    3,
+                    5,
+                ),
+                (
+                    "toDate(start_time) = '2026-06-01' OR toDate(start_time) = '2026-06-06'",
+                    6,
+                    4,
+                ),
+                ("toStartOfMonth(start_time) = '2026-06-01'", 18, 0),
+                ("toStartOfMonth(start_time) = '2026-04-01'", 0, 6),
+                // These do not bound the time from the side the zone map could use.
+                ("toDate(start_time) != '2026-06-04'", 15, 0),
+                ("NOT (toDate(start_time) = '2026-06-04')", 15, 0),
+            ] {
+                assert_eq!(count(db, "spans", filter), matching, "{filter}");
+                assert_eq!(pruned(db, "spans", filter), skipped, "{filter}");
+                // A statement from the replicated log keeps the plan it always had.
+                with_ct_int_expr_legacy_for_test(true, || {
+                    assert_eq!(count(db, "spans", filter), matching, "replicated {filter}");
+                    assert_eq!(pruned(db, "spans", filter), 0, "replicated {filter}");
+                });
+            }
+
+            let sql = "SELECT count() FROM spans WHERE toDateTime64(start_time, 3) >= '2026-06-04'";
+            assert_eq!(db.query(sql).unwrap().segments_pruned, 3);
+            let applied = db.query_as_role_replicated_apply(sql, None).unwrap();
+            assert_eq!(applied.rows, vec![vec![JsonValue::Int(9)]]);
+            assert_eq!(applied.segments_pruned, 0);
+        });
+    }
+
+    #[test]
+    fn small_start_times_read_as_epoch_seconds_are_not_skipped() {
+        with_db(|db| {
+            // `toDateTime(start_time)` reads the first value as seconds, which is 1 June 2026.
+            span_segment(db, &[JUNE_1 / SEC]);
+            span_segment(db, &[JUNE_1 + DAY / 2]);
+            span_segment(db, &[JUNE_1 - 30 * DAY]);
+            let filter = "toDateTime(start_time) >= '2026-06-01'";
+            assert_eq!(count(db, "spans", filter), 2);
+            assert_eq!(pruned(db, "spans", filter), 1);
+        });
+    }
+
+    #[test]
+    fn constant_calls_do_not_skip_matching_early_start_times() {
+        with_db(|db| {
+            span_segment(db, &[10_500_000_000]);
+            span_segment(db, &[10_950_000_000]);
+            for (filter, matching, replicated) in [
+                // The fraction of the constant is dropped, so both spans match.
+                ("start_ns >= toDateTime('1970-01-01 00:00:10.9')", 2, 1),
+                ("start_ns = toDateTime('1970-01-01 00:00:10.9')", 0, 0),
+                // 20 seconds, not 20 nanoseconds.
+                ("start_ns <= toDateTime(20)", 2, 0),
+                (
+                    "start_ns BETWEEN toDateTime('1970-01-01 00:00:10.9') AND toDateTime(20)",
+                    2,
+                    0,
+                ),
+            ] {
+                assert_eq!(count(db, "spans", filter), matching, "{filter}");
+                with_ct_int_expr_legacy_for_test(true, || {
+                    assert_eq!(count(db, "spans", filter), replicated, "replicated {filter}");
+                });
+            }
+        });
+
+        // The plan does not depend on which of these functions drop the fraction.
+        for call in ["toDateTime", "parseDateTimeBestEffort", "parseDateTime64BestEffort"] {
+            for op in [">=", "<=", "="] {
+                let filter = format!("start_time {op} {call}('1970-01-01 00:00:10.9')");
+                let hints = start_hints(&filter);
+                assert_eq!(
+                    (hints.min_start_ns, hints.max_start_ns),
+                    (None, None),
+                    "{filter}"
+                );
+            }
+        }
+        // A plain literal is still a bound.
+        let hints = start_hints("start_time >= '2026-06-01'");
+        assert_eq!(hints.min_start_ns, Some(JUNE_1));
+    }
+}

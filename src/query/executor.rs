@@ -32742,7 +32742,9 @@ fn reduce_plan_hints(
         || !new_hints.upper_any_text_trigram_needles.is_empty();
     plan.uses_zonemap = new_hints.model.is_some()
         || new_hints.min_start_ns.is_some()
-        || new_hints.max_start_ns.is_some();
+        || new_hints.max_start_ns.is_some()
+        || new_hints.truncated_min_start_ns.is_some()
+        || new_hints.truncated_max_start_ns.is_some();
     plan.hints = new_hints;
     plan.segments_total = total;
     plan.segments_scanned = scanned;
@@ -79372,7 +79374,7 @@ pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
 /// Calendar units (`week` Monday-start, `month`, `quarter`, `year`) return `None` so callers
 /// always route through calendar-exact [`trunc_ns_by_unit_checked`].
 #[inline]
-fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
+pub(crate) fn trunc_ns_fixed_step(unit: &str) -> Option<i64> {
     match unit {
         "microsecond" | "microseconds" | "us" => Some(1_000),
         "millisecond" | "milliseconds" | "ms" => Some(1_000_000),
@@ -79470,7 +79472,7 @@ pub(crate) fn validate_new_ttl_where_expr_tz(expr: &Expr) -> Result<()> {
 }
 
 #[inline]
-fn is_utc_timezone_name(tz: &str) -> bool {
+pub(crate) fn is_utc_timezone_name(tz: &str) -> bool {
     matches!(
         tz.trim().to_ascii_uppercase().as_str(),
         "UTC"
