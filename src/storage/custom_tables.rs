@@ -10427,10 +10427,117 @@ pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
     JsonValue::String(trimmed.to_string())
 }
 
+/// `true` when `expr` is `toUnixTimestamp64Nano`, `toUnixTimestamp64Micro` or
+/// `toUnixTimestamp64Milli` directly around one `now(...)` or `now64(...)` call: the value is the
+/// clock in the unit of the outer function, which [`eval_default_expr_at`] returns.
+fn is_unix_timestamp64_of_now(expr: &str) -> bool {
+    ["toUnixTimestamp64Nano", "toUnixTimestamp64Micro", "toUnixTimestamp64Milli"]
+        .into_iter()
+        .find_map(|function| strip_wrapper(expr.trim(), function))
+        .map(str::trim)
+        .is_some_and(|arg| {
+            strip_wrapper(arg, "now").is_some() || strip_wrapper(arg, "now64").is_some()
+        })
+}
+
+/// Parse a `DEFAULT` expression; `None` when it does not parse. An `INSERT` or a scan needs the
+/// same expression once per row, so each thread keeps the parsed form of the last few.
+fn parse_default_expr(expr: &str) -> Option<std::rc::Rc<crate::query::ast::Expr>> {
+    type Parsed = Option<std::rc::Rc<crate::query::ast::Expr>>;
+    const MAX_KEPT: usize = 16;
+    thread_local! {
+        static KEPT: std::cell::RefCell<HashMap<String, Parsed>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let parse = || crate::query::parser::parse_expr_str(expr).ok().map(std::rc::Rc::new);
+    // A migration statement, and a pool worker that acts for one, parses SQL text with the
+    // earlier rules, so its result is neither kept nor taken from here.
+    if !crate::query::lexer::backtick_quoted_ident_enabled() {
+        return parse();
+    }
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(parsed) = kept.get(expr) {
+            return parsed.clone();
+        }
+        if kept.len() >= MAX_KEPT {
+            kept.clear();
+        }
+        let parsed = parse();
+        kept.insert(expr.to_string(), parsed.clone());
+        parsed
+    })
+}
+
+/// Evaluate a per-row `DEFAULT` expression, with an error when it has no value of its own (it
+/// reads another column, calls a function without a value here, does not parse, or gives `NULL`).
+///
+/// An expression that calls `toUnixTimestamp` or `toUnixTimestamp64*` is evaluated in full, with
+/// the function's argument and the arithmetic around the call. Clock functions, among them
+/// `CURRENT_TIMESTAMP()`, read the clock once per call, as they do once per query. Every other
+/// expression, and one that [`is_unix_timestamp64_of_now`] accepts, takes its value from
+/// [`eval_default_expr_at`]. So does every expression inside a Multi-Raft entry (pool workers
+/// included): all replicas and builds apply an entry the same way, and no expression is refused
+/// there.
+fn eval_default_expr_checked(expr: &str) -> Result<JsonValue> {
+    if crate::cluster::apply_level::forwarded_apply_level().is_some()
+        || !expr.to_ascii_lowercase().contains("tounixtimestamp")
+        || is_unix_timestamp64_of_now(expr)
+    {
+        return Ok(eval_default_expr_at(expr, now_unix_nanos()));
+    }
+    parse_default_expr(expr)
+        .and_then(|parsed| {
+            let with_clock = crate::query::executor::fold_query_clock_consts(
+                crate::query::ast::Expr::clone(&parsed),
+                now_unix_nanos() as i64,
+            );
+            crate::query::executor::eval_stateless_insert_expr(&with_clock)
+        })
+        .filter(|value| !matches!(value, JsonValue::Null))
+        .ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "DEFAULT expression {expr} has no value of its own: it reads another column, uses \
+                 a function that is not supported in a DEFAULT, or gives NULL; supply the column \
+                 or change its DEFAULT"
+            ))
+        })
+}
+
+/// [`eval_default_expr_checked`] for column `col_name`, which an `INSERT` row or a bulk load
+/// leaves out. The error names the column.
+fn eval_omitted_default_expr(col_name: &str, expr: &str) -> Result<JsonValue> {
+    eval_default_expr_checked(expr).map_err(|err| match err {
+        DbError::InvalidArgument(msg) => {
+            DbError::InvalidArgument(format!("column '{col_name}': {msg}"))
+        }
+        other => other,
+    })
+}
+
+/// Refuse a bulk load that leaves out a column whose `DEFAULT` expression has no value of its
+/// own. `is_supplied` tells for a position in `schema.columns` whether the load has that column.
+/// Bulk loaders call it before they flush buffered rows or reserve a segment id.
+fn check_omitted_default_exprs(
+    schema: &CustomTableSchema,
+    is_supplied: impl Fn(usize) -> bool,
+) -> Result<()> {
+    for (ci, col) in schema.columns.iter().enumerate() {
+        if let Some(expr) = &col.default_expr
+            && !is_supplied(ci)
+        {
+            eval_omitted_default_expr(&col.name, expr)?;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
-/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal). An expression
+/// without a value of its own (for example one that reads another column), which an `INSERT` that
+/// leaves the column out refuses, gives the value of [`eval_default_expr_at`].
 pub fn eval_default_expr(expr: &str) -> JsonValue {
-    eval_default_expr_at(expr, now_unix_nanos())
+    eval_default_expr_checked(expr)
+        .unwrap_or_else(|_| eval_default_expr_at(expr, now_unix_nanos()))
 }
 
 /// Column insertion position for [`CustomTableStore::add_column`].
@@ -19671,7 +19778,8 @@ impl CustomTableStore {
     /// segment(s) once `memtable_max_rows` (or WAL thresholds) are met.
     /// Materialize dynamic `default_expr` values (`generateUUIDv4()`, `now()`, `now64(...)`,
     /// `toUnixTimestamp64*(...)`) onto omitted columns in `rows` once before Raft replication
-    /// so every replica applies byte-identical values.
+    /// so every replica applies byte-identical values. Fails when a row leaves out a column whose
+    /// expression has no value of its own, so that such a batch is never proposed.
     pub fn materialize_row_defaults(&self, table: &str, rows: &mut [CustomRow]) -> Result<bool> {
         if rows.is_empty() {
             return Ok(false);
@@ -19718,7 +19826,7 @@ impl CustomTableStore {
         for row in rows {
             for &(col_name, col_type, expr) in &dynamic_cols {
                 if !row.contains_key(col_name) {
-                    let raw = eval_default_expr(expr);
+                    let raw = eval_omitted_default_expr(col_name, expr)?;
                     let coerced = col_type.coerce_value(&raw);
                     row.insert(col_name.to_string(), coerced);
                     changed = true;
@@ -20740,6 +20848,11 @@ impl CustomTableStore {
                 )));
             }
             validate_schema_write_keys(&state.schema, kr.as_ref())?;
+            check_omitted_default_exprs(&state.schema, |ci| {
+                columns
+                    .iter()
+                    .any(|(cname, _)| find_schema_col_index(&state.schema, cname) == Some(ci))
+            })?;
 
             let mut seen = vec![false; state.schema.columns.len()];
             let mut mapped = Vec::with_capacity(columns.len());
@@ -132234,7 +132347,7 @@ fn coerce_custom_rows_for_schema(
                     col.prepare_insert_value_with_options(effective, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
             } else if let Some(ref expr) = col.default_expr {
-                let raw = eval_default_expr(expr);
+                let raw = eval_omitted_default_expr(&col.name, expr)?;
                 let coerced =
                     col.prepare_insert_value_with_options(&raw, enforce_non_nullable_float)?;
                 row.insert(col.name.clone(), coerced);
@@ -137532,6 +137645,194 @@ mod tests {
         assert_eq!(q8_4, q8_1, "General 32-shard parallel merge (Q8/Q9) 4-seg vs 1-seg parity");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The leader fills omitted `DEFAULT` columns before it proposes an entry: with the value of
+    /// the whole expression, or not at all when the expression reads another column.
+    #[test]
+    fn leader_fill_evaluates_the_argument_before_the_log() {
+        let dir = temp_test_dir("leader_default_fill");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let int_default = |name: &str, expr: &str| {
+            CustomColDef::new(name, CustomColType::Int64).with_default_expr(expr)
+        };
+        for (name, columns) in [
+            (
+                "d",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    int_default("a", "toUnixTimestamp64Nano('2020-01-01 00:00:00')"),
+                    int_default("m", "toUnixTimestamp64Micro('2020-01-01 00:00:00')"),
+                    int_default("s", "toUnixTimestamp('2020-01-01 00:00:00') + 1"),
+                    int_default(
+                        "t",
+                        "toUnixTimestamp64Nano(CURRENT_TIMESTAMP() + INTERVAL 1 DAY) + 5",
+                    ),
+                ],
+            ),
+            (
+                "e",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::DateTime64(9)),
+                    int_default("n", "toUnixTimestamp64Nano(ts)"),
+                ],
+            ),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                columns,
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+        }
+
+        let mut rows = vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+        assert!(store.materialize_row_defaults("d", &mut rows).unwrap());
+        assert_eq!(rows[0].get("a"), Some(&JsonValue::Int(1_577_836_800_000_000_000)));
+        assert_eq!(rows[0].get("m"), Some(&JsonValue::Int(1_577_836_800_000_000)));
+        assert_eq!(rows[0].get("s"), Some(&JsonValue::Int(1_577_836_801)));
+        // The clock is read again for every fill, also when the expression was parsed before.
+        for fill in 1..=2 {
+            let before_ns = now_unix_nanos() as i64;
+            let mut rows = vec![CustomRow::from([("id".into(), JsonValue::Int(1))])];
+            store.materialize_row_defaults("d", &mut rows).unwrap();
+            let after_ns = now_unix_nanos() as i64;
+            let t = rows[0].get("t").and_then(JsonValue::as_i64).unwrap();
+            let clock_ns = t - 5 - 86_400_000_000_000;
+            assert!((before_ns..=after_ns).contains(&clock_ns), "fill {fill}: t = {t}");
+        }
+
+        let without_n = CustomRow::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("ts".into(), JsonValue::String("2020-01-01 00:00:00".into())),
+        ]);
+        match store.materialize_row_defaults("e", &mut [without_n.clone()]) {
+            Err(DbError::InvalidArgument(msg)) => assert!(msg.contains("column 'n'"), "{msg}"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        let mut with_n = [without_n];
+        with_n[0].insert("n".into(), JsonValue::Int(5));
+        store.materialize_row_defaults("e", &mut with_n).unwrap();
+        assert_eq!(with_n[0].get("n"), Some(&JsonValue::Int(5)));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Both bulk loaders refuse to leave out a column whose `DEFAULT` reads another column, before
+    /// anything is flushed or reserved.
+    #[test]
+    fn bulk_loaders_refuse_a_default_with_a_column_argument() {
+        let dir = temp_test_dir("bulk_column_default");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for (name, first, order_by) in [
+            ("g", CustomColDef::new("id", CustomColType::Int64), vec!["id".to_string()]),
+            ("h", CustomColDef::new("data", CustomColType::Json), vec![]),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![
+                    first,
+                    CustomColDef::new("k", CustomColType::Int64),
+                    CustomColDef::new("n", CustomColType::Int64)
+                        .with_default_expr("toUnixTimestamp64Nano(k)"),
+                ],
+                CustomTableEngine::MergeTree,
+                order_by,
+            );
+            store.create_table(schema, false).unwrap();
+        }
+        // One buffered row per table, which supplies `n`: a refused load must not flush it.
+        let buffered = |key: &str, value: JsonValue| {
+            vec![CustomRow::from([
+                (key.to_string(), value),
+                ("k".into(), JsonValue::Int(7)),
+                ("n".into(), JsonValue::Int(3)),
+            ])]
+        };
+        store.insert_rows("g", buffered("id", JsonValue::Int(0))).unwrap();
+        store
+            .insert_rows("h", buffered("data", JsonValue::Object(BTreeMap::new())))
+            .unwrap();
+        let int_col = |name: &str, value: i64| {
+            (name.to_string(), BulkColumnInput::Int64 { values: vec![value], null_bm: None })
+        };
+        // (next segment id, segments, memtable rows) of both tables
+        let write_states = || {
+            ["g", "h"].map(|table| {
+                let st = store.tables.get(table).unwrap();
+                (st.next_seg_id, st.segments.len(), st.memtable.len())
+            })
+        };
+
+        let before = write_states();
+        assert!(before.iter().all(|&(_, segments, rows)| (segments, rows) == (0, 1)));
+        let line: &[u8] = br#"{"a":1}"#;
+        for res in [
+            store.ingest_columnar_segment_no_wal("g", 1, vec![int_col("id", 1), int_col("k", 7)]),
+            store.ingest_ndjson_json_column_no_wal("h", "data", &[line]),
+        ] {
+            match res {
+                Err(DbError::InvalidArgument(msg)) => assert!(msg.contains("column 'n'"), "{msg}"),
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+        assert_eq!(write_states(), before);
+        for table in ["g", "h"] {
+            assert_eq!(store.scan_rows(table, false).unwrap().len(), 1, "{table}");
+        }
+
+        // The same load is accepted once it brings the column.
+        store
+            .ingest_columnar_segment_no_wal(
+                "g",
+                1,
+                vec![int_col("id", 1), int_col("k", 7), int_col("n", 5)],
+            )
+            .unwrap();
+        let rows = store.scan_rows("g", false).unwrap();
+        assert_eq!(rows.len(), 2);
+        let loaded = rows.iter().find(|r| r.get("id") == Some(&JsonValue::Int(1))).unwrap();
+        assert_eq!(loaded.get("n"), Some(&JsonValue::Int(5)));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Inside a Multi-Raft entry of any level a `toUnixTimestamp64*` default stays the clock,
+    /// also on pool workers, and no default is refused.
+    #[test]
+    fn default_evaluator_is_unchanged_inside_raft_entry() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, ApplyLevelScope};
+
+        const EXPR: &str = "toUnixTimestamp64Nano('2020-01-01 00:00:00')";
+        let is_clock = |value: Result<JsonValue>, before_ns: i64| {
+            let value = value.unwrap().as_i64().unwrap();
+            (before_ns..=now_unix_nanos() as i64).contains(&value)
+        };
+        for level in 1..=APPLY_LEVEL_MAX {
+            let _level = ApplyLevelScope::enter(level);
+            assert_eq!(eval_default_expr_at(EXPR, 42), JsonValue::Int(42), "level {level}");
+            for expr in [EXPR, "toUnixTimestamp64Nano(ts)"] {
+                let before_ns = now_unix_nanos() as i64;
+                assert!(is_clock(eval_default_expr_checked(expr), before_ns), "level {level}");
+                let on_workers = run_scoped_map(4, 16, |_| eval_default_expr_checked(expr));
+                assert!(
+                    on_workers.into_iter().all(|value| is_clock(value, before_ns)),
+                    "level {level}"
+                );
+            }
+        }
+        // An entry without a stamped level behaves the same.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            let before_ns = now_unix_nanos() as i64;
+            assert!(is_clock(eval_default_expr_checked(EXPR), before_ns));
+        });
+        // Outside an entry the argument decides.
+        assert_eq!(
+            eval_default_expr_checked(EXPR).unwrap(),
+            JsonValue::Int(1_577_836_800_000_000_000)
+        );
     }
 
     #[test]

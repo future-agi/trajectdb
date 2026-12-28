@@ -2185,6 +2185,7 @@ impl CustomTableStore {
                     col_def.name
                 )));
             }
+            check_omitted_default_exprs(&state.schema, |col_idx| col_idx == ci)?;
             if !state.schema.order_by.is_empty() {
                 return Err(DbError::InvalidArgument(format!(
                     "ingest_ndjson_json_column_no_wal requires empty ORDER BY on '{}'",

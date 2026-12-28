@@ -50,6 +50,68 @@ impl Drop for TestDir {
     }
 }
 
+/// A `DEFAULT` with `toUnixTimestamp64*` uses the function's argument and the arithmetic around
+/// the call; directly around `now64()` it is the clock.
+#[test]
+fn to_unix_timestamp64_default_evaluates_its_argument() {
+    use trajectdb::model::ids::now_unix_nanos;
+
+    let dir = TestDir::new("ts64_default");
+    let db = dir.open();
+    db.query(
+        "CREATE TABLE d (id Int64, \
+         a Int64 DEFAULT toUnixTimestamp64Nano('2020-01-01 00:00:00'), \
+         m Int64 DEFAULT toUnixTimestamp64Micro('2020-01-01 00:00:00'), \
+         b Int64 DEFAULT toUnixTimestamp64Milli(now64()) + 86400000, \
+         c Int64 DEFAULT toUnixTimestamp64Nano(now64(9, 'UTC'))) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create d");
+    let before_ns = now_unix_nanos() as i64;
+    db.query("INSERT INTO d (id) VALUES (1)").expect("insert of id only");
+    let after_ns = now_unix_nanos() as i64;
+
+    let rows = db.query("SELECT a, m, b, c FROM d").expect("read d").rows;
+    assert_eq!(rows.len(), 1);
+    // 2020-01-01 00:00:00 UTC is 1,577,836,800 seconds after the epoch.
+    assert_eq!(rows[0][0], JsonValue::Int(1_577_836_800_000_000_000));
+    assert_eq!(rows[0][1], JsonValue::Int(1_577_836_800_000_000));
+    let one_day_ms = 86_400_000;
+    let b = rows[0][2].as_i64().expect("b is an integer");
+    assert!(
+        (before_ns / 1_000_000 + one_day_ms..=after_ns / 1_000_000 + one_day_ms).contains(&b),
+        "b = {b} is not one day after the insert"
+    );
+    let c = rows[0][3].as_i64().expect("c is an integer");
+    assert!((before_ns..=after_ns).contains(&c), "c = {c} is not the time of the insert");
+}
+
+/// A `DEFAULT` that reads another column cannot fill a row: an `INSERT` that leaves the column
+/// out is refused and stores nothing, and one that supplies it works.
+#[test]
+fn default_with_column_argument_is_refused_on_insert() {
+    let dir = TestDir::new("column_default");
+    let db = dir.open();
+    db.query(
+        "CREATE TABLE e (id Int64, ts DateTime64(9), n Int64 DEFAULT toUnixTimestamp64Nano(ts)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create e");
+    let count = || db.query("SELECT count() FROM e").expect("count e").rows;
+
+    match db.query("INSERT INTO e (id, ts) VALUES (1, '2020-01-01 00:00:00')") {
+        Err(trajectdb::DbError::InvalidArgument(msg)) => {
+            assert!(msg.contains("column 'n'"), "{msg}");
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+    assert_eq!(count(), vec![vec![JsonValue::Int(0)]]);
+
+    db.query("INSERT INTO e (id, ts, n) VALUES (1, '2020-01-01 00:00:00', 5)")
+        .expect("insert with n");
+    assert_eq!(count(), vec![vec![JsonValue::Int(1)]]);
+}
+
 /// `(id, step)` of one row; the JSON document has no path for a key that is `None`.
 type JsonKeyRow = (Option<i64>, Option<i64>);
 
