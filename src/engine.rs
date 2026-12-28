@@ -37886,29 +37886,39 @@ impl TrajectDb {
     /// of [`Self::get_trace_spans`]: the read-time winners, without tombstones or the rows they
     /// hide.
     pub(crate) fn trace_row_lww_keys(&self, trace_id: &TraceId) -> Result<Vec<SpanLwwKey>> {
+        Ok(self
+            .trace_row_versions(trace_id)?
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect())
+    }
+
+    /// Like [`Self::trace_row_lww_keys`], with the version and delete flag of each row. Long
+    /// values are not loaded, so a damaged one cannot fail this read.
+    pub(crate) fn trace_row_versions(
+        &self,
+        trace_id: &TraceId,
+    ) -> Result<Vec<(SpanLwwKey, u64, bool)>> {
+        let describe = |sp: &Span| (sp.lww_key(), span_lww_version(sp), span_is_deleted(sp));
         if self.is_stateless_s3() {
-            return Ok(self
-                .get_trace_spans(trace_id)?
-                .iter()
-                .map(Span::lww_key)
-                .collect());
+            return Ok(self.get_trace_spans(trace_id)?.iter().map(describe).collect());
         }
         self.maybe_inject_test_fault()?;
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut keys = Vec::new();
+        let mut rows = Vec::new();
         for seg in &db.columnar.segments {
-            keys.extend(seg.read_trace_spans(trace_id)?.iter().map(Span::lww_key));
+            rows.extend(seg.read_trace_spans(trace_id)?.iter().map(describe));
         }
-        keys.extend(
+        rows.extend(
             db.span_memtable
                 .spans_for_trace(trace_id)
-                .into_iter()
-                .map(|sp| sp.lww_key()),
+                .iter()
+                .map(|sp| describe(sp)),
         );
-        Ok(keys)
+        Ok(rows)
     }
 
     /// Whether this node has cold segments whose cold object store is not attached yet. A trace

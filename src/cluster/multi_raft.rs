@@ -60,6 +60,7 @@ use crate::server::http::{
 };
 
 mod lake_admission;
+mod snapshot_rows;
 
 const SNAPSHOT_FORMAT_TAG: &str = "trajectdb_multi_raft_snap_v1";
 /// Snapshot payload version written by this build. Version 3 marks payloads whose keyed
@@ -15304,16 +15305,11 @@ impl ShardRaftGroup {
                     // Only track per-span keys for traces that already exist locally, keeping
                     // reconciliation memory bounded to the existing local overlap. Each entry
                     // counts live rows seen for that key (0 = delete row only, 1 = one live row,
-                    // 2 = two or more live rows, which are never compared; its trace is recorded
-                    // in `multi_row_traces` so the trace is not dropped on refill).
+                    // 2 = two or more live rows, which are never compared and whose trace is not
+                    // dropped on refill).
                     let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
                     let mut seen_span_keys: HashMap<SpanLwwKey, u8> = HashMap::new();
-                    let mut refill_by_key: HashMap<
-                        SpanLwwKey,
-                        (TraceId, Vec<crate::Hash256>),
-                    > = HashMap::new();
-                    let mut kept_by_key: HashMap<SpanLwwKey, TraceId> = HashMap::new();
-                    let mut multi_row_traces: HashSet<TraceId> = HashSet::new();
+                    let mut row_diff = snapshot_rows::SnapshotRowDiff::default();
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
                         let (part, _) =
                             self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -15326,9 +15322,7 @@ impl ShardRaftGroup {
                                 if !sp.is_lww_deleted() {
                                     *live_cnt = live_cnt.saturating_add(1).min(2);
                                     if *live_cnt >= 2 {
-                                        refill_by_key.remove(&key);
-                                        kept_by_key.remove(&key);
-                                        multi_row_traces.insert(sp.trace_id);
+                                        row_diff.leave_out(&key);
                                     }
                                 }
                             }
@@ -15345,17 +15339,7 @@ impl ShardRaftGroup {
                                     compare_rows.push(sp);
                                 }
                             }
-                            if !compare_rows.is_empty() {
-                                let piece_diff = self
-                                    .db
-                                    .snapshot_rows_to_refill(&compare_rows, session.apply_level)?;
-                                for (key, tid, hashes) in piece_diff.refill {
-                                    refill_by_key.insert(key, (tid, hashes));
-                                }
-                                for (key, tid) in piece_diff.kept {
-                                    kept_by_key.insert(key, tid);
-                                }
-                            }
+                            row_diff.compare(&self.db, &compare_rows, session.apply_level)?;
                         }
                         for sc in &part.scores {
                             seen_traces.insert(sc.trace_id);
@@ -15426,41 +15410,9 @@ impl ShardRaftGroup {
                             )?;
                         }
                     }
-                    if !cold_detached && !refill_by_key.is_empty() {
-                        // A trace with a kept span or a span carried in two or more live rows is
-                        // not dropped. Queue text/long-value hashes of differing rows for VACUUM
-                        // reclaim, then drop all remaining differing traces in one
-                        // `purge_trace_spans_for_snapshot_refill` call so views rebuild once and scores stay
-                        // untouched.
-                        let kept_traces: HashSet<TraceId> = kept_by_key.values().copied().collect();
-                        let mut refill_traces: Vec<TraceId> = Vec::new();
-                        let mut refill_trace_set: HashSet<TraceId> = HashSet::new();
-                        let mut refill_reclaim_hashes: Vec<crate::Hash256> =
-                            Vec::new();
-                        for (_key, (tid, hashes)) in refill_by_key {
-                            if kept_traces.contains(&tid)
-                                || multi_row_traces.contains(&tid)
-                                || stale_full_traces.contains(&tid)
-                                || partially_deleted_traces.contains(&tid)
-                            {
-                                continue;
-                            }
-                            if refill_trace_set.insert(tid) {
-                                refill_traces.push(tid);
-                            }
-                            refill_reclaim_hashes.extend(hashes);
-                        }
-                        if !refill_reclaim_hashes.is_empty() {
-                            self.db.queue_merkle_reclaim_hashes(refill_reclaim_hashes)?;
-                        }
-                        if !refill_traces.is_empty() {
-                            self.db.purge_trace_spans_for_snapshot_refill(&refill_traces)?;
-                        }
-                    } else {
-                        drop(refill_by_key);
-                    }
-                    drop(kept_by_key);
-                    drop(multi_row_traces);
+                    row_diff.drop_differing_spans(&self.db, |tid| {
+                        stale_full_traces.contains(tid) || partially_deleted_traces.contains(tid)
+                    })?;
                     drop(local_span_traces);
                     drop(seen_span_traces);
                     drop(seen_span_keys);
@@ -16239,63 +16191,58 @@ impl ShardRaftGroup {
             snap_tombstone_traces.insert(k.trace_id);
         }
 
-        let existing_spans = export_all_hydrated_spans(&self.db)?;
-        let mut existing_keys: HashSet<SpanLwwKey> =
-            HashSet::with_capacity(existing_spans.len());
+        // Stored rows of this shard by key, with the newest delete version stored for the key.
+        // Only keys and versions are read, so a damaged long value cannot stop the install here.
+        let mut local_keys: HashMap<SpanLwwKey, Option<u64>> = HashMap::new();
         let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
         let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
-        // A matching LWW key is insufficient for receiver reconciliation. A snapshot can carry
-        // the same key at the same version with different fields, and importing it without first
-        // removing the complete trace leaves the old value visible. Reuse the stream receiver's
-        // logical comparison so single-payload installs have identical repair semantics.
-        let local_trace_ids: HashSet<TraceId> = existing_spans
-            .iter()
-            .map(|sp| sp.trace_id)
-            .filter(|tid| owned_traces.contains(tid) || snap_all_traces.contains(tid))
-            .collect();
-        let compare_rows: Vec<&Span> = snap
-            .spans
-            .iter()
-            .filter(|sp| !sp.is_lww_deleted() && local_trace_ids.contains(&sp.trace_id))
-            .collect();
-        let content_refill = self.db.snapshot_rows_to_refill(&compare_rows, snap_apply_level)?;
-        let mut content_refill_traces: HashSet<TraceId> = HashSet::new();
-        let mut content_reclaim_hashes: Vec<crate::Hash256> = Vec::new();
-        for (_key, tid, hashes) in content_refill.refill {
-            content_refill_traces.insert(tid);
-            content_reclaim_hashes.extend(hashes);
-        }
-        if !content_refill_traces.is_empty() {
-            partially_deleted_traces.extend(content_refill_traces.iter().copied());
-            if !content_reclaim_hashes.is_empty() {
-                self.db.queue_merkle_reclaim_hashes(content_reclaim_hashes)?;
-            }
-        }
-
-        for sp in &existing_spans {
-            // The export also returns LWW tombstone rows (a compact copy kept in the memtable, or
-            // a tombstone row in a segment). Such a row is no live copy of its key: when the
-            // snapshot carries a live row of that key, counting it in `existing_keys` would make
-            // the filter below skip that row, so skip the tombstone here and let the LWW import
-            // decide by version. It changes no reconcile set: the key, and so its trace, is in
-            // the snapshot. Any other tombstone row is handled as before: one the snapshot also
-            // carries is not imported again (against a memtable copy, a re-import would be
-            // re-applied with a tombstone-hit flush that writes the copy into a segment), and one
-            // missing from the snapshot marks its trace for the purge below.
-            if sp.is_lww_deleted() && snap_live_keys.contains(&sp.lww_key()) {
-                continue;
-            }
+        // As in a streamed install: while cold segments are detached a trace purge refuses, so
+        // rows are not compared and only the keys a read returns count.
+        let cold_detached = self.db.has_pending_cold_segments()?;
+        for tid in self.db.local_span_trace_ids()? {
             // Cross-shard isolation barrier: skip spans belonging to other shard groups!
-            if !owned_traces.contains(&sp.trace_id) && !snap_all_traces.contains(&sp.trace_id) {
+            if !owned_traces.contains(&tid) && !snap_all_traces.contains(&tid) {
                 continue;
             }
-            let lww_k = sp.lww_key();
-            if !snap_span_traces.contains(&sp.trace_id) {
-                stale_full_traces.insert(sp.trace_id);
-            } else if !snap_keys.contains(&lww_k) {
-                partially_deleted_traces.insert(sp.trace_id);
+            let rows = self.db.trace_row_versions(&tid)?;
+            let counted_keys: Vec<SpanLwwKey> = if cold_detached {
+                self.db.get_trace_spans(&tid)?.iter().map(Span::lww_key).collect()
+            } else {
+                rows.iter().map(|(key, _, _)| key.clone()).collect()
+            };
+            for (key, version, deleted) in rows {
+                let newest_delete = local_keys.entry(key).or_insert(None);
+                if deleted {
+                    *newest_delete = (*newest_delete).max(Some(version));
+                }
             }
-            existing_keys.insert(lww_k);
+            if counted_keys.is_empty() {
+                continue;
+            }
+            if !snap_span_traces.contains(&tid) {
+                stale_full_traces.insert(tid);
+            } else if counted_keys.iter().any(|key| !snap_keys.contains(key)) {
+                partially_deleted_traces.insert(tid);
+            }
+        }
+        // A matching key is not enough: the snapshot can carry other fields at the same version,
+        // and importing them over the local row would leave the old value visible.
+        let mut row_diff = snapshot_rows::SnapshotRowDiff::default();
+        if !cold_detached {
+            let mut compare_rows: Vec<&Span> = Vec::new();
+            let mut live_rows: HashMap<SpanLwwKey, u32> = HashMap::new();
+            for sp in snap.spans.iter().filter(|sp| !sp.is_lww_deleted()) {
+                let key = sp.lww_key();
+                if local_keys.contains_key(&key) {
+                    *live_rows.entry(key).or_insert(0) += 1;
+                    compare_rows.push(sp);
+                }
+            }
+            for (key, _) in live_rows.iter().filter(|(_, count)| **count > 1) {
+                row_diff.leave_out(key);
+            }
+            compare_rows.retain(|sp| live_rows.get(&sp.lww_key()) == Some(&1));
+            row_diff.compare(&self.db, &compare_rows, snap_apply_level)?;
         }
         // Also purge any score-only trace previously owned by this shard that is no longer in `snap`!
         for &tid in owned_traces {
@@ -16331,6 +16278,10 @@ impl ShardRaftGroup {
                     .purge_trace_for_shard_snapshot(self.shard_id, tid, &seen_eval_keys)?;
             }
         }
+        // A trace that only needs its spans repaired keeps local scores the payload lacks.
+        let refilled_traces = row_diff.drop_differing_spans(&self.db, |tid| {
+            stale_full_traces.contains(tid) || partially_deleted_traces.contains(tid)
+        })?;
 
         // Install built-in schema extensions (including `span_clear_epoch`) before importing
         // spans so `import_stored_spans_for_snapshot` sees the snapshot's exact clear epoch.
@@ -16345,14 +16296,28 @@ impl ShardRaftGroup {
         if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
             self.db.clear_legacy_lww_tombstones_for_traces(&tomb_traces)?;
         }
-        // Insert spans missing locally PLUS surviving spans from any purged partial-delete trace!
+        // Offer every row to the import, which skips the ones already stored and lets version
+        // order decide the others. Two kinds of stored rows would be written again: a row without
+        // a span ID has no version order, and a delete row still in the memtable is re-applied
+        // with a flush. A delete row next to live rows of its key always goes along, because it
+        // keeps the older ones out of the newer ones.
         let to_insert: Vec<Span> = snap
             .spans
             .iter()
             .filter(|s| {
-                !existing_keys.contains(&s.lww_key())
-                    || partially_deleted_traces.contains(&s.trace_id)
-                    || content_refill_traces.contains(&s.trace_id)
+                if partially_deleted_traces.contains(&s.trace_id)
+                    || refilled_traces.contains(&s.trace_id)
+                {
+                    return true;
+                }
+                let key = s.lww_key();
+                let Some(newest_delete) = local_keys.get(&key) else {
+                    return true;
+                };
+                !s.span_id.is_zero()
+                    && !(s.is_lww_deleted()
+                        && !snap_live_keys.contains(&key)
+                        && *newest_delete >= Some(s.lww_version()))
             })
             .cloned()
             .collect();
@@ -39789,6 +39754,7 @@ fn extract_trace_ids_from_local_http_write(
     out.into_iter().collect()
 }
 
+#[cfg(test)]
 fn export_all_hydrated_spans(db: &TrajectDb) -> Result<Vec<Span>> {
     struct ExportKeyGuard<'a> {
         db: &'a TrajectDb,
@@ -49194,6 +49160,71 @@ mod tests {
         Ok(())
     }
 
+    /// Send the rows of a real snapshot stream as one `InstallSnapshot` payload.
+    fn install_single_payload_onto(
+        follower: &ShardRaftGroup,
+        manifest: &SnapshotStreamManifest,
+        snap_term: u64,
+        chunks: &[RealSnapshotChunk],
+        apply_level: u32,
+    ) -> Result<()> {
+        let chunks = || chunks.iter().map(|(_, chunk, _)| chunk);
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: manifest.shard_id,
+            applied_index: manifest.applied_index,
+            fencing_term: manifest.fencing_term,
+            fencing_leader_id: manifest.fencing_leader_id,
+            spans: chunks().flat_map(|c| c.spans.iter().cloned()).collect(),
+            scores: chunks().flat_map(|c| c.scores.iter().cloned()).collect(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: chunks()
+                .flat_map(|c| c.lww_tombstones.iter().cloned())
+                .collect(),
+            geo_residency_policies: None,
+        };
+        let resp = follower.handle_install_snapshot(&InstallSnapshotReq {
+            term: snap_term,
+            leader_id: manifest.fencing_leader_id,
+            last_included_index: manifest.applied_index,
+            last_included_term: snap_term,
+            data: snap.to_bytes_at_level(Some(apply_level)),
+        })?;
+        assert!(resp.success, "single-payload install must succeed");
+        assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+        Ok(())
+    }
+
+    fn span_from_json_text(text: &str) -> Result<Span> {
+        Span::from_json(&json::parse(text)?)
+    }
+
+    /// A trace-level score that exists only on the receiver.
+    fn local_only_score(score_id: &str, trace_id: &str) -> EvalScore {
+        let now = now_unix_nanos();
+        EvalScore {
+            score_id: score_id.into(),
+            trace_id: TraceId::from_hex(trace_id).unwrap(),
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        }
+    }
+
     pub(crate) fn run_snapshot_install_between_dbs_for_test(
         leader_raft_dir: &Path,
         leader_db: Arc<TrajectDb>,
@@ -51603,6 +51634,262 @@ mod tests {
             drop((leader, leader_db));
             let _ = fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// Single-payload counterpart of `copy_sends_receiver_refills_partial_old_and_deleted_part`:
+    /// a returning receiver with an incomplete span, older and newer local versions, and a span
+    /// deleted and rewritten on the leader ends with the leader's rows. Trace scores that only
+    /// the receiver has stay, and a sibling span that already matches comes back with its trace.
+    #[test]
+    fn single_payload_receiver_refills_partial_old_and_deleted_part() -> Result<()> {
+        let tid_part = "9bf92f3577b34da6a3ce929d0e0e5736";
+        let sid_part = "50f067aa0ba903b7";
+        let tid_eq = "9bf92f3577b34da6a3ce929d0e0e5737";
+        let sid_eq = "50f067aa0ba903b8";
+        let sid_sibling = "50f067aa0ba903b9";
+        let tid_newer = "9bf92f3577b34da6a3ce929d0e0e5738";
+        let sid_newer = "50f067aa0ba903ba";
+        let tid_older = "9bf92f3577b34da6a3ce929d0e0e5739";
+        let sid_older = "50f067aa0ba903bb";
+        let tid_vdp = "9bf92f3577b34da6a3ce929d0e0e573a";
+        let sid_vdp = "50f067aa0ba903bc";
+        let row = |tid: &str, sid: &str, fields: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,{fields}}}"#
+            )
+        };
+        let part_1 = row(tid_part, sid_part, r#""name":"chat","input":"2+2?""#);
+        let part_2 = row(
+            tid_part,
+            sid_part,
+            r#""output":"4","status":"OK","end_ns":1760000001000000000"#,
+        );
+        let sibling = row(tid_eq, sid_sibling, r#""name":"sibling","output":"same","_version":1"#);
+        let vdp_v1 = row(tid_vdp, sid_vdp, r#""name":"chat","user_id":"alice","_version":1"#);
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("single_receiver_refill_l{apply_level}"));
+            let (leader_db, leader, _term) =
+                open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+            for body in [
+                part_1.clone(),
+                row(tid_eq, sid_eq, r#""name":"leader_eq","output":"new","_version":1"#),
+                sibling.clone(),
+                row(tid_newer, sid_newer, r#""name":"leader_v1","output":"v1","_version":1"#),
+                row(tid_older, sid_older, r#""name":"leader_v2","output":"v2","_version":2"#),
+                vdp_v1.clone(),
+                row(tid_vdp, sid_vdp, r#""_version":2,"is_deleted":true"#),
+                row(tid_vdp, sid_vdp, r#""output":"4","_version":3"#),
+            ] {
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&body))?;
+            }
+            leader_db.flush()?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&part_2))?;
+            leader_db.flush()?;
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+            let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let label = format!("l{apply_level} {stage}");
+                let span = |tid: &str, sid: &str| -> Result<Span> {
+                    let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                    let mut found: Vec<Span> =
+                        rows.into_iter().filter(|s| s.span_id.to_hex() == sid).collect();
+                    assert_eq!(found.len(), 1, "{label}: rows of span {sid}");
+                    Ok(found.remove(0))
+                };
+                let part = span(tid_part, sid_part)?;
+                assert_eq!((part.name.as_str(), part.output_text.as_str()), ("chat", "4"), "{label}");
+                assert_eq!(part.status, crate::SpanStatus::Ok, "{label}");
+                let eq = span(tid_eq, sid_eq)?;
+                assert_eq!((eq.name.as_str(), eq.output_text.as_str()), ("leader_eq", "new"), "{label}");
+                assert_eq!(span(tid_eq, sid_sibling)?.output_text, "same", "{label}: sibling stays");
+                let newer = span(tid_newer, sid_newer)?;
+                assert_eq!((newer.name.as_str(), newer.lww_version()), ("leader_v1", 1), "{label}");
+                let older = span(tid_older, sid_older)?;
+                assert_eq!((older.name.as_str(), older.lww_version()), ("leader_v2", 2), "{label}");
+                assert_eq!(older.output_text, "v2", "{label}");
+                let vdp = span(tid_vdp, sid_vdp)?;
+                assert_eq!((vdp.name.as_str(), vdp.user_id.as_str()), ("", ""), "{label}");
+                assert_eq!(vdp.output_text, "4", "{label}");
+                for (tid, score_id) in [(tid_part, "sc-part"), (tid_eq, "sc-eq")] {
+                    let rows = db
+                        .query(&format!("SELECT score_id FROM scores WHERE trace_id = '{tid}'"))?
+                        .rows;
+                    assert_eq!(rows.len(), 1, "{label}: {score_id} must stay");
+                    assert_eq!(rows[0][0].as_str(), Some(score_id), "{label}");
+                }
+                Ok(())
+            };
+
+            let follower_dir = dir.join("follower");
+            {
+                let (db, follower) = open_test_follower_at_level(&follower_dir, apply_level)?;
+                db.ingest_spans_lww(vec![
+                    span_from_json_text(&part_1)?,
+                    span_from_json_text(&row(
+                        tid_eq,
+                        sid_eq,
+                        r#""name":"local_eq","output":"stale","_version":1"#,
+                    ))?,
+                    span_from_json_text(&sibling)?,
+                    span_from_json_text(&row(
+                        tid_newer,
+                        sid_newer,
+                        r#""name":"local_v2","output":"stale_v2","_version":2"#,
+                    ))?,
+                    span_from_json_text(&row(
+                        tid_older,
+                        sid_older,
+                        r#""name":"local_v1","output":"stale_v1","_version":1"#,
+                    ))?,
+                    span_from_json_text(&vdp_v1)?,
+                ])?;
+                db.put_scores(vec![
+                    local_only_score("sc-part", tid_part),
+                    local_only_score("sc-eq", tid_eq),
+                ])?;
+                db.flush()?;
+                install_single_payload_onto(&follower, &manifest, snap_term, &chunks, apply_level)?;
+                check(&db, "live")?;
+            }
+            check(&TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?, "reopen")?;
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Single-payload counterpart of
+    /// `copy_sends_receiver_keeps_local_superset_and_trace_with_kept_span`: a local span that
+    /// holds more than the snapshot row at the same version stays, and so does its trace, even
+    /// when a sibling span differs. The install then writes nothing.
+    #[test]
+    fn single_payload_receiver_keeps_local_superset_and_trace_with_kept_span() -> Result<()> {
+        let tid_single = "abf92f3577b34da6a3ce929d0e0e5736";
+        let sid_single = "60f067aa0ba903b7";
+        let tid_mixed = "abf92f3577b34da6a3ce929d0e0e5737";
+        let sid_kept = "60f067aa0ba903b8";
+        let sid_diff = "60f067aa0ba903b9";
+        let part_1 = |tid: &str, sid: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000}}"#
+            )
+        };
+        let part_2 = |tid: &str, sid: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"done","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+            )
+        };
+        let sibling = |name: &str| {
+            format!(
+                r#"{{"trace_id":"{tid_mixed}","span_id":"{sid_diff}","name":"{name}","start_ns":1760000000000000000}}"#
+            )
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("single_receiver_keep_l{apply_level}"));
+            let (leader_db, leader, _term) =
+                open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+            for body in [
+                part_1(tid_single, sid_single),
+                part_1(tid_mixed, sid_kept),
+                sibling("leader_sibling"),
+            ] {
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&body))?;
+            }
+            leader_db.flush()?;
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+            let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                for (tid, sid) in [(tid_single, sid_single), (tid_mixed, sid_kept)] {
+                    let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                    let kept = rows
+                        .iter()
+                        .find(|s| s.span_id.to_hex() == sid)
+                        .unwrap_or_else(|| panic!("l{apply_level} {stage}: span {sid} is gone"));
+                    assert_eq!(kept.name, "chat", "l{apply_level} {stage}");
+                    assert_eq!(kept.output_text, "done", "l{apply_level} {stage}");
+                    assert_eq!(kept.status, crate::SpanStatus::Ok, "l{apply_level} {stage}");
+                }
+                Ok(())
+            };
+
+            let follower_dir = dir.join("follower");
+            {
+                let (db, follower) = open_test_follower_at_level(&follower_dir, apply_level)?;
+                db.ingest_spans(vec![
+                    span_from_json_text(&part_1(tid_single, sid_single))?,
+                    span_from_json_text(&part_1(tid_mixed, sid_kept))?,
+                    span_from_json_text(&sibling("local_sibling"))?,
+                ])?;
+                db.flush()?;
+                db.ingest_spans(vec![
+                    span_from_json_text(&part_2(tid_single, sid_single))?,
+                    span_from_json_text(&part_2(tid_mixed, sid_kept))?,
+                ])?;
+                db.flush()?;
+                let lsn_before = db.wal_last_lsn();
+                install_single_payload_onto(&follower, &manifest, snap_term, &chunks, apply_level)?;
+                check(&db, "live")?;
+                assert_eq!(
+                    db.wal_last_lsn(),
+                    lsn_before,
+                    "l{apply_level}: an install that changes no row must not write"
+                );
+            }
+            check(&TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?, "reopen")?;
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// A payload can carry a span as an old row, a delete and a newer partial row. The delete
+    /// must reach the import even when the replica already stores the same one, or the partial
+    /// row would inherit fields from before it.
+    #[test]
+    fn single_payload_import_keeps_the_delete_between_live_rows() -> Result<()> {
+        let tid = "9bf92f3577b34da6a3ce929d0e0e573b";
+        let row = |fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"50f067aa0ba903bd","start_ns":1760000000000000000,{fields}}}"#
+            ))
+        };
+        let old = row(r#""name":"chat","_version":1"#)?;
+        let delete = row(r#""_version":2,"is_deleted":true"#)?;
+        let part = row(r#""output":"4","_version":3"#)?;
+        let dir = temp_dir("single_payload_delete_between_rows");
+        let group = purge_test_group(&dir)?;
+        group.db.ingest_spans(vec![old.clone()])?;
+        group.db.ingest_spans(vec![delete.clone()])?;
+        group.db.flush()?;
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: vec![old, delete, part],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
+        };
+        group.install_snapshot_into_db(&snap, &HashSet::from([TraceId::from_hex(tid).unwrap()]))?;
+        let rows = group.db.get_trace_spans_hydrated_by_str(tid)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].output_text, "4");
+        assert_eq!(rows[0].name, "", "the deleted name must not come back");
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
         Ok(())
     }
 
