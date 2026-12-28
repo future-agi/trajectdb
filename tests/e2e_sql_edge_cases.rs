@@ -49,6 +49,10 @@ fn replicated(db: &TrajectDb, sql: &str) -> QueryResult {
     applied
 }
 
+fn string(s: &str) -> JsonValue {
+    JsonValue::String(s.to_owned())
+}
+
 #[test]
 fn lambda_functions_refuse_arrays_of_different_lengths() {
     with_db(|db| {
@@ -296,5 +300,53 @@ fn abs_and_modulo_are_exact_for_the_smallest_int64() {
         let above = "SELECT id FROM pairs WHERE abs(x) > y ORDER BY id LIMIT 3";
         assert_eq!(rows(db, above), vec![vec![Int(2)], vec![Int(6)], vec![Int(7)]]);
         assert_eq!(replicated(db, above).rows, vec![vec![Int(6)], vec![Int(7)], vec![Int(8)]]);
+    });
+}
+
+#[test]
+fn hash_join_matches_arrays_that_compare_equal() {
+    with_db(|db| {
+        run(db, "CREATE TABLE a (k Array(Int64), n Array(Array(Int64)), t String) ENGINE = MergeTree ORDER BY t");
+        run(db, "CREATE TABLE b (k Array(Float64), n Array(Array(Float64)), t String) ENGINE = MergeTree ORDER BY t");
+        run(db, "INSERT INTO a VALUES ([1,2],[[1],[2,3]],'a'),([0],[[0]],'z'),([7],[[7]],'a7')");
+        run(db, "INSERT INTO b VALUES ([1.0,2.0],[[1.0],[2.0,3.0]],'b'),([-0.0],[[-0.0]],'y'),([7.5],[[7.5]],'b7')");
+        let matched = vec![vec![string("a"), string("b")], vec![string("z"), string("y")]];
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("a").unwrap();
+                db.custom_tables().flush_table("b").unwrap();
+            }
+            for sql in [
+                "SELECT a.t, b.t FROM a JOIN b ON a.k = b.k ORDER BY a.t",
+                "SELECT a.t, b.t FROM a JOIN b ON a.n = b.n ORDER BY a.t",
+                "SELECT a.t, b.t FROM a CROSS JOIN b WHERE a.k = b.k ORDER BY a.t",
+            ] {
+                assert_eq!(rows(db, sql), matched, "flushed: {flush}: {sql}");
+            }
+            assert_eq!(
+                rows(db, "SELECT a.t, b.t FROM a LEFT JOIN b ON a.k = b.k WHERE a.t = 'a7'"),
+                vec![vec![string("a7"), Null]],
+                "flushed: {flush}"
+            );
+            assert_eq!(
+                replicated(db, "SELECT count() FROM a JOIN b ON a.k = b.k").rows,
+                vec![vec![Int(0)]],
+                "flushed: {flush}"
+            );
+        }
+        // Text equals an array only when it is the array's own text, as with `=`.
+        run(db, "CREATE TABLE s (k String, t String) ENGINE = MergeTree ORDER BY t");
+        run(db, "INSERT INTO s VALUES ('[1.0,2.0]','own'),('[1,2]','other')");
+        for sql in [
+            "SELECT s.t, b.t FROM s JOIN b ON s.k = b.k ORDER BY s.t",
+            "SELECT s.t, b.t FROM s CROSS JOIN b WHERE s.k = b.k ORDER BY s.t",
+        ] {
+            assert_eq!(rows(db, sql), vec![vec![string("own"), string("b")]], "{sql}");
+        }
+        // The stored arrays are shown as they are, only the key is normalized.
+        assert_eq!(
+            rows(db, "SELECT b.k FROM a JOIN b ON a.k = b.k WHERE a.t = 'a'"),
+            vec![vec![Array(vec![Float(1.0), Float(2.0)])]]
+        );
     });
 }

@@ -83185,6 +83185,39 @@ fn to_group_key(v: &JsonValue) -> TypedGroupKey {
     }
 }
 
+/// How a hash join turns the values of one key pair into keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinKeyForm {
+    /// [`to_group_key`] of the value as it is.
+    Value,
+    /// Trace IDs, which match whatever their letter case is.
+    TraceId,
+    /// Arrays only, on both sides. `=` compares array elements as numbers, so `[1, 2]` equals
+    /// `[1.0, 2.0]` and `[0.0]` equals `[-0.0]`, while their JSON texts differ. The key is the
+    /// text after [`join_key_array`]. A pair that also holds text keeps the plain text of the
+    /// array, because that is what `=` compares a string with.
+    Array,
+}
+
+/// Whether every value of a join key column is an array or NULL. Stops at the first other value.
+fn only_arrays<'v>(mut values: impl Iterator<Item = &'v JsonValue>) -> bool {
+    values.all(|v| matches!(v, JsonValue::Null | JsonValue::Array(_)))
+}
+
+/// `v` with every whole float inside its arrays as an integer, the form [`to_group_key`] gives a
+/// scalar of the same value.
+fn join_key_array(v: &JsonValue) -> JsonValue {
+    match v {
+        JsonValue::Float(f)
+            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < 9_223_372_036_854_775_808.0 =>
+        {
+            JsonValue::Int(*f as i64)
+        }
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(join_key_array).collect()),
+        other => other.clone(),
+    }
+}
+
 fn lookup_group_col(row: &RowMap, col: &str, ctx: &EvalContext) -> JsonValue {
     if let Some(v) = row.get(col) {
         return v.clone();
@@ -139554,7 +139587,7 @@ fn sparse_row_col_present(vals: &[JsonValue], ncols: usize, ci: usize) -> bool {
 fn execute_grace_hash_join_rowmaps(
     left_rows: Vec<RowMap>,
     right_rows: Vec<RowMap>,
-    oriented: &[(String, String, String, bool)],
+    oriented: &[(String, String, String, JoinKeyForm)],
     residuals: &[Expr],
     grace_kind: crate::query::spill::GraceJoinType,
     left_alias: Option<&str>,
@@ -139592,8 +139625,8 @@ fn execute_grace_hash_join_rowmaps(
         }
     }
 
-    let normalize_key_cell = |v: &JsonValue, is_tid: bool| -> JsonValue {
-        if is_tid && let JsonValue::String(s) = v {
+    let normalize_key_cell = |v: &JsonValue, form: JoinKeyForm| -> JsonValue {
+        if form == JoinKeyForm::TraceId && let JsonValue::String(s) = v {
             if s.len() == 32
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -139603,6 +139636,16 @@ fn execute_grace_hash_join_rowmaps(
             if let Ok(tid) = TraceId::from_hex(s) {
                 return JsonValue::String(tid.to_hex());
             }
+        }
+        if form == JoinKeyForm::Array {
+            return join_key_array(v);
+        }
+        // An array or object equals a string that is its text, and the join in memory matches them.
+        if matches!(v, JsonValue::Array(_) | JsonValue::Object(_))
+            && !keeps_replicated_rules()
+            && let TypedGroupKey::Str(text) = to_group_key(v)
+        {
+            return JsonValue::String(text);
         }
         v.clone()
     };
@@ -139618,11 +139661,11 @@ fn execute_grace_hash_join_rowmaps(
             qctx.check()?;
         }
         let mut key = Vec::with_capacity(oriented.len());
-        for (_, r_col, r_bare, is_tid) in oriented {
+        for (_, r_col, r_bare, form) in oriented {
             let cell = rr
                 .get(r_bare)
                 .or_else(|| rr.get(r_col))
-                .map(|v| normalize_key_cell(v, *is_tid))
+                .map(|v| normalize_key_cell(v, *form))
                 .unwrap_or(JsonValue::Null);
             key.push(cell);
         }
@@ -139635,10 +139678,10 @@ fn execute_grace_hash_join_rowmaps(
             qctx.check()?;
         }
         let mut key = Vec::with_capacity(oriented.len());
-        for (l_col, _, _, is_tid) in oriented {
+        for (l_col, _, _, form) in oriented {
             let cell = lr
                 .get(l_col)
-                .map(|v| normalize_key_cell(v, *is_tid))
+                .map(|v| normalize_key_cell(v, *form))
                 .unwrap_or(JsonValue::Null);
             key.push(cell);
         }
@@ -140656,7 +140699,7 @@ fn execute_join(
             residuals = cross_res;
         }
         if !eq_pairs.is_empty() {
-            let mut oriented: Vec<(String, String, String, bool)> =
+            let mut oriented: Vec<(String, String, String, JoinKeyForm)> =
                 Vec::with_capacity(eq_pairs.len());
             for (l_col, r_col) in eq_pairs {
                 let r_bare = strip_r_pfx(&r_col);
@@ -140667,7 +140710,8 @@ fn execute_join(
                         .unwrap_or(&l_col)
                         .eq_ignore_ascii_case("trace_id")
                         || r_bare.eq_ignore_ascii_case("trace_id"));
-                oriented.push((l_col, r_col, r_bare, is_tid));
+                let form = if is_tid { JoinKeyForm::TraceId } else { JoinKeyForm::Value };
+                oriented.push((l_col, r_col, r_bare, form));
             }
 
             fill_span_attr_join_keys(
@@ -140679,8 +140723,24 @@ fn execute_join(
                 &mem,
             )?;
 
-            let join_key_val = |v: &JsonValue, is_tid: bool| -> TypedGroupKey {
-                if is_tid && let JsonValue::String(s) = v {
+            // Replicated apply joins arrays on their text as it is.
+            if !keeps_replicated_rules() {
+                for (l_col, r_col, r_bare, form) in &mut oriented {
+                    if *form == JoinKeyForm::Value
+                        && only_arrays(left_rows.iter().filter_map(|r| r.get(l_col)))
+                        && only_arrays(
+                            right_rows
+                                .iter()
+                                .filter_map(|r| r.get(r_bare).or_else(|| r.get(r_col))),
+                        )
+                    {
+                        *form = JoinKeyForm::Array;
+                    }
+                }
+            }
+
+            let join_key_val = |v: &JsonValue, form: JoinKeyForm| -> TypedGroupKey {
+                if form == JoinKeyForm::TraceId && let JsonValue::String(s) = v {
                     if s.len() == 32
                         && s.bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -140690,6 +140750,9 @@ fn execute_join(
                     if let Ok(tid) = TraceId::from_hex(s) {
                         return TypedGroupKey::Str(tid.to_hex());
                     }
+                }
+                if form == JoinKeyForm::Array {
+                    return to_group_key(&join_key_array(v));
                 }
                 to_group_key(v)
             };
@@ -140775,11 +140838,11 @@ fn execute_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     let mut all_non_null = true;
-                    for (_, r_col, r_bare, is_tid) in &oriented {
+                    for (_, r_col, r_bare, form) in &oriented {
                         if let Some(v) = rr.get(r_bare).or_else(|| rr.get(r_col))
                             && !matches!(v, JsonValue::Null)
                         {
-                            key.push(join_key_val(v, *is_tid));
+                            key.push(join_key_val(v, *form));
                         } else {
                             all_non_null = false;
                             break;
@@ -140803,11 +140866,11 @@ fn execute_join(
                     }
                     let mut key = Vec::with_capacity(oriented.len());
                     let mut all_non_null = true;
-                    for (l_col, _, _, is_tid) in &oriented {
+                    for (l_col, _, _, form) in &oriented {
                         if let Some(v) = l.get(l_col)
                             && !matches!(v, JsonValue::Null)
                         {
-                            key.push(join_key_val(v, *is_tid));
+                            key.push(join_key_val(v, *form));
                         } else {
                             all_non_null = false;
                             break;
@@ -140901,7 +140964,7 @@ fn execute_join(
                 )
                 && oriented.len() == 1
                 && residuals.is_empty()
-                && !oriented[0].3
+                && oriented[0].3 != JoinKeyForm::TraceId
             {
                 let (ref l_col, ref r_col, ref r_bare, _) = oriented[0];
                 let mut right_int_map: HashMap<i64, Vec<usize>, FastBuildHasher> =
@@ -141020,11 +141083,11 @@ fn execute_join(
                 }
                 let mut key = Vec::with_capacity(oriented.len());
                 let mut all_non_null = true;
-                for (_, r_col, r_bare, is_tid) in &oriented {
+                for (_, r_col, r_bare, form) in &oriented {
                     if let Some(v) = rr.get(r_bare).or_else(|| rr.get(r_col))
                         && !matches!(v, JsonValue::Null)
                     {
-                        key.push(join_key_val(v, *is_tid));
+                        key.push(join_key_val(v, *form));
                     } else {
                         all_non_null = false;
                         break;
@@ -141060,11 +141123,11 @@ fn execute_join(
                 }
                 lkey_buf.clear();
                 let mut all_non_null = true;
-                for (l_col, _, _, is_tid) in &oriented {
+                for (l_col, _, _, form) in &oriented {
                     if let Some(v) = l.get(l_col)
                         && !matches!(v, JsonValue::Null)
                     {
-                        lkey_buf.push(join_key_val(v, *is_tid));
+                        lkey_buf.push(join_key_val(v, *form));
                     } else {
                         all_non_null = false;
                         break;
@@ -168611,6 +168674,56 @@ SQL: {stmt}"));
         // i=2 (UNMATCHED in b): LEFT JOIN NULL-pads b's columns, so unqualified `label` is Null.
         assert_eq!(r_spill.rows[2][1], JsonValue::Null);
 
+        let _ = std::fs::remove_dir_all(&spill_base);
+    }
+
+    /// A spilled join matches the arrays that the join in memory matches: arrays with equal
+    /// numbers, and an array with its own text.
+    #[test]
+    fn spilled_join_on_arrays_agrees_with_the_join_in_memory() {
+        let spill_base = std::env::temp_dir().join(format!(
+            "tdb_array_grace_join_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let table = |name: &str, key: &str, value: &dyn Fn(i64) -> JsonValue| {
+            let rows: Vec<RowMap> = (0..60)
+                .map(|i| BTreeMap::from([(name.to_string(), JsonValue::Int(i)), (key.to_string(), value(i))]))
+                .collect();
+            (vec![name.to_string(), key.to_string()], rows)
+        };
+        let floats = |i: i64| JsonValue::Array(vec![JsonValue::Float(i as f64), JsonValue::Float(-0.0)]);
+        let ints = |i: i64| JsonValue::Array(vec![JsonValue::Int(i), JsonValue::Int(0)]);
+        let text = |i: i64| JsonValue::String(floats(i).to_canonical_string());
+        let crate::query::ast::Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT m.a, s.b FROM memories m JOIN scores s ON m.k = s.l ORDER BY m.a",
+        )
+        .unwrap() else {
+            panic!("expected SELECT");
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn(i64) -> JsonValue, usize);
+        let left: [Case; 2] = [("ints", &ints, 0), ("text", &text, 60)];
+        for (label, left, replicated) in left {
+            let tables = HashMap::from([
+                ("memories".to_string(), table("a", "k", left)),
+                ("scores".to_string(), table("b", "l", &floats)),
+            ]);
+            let spill = QueryExecutionContext::new(None, 16 * 1024 * 1024, None)
+                .with_spill(spill_base.clone(), 512);
+            let run = |qctx: Option<&QueryExecutionContext>| {
+                execute_select_over_table_rows_with_ctx(stmt.clone(), &tables, Instant::now(), qctx)
+                    .unwrap()
+                    .rows
+            };
+            let in_memory = run(None);
+            assert_eq!(in_memory.len(), 60, "{label}");
+            assert_eq!(run(Some(&spill)), in_memory, "{label}: spilled");
+            // Replicated apply keeps the earlier keys in both forms of the join.
+            crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+                assert_eq!(run(None).len(), replicated, "{label}: replicated");
+                assert_eq!(run(Some(&spill)).len(), 0, "{label}: replicated, spilled");
+            });
+        }
         let _ = std::fs::remove_dir_all(&spill_base);
     }
 
