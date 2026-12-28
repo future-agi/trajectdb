@@ -23073,11 +23073,6 @@ impl ShardRaftGroup {
                     erasure = mig_erasure;
                     unverified_vector = mig_unverified;
                     compaction_stmt = mig_compaction;
-                    migration_precheck = Some((
-                        effective_level,
-                        auth_req.clone(),
-                        verified.clone(),
-                    ));
                 } else {
                     erasure = replicated_request_is_erasure(&auth_req, effective_level);
                     // Refuse undecodable Array/Tuple/Map strings (and Enum values at
@@ -23483,7 +23478,9 @@ impl ShardRaftGroup {
                     } else if method.eq_ignore_ascii_case("POST")
                         && path == "/api/v1/admin/migrations/record"
                         && let Some(new_body) =
-                            materialize_migration_temporal_keywords_body(&self.db, &auth_req.body)
+                            materialize_migration_temporal_keywords_body_at(
+                                &self.db, &auth_req.body, effective_level,
+                            )
                     {
                         *body_b64 = crate::codec::base64::base64_encode(&new_body);
                         final_body_override = Some(new_body);
@@ -23577,6 +23574,31 @@ impl ShardRaftGroup {
                     && let Ok(final_body) = crate::codec::base64::base64_decode(body_b64)
                 {
                     reject_reserved_materialized_body_keys(path, &final_body)?;
+                }
+                if method.eq_ignore_ascii_case("POST") && is_migration_path(path) {
+                    if let Some(ref key) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(key, expected_fencing_term)?
+                    {
+                        return Ok(LocalProposeStep::Done(replayed));
+                    }
+                    // Check the actual command, including the temporal rewrite and
+                    // its original checksum. Inverse SQL is never rewritten here.
+                    let mut final_req = auth_req.clone();
+                    final_req.body = crate::codec::base64::base64_decode(body_b64)?;
+                    pre_check_final_migration_sql(
+                        &self.db,
+                        &final_req,
+                        verified.resolved_role.as_deref(),
+                        effective_level,
+                        &collected_prepared,
+                    )?;
+                    if path == "/api/v1/admin/migrations/record" {
+                        migration_precheck = Some((effective_level, final_req, verified.clone()));
+                    } else {
+                        // Rollbacks use the ordinary level-change retry path.
+                        pre_check_apply_level = Some(effective_level);
+                    }
                 }
                 if deferred_http_write_precheck_err.is_none()
                     && check_eqver_below_level
@@ -23957,6 +23979,9 @@ impl ShardRaftGroup {
                 )? {
                     pre_check_apply_level = Some(stamp_level);
                 }
+                pre_check_final_migration_sql(
+                    &self.db, &req_copy, role_copy.as_deref(), stamp_level, &collected_prepared,
+                )?;
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
@@ -35165,7 +35190,11 @@ fn rewrite_volatile_sql_calls_for_db_with_overlay(
 ///   BLAKE3 checksum (matching `handle_admin_record_migration`) BEFORE rewriting so retries of an
 ///   already-applied checksum-less migration remain idempotent (`200 already_applied`) instead of
 ///   triggering `409 checksum drift`.
-fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> Option<Vec<u8>> {
+fn materialize_migration_temporal_keywords_body_at(
+    db: &TrajectDb,
+    body: &[u8],
+    apply_level: u32,
+) -> Option<Vec<u8>> {
     let raw = std::str::from_utf8(body).ok()?;
     let JsonValue::Object(mut obj) = json::parse(raw).ok()? else {
         return None;
@@ -35211,7 +35240,7 @@ fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> 
             }
         }
     } else if let Some(JsonValue::String(sql_str)) = obj.get("sql").cloned() {
-        let stmts = crate::storage::migrations::split_sql_statements(&sql_str);
+        let stmts = crate::storage::migrations::split_migration_sql_at(apply_level, &sql_str).ok()?;
         if !stmts.is_empty() {
             let mut rebuilt = Vec::with_capacity(stmts.len());
             let mut sql_changed = false;
@@ -35242,6 +35271,13 @@ fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> 
     } else {
         None
     }
+}
+
+#[cfg(test)]
+fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> Option<Vec<u8>> {
+    materialize_migration_temporal_keywords_body_at(
+        db, body, crate::cluster::apply_level::APPLY_LEVEL_MAX,
+    )
 }
 
 /// Refuse query request bodies on `/` or `/api/v1/query` that carry top-level keys with the
@@ -36733,6 +36769,131 @@ fn replicated_http_write_sql_texts_tagged(
         }
         _ => Ok((Vec::new(), SqlDialect::Standard)),
     }
+}
+
+/// Inspect the exact statements an unapplied migration will run. Rewriting an
+/// inverse or prepared query only for validation would check different SQL from
+/// the SQL in the log. Resolve the same prepared definitions used at append.
+fn pre_check_final_migration_sql(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    role: Option<&str>,
+    level: u32,
+    collected: &CollectedPreparedStatements,
+) -> Result<()> {
+    use crate::query::ast::Statement;
+    use crate::query::executor::{
+        REPLICATED_VOLATILE_FUNCTION_MSG, parse_view_sql_with_dialect,
+        replicated_write_evaluates_volatile_function, stmt_contains_volatile_function,
+    };
+    use crate::query::lexer::SqlDialect;
+    use crate::query::parser::parse_query_with_dialect;
+
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+    let (texts, dialect) = replicated_http_write_sql_texts_tagged(db, req, level)?;
+    let mut prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
+    let mut views = HashMap::<String, String>::new();
+    let volatile = || DbError::InvalidArgument(REPLICATED_VOLATILE_FUNCTION_MSG.into());
+    for (text, _) in texts {
+        let mut stmt = parse_query_with_dialect(&text, dialect)?;
+        let mut current_dialect = dialect;
+        let mut depth = 0;
+        while let Some(inner) = unwrap_explain_analyze_stmt(&stmt) {
+            match inner {
+                Statement::PrepareStmt { name, sql_template } => {
+                    prepared.insert(
+                        name.to_ascii_lowercase(),
+                        Some((sql_template.clone(), current_dialect)),
+                    );
+                    break;
+                }
+                Statement::DeallocatePrepared { name } => {
+                    prepared.insert(name.to_ascii_lowercase(), None);
+                    break;
+                }
+                Statement::ExecutePrepared { name, params } => {
+                    if depth >= TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
+                        return Err(DbError::InvalidArgument(
+                            "cannot resolve nested prepared migration statement".into(),
+                        ));
+                    }
+                    let key = name.to_ascii_lowercase();
+                    let entry = if let Some(pending) = prepared.get(&key) {
+                        pending.clone()
+                    } else if let Some(stamped) = collected.entries.get(&key) {
+                        stamped.as_ref().map(|e| (e.sql_template.clone(), e.sql_dialect))
+                    } else {
+                        db.get_prepared_statement_with_dialect(role, name)?
+                    };
+                    let Some((template, stored_dialect)) = entry else {
+                        // Preserve the existing missing-name and compensation decisions.
+                        break;
+                    };
+                    let bound = crate::security::bind_prepared_params(&template, params)?;
+                    current_dialect = if level
+                        < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+                    {
+                        SqlDialect::Standard
+                    } else {
+                        stored_dialect
+                    };
+                    stmt = parse_query_with_dialect(bound.trim(), current_dialect)?;
+                    depth += 1;
+                    continue;
+                }
+                Statement::CreateView { name, query_sql, .. } => {
+                    // Live views are evaluated only when another statement reads them.
+                    views.insert(name.to_ascii_lowercase(), query_sql.clone());
+                    break;
+                }
+                _ => {}
+            }
+
+            if replicated_write_evaluates_volatile_function(inner)
+                || stmt_contains_volatile_function(inner)
+            {
+                return Err(volatile());
+            }
+            let mut sources = lake_admission::source_names(inner);
+            // Stored snapshot views are read as rows, except during REFRESH.
+            let query = match inner {
+                Statement::CreateMaterializedView { query_sql, .. } => Some(query_sql.clone()),
+                Statement::RefreshMaterializedView { name } => {
+                    let (_, bare) = crate::query::namespace::split_name(name, "default");
+                    db.migration_catalog_stored_view(bare)?.map(|view| view.query_sql)
+                }
+                _ => None,
+            };
+            if let Some(sql) = query {
+                let raw = sql.strip_prefix(crate::engine::LIVE_VIEW_PREFIX).unwrap_or(&sql);
+                let (body, _) = parse_view_sql_with_dialect(raw)?;
+                if stmt_contains_volatile_function(&body) {
+                    return Err(volatile());
+                }
+                sources.extend(lake_admission::source_names(&body));
+            }
+            let mut seen = HashSet::new();
+            while let Some(name) = sources.pop_first() {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let stored = db.migration_catalog_stored_view(&name)?;
+                let live = stored.as_ref()
+                    .and_then(|view| view.query_sql.strip_prefix(crate::engine::LIVE_VIEW_PREFIX));
+                // Either definition can be effective after CREATE IF NOT EXISTS
+                // or when compensating a partially completed migration.
+                for sql in live.into_iter().chain(views.get(&name).map(String::as_str)) {
+                    let (body, _) = parse_view_sql_with_dialect(sql)?;
+                    if stmt_contains_volatile_function(&body) {
+                        return Err(volatile());
+                    }
+                    sources.extend(lake_admission::source_names(&body));
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// SQL texts and dialects of a replicated HTTP write, covering [`replicated_http_write_sql_texts`]
@@ -63107,6 +63268,82 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn final_migration_sql_checks_volatility_before_append() {
+        const RECORD: &str = "/api/v1/admin/migrations/record";
+        const ROLLBACK: &str = "/api/v1/admin/migrations/rollback";
+        let token = "migration_admin_test";
+        let (dir, db, group) = elected_leader_with_admin_key("final_migration_sql", token);
+        db.query("CREATE TABLE audit (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE VIEW changing_ids AS SELECT id FROM audit WHERE ts < now()")
+            .unwrap();
+        let before = group.runtime.lock().unwrap().node.last_log_index();
+        let cases = [
+            (RECORD, r#"{"version":"m","statements":["DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY rand()) AS n FROM audit) s WHERE n = 1)"]}"#),
+            (RECORD, r#"{"version":"m","sql":"SELECT 1; UPDATE audit SET ts = rand() WHERE id = 1"}"#),
+            (RECORD, r#"{"version":"m","statements":["PREPARE p AS DELETE FROM audit WHERE ts < now()","EXPLAIN ANALYZE EXECUTE p"]}"#),
+            (RECORD, r#"{"version":"m","statements":["DELETE FROM audit WHERE id IN (SELECT id FROM changing_ids)"]}"#),
+            (ROLLBACK, r#"{"version":"m","inverse_sqls":["UPDATE audit SET ts = now() WHERE id = 1"]}"#),
+        ];
+        for (path, body) in cases {
+            let err = group.propose_cmd_local(admin_http_post(token, path, body), None)
+                .expect_err("migration must be refused before append");
+            assert!(
+                matches!(&err, DbError::InvalidArgument(m) if m.contains("non-deterministic")),
+                "{body}: {err:?}"
+            );
+            assert_eq!(group.runtime.lock().unwrap().node.last_log_index(), before);
+            assert!(db.migrations().get_applied("m").unwrap().is_none());
+        }
+        let down = post_req(RECORD, "", &[],
+            r#"{"version":"m","statements":["SELECT 1"],"down":["DELETE FROM audit WHERE ts < now()"]}"#,
+        );
+        let original = "UPDATE audit SET ts = now() WHERE id = 1; DELETE FROM audit WHERE id = 2";
+        let request = format!(r#"{{"version":"m","sql":"{original}"}}"#);
+        for level in 1..=3 {
+            let check = |req: &HttpRequest| {
+                pre_check_final_migration_sql(
+                    &db, req, None, level, &CollectedPreparedStatements::default(),
+                )
+            };
+            assert!(matches!(check(&down), Err(DbError::InvalidArgument(_))));
+            for (path, body) in cases {
+                assert!(matches!(
+                    check(&post_req(path, "", &[], body)),
+                    Err(DbError::InvalidArgument(_))
+                ), "level={level}: {body}");
+            }
+            let mut final_req = post_req(RECORD, "", &[], &request);
+            final_req.body = materialize_migration_temporal_keywords_body_at(
+                &db, &final_req.body, level,
+            ).unwrap();
+            let body = json::parse(std::str::from_utf8(&final_req.body).unwrap()).unwrap();
+            let expected = crate::storage::migrations::blake3_hex(original.as_bytes());
+            assert_eq!(body.get("checksum").and_then(JsonValue::as_str), Some(expected.as_str()));
+            check(&final_req).unwrap();
+        }
+        group.propose_cmd_local(admin_http_post(token, RECORD, &request), None)
+            .unwrap().unwrap();
+        assert!(group.runtime.lock().unwrap().node.last_log_index() > before);
+        db.migrations().record_applied(crate::storage::migrations::MigrationRecord {
+            version: "m".into(),
+            name: "seed".into(),
+            checksum: "seed".into(),
+            applied_at_ns: 1,
+            execution_ms: 0,
+            statements_count: 0,
+            status: "applied".into(),
+        }).unwrap();
+        // The migration handler decides already-applied and checksum-drift responses.
+        pre_check_final_migration_sql(
+            &db, &down, None, 3, &CollectedPreparedStatements::default(),
+        ).unwrap();
+        drop(group);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 
