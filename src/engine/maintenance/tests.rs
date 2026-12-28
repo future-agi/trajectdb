@@ -11038,6 +11038,11 @@ fn restore_from_tape_during_running_query_case2_delete_offload_restore_earlier_t
 
 #[test]
 fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
+    let plain = |id: u64, name: &str| {
+        let mut s = span(id, 1, name);
+        s.attributes.remove("_version");
+        s
+    };
     let dir = std::env::temp_dir().join(format!(
         "tdb_restore_running_query_c2_resend_{}",
         SpanId::new_random().to_hex()
@@ -11048,7 +11053,10 @@ fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
     let tape2 = dir.join("2.ttape");
 
     let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
-    ingest_named_spans(&db, &["a", "b", "c"], 1);
+    db.ingest_span(plain(1, "a")).unwrap();
+    db.ingest_span(plain(2, "b")).unwrap();
+    db.ingest_span(plain(3, "c")).unwrap();
+    db.flush().unwrap();
     assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
 
     db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape1)))
@@ -11062,8 +11070,9 @@ fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
     assert_eq!(count(&db), 0);
 
     // Resend `b` with the exact same trace_id and span_id after OFFLOAD.
-    db.ingest_span(span(2, 1, "b")).unwrap();
+    db.ingest_span(plain(2, "b")).unwrap();
     assert_eq!(count(&db), 1);
+    assert!(!db.inner.read().unwrap().lww_read_dedup_needed.load(Ordering::Acquire));
 
     db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
         .unwrap();

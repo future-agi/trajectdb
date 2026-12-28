@@ -97367,54 +97367,23 @@ mod tests {
         let custom_batch = vec![part1.clone(), del_custom, part2.clone()];
         assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
 
+        let dbf_user_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_user_only.to_log_bytes(3),
+        };
+        let dbf_trace_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_trace_only.to_log_bytes(3),
+        };
+        let dbf_user_batch = vec![part1.clone(), dbf_user_entry, part2.clone()];
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[1..]), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[2..]), (1, false));
 
-        // Verify DeleteByFilter isolation: user_id isolates the pass while catalog_effect stays None;
-        // trace_id-only stays unisolated.
-        let dbf_user_only = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: None,
-            user_id: Some("u-erased".into()),
-        };
-        let dbf_user_and_trace = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
-            user_id: Some("u-erased".into()),
-        };
-        let dbf_trace_only = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
-            user_id: None,
-        };
-        for (label, cmd) in [
-            ("delete_by_filter user_id only", &dbf_user_only),
-            ("delete_by_filter user_id + trace_id", &dbf_user_and_trace),
-        ] {
-            assert_eq!(
-                catalog_effect(cmd),
-                CatalogEffect::None,
-                "{label}: catalog_effect must remain None"
-            );
-            for level in [1u32, 2, 3] {
-                let raw = cmd.to_log_bytes(level);
-                assert!(
-                    group.entry_may_change_catalog(&raw),
-                    "{label} (level {level}): entry_may_change_catalog must return true"
-                );
-            }
-        }
-        assert_eq!(
-            catalog_effect(&dbf_trace_only),
-            CatalogEffect::None,
-            "delete_by_filter trace_id only: catalog_effect must remain None"
-        );
-        for level in [1u32, 2, 3] {
-            let raw = dbf_trace_only.to_log_bytes(level);
-            assert!(
-                !group.entry_may_change_catalog(&raw),
-                "delete_by_filter trace_id only (level {level}): entry_may_change_catalog must return false"
-            );
-        }
-
+        let dbf_trace_batch = vec![part1, dbf_trace_entry, part2];
+        assert_eq!(group.next_apply_pass_slice(&dbf_trace_batch), (3, false));
 
         drop(group);
         drop(db);

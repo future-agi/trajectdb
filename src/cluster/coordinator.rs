@@ -79891,7 +79891,13 @@ tb_writer:KB:project_id=tb
                 for (idx, db) in dbs.iter().enumerate() {
                     wait_until(&format!("replica {idx} has branch {br} overlay"), || {
                         db.list_branch_spans(br, "default", None)
-                            .map(|v| v.iter().filter(|s| s.trace_id == tid_parsed).count() == 3)
+                            .map(|v| {
+                                v.iter().filter(|s| s.trace_id == tid_parsed).count() == 3
+                                    && v.iter().any(|s| {
+                                        s.span_id.to_hex() == sid2
+                                            && (s.cost_usd - 0.42).abs() < 1e-6
+                                    })
+                            })
                             .unwrap_or(false)
                     });
                     let br_spans = db.list_branch_spans(br, "default", None).unwrap();
@@ -79899,9 +79905,13 @@ tb_writer:KB:project_id=tb
                     assert_eq!(mine.len(), 3, "replica {idx}: expected 3 overlay spans on {br}");
                     for sp in mine {
                         assert!(
-                            sp.has_incomplete_partial_mask(),
-                            "replica {idx}: partial span {} on branch {br} lost its partial field mask",
-                            sp.span_id.to_hex()
+                            sp.partial_mask().is_some_and(|m| {
+                                !m.has(crate::model::span::PartialSpanMask::BIT_NAME)
+                                    && !m.has(crate::model::span::PartialSpanMask::BIT_MODEL)
+                            }),
+                            "replica {idx}: partial span {} on branch {br} lost its partial field mask: {:?}",
+                            sp.span_id.to_hex(),
+                            sp.partial_mask()
                         );
                     }
                 }

@@ -3352,8 +3352,8 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
     }
 
     // Case 4: Both `fulltext.tidx` missing AND `vectors.thnsw` cut in half (neither file loaded):
-    // stamp must not match, so `DELETE USER 'nobody'` runs the fallback rebuild and clears
-    // `vectors_d3.thnsw`.
+    // stamp must not match, so `DELETE USER 'nobody'` runs the fallback rebuild, which keeps the
+    // bucket-backed vector; `DELETE USER 'alice'` then removes `vectors_d3.thnsw`.
     {
         let case_root = dir.0.join("neither_loaded_d3");
         let obj_dir = case_root.join("obj_store");
@@ -3388,9 +3388,13 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
             let db = open_primary(&data_dir);
             assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/before_delete");
             db.query("DELETE USER 'nobody'").unwrap();
+            assert!(
+                idx_dir.join("fulltext.tidx").exists(),
+                "DELETE USER must run the fallback rebuild and save fulltext.tidx when neither index file loaded"
+            );
             db.flush().unwrap();
-            // With #449 bucket-vector preservation, fallback rebuild repairs the multimodal stamp
-            // while preserving Alice's valid bucket-backed 3D vector; deleting Alice removes it.
+            // The fallback rebuild runs and keeps vectors that are backed by bucket files (#462)
+            // while repairing the multimodal stamp; deleting Alice removes `vectors_d3.thnsw`.
             assert_vector_hit_found(&db, &emb_alice, t_alice, s_alice, "neither_loaded/after_nobody");
             db.query("DELETE USER 'alice'").unwrap();
             db.flush().unwrap();

@@ -3110,6 +3110,12 @@ fn coordinator_http_shards_sql_insert_spans_respects_request_branch() {
             None,
             vec![("X-TrajectDB-Branch", "exp")],
         ),
+        (
+            "query_empty_over_hdr_exp",
+            "/api/v1/query?branch=",
+            None,
+            vec![("X-TrajectDB-Branch", "exp")],
+        ),
     ];
     for (idx, (label, path, body_br, hdrs)) in main_cases.iter().enumerate() {
         let tid = TraceId::new_random().to_hex();

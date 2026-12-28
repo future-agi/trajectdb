@@ -181497,39 +181497,41 @@ mod tests {
 
         // 1. Conjunct without attrs_* naming an array-indexed attribute path (`path_may_index_array`)
         //    beside an `attrs_string.*` conjunct: row evaluates the array path and removes the span.
-        for flushed in [false, true] {
-            for is_alter in [false, true] {
-                let dir = test_temp_dir("del_array_conjunct");
-                let mut cfg = DbConfig::new(&dir);
-                cfg.enable_query_cache = false;
-                let db = TrajectDb::open(cfg).unwrap();
-                let mut sp = Span {
-                    trace_id: TraceId::new_random(),
-                    span_id: SpanId::new_random(),
-                    name: "s_arr".into(),
-                    start_ns: 1_700_000_001_000_000_000,
-                    end_ns: 1_700_000_002_000_000_000,
-                    ..Default::default()
-                };
-                sp.attributes.insert(
-                    "messages".into(),
-                    crate::codec::json::parse(r#"[{"tool":{"name":"search"}}]"#).unwrap(),
-                );
-                db.ingest_span(sp).unwrap();
-                if flushed {
-                    db.flush().unwrap();
+        for msg_json in [r#"[{"tool":{"name":"search"}}]"#, r#"[{"tool.name":"search"}]"#] {
+            for flushed in [false, true] {
+                for is_alter in [false, true] {
+                    let dir = test_temp_dir("del_array_conjunct");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_arr".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    sp.attributes.insert(
+                        "messages".into(),
+                        crate::codec::json::parse(msg_json).unwrap(),
+                    );
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attrs_string.region IS NULL AND attributes.messages.0.tool.name = 'search'",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "msg_json={msg_json}, flushed={flushed}, alter={is_alter}: array conjunct with attrs_string must delete matching span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
                 }
-                let removed = run_del(
-                    &db,
-                    is_alter,
-                    "attrs_string.region IS NULL AND attributes.messages.0.tool.name = 'search'",
-                );
-                assert_eq!(
-                    removed, 1,
-                    "flushed={flushed}, alter={is_alter}: array conjunct with attrs_string must delete matching span"
-                );
-                drop(db);
-                let _ = std::fs::remove_dir_all(&dir);
             }
         }
 

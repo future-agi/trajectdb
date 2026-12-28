@@ -929,6 +929,20 @@ fn lww_deleted_spans_stay_excluded_from_hnsw_after_crash_and_graceful_restarts()
             "LWW-deleted span must not reappear in REST HNSW search after crash: {txt}"
         );
         assert!(hits.contains(&keep_hex), "surviving span must remain searchable: {txt}");
+        let raw_hits: Vec<String> = db
+            .search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.span_id.to_hex())
+            .collect();
+        assert!(
+            !raw_hits.contains(&victim_hex),
+            "LWW-deleted span must be removed from raw HNSW index after crash: {raw_hits:?}"
+        );
+        assert!(
+            raw_hits.contains(&keep_hex),
+            "surviving span must remain in raw HNSW index after crash: {raw_hits:?}"
+        );
 
         // Graceful flush + close (still no VACUUM).
         db.flush().unwrap();
@@ -949,6 +963,20 @@ fn lww_deleted_spans_stay_excluded_from_hnsw_after_crash_and_graceful_restarts()
             "LWW-deleted span must stay excluded from REST HNSW search after graceful restart: {txt}"
         );
         assert!(hits.contains(&keep_hex), "surviving span must remain searchable: {txt}");
+        let raw_hits: Vec<String> = db
+            .search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.span_id.to_hex())
+            .collect();
+        assert!(
+            !raw_hits.contains(&victim_hex),
+            "LWW-deleted span must stay removed from raw HNSW index after graceful restart: {raw_hits:?}"
+        );
+        assert!(
+            raw_hits.contains(&keep_hex),
+            "surviving span must remain in raw HNSW index after graceful restart: {raw_hits:?}"
+        );
     }
 }
 
@@ -2011,6 +2039,16 @@ fn open_catchup_and_replicated_apply_skip_rows_shadowed_by_durable_tombstone() {
         !hit_span_ids(&j).contains(&sid_hex),
         "open catch-up must not re-index stale v1 shadowed by durable tombstone: {txt}"
     );
+    let raw_open: Vec<String> = db
+        .search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 5)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.span_id.to_hex())
+        .collect();
+    assert!(
+        !raw_open.contains(&sid_hex),
+        "open catch-up must not re-index stale v1 into raw HNSW: {raw_open:?}"
+    );
 
     // Replicated WAL apply of stale v1 must also not index it into HNSW.
     let stale_sp = mk_span(
@@ -2038,6 +2076,16 @@ fn open_catchup_and_replicated_apply_skip_rows_shadowed_by_durable_tombstone() {
     assert!(
         !hit_span_ids(&j2).contains(&sid_hex),
         "replicated WAL apply must not index stale v1 shadowed by durable tombstone: {txt2}"
+    );
+    let raw_repl: Vec<String> = db
+        .search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 5)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.span_id.to_hex())
+        .collect();
+    assert!(
+        !raw_repl.contains(&sid_hex),
+        "replicated WAL apply must not index stale v1 into raw HNSW: {raw_repl:?}"
     );
 }
 
@@ -4379,6 +4427,16 @@ fn vacuum_rebuild_then_user_erasure_prunes_spanless_multimodal_bm25_and_hnsw() {
                 !traces.contains(&t_erase_hex),
                 "{phase}: erased {label} trace must be absent from HNSW: {traces:?}"
             );
+            let raw_traces: Vec<String> = db
+                .search_vector_raw(qv, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.trace_id.to_hex())
+                .collect();
+            assert!(
+                !raw_traces.contains(&t_erase_hex),
+                "{phase}: erased {label} trace must be absent from raw HNSW: {raw_traces:?}"
+            );
         }
 
         for tok in [keep_media_tok, keep_action_tok, keep_voice_tok] {
@@ -4635,6 +4693,16 @@ fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_st
                     !traces.contains(&t_erase_hex),
                     "legacy random-ID vector must be absent from HNSW after erasure: {traces:?}"
                 );
+                let raw_traces: Vec<String> = db
+                    .search_vector_raw(&legacy_vec, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| h.trace_id.to_hex())
+                    .collect();
+                assert!(
+                    !raw_traces.contains(&t_erase_hex),
+                    "legacy random-ID vector must be absent from raw HNSW after erasure: {raw_traces:?}"
+                );
                 let keep_traces = vec_hit_traces(&db, &keep_sketch);
                 assert!(
                     keep_traces.contains(&t_keep_hex),
@@ -4661,6 +4729,16 @@ fn legacy_unstamped_random_id_multimodal_index_falls_back_on_user_erasure_and_st
             assert!(
                 !traces.contains(&t_erase_hex),
                 "legacy random-ID vector must stay absent from HNSW after restart: {traces:?}"
+            );
+            let raw_traces: Vec<String> = db2
+                .search_vector_raw(&legacy_vec, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.trace_id.to_hex())
+                .collect();
+            assert!(
+                !raw_traces.contains(&t_erase_hex),
+                "legacy random-ID vector must stay absent from raw HNSW after restart: {raw_traces:?}"
             );
         }
         assert!(
@@ -4874,6 +4952,16 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
                 !bare_sids.contains(&sid_bare_hex),
                 "{phase}: pruned bare span must be absent from HNSW: {bare_sids:?}"
             );
+            let raw_bare_sids: Vec<String> = db
+                .search_vector_raw(&span_bare_emb, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.span_id.to_hex())
+                .collect();
+            assert!(
+                !raw_bare_sids.contains(&sid_bare_hex),
+                "{phase}: pruned bare span must be absent from raw HNSW: {raw_bare_sids:?}"
+            );
 
             for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
                 let hits = db.search_fulltext(mm_tok, 10).unwrap();
@@ -4906,6 +4994,16 @@ fn purge_trace_spans_only_preserves_surviving_multimodal_bm25_and_hnsw() {
     assert!(
         !bare_sids.contains(&sid_bare_hex),
         "after reopen: pruned bare span must stay absent from HNSW: {bare_sids:?}"
+    );
+    let raw_bare_sids: Vec<String> = db2
+        .search_vector_raw(&span_bare_emb, 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.span_id.to_hex())
+        .collect();
+    assert!(
+        !raw_bare_sids.contains(&sid_bare_hex),
+        "after reopen: pruned bare span must stay absent from raw HNSW: {raw_bare_sids:?}"
     );
     for mm_tok in [media_tok, action_tok, voice_tok, chunk_tok] {
         let hits = db2.search_fulltext(mm_tok, 10).unwrap();
@@ -5163,10 +5261,30 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
                 !t_bare_sids.contains(&s_trace_bare_hex),
                 "{phase}: deleted trace bare span must be absent from HNSW: {t_bare_sids:?}"
             );
+            let raw_t_bare: Vec<String> = db
+                .search_vector_raw(&emb_t_bare, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.span_id.to_hex())
+                .collect();
+            assert!(
+                !raw_t_bare.contains(&s_trace_bare_hex),
+                "{phase}: deleted trace bare span must be absent from raw HNSW: {raw_t_bare:?}"
+            );
             let (_, id_bare_sids) = vec_hits(db, &emb_id_bare);
             assert!(
                 !id_bare_sids.contains(&s_id_bare_hex),
                 "{phase}: deleted id bare span must be absent from HNSW: {id_bare_sids:?}"
+            );
+            let raw_id_bare: Vec<String> = db
+                .search_vector_raw(&emb_id_bare, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.span_id.to_hex())
+                .collect();
+            assert!(
+                !raw_id_bare.contains(&s_id_bare_hex),
+                "{phase}: deleted id bare span must be absent from raw HNSW: {raw_id_bare:?}"
             );
 
             for (tok, expect_tid) in [
@@ -5212,8 +5330,22 @@ fn delete_from_spans_where_preserves_surviving_multimodal_bm25_and_hnsw() {
     }
     let (_, t_bare_sids) = vec_hits(&db2, &emb_t_bare);
     assert!(!t_bare_sids.contains(&s_trace_bare_hex));
+    let raw_t_bare2: Vec<String> = db2
+        .search_vector_raw(&emb_t_bare, 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.span_id.to_hex())
+        .collect();
+    assert!(!raw_t_bare2.contains(&s_trace_bare_hex));
     let (_, id_bare_sids) = vec_hits(&db2, &emb_id_bare);
     assert!(!id_bare_sids.contains(&s_id_bare_hex));
+    let raw_id_bare2: Vec<String> = db2
+        .search_vector_raw(&emb_id_bare, 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.span_id.to_hex())
+        .collect();
+    assert!(!raw_id_bare2.contains(&s_id_bare_hex));
     for (tok, expect_tid) in [
         ("deltracemediatok99", t_trace),
         ("deltraceactiontok99", t_trace),
@@ -5844,8 +5976,22 @@ fn linked_turn_keeps_span_vector() {
         "DELETE USER must erase S2's 128-wide vector"
     );
     assert!(
+        db.search_vector_raw(&emb_128_s2, 10)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != s2),
+        "DELETE USER must erase S2's 128-wide vector from raw HNSW"
+    );
+    assert!(
         !rest_hits(&db, &emb_512_s2).contains(&s2_hex),
         "DELETE USER must erase S2's 512-wide linked turn vector"
+    );
+    assert!(
+        db.search_vector_raw(&emb_512_s2, 10)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != s2),
+        "DELETE USER must erase S2's 512-wide linked turn vector from raw HNSW"
     );
 }
 
@@ -6187,6 +6333,23 @@ fn turn_tenant_cannot_see_foreign_span() {
         hits_untagged_a.is_empty(),
         "KeptExisting turn must not stamp its tenant tag onto an untagged span's kept vector, got {hits_untagged_a:?}"
     );
+
+    db.flush().unwrap();
+    drop(db);
+
+    let mut cfg_reopen = DbConfig::new(tmp.path());
+    cfg_reopen.async_secondary_indexing = false;
+    cfg_reopen.vector_dim = 128;
+    let db_reopen = TrajectDb::open(cfg_reopen).unwrap();
+    let hits_untagged_a_reopen = db_reopen
+        .search_vector_index(&emb_s5, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_untagged_a_reopen.is_empty(),
+        "after flush and reopen, linked turn must not stamp its tenant tag onto an untagged span, got {hits_untagged_a_reopen:?}"
+    );
 }
 
 #[test]
@@ -6284,6 +6447,16 @@ fn full_flush_persists_vector_partitions_before_main_index() {
     assert!(
         !hits_x.contains(&s_x.to_hex()),
         "erased dim-3 span X must never be returned after interrupted full flush: {txt_x}"
+    );
+    let raw_k = db2.search_vector_raw(&[0.0, 1.0], 10).unwrap();
+    assert!(
+        raw_k.iter().any(|h| h.span_id == s_k),
+        "kept dim-2 span K must remain in raw HNSW: {raw_k:?}"
+    );
+    let raw_x = db2.search_vector_raw(&[1.0, 0.0, 0.0], 10).unwrap();
+    assert!(
+        raw_x.iter().all(|h| h.span_id != s_x),
+        "erased dim-3 span X must be absent from raw HNSW: {raw_x:?}"
     );
 }
 
@@ -6458,6 +6631,20 @@ fn replayed_erasure_invalidates_stale_vector_index_on_auto_flush() {
         assert!(
             !hits_k.contains(&s_x.to_hex()),
             "{label}: erased span X must not appear in K search after two hard stops: {txt_k}"
+        );
+        let raw_x = db2.search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 10).unwrap();
+        assert!(
+            raw_x.iter().all(|h| h.span_id != s_x),
+            "{label}: erased span X must be absent from raw HNSW after two hard stops: {raw_x:?}"
+        );
+        assert!(
+            raw_x.iter().any(|h| h.span_id == s_k),
+            "{label}: kept span K must remain in raw HNSW after two hard stops: {raw_x:?}"
+        );
+        let raw_k = db2.search_vector_raw(&[0.0, 1.0, 0.0, 0.0], 10).unwrap();
+        assert!(
+            raw_k.iter().any(|h| h.span_id == s_k) && raw_k.iter().all(|h| h.span_id != s_x),
+            "{label}: raw HNSW must contain only K for K query: {raw_k:?}"
         );
     }
 }

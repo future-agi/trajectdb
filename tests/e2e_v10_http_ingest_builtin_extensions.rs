@@ -672,6 +672,33 @@ fn test_delete_added_columns_http_ingest_matrix() {
             }
         }
 
+        // 2b. Dotted column literally named `metadata.region`:
+        //     `metadata.region = 'eu'` -> 1, `metadata.region IS NULL` -> 2 (bare and `spans.`-qualified)
+        for (pred, expected) in [
+            ("metadata.region = 'eu'", 1i64),
+            ("metadata.region IS NULL", 2i64),
+            ("spans.metadata.region = 'eu'", 1i64),
+            ("spans.metadata.region IS NULL", 2i64),
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_meta_region_col");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN `metadata.region` String")
+                    .expect("add metadata.region");
+                post_three_http_spans(&tdb.db, "\"metadata.region\":\"eu\"", flushed, &tdb);
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(
+                    deleted, expected,
+                    "flushed={flushed} sql={sql}: deleted mismatch"
+                );
+                assert_eq!(
+                    span_count(&tdb.db),
+                    3 - expected,
+                    "flushed={flushed} sql={sql}: remaining mismatch"
+                );
+            }
+        }
+
         // 3. After RENAME COLUMN team TO squad: squad IS NULL -> 2
         for sql in delete_forms("squad IS NULL") {
             let tdb = TempDb::open("del_rename_squad");
