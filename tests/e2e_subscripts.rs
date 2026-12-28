@@ -6593,3 +6593,117 @@ fn attr_map_default_bare_column_no_alias_vs_alias_and_delete() {
         }
     }
 }
+
+#[test]
+fn right_side_spans_join_defaulted_attr_map_uses_stored_raw_key() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            db.query_as_role_clickhouse_dialect(
+                "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region', 'eu')",
+                None,
+            )
+            .unwrap();
+
+            let tid_missing = TraceId::new_random();
+            let sid_missing = SpanId::new_random();
+            let tid_stored = TraceId::new_random();
+            let sid_stored = SpanId::new_random();
+
+            let sp_missing = Span {
+                trace_id: tid_missing,
+                span_id: sid_missing,
+                name: "s_missing".into(),
+                start_ns: 1_790_500_000_000_000_000,
+                end_ns: 1_790_500_000_001_000_000,
+                ..Default::default()
+            };
+            let mut sp_stored = Span {
+                trace_id: tid_stored,
+                span_id: sid_stored,
+                name: "s_stored".into(),
+                start_ns: 1_790_500_001_000_000_000,
+                end_ns: 1_790_500_001_001_000_000,
+                ..Default::default()
+            };
+            sp_stored.attributes.insert(
+                "attrs_string".into(),
+                JsonValue::Object(BTreeMap::from([("region".into(), string("us"))])),
+            );
+
+            ingest_mode(db, &[sp_missing, sp_stored], 0, mode);
+            db.put_scores(vec![
+                EvalScore {
+                    score_id: "sc-rm-1".into(),
+                    trace_id: tid_missing,
+                    span_id: Some(sid_missing),
+                    name: "quality".into(),
+                    value_num: Some(1.0),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Heuristic,
+                    evaluator_version: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    rationale: String::new(),
+                    created_ns: 1_790_500_000_000_000_000,
+                    version_ns: 0,
+                },
+                EvalScore {
+                    score_id: "sc-rm-2".into(),
+                    trace_id: tid_stored,
+                    span_id: Some(sid_stored),
+                    name: "quality".into(),
+                    value_num: Some(1.0),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Heuristic,
+                    evaluator_version: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    rationale: String::new(),
+                    created_ns: 1_790_500_001_000_000_000,
+                    version_ns: 0,
+                },
+            ])
+            .unwrap();
+
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.name FROM scores sc INNER JOIN spans s ON s.span_id = sc.span_id WHERE s.attrs_string.region IS NULL AND s.attrs_string IS NOT NULL",
+                ),
+                vec![vec![string("s_missing")]],
+                "INNER JOIN right spans defaulted map (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.name FROM scores sc LEFT JOIN spans s ON s.span_id = sc.span_id WHERE s.attrs_string.region IS NULL AND s.attrs_string IS NOT NULL",
+                ),
+                vec![vec![string("s_missing")]],
+                "LEFT JOIN right spans defaulted map (mode={mode:?})"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT s.name FROM scores sc INNER JOIN spans s USING (span_id) WHERE s.attrs_string.region IS NULL AND s.attrs_string IS NOT NULL",
+                ),
+                vec![vec![string("s_missing")]],
+                "USING right spans defaulted map (mode={mode:?})"
+            );
+            let star = db
+                .query(
+                    "SELECT * FROM scores sc INNER JOIN spans s ON s.span_id = sc.span_id WHERE s.attrs_string.region IS NULL AND s.attrs_string IS NOT NULL",
+                )
+                .unwrap();
+            assert_eq!(star.rows.len(), 1, "SELECT * row count (mode={mode:?})");
+            assert!(
+                star.columns.iter().all(|c| !c.contains("__tdb_\0raw_attr_map:")),
+                "SELECT * must not expose reserved raw map column: {:?} (mode={mode:?})",
+                star.columns
+            );
+        });
+    }
+}

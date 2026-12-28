@@ -28812,11 +28812,22 @@ fn span_row_raw_attr_map_key(map_name: &str) -> Option<&'static str> {
 }
 
 #[inline]
-fn is_span_row_raw_attr_map_key(key: &str) -> bool {
+fn span_raw_attr_map_bit_from_raw_key(key: &str) -> u8 {
     let bare = key.rsplit('.').next().unwrap_or(key);
-    bare == SPAN_ROW_RAW_ATTRS_STRING
-        || bare == SPAN_ROW_RAW_ATTRS_NUMBER
-        || bare == SPAN_ROW_RAW_ATTRS_BOOL
+    if bare == SPAN_ROW_RAW_ATTRS_STRING {
+        1
+    } else if bare == SPAN_ROW_RAW_ATTRS_NUMBER {
+        2
+    } else if bare == SPAN_ROW_RAW_ATTRS_BOOL {
+        4
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn is_span_row_raw_attr_map_key(key: &str) -> bool {
+    span_raw_attr_map_bit_from_raw_key(key) != 0
 }
 
 #[inline]
@@ -28844,13 +28855,15 @@ pub(super) fn raw_attr_map_mask_from_refs(refs: &[String], exts: &[BuiltinColumn
     }
     let mut mask = 0u8;
     for r in refs {
-        if let Some((map_seg, _)) = span_attr_map_key_parts(r, exts) {
-            let bit = span_raw_attr_map_bit(map_seg);
-            if (default_mask & bit) != 0 {
-                mask |= bit;
-                if mask == default_mask {
-                    break;
-                }
+        let bit = if let Some((map_seg, _)) = span_attr_map_key_parts(r, exts) {
+            span_raw_attr_map_bit(map_seg)
+        } else {
+            span_raw_attr_map_bit_from_raw_key(r)
+        };
+        if (default_mask & bit) != 0 {
+            mask |= bit;
+            if mask == default_mask {
+                break;
             }
         }
     }
@@ -36866,6 +36879,18 @@ fn lookup_added_attr_map_value_prefixed(
                 .map(|(_, v)| v)
         })
     };
+    if let Some(raw_key) = span_row_raw_attr_map_key(map_name) {
+        let qual_raw = format!("{pfx}.{raw_key}");
+        if let Some(cell) = lookup_cell(&qual_raw) {
+            return lookup_added_attr_map_cell(cell, key);
+        }
+        if pfx.contains('.') {
+            let short_raw = format!("{}.{raw_key}", implicit_alias(pfx));
+            if let Some(cell) = lookup_cell(&short_raw) {
+                return lookup_added_attr_map_cell(cell, key);
+            }
+        }
+    }
     let qual_col = format!("{pfx}.{map_name}");
     if let Some(cell) = lookup_cell(&qual_col) {
         return lookup_added_attr_map_cell(cell, key);
@@ -62828,7 +62853,7 @@ fn execute_select_leaf_inner(
         let keep_right_spans_attrs_pfx =
             !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
                 && matches!(jc.table, TableRef::Spans);
-        let pushed_projections: Vec<SelectItem> = match pushed_cols {
+        let mut pushed_projections: Vec<SelectItem> = match pushed_cols {
             Some(ref cols) => cols
                 .iter()
                 .map(|c| {
@@ -62846,6 +62871,26 @@ fn execute_select_leaf_inner(
                 .collect(),
             None => vec![SelectItem::Wildcard],
         };
+        let mut pushed_raw_map_count = 0usize;
+        if keep_right_spans_attrs_pfx {
+            let right_span_exts = db.builtin_table_extensions("spans");
+            let right_raw_mask = stmt_keyed_default_attr_map_mask(&stmt, &right_span_exts, &[]);
+            if right_raw_mask != 0 {
+                for (bit, raw_key) in [
+                    (1u8, SPAN_ROW_RAW_ATTRS_STRING),
+                    (2u8, SPAN_ROW_RAW_ATTRS_NUMBER),
+                    (4u8, SPAN_ROW_RAW_ATTRS_BOOL),
+                ] {
+                    if (right_raw_mask & bit) != 0 {
+                        pushed_projections.push(SelectItem::Expr {
+                            expr: Expr::Column(raw_key.to_string()),
+                            alias: None,
+                        });
+                        pushed_raw_map_count += 1;
+                    }
+                }
+            }
+        }
 
         // 2. Right-side WHERE predicate pushdown (INNER JOIN) + Trace/ID Semi-Join pushdown!
         let mut right_where_conjuncts: Vec<Expr> = Vec::new();
@@ -63104,9 +63149,9 @@ fn execute_select_leaf_inner(
             && matches!(jc.table, TableRef::Spans)
             && jc.column_aliases.is_empty()
             && let Some(ref pcols) = pushed_cols
-            && pcols.len() == r_cols.len()
+            && pcols.len() + pushed_raw_map_count == r_cols.len()
         {
-            for (out_col, written) in r_cols.iter_mut().zip(pcols.iter()) {
+            for (out_col, written) in r_cols[..pcols.len()].iter_mut().zip(pcols.iter()) {
                 if extract_dotted_attr_col(written).is_some() {
                     *out_col = written.clone();
                 }
@@ -81049,7 +81094,7 @@ fn expand_wildcard_columns(
     } else {
         default_cols
             .iter()
-            .filter(|c| !is_excluded(c))
+            .filter(|c| !is_excluded(c) && !is_span_row_raw_attr_map_key(c))
             .map(|c| (c.clone(), c.clone()))
             .collect()
     }
@@ -139533,7 +139578,11 @@ pub(crate) fn merge_join_default_cols(default_cols: &mut Vec<String>, r_cols: &[
     match jc.kind {
         JoinKind::LeftSemi | JoinKind::LeftAnti => {}
         JoinKind::RightSemi | JoinKind::RightAnti => {
-            *default_cols = r_cols.to_vec();
+            *default_cols = r_cols
+                .iter()
+                .filter(|c| !is_span_row_raw_attr_map_key(c))
+                .cloned()
+                .collect();
         }
         _ if !jc.using_cols.is_empty() => {
             // SQL standard `JOIN ... USING (c1, c2, ...)`: emit each USING column ONCE first
@@ -139556,7 +139605,9 @@ pub(crate) fn merge_join_default_cols(default_cols: &mut Vec<String>, r_cols: &[
                 }
             }
             for c in r_cols {
-                if !ordered.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+                if !is_span_row_raw_attr_map_key(c)
+                    && !ordered.iter().any(|o| o.eq_ignore_ascii_case(c))
+                {
                     ordered.push(c.clone());
                 }
             }
@@ -139564,7 +139615,7 @@ pub(crate) fn merge_join_default_cols(default_cols: &mut Vec<String>, r_cols: &[
         }
         _ => {
             for c in r_cols {
-                if !default_cols.contains(c) {
+                if !is_span_row_raw_attr_map_key(c) && !default_cols.contains(c) {
                     default_cols.push(c.clone());
                 }
             }
