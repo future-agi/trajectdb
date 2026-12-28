@@ -54990,6 +54990,9 @@ fn execute_select_leaf_inner(
         && specialized_covers_rrf
         && db.stateless_s3().is_none()
         && qctx.exclude_migrated_ring.is_none()
+        // The vector snapshot covers main only. Resolve branch visibility on the row path.
+        && stmt.branch.is_none()
+        && qctx.branch.is_none()
         && let Some(spec) = vector_topk::plan(&stmt)
     {
         // Route observable: this branch always answers the query, success or error.

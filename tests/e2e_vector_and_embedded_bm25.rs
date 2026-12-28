@@ -1850,3 +1850,68 @@ fn vector_stats_hide_other_tenants() {
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn branch_vector_and_rrf_use_the_selected_snapshot() {
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::DbError;
+
+    let dir = std::env::temp_dir().join(format!("rank_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE BRANCH alt").unwrap();
+    let tenant = db.list_branches(None).into_iter().find(|b| b.name == "alt").unwrap().tenant_id;
+    let span = |name: &str| Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        output_text: "needle".into(),
+        embedding: Some(vec![1., 0., 0., 0.]),
+        start_ns: 1_790_000_000_000_000_000,
+        end_ns: 1_790_000_000_000_000_100,
+        ..Default::default()
+    };
+    db.ingest_spans(vec![span("main_row")]).unwrap();
+    db.write_spans_to_branch("alt", &tenant, vec![span("branch_row")]).unwrap();
+    db.create_role(RoleDef {
+        role_name: "reader_other".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: ["spans".into()].into(),
+        api_key: None,
+        created_ns: 1,
+    }).unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "reader_scope".into(),
+        table_name: "spans".into(),
+        role_name: "reader_other".into(),
+        filter_column: "project_id".into(),
+        filter_value: "other".into(),
+        created_ns: 1,
+    }).unwrap();
+    for order in [
+        "COSINE_DISTANCE(embedding,[1,0,0,0])",
+        "RRF(BM25_SCORE('needle'),COSINE_DISTANCE(embedding,[1,0,0,0])) DESC",
+    ] {
+        let query = |branch: &str| format!("SELECT name FROM spans {branch} ORDER BY {order} LIMIT 1");
+        let plain = query("");
+        let explicit = query("BRANCH 'alt'");
+        assert_eq!(db.query(&plain).unwrap().rows[0][0].as_str(), Some("main_row"));
+        let expected = db.query("SELECT name FROM spans BRANCH 'alt' WHERE name = 'branch_row'").unwrap().rows;
+        assert_eq!(expected.len(), 1);
+        assert_eq!(db.query(&explicit).unwrap().rows, expected);
+        assert_eq!(db.query_as_role_on_branch(&plain, Some("alt"), None).unwrap().rows, expected);
+        for result in [
+            db.query(&query("BRANCH 'absent'")),
+            db.query_as_role_on_branch(&plain, Some("absent"), None),
+            db.query_as_role(&explicit, Some("reader_other")),
+        ] {
+            assert!(matches!(result, Err(DbError::NotFound(_) | DbError::PermissionDenied(_))), "{result:?}");
+        }
+    }
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
