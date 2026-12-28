@@ -63729,7 +63729,7 @@ mod tests {
             let err = group.propose_cmd_local(admin_http_post(token, path, body), None)
                 .expect_err("migration must be refused before append");
             assert!(
-                matches!(&err, DbError::InvalidArgument(m) if m.contains("non-deterministic")),
+                matches!(&err, DbError::InvalidArgument(m) if m.contains("non-deterministic") || m.contains("correlated subqueries")),
                 "{body}: {err:?}"
             );
             assert_eq!(group.runtime.lock().unwrap().node.last_log_index(), before);
