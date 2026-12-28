@@ -64186,7 +64186,8 @@ fn execute_select_leaf_inner(
         if !default_cols.contains(&target_col) {
             default_cols.push(target_col.clone());
         }
-        let mut expanded = Vec::with_capacity(source_rows.len());
+        let mut expansion = QueryScratch::new_scan(qctx);
+        let mut expanded = Vec::with_capacity(source_rows.len().min(4096));
         for row in source_rows {
             qctx.check()?;
             let mark = eval_thread_charged();
@@ -64195,24 +64196,29 @@ fn execute_select_leaf_inner(
             if let Some(err) = ctx.take_eval_error() {
                 return Err(err);
             }
-            let elems = json_to_array_elements(&arr_val);
+            let elems = owned_array_elements(arr_val);
+            let row_bytes = crate::storage::custom_tables::estimate_custom_row_bytes(&row);
             if elems.is_empty() {
                 if aj.left {
+                    // The input row moves into the result; transfer its charge with it.
+                    scan_scratch.release_partial(row_bytes);
+                    expansion.reserve(array_join_bytes(row_bytes, &target_col, &JsonValue::Null))?;
                     let mut r = row;
                     r.insert(target_col.clone(), JsonValue::Null);
-                    qctx.reserve_memory(128)?;
                     expanded.push(r);
                 }
             } else {
                 for el in elems {
+                    expansion.reserve(array_join_bytes(row_bytes, &target_col, &el))?;
                     let mut r = row.clone();
                     r.insert(target_col.clone(), el);
-                    qctx.reserve_memory(128)?;
                     expanded.push(r);
                 }
+                scan_scratch.release_partial(row_bytes);
             }
         }
         source_rows = expanded;
+        scan_scratch = expansion;
     }
 
     // ClickHouse-style deterministic `SAMPLE <fraction>`
@@ -64271,6 +64277,29 @@ fn qualify_source_row(row: &mut RowMap, alias: &str) {
             row.entry(format!("{sa}.{k}")).or_insert(v);
         }
     }
+}
+
+fn owned_array_elements(value: JsonValue) -> Vec<JsonValue> {
+    match value {
+        JsonValue::Array(items) => items,
+        JsonValue::Object(map) => map
+            .into_iter()
+            .map(|(key, val)| JsonValue::Array(vec![JsonValue::String(key), val]))
+            .collect(),
+        other => json_to_array_elements(&other),
+    }
+}
+
+fn array_join_bytes(row_bytes: usize, key: &str, value: &JsonValue) -> usize {
+    let value_bytes = match value {
+        JsonValue::Array(_) | JsonValue::Object(_) => json_value_mem_bytes(value),
+        JsonValue::String(s) => JSON_VALUE_SLOT_BYTES.saturating_add(s.len()),
+        _ => JSON_VALUE_SLOT_BYTES,
+    };
+    row_bytes
+        .saturating_add(key.len())
+        .saturating_add(48)
+        .saturating_add(value_bytes)
 }
 
 fn json_to_array_elements(v: &JsonValue) -> Vec<JsonValue> {
@@ -64358,7 +64387,7 @@ fn expand_scalar_array_joins(
     stmt: &mut SelectStmt,
     rows: Vec<RowMap>,
     ctx: &EvalContext,
-    qctx: Option<&QueryExecutionContext>,
+    mut scratch: Option<&mut QueryScratch<'_>>,
 ) -> Result<Vec<RowMap>> {
     let mut slots: Vec<(String, Expr)> = Vec::new();
     for proj in &mut stmt.projections {
@@ -64385,31 +64414,44 @@ fn expand_scalar_array_joins(
             rewrite_array_join_expr(oe, &mut slots);
         }
     }
-    let mut expanded = Vec::with_capacity(rows.len());
+    let mut expanded = Vec::with_capacity(rows.len().min(4096));
+    let mut input_bytes = scratch.as_ref().map_or(0, |s| s.charged_bytes());
     for row in rows {
-        if let Some(qc) = qctx {
-            qc.check()?;
+        if let Some(sc) = &scratch {
+            sc.check()?;
         }
         let mark = eval_thread_charged();
         let arrays: Vec<Vec<JsonValue>> = slots
             .iter()
-            .map(|(_, inner)| json_to_array_elements(&eval_expr(inner, &row, ctx)))
+            .map(|(_, inner)| owned_array_elements(eval_expr(inner, &row, ctx)))
             .collect();
         let _release_arr = EvalMemReleaseGuard::new(ctx, eval_thread_charged().saturating_sub(mark));
         if let Some(err) = ctx.take_eval_error() {
             return Err(err);
         }
         let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
+        let row_bytes = crate::storage::custom_tables::estimate_custom_row_bytes(&row);
         for i in 0..len {
+            if let Some(sc) = &mut scratch {
+                let bytes = slots.iter().zip(&arrays).fold(row_bytes, |bytes, ((slot, _), arr)| {
+                    array_join_bytes(bytes, slot, &arr[i])
+                });
+                sc.reserve(bytes)?;
+            }
             let mut r = row.clone();
             for ((slot, _), arr) in slots.iter().zip(&arrays) {
                 r.insert(slot.clone(), arr[i].clone());
             }
-            if let Some(qc) = qctx {
-                qc.reserve_memory(128)?;
-            }
             expanded.push(r);
         }
+        if let Some(sc) = &mut scratch {
+            let release = row_bytes.min(input_bytes);
+            sc.release_partial(release);
+            input_bytes -= release;
+        }
+    }
+    if let Some(sc) = scratch {
+        sc.release_partial(input_bytes);
     }
     Ok(expanded)
 }
@@ -64985,15 +65027,15 @@ fn finish_select(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_select_with_scratch(
+fn finish_select_with_scratch<'a>(
     mut stmt: SelectStmt,
     default_cols: Vec<String>,
     source_rows: Vec<RowMap>,
     ctx: &EvalContext,
     plan: &crate::query::planner::QueryPlan,
     start: Instant,
-    qctx: Option<&QueryExecutionContext>,
-    source_scratch: Option<&mut QueryScratch<'_>>,
+    qctx: Option<&'a QueryExecutionContext>,
+    source_scratch: Option<&mut QueryScratch<'a>>,
 ) -> Result<QueryResult> {
     let ctx_with_bm25 = build_span_bm25_ctx_if_needed(&stmt, &source_rows, ctx);
     let ctx = ctx_with_bm25.as_ref().unwrap_or(ctx);
@@ -65057,7 +65099,10 @@ fn finish_select_with_scratch(
         return Err(err);
     }
 
-    filtered = expand_scalar_array_joins(&mut stmt, filtered, ctx, qctx)?;
+    let mut local_source = qctx.map(QueryScratch::new_scan);
+    let mut source_scratch = source_scratch.or(local_source.as_mut());
+    let array_join = select_has_row_multiplying_func(&stmt);
+    filtered = expand_scalar_array_joins(&mut stmt, filtered, ctx, source_scratch.as_deref_mut())?;
     let ranked = rank_fusion::prepare(&stmt, &mut filtered, ctx, qctx)?;
     let ctx = ranked.as_ref().unwrap_or(ctx);
 
@@ -65138,6 +65183,15 @@ fn finish_select_with_scratch(
             pre_ordered = true;
             pre_sliced_limit = true;
         }
+    }
+
+    if pre_sliced_limit && array_join
+        && let Some(sc) = &mut source_scratch
+    {
+        let retained = filtered.iter().chain(wildcard_sample.iter()).fold(0usize, |bytes, row| {
+            bytes.saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(row))
+        });
+        sc.release_partial(sc.charged_bytes().saturating_sub(retained));
     }
 
     let mut proj_scratch = qctx.map(QueryScratch::new_scan);
@@ -69373,28 +69427,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     }
                 })
                 .unwrap_or(JsonValue::Null),
-            "HEX" => args
-                .first()
-                .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Null,
-                    JsonValue::Int(i) => JsonValue::String(format!("{:X}", i as u64)),
-                    JsonValue::String(s) => {
-                        let mut h = String::with_capacity(s.len() * 2);
-                        for b in s.as_bytes() {
-                            h.push_str(&format!("{b:02X}"));
-                        }
-                        JsonValue::String(h)
-                    }
-                    v => {
-                        let s = format_cell(&v);
-                        let mut h = String::with_capacity(s.len() * 2);
-                        for b in s.as_bytes() {
-                            h.push_str(&format!("{b:02X}"));
-                        }
-                        JsonValue::String(h)
-                    }
-                })
-                .unwrap_or(JsonValue::Null),
+            "HEX" | "TOJSONSTRING" => {
+                let mark = eval_thread_charged();
+                let value = args.first().map_or(JsonValue::Null, |a| eval_expr(a, row, ctx));
+                let _input = EvalMemReleaseGuard::new(ctx, eval_thread_charged().saturating_sub(mark));
+                eval_encoded_string(&value, name == "HEX", ctx)
+                    .map_or(JsonValue::Null, JsonValue::String)
+            }
             "SUBSTR" | "SUBSTRING" | "SUBSTRINGUTF8" => {
                 if args.len() < 2 {
                     return JsonValue::Null;
@@ -73688,10 +73727,6 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     0
                 })
             }
-            "TOJSONSTRING" => args
-                .first()
-                .map(|a| JsonValue::String(eval_expr(a, row, ctx).to_canonical_string()))
-                .unwrap_or_else(|| JsonValue::String("null".into())),
             "ARRAYSTRINGCONCAT" => {
                 let Some(a) = args.first() else {
                     return JsonValue::String(String::new());
@@ -79576,6 +79611,66 @@ fn clickhouse_int_type_name(i: i64) -> &'static str {
 fn extract_url_domain_str(s: &str) -> Option<&str> {
     let dom = crate::query::regex::extract_url_domain_bytes(s.as_bytes())?;
     std::str::from_utf8(dom).ok()
+}
+
+/// Reserve capacity before extending the result. Nested expressions hold both the input
+/// and output charges until the outer encoding finishes, including on early returns.
+fn eval_encoded_string(value: &JsonValue, hex: bool, ctx: &EvalContext) -> Option<String> {
+    if !ctx.check_limits() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut charge = EvalMemReleaseGuard::new(ctx, 0);
+    let mut emit = |part: &str| -> Option<()> {
+        let add = part.len().saturating_mul(if hex { 2 } else { 1 });
+        let need = out.len().saturating_add(add);
+        if need > out.capacity() {
+            let target = need.max(out.capacity().saturating_mul(2));
+            let delta = target.saturating_sub(out.capacity());
+            if !ctx.reserve_eval_memory(delta) {
+                return None;
+            }
+            charge.add(delta);
+            if out.try_reserve_exact(target - out.len()).is_err() {
+                ctx.record_eval_error(DbError::ResourceExhausted(
+                    "encoded string exceeds available memory".into(),
+                ));
+                return None;
+            }
+        }
+        if hex {
+            const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+            for chunk in part.as_bytes().chunks(4096) {
+                if !ctx.check_limits() {
+                    return None;
+                }
+                for &byte in chunk {
+                    out.push(DIGITS[(byte >> 4) as usize] as char);
+                    out.push(DIGITS[(byte & 15) as usize] as char);
+                }
+            }
+        } else {
+            if !ctx.check_limits() {
+                return None;
+            }
+            out.push_str(part);
+        }
+        Some(())
+    };
+    match value {
+        JsonValue::Null if hex => return None,
+        JsonValue::Int(i) if hex => {
+            let text = format!("{:X}", *i as u64);
+            return ctx.reserve_eval_memory(text.len()).then_some(text);
+        }
+        JsonValue::String(s) if hex => emit(s)?,
+        JsonValue::UInt(_) | JsonValue::Bool(_) | JsonValue::Float(_) if hex => {
+            emit(&format_cell(value))?;
+        }
+        _ => value.write_canonical_chunks(emit)?,
+    }
+    charge.disarm();
+    Some(out)
 }
 
 fn eval_damerau_levenshtein_bounded(a: &str, b: &str, ctx: &EvalContext) -> Option<usize> {
@@ -176455,6 +176550,88 @@ SQL: {stmt}"));
             assert!(active_query_check_to_pin().is_none());
             assert!(crate::storage::custom_tables::current_ct_query_budget().is_none());
         }
+    }
+
+    #[test]
+    fn sql_output_memory_nested_encodings_release_intermediates() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for name in ["HEX", "TOJSONSTRING"] {
+                    let qctx = QueryExecutionContext::new(None, 64 * 1024, None);
+                    let _scope = ActiveQueryExecCtxGuard::enter(&qctx);
+                    let ctx = EvalContext::default();
+                    let mut expr = Expr::Literal(Literal::Str("\"".into()));
+                    for _ in 0..36 {
+                        expr = Expr::Function { name: name.into(), args: vec![expr] };
+                    }
+                    assert_eq!(eval_expr(&expr, &RowMap::new(), &ctx), JsonValue::Null);
+                    assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
+                    assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+                    assert_eq!(eval_thread_charged(), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn sql_output_memory_encoding_preserves_values_and_cancellation() {
+        let qctx = QueryExecutionContext::new(None, 1024 * 1024, None);
+        let _scope = ActiveQueryExecCtxGuard::enter(&qctx);
+        let ctx = EvalContext::default();
+        let value = JsonValue::Object(BTreeMap::from([(
+            "α\"\\\t".repeat(1100),
+            JsonValue::Array(vec![
+                JsonValue::String("\n☃\\\0".repeat(4100)),
+                JsonValue::Float(f64::INFINITY),
+                JsonValue::UInt(u64::MAX),
+            ]),
+        )]));
+        for (input, hex, expected) in [
+            (value.clone(), false, value.to_canonical_string()),
+            (JsonValue::String("éA".into()), true, "C3A941".into()),
+            (JsonValue::Int(-1), true, "FFFFFFFFFFFFFFFF".into()),
+            (JsonValue::Null, false, "null".into()),
+        ] {
+            let out = eval_encoded_string(&input, hex, &ctx).unwrap();
+            assert_eq!(out, expected);
+            assert!(qctx.used_bytes.load(AtomicOrdering::Relaxed) >= out.len());
+            ctx.release_eval_memory(eval_thread_charged());
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
+        qctx.cancel.store(true, AtomicOrdering::Release);
+        assert!(eval_encoded_string(&value, false, &ctx).is_none());
+        assert!(matches!(ctx.take_eval_error(), Some(DbError::QueryCancelled(_))));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sql_output_memory_array_join_bounds_wide_copies_before_limit() {
+        let dir = test_temp_dir("array_join_wide");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE wide_rows (id Int64, body String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let row = RowMap::from([
+            ("id".into(), JsonValue::Int(1)),
+            ("body".into(), JsonValue::String("x".repeat(100_000))),
+        ]);
+        db.custom_tables().insert_rows("wide_rows", vec![row]).unwrap();
+        for sql in [
+            "SELECT body, arrayJoin(range(80)) AS n FROM wide_rows LIMIT 1",
+            "SELECT body, n FROM wide_rows ARRAY JOIN range(80) AS n LIMIT 1",
+        ] {
+            let qctx = QueryExecutionContext::new(None, 1024 * 1024, None);
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let result = execute_statement_with_ctx(&db, stmt, None, "array_mem", &qctx);
+            assert!(matches!(result, Err(DbError::ResourceExhausted(_))), "{sql}");
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
+        let qr = db.query("SELECT n FROM wide_rows LEFT ARRAY JOIN range(0) AS n").unwrap();
+        assert_eq!(qr.rows, vec![vec![JsonValue::Null]]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

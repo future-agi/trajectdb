@@ -696,6 +696,35 @@ impl JsonValue {
 
     #[cfg(feature = "full")]
     fn write_compact_with_mode(&self, out: &mut String, mode: NonFiniteWriteMode) {
+        let _ = self.write_compact_checked(out, mode, &mut |_| Some(()));
+    }
+
+    /// Send canonical JSON to a fallible consumer in small, UTF-8 aligned pieces.
+    /// Only the current piece is buffered, including while escaping a single long key or value.
+    #[cfg(feature = "full")]
+    pub(crate) fn write_canonical_chunks(
+        &self,
+        mut emit: impl FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
+        const CHUNK: usize = 4096;
+        let mut buf = String::new();
+        self.write_compact_checked(&mut buf, NonFiniteWriteMode::JsonNull, &mut |part| {
+            if part.len() >= CHUNK {
+                emit(part)?;
+                part.clear();
+            }
+            Some(())
+        })?;
+        emit(&buf)
+    }
+
+    #[cfg(feature = "full")]
+    fn write_compact_checked(
+        &self,
+        out: &mut String,
+        mode: NonFiniteWriteMode,
+        checkpoint: &mut impl FnMut(&mut String) -> Option<()>,
+    ) -> Option<()> {
         enum Frame<'a> {
             Val(&'a JsonValue),
             Arr {
@@ -709,6 +738,7 @@ impl JsonValue {
         }
         let mut stack = vec![Frame::Val(self)];
         while let Some(top) = stack.last_mut() {
+            checkpoint(out)?;
             match top {
                 Frame::Val(v) => {
                     let v = *v;
@@ -749,7 +779,7 @@ impl JsonValue {
                                 }
                             }
                         }
-                        JsonValue::String(s) => write_escaped_str(s, out),
+                        JsonValue::String(s) => write_escaped_str_checked(s, out, checkpoint)?,
                         JsonValue::Array(arr) => {
                             out.push('[');
                             stack.push(Frame::Arr {
@@ -794,7 +824,7 @@ impl JsonValue {
                             escaped_key.push_str(rest);
                             write_escaped_str(&escaped_key, out);
                         } else {
-                            write_escaped_str(k, out);
+                            write_escaped_str_checked(k, out, checkpoint)?;
                         }
                         out.push(':');
                         stack.push(Frame::Val(v));
@@ -805,6 +835,7 @@ impl JsonValue {
                 }
             }
         }
+        Some(())
     }
 
     fn write_pretty(&self, out: &mut String, indent: usize) {
@@ -1038,8 +1069,17 @@ impl fmt::Display for JsonValue {
 }
 
 pub fn write_escaped_str(s: &str, out: &mut String) {
+    let _ = write_escaped_str_checked(s, out, &mut |_| Some(()));
+}
+
+fn write_escaped_str_checked(
+    s: &str,
+    out: &mut String,
+    checkpoint: &mut impl FnMut(&mut String) -> Option<()>,
+) -> Option<()> {
     out.push('"');
     for ch in s.chars() {
+        checkpoint(out)?;
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1059,6 +1099,7 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+    Some(())
 }
 
 #[inline(never)]
