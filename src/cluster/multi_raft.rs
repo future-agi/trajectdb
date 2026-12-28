@@ -21083,7 +21083,12 @@ impl ShardRaftGroup {
             | Statement::DropBranch { .. }
             | Statement::Replay { .. } => {
                 if self.leader_ready_for_catalog_check()? {
-                    let branch = request.and_then(|(req, _)| {
+                    // Apply runs prepared statements and requests of the ClickHouse endpoint on
+                    // `main`, also when the request names a branch.
+                    let uses_branch = |req: &HttpRequest| {
+                        prepared.is_none() && req.path.trim_end_matches('/') == "/api/v1/query"
+                    };
+                    let branch = request.filter(|(req, _)| uses_branch(req)).and_then(|(req, _)| {
                         let body = std::str::from_utf8(&req.body).ok().and_then(|s| json::parse(s).ok());
                         crate::server::routes::resolve_request_branch_opt(req, body.as_ref())
                     });
@@ -96234,6 +96239,7 @@ mod tests {
 
     /// A replay of a trace without spans gets the reply of the direct request without a log entry,
     /// over the route, as SQL and on a branch. A replay of a stored trace commits on every replica.
+    /// The branch of a request counts only where apply uses it.
     #[test]
     fn replay_of_a_missing_trace_is_answered_before_append_across_levels() {
         use crate::cluster::apply_level::ApplyLevelScope;
@@ -96303,6 +96309,10 @@ mod tests {
             let added = direct("/api/v1/branches/b1/spans", "", &branch_span);
             assert!((200..300).contains(&added.status), "{:?}", String::from_utf8_lossy(&added.body));
             commits(post("/api/v1/branches/b1/spans", "", &branch_span), "branch spans");
+            for (name, trace) in [("replay_stored", stored), ("replay_on_branch", on_branch)] {
+                let sql = format!("PREPARE {name} AS REPLAY '{trace}' FROM STEP 3");
+                commits(MultiRaftCmd::execute_ddl(0, sql, None), name);
+            }
 
             let sql_body = |sql: &str| {
                 format!(r#"{{"query":{}}}"#, JsonValue::String(sql.into()).to_canonical_string())
@@ -96349,6 +96359,20 @@ mod tests {
                 assert!(matches!(err, DbError::NotFound(_)), "level {level}: {err:?}");
                 assert_eq!(err.to_string(), expected, "level {level}");
             }
+            let sql = format!("REPLAY '{on_branch}' FROM STEP 3");
+            let expected = plain.query(&sql).unwrap_err().to_string();
+            for (path, body) in [
+                ("/", sql),
+                ("/", "EXECUTE replay_on_branch".into()),
+                ("/api/v1/query", sql_body("EXECUTE replay_on_branch")),
+                ("/api/v1/query", sql_body("EXPLAIN ANALYZE EXECUTE replay_on_branch")),
+            ] {
+                sync_three_replicas(&leader, &f1, &f2);
+                let cmd = post(path, "branch=b1", &body);
+                let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                assert!(matches!(err, DbError::NotFound(_)), "{path} {body} at level {level}: {err:?}");
+                assert_eq!(err.to_string(), expected, "{path} {body} at level {level}");
+            }
             assert_eq!(last_index(), before, "level {level}");
 
             commits(post(&replay(stored), "", ""), "replay of a stored trace");
@@ -96359,6 +96383,12 @@ mod tests {
             );
             let sql = sql_body(&format!("REPLAY '{on_branch}' FROM STEP 3"));
             commits(post("/api/v1/query", "branch=b1", &sql), "SQL replay on the branch");
+            let sql = sql_body(&format!("EXPLAIN ANALYZE REPLAY '{on_branch}' FROM STEP 3"));
+            commits(post("/api/v1/query", "branch=b1", &sql), "explained replay on the branch");
+            let sql = format!("REPLAY '{stored}' FROM STEP 3");
+            commits(post("/", "branch=nope", &sql), "replay on the ClickHouse endpoint");
+            let sql = sql_body("EXECUTE replay_stored");
+            commits(post("/api/v1/query", "branch=nope", &sql), "prepared replay");
             drop((leader, f1, f2, dbs, plain));
             let _ = fs::remove_dir_all(dir);
         }
