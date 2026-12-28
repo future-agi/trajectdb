@@ -9730,7 +9730,9 @@ impl TrajectDb {
                     }
                 }
             }
-            if lww_tombstones.last_mutation_lsn() > idx_watermark_lsn
+            // Deletes replayed from the WAL were taken out one by one just above. Only marks saved
+            // at a position above the saved index are not known by ID here.
+            if tomb_persisted_lsn > idx_watermark_lsn
                 && (!vector.is_empty()
                     || !vector_partitions.is_empty()
                     || fulltext.doc_count() > 0)
@@ -10376,9 +10378,9 @@ impl TrajectDb {
                 ivf_delta::MAX_IVF_DELTA_IDS
             );
         }
-        // Remove only erasures strictly newer than `loaded_delta.watermark_lsn` (plus active
-        // `lww_tombstones`, which already had newer live WAL winners removed) so an older purge
-        // already reflected in `loaded_delta` never wipes a subsequent live span reusing that trace.
+        // Remove only erasures strictly newer than `loaded_delta.watermark_lsn` (plus delete-marked
+        // IDs that HNSW no longer holds as a resent span) so an older purge already reflected in
+        // `loaded_delta` never wipes a subsequent live span reusing that trace.
         let mut open_erased_ids: HashSet<[u8; 24]> = replayed_ivf_excluded_id_lsns
             .iter()
             .filter(|&(_, &lsn)| lsn > loaded_delta.watermark_lsn)
@@ -10391,7 +10393,19 @@ impl TrajectDb {
             .collect();
         if use_durable_lww_at_open {
             lww_tombstones.for_each_active_key(active_kr, |k, _| {
-                open_erased_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                let resent = target_ivf_dim.is_some_and(|dim| {
+                    hnsw_holds_resent_span(
+                        dim,
+                        &vector,
+                        &vector_partitions,
+                        &linked_vector_ids,
+                        k.trace_id,
+                        k.span_id,
+                    )
+                });
+                if !resent {
+                    open_erased_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                }
             })?;
         } else {
             for k in legacy_lww_tombstones.keys() {
@@ -29698,6 +29712,24 @@ impl TrajectDb {
     /// trace IDs in unpruned segments, writing local `.tdv` masks, rewriting cold matches
     /// and rebuilding secondary indexes if rows were removed. Local ingest waits.
     pub fn purge_trace_spans_batch(&self, trace_ids: &[TraceId]) -> Result<usize> {
+        self.purge_trace_spans_batch_inner(trace_ids, false)
+    }
+
+    /// Like [`Self::purge_trace_spans_batch`], for traces that the full copy being installed
+    /// brings back. The saved vector index stays valid for all other spans, so the next upload
+    /// must not delete it.
+    pub(crate) fn purge_trace_spans_for_snapshot_refill(
+        &self,
+        trace_ids: &[TraceId],
+    ) -> Result<usize> {
+        self.purge_trace_spans_batch_inner(trace_ids, true)
+    }
+
+    fn purge_trace_spans_batch_inner(
+        &self,
+        trace_ids: &[TraceId],
+        snapshot_refill: bool,
+    ) -> Result<usize> {
         self.ensure_writable()?;
         if trace_ids.is_empty() {
             return Ok(0);
@@ -29737,6 +29769,21 @@ impl TrajectDb {
         let mut need_local_ivf_compact = false;
         let mut rebuild_res = Ok(());
         if mem_removed + seg_removed > 0 {
+            // Without durable delete marks (level 1) a start cannot take out a span that the copy
+            // carries only as deleted, so the saved index is not kept there.
+            let keep_saved_index = snapshot_refill
+                && db.use_durable_lww_tombstones()
+                && has_bucket_or_pending_cold(&db)
+                && !db.columnar.has_deferred_gdpr_purges();
+            let prev = db
+                .indexes
+                .read()
+                .ok()
+                .is_some_and(|idx| idx.has_unpersisted_erasure);
+            let _restore_unpersisted = keep_saved_index.then(|| RestoreUnpersistedErasure {
+                indexes: Arc::clone(&db.indexes),
+                prev,
+            });
             match prune_secondary_indexes_for_erasure(
                 &mut db,
                 &HashSet::new(),
@@ -30477,17 +30524,6 @@ impl TrajectDb {
                 Err(e) => (false, Err(e)),
             }
         } else if self.should_preserve_bucket_vectors_on_rebuild(&db, false) {
-            struct RestoreUnpersistedErasure {
-                indexes: Arc<RwLock<SecondaryIndexes>>,
-                prev: bool,
-            }
-            impl Drop for RestoreUnpersistedErasure {
-                fn drop(&mut self) {
-                    if let Ok(mut idx) = self.indexes.write() {
-                        idx.has_unpersisted_erasure = self.prev;
-                    }
-                }
-            }
             let prev_has_unpersisted_erasure = db
                 .indexes
                 .read()
@@ -38680,6 +38716,11 @@ impl TrajectDb {
             // their vectors, and the old journal clear below would drop them.
             let raced = capture.take();
             let journal_kr = db.config.resolved_key_ring();
+            let mut marked_ids: HashSet<[u8; 24]> = HashSet::new();
+            db.for_each_active_lww_tombstone_key(journal_kr.as_ref(), |k, _| {
+                marked_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+            })?;
+            db.indexer.sync_barrier();
             if !raced.is_empty() {
                 // Make them durable before the new file becomes visible: a crash between the
                 // rename and the journal rewrite below must still compact them out on reopen.
@@ -38740,7 +38781,7 @@ impl TrajectDb {
             // HNSW partition.
             let carried_delta = std::mem::take(&mut idx.ivf_delta);
             let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
-            let kept_delta = ivf_delta::retain_with_partitions(
+            let mut kept_delta = ivf_delta::retain_with_partitions(
                 carried_delta,
                 Some(built.as_ref()),
                 None,
@@ -38749,6 +38790,40 @@ impl TrajectDb {
                 true,
             );
             ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+            // A span that was deleted and sent again lives above an active delete mark, and
+            // deletes, VACUUM and starts take every marked ID out of `.tivf`. Track it in the
+            // delta now, while the item and HNSW hold the same vector, so it stays in IVF results
+            // without reading its file, which may lie only in the bucket. An item with another
+            // vector (an old version, or a text sketch in HNSW) is not tracked.
+            let dim = built.dim();
+            let graph = if dim == idx.vector.dim() {
+                Some(&idx.vector)
+            } else {
+                idx.vector_partitions.get(&dim)
+            };
+            let resent: Vec<&IvfVectorItem> = items
+                .iter()
+                .filter(|it| {
+                    marked_ids.contains(&pack_ivf_id(it.trace_id, it.span_id))
+                        && !built.is_deleted(it.trace_id, it.span_id)
+                        && graph
+                            .and_then(|g| g.get_exact_vector_for_span(it.trace_id, it.span_id))
+                            .is_some_and(|v| {
+                                crate::storage::vector::cosine_similarity(v, &it.vector) > 0.999
+                            })
+                })
+                .collect();
+            if kept_delta.len() + resent.len() <= ivf_delta::max_ivf_delta_ids() {
+                for it in resent {
+                    let packed = pack_ivf_id(it.trace_id, it.span_id);
+                    let mut tags = ivf_delta::DeltaTenantHashes::default();
+                    tags.push_str(&it.tenant_id);
+                    kept_delta.insert(packed);
+                    if !tags.is_empty() {
+                        carried_tenants.insert(packed, tags);
+                    }
+                }
+            }
             idx.ivf_delta = kept_delta;
             idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_delta_overflowed = false;
@@ -39211,7 +39286,16 @@ impl TrajectDb {
         let _ = db
             .lww_tombstones
             .for_each_active_key(db_key_ring.as_ref(), |k, _| {
-                tomb_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                if !hnsw_holds_resent_span(
+                    summary.dim,
+                    &idx.vector,
+                    &idx.vector_partitions,
+                    &idx.linked_vector_ids,
+                    k.trace_id,
+                    k.span_id,
+                ) {
+                    tomb_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                }
             });
         ivf_delta::forget_erased(&mut merged_delta, &tomb_ids, &HashSet::new());
         let mut kept_delta = ivf_delta::retain_with_partitions(
@@ -57168,6 +57252,21 @@ fn hnsw_holds_span_for_dim(
     }
 }
 
+/// Return `true` when HNSW holds a vector of width `dim` under a delete-marked ID and no linked
+/// voice turn, media asset or computer action can have put it there. A delete takes its ID out of
+/// HNSW at once, so such a span was sent again above its mark.
+fn hnsw_holds_resent_span(
+    dim: usize,
+    vector: &HnswIndex,
+    vector_partitions: &BTreeMap<usize, HnswIndex>,
+    linked_vector_ids: &HashSet<(TraceId, SpanId)>,
+    trace_id: TraceId,
+    span_id: SpanId,
+) -> bool {
+    !linked_vector_ids.contains(&(trace_id, span_id))
+        && hnsw_holds_span_for_dim(dim, vector, vector_partitions, trace_id, span_id)
+}
+
 /// Restore IVF delta entries for LWW-marked span IDs that HNSW still holds (living higher-version
 /// spans above an active delete mark) so IVF search continues to return them after the mark
 /// excludes any older vector from `.tivf`.
@@ -57241,6 +57340,18 @@ fn restore_marked_ivf_delta(
 #[inline]
 pub(super) fn has_bucket_or_pending_cold(db: &DbInner) -> bool {
     db.columnar.has_pending_cold() || db.columnar.segments.iter().any(|s| s.is_cold_remote())
+}
+
+struct RestoreUnpersistedErasure {
+    indexes: Arc<RwLock<SecondaryIndexes>>,
+    prev: bool,
+}
+impl Drop for RestoreUnpersistedErasure {
+    fn drop(&mut self) {
+        if let Ok(mut idx) = self.indexes.write() {
+            idx.has_unpersisted_erasure = self.prev;
+        }
+    }
 }
 
 /// Clean expired retention `ids` from secondary indexes under the engine write lock while
@@ -59643,6 +59754,19 @@ fn rebuild_secondary_indexes_inner_with_options(
         .ok()
         .and_then(|g| g.ivf_vector.clone());
     ivf_excluded_ids.extend(explicit_excluded_ids);
+    // Copied before the delete marks are added: a marked ID that the loaded graphs still hold was
+    // sent again above its mark, and its file may lie only in the bucket, where this rebuild
+    // does not look. Only marked IDs with a linked record are removed; the rebuilt graph puts
+    // that record's vector back.
+    let mut repair_removed_ids: HashSet<(TraceId, SpanId)> = if preserve_bucket_vectors {
+        ivf_excluded_ids
+            .iter()
+            .map(ivf_delta::unpack)
+            .chain(extra_removed_ids.iter().copied())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut marked_lww_ids: HashSet<[u8; 24]> = HashSet::new();
     let tomb_kr = db.config.resolved_key_ring();
     db.for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |k, _| {
@@ -59650,15 +59774,14 @@ fn rebuild_secondary_indexes_inner_with_options(
         ivf_excluded_ids.insert(packed);
         marked_lww_ids.insert(packed);
     })?;
-    let repair_removed_ids: HashSet<(TraceId, SpanId)> = if preserve_bucket_vectors {
-        let mut ids: HashSet<(TraceId, SpanId)> =
-            HashSet::with_capacity(ivf_excluded_ids.len() + extra_removed_ids.len());
-        ids.extend(ivf_excluded_ids.iter().map(ivf_delta::unpack));
-        ids.extend(extra_removed_ids.iter().copied());
-        ids
-    } else {
-        HashSet::new()
-    };
+    if preserve_bucket_vectors && let Ok(idx) = db.indexes.read() {
+        repair_removed_ids.extend(
+            marked_lww_ids
+                .iter()
+                .map(ivf_delta::unpack)
+                .filter(|pair| idx.linked_vector_ids.contains(pair)),
+        );
+    }
     index_multimodal_docs_into_secondary(
         &db.eval_lsm,
         &mut new_ft,
