@@ -10307,20 +10307,20 @@ impl TrajectEdgeDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut next = self.flight_recorder.clone();
-            let acked = next.ack_uploaded(clip_id);
             if self.recorder_dirty || !self.wal_enabled {
+                let mut next = self.flight_recorder.clone();
+                let acked = next.ack_uploaded(clip_id);
                 self.commit_recorder(next, WAL_OP_FLIGHT_POLICY)?;
                 return Ok(acked);
             }
-            let size = next.durable_bytes()?;
+            let size = self.flight_recorder.durable_bytes_after_ack(&clip_id)?;
             if self.ordinary_bytes() + size > MAX_EDGE_SNAPSHOT_BYTES as u64
                 && size > self.capacity.recorder_bytes
             {
                 return Err(too_large("edge store full: recorder ACK budget exceeded"));
             }
             self.append_wal_frame_no_checkpoint(WAL_OP_FLIGHT_ACK, &clip_id)?;
-            self.flight_recorder = next;
+            let acked = self.flight_recorder.ack_uploaded(clip_id);
             self.capacity.recorder_bytes = size;
             self.maybe_auto_checkpoint();
             Ok(acked)

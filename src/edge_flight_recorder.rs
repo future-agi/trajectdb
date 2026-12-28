@@ -1665,6 +1665,13 @@ pub struct UploadQueueStats {
     pub dropped_too_large: u64,
 }
 
+/// Ids of acknowledged clips, oldest first in `order`.
+#[derive(Debug, Clone, Default)]
+struct AckedClips {
+    ids: Hash32Set,
+    order: VecDeque<[u8; 32]>,
+}
+
 /// Bandwidth-aware priority queue holding sealed [`FrozenClip`]s awaiting cellular/Wi-Fi upload.
 ///
 /// Ordering:
@@ -1683,8 +1690,13 @@ pub struct UploadQueue {
     in_flight_ids: Hash32Set,
     in_flight_clips: Vec<Arc<FrozenClip>>,
     in_flight_clip_bytes: usize,
-    acked_ids: Hash32Set,
-    acked_order: VecDeque<[u8; 32]>,
+    /// Shared between recorder copies until one of them records another ACK. A WAL record can
+    /// then refer to the list of the recorder before it instead of repeating up to 2 MiB.
+    #[cfg(not(target_arch = "wasm32"))]
+    acked: Arc<AckedClips>,
+    // The browser build never writes such records. Copy-on-write would only make it larger.
+    #[cfg(target_arch = "wasm32")]
+    acked: AckedClips,
     acked_total: u64,
     evicted_low_priority: u64,
     dropped_low_priority: u64,
@@ -1710,8 +1722,7 @@ impl UploadQueue {
             in_flight_ids: Hash32Set::new(),
             in_flight_clips: Vec::new(),
             in_flight_clip_bytes: 0,
-            acked_ids: Hash32Set::new(),
-            acked_order: VecDeque::new(),
+            acked: Default::default(),
             acked_total: 0,
             evicted_low_priority: 0,
             dropped_low_priority: 0,
@@ -1750,7 +1761,7 @@ impl UploadQueue {
     fn enqueue_shared(&mut self, clip: Arc<FrozenClip>) -> EnqueueStatus {
         if self.pending_ids.contains(&clip.clip_id)
             || self.in_flight_ids.contains(&clip.clip_id)
-            || self.acked_ids.contains(&clip.clip_id)
+            || self.acked.ids.contains(&clip.clip_id)
         {
             self.dropped_duplicate += 1;
             return EnqueueStatus::Duplicate;
@@ -1934,7 +1945,7 @@ impl UploadQueue {
     }
 
     /// Update queue clip and byte limits in-place, evicting lowest-priority / oldest queued clips
-    /// first while preserving higher-priority safety clips, `in_flight_ids`, and `acked_ids`.
+    /// first while preserving higher-priority safety clips, `in_flight_ids`, and the ACK history.
     #[inline(never)]
     pub(crate) fn update_limits(&mut self, max_clips: usize, max_bytes: usize) {
         self.max_clips = max_clips;
@@ -1980,7 +1991,7 @@ impl UploadQueue {
     /// Returns `true` if this call newly transitioned `clip_id` to acknowledged, or `false` if it
     /// was already acknowledged (or unknown and newly recorded for duplicate suppression).
     pub fn ack_uploaded(&mut self, clip_id: [u8; 32]) -> bool {
-        if self.acked_ids.contains(&clip_id) {
+        if self.acked.ids.contains(&clip_id) {
             return false;
         }
         let mut transitioned = self.in_flight_ids.remove(&clip_id);
@@ -2017,11 +2028,15 @@ impl UploadQueue {
     }
 
     fn record_acked(&mut self, clip_id: [u8; 32]) {
-        if self.acked_ids.insert(clip_id) {
-            self.acked_order.push_back(clip_id);
-            while self.acked_order.len() > MAX_ACKED_CLIP_IDS {
-                if let Some(old) = self.acked_order.pop_front() {
-                    self.acked_ids.remove(&old);
+        #[cfg(not(target_arch = "wasm32"))]
+        let acked = Arc::make_mut(&mut self.acked);
+        #[cfg(target_arch = "wasm32")]
+        let acked = &mut self.acked;
+        if acked.ids.insert(clip_id) {
+            acked.order.push_back(clip_id);
+            while acked.order.len() > MAX_ACKED_CLIP_IDS {
+                if let Some(old) = acked.order.pop_front() {
+                    acked.ids.remove(&old);
                 }
             }
         }
@@ -2060,7 +2075,7 @@ impl UploadQueue {
     /// Returns `true` if `clip_id` has been acknowledged.
     #[inline]
     pub fn is_acked(&self, clip_id: &[u8; 32]) -> bool {
-        self.acked_ids.contains(clip_id)
+        self.acked.ids.contains(clip_id)
     }
 
     /// Returns `true` if `clip_id` is currently drained and awaiting acknowledgement.
