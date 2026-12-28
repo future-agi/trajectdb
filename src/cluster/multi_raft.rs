@@ -33386,43 +33386,7 @@ fn insert_omitted_dynamic_default_columns(
     db: &TrajectDb,
     stmt: &crate::query::ast::Statement,
 ) -> Vec<String> {
-    let crate::query::ast::Statement::InsertInto {
-        table,
-        columns,
-        values,
-        ..
-    } = stmt
-    else {
-        return Vec::new();
-    };
-    if values.is_empty() {
-        return Vec::new();
-    }
-    let Some(actual) = db.custom_tables().sql_table_name(table) else {
-        return Vec::new();
-    };
-    let Ok(schema) = db.custom_tables().describe_table(&actual) else {
-        return Vec::new();
-    };
-    let mut omitted = Vec::new();
-    for (pos, col) in schema.columns.iter().enumerate() {
-        if col
-            .default_expr
-            .as_deref()
-            .is_none_or(|e| e.trim().is_empty())
-        {
-            continue;
-        }
-        let supplied = if columns.is_empty() {
-            values.iter().all(|row| row.len() > pos)
-        } else {
-            columns.contains(&col.name)
-        };
-        if !supplied {
-            omitted.push(col.name.clone());
-        }
-    }
-    omitted
+    pending_catalog::PendingDefaults::default().omitted(db, stmt)
 }
 
 /// [`insert_omitted_dynamic_default_columns`] for a replayed `POST /api/v1/query` body, parsed
@@ -36977,18 +36941,21 @@ fn pre_check_final_migration_sql(
 ) -> Result<()> {
     use crate::query::ast::Statement;
     use crate::query::executor::{
-        REPLICATED_VOLATILE_FUNCTION_MSG, parse_view_sql_with_dialect,
+        REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG, REPLICATED_VOLATILE_FUNCTION_MSG,
         replicated_write_evaluates_volatile_function, stmt_contains_volatile_function,
+        stmt_never_writes,
     };
     use crate::query::lexer::SqlDialect;
     use crate::query::parser::parse_query_with_dialect;
+    use pending_catalog::{parse_as_applied, PendingCatalog, PendingDefaults, ViewBody};
 
     let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
     let (texts, dialect) = replicated_http_write_sql_texts_tagged(db, req, level)?;
     let mut prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
-    let mut views = HashMap::<String, String>::new();
+    let mut catalog = PendingCatalog::default();
+    let mut defaults = PendingDefaults::default();
     let volatile = || DbError::InvalidArgument(REPLICATED_VOLATILE_FUNCTION_MSG.into());
-    for (text, _) in texts {
+    for (text, down) in texts {
         let mut stmt = parse_query_with_dialect(&text, dialect)?;
         let mut current_dialect = dialect;
         let mut depth = 0;
@@ -37031,36 +36998,53 @@ fn pre_check_final_migration_sql(
                     } else {
                         stored_dialect
                     };
-                    stmt = parse_query_with_dialect(bound.trim(), current_dialect)?;
+                    stmt = parse_as_applied(bound.trim(), current_dialect)?;
                     depth += 1;
                     continue;
                 }
-                Statement::CreateView { name, query_sql, .. } => {
+                Statement::CreateView { .. } => {
                     // Live views are evaluated only when another statement reads them.
-                    views.insert(name.to_ascii_lowercase(), query_sql.clone());
+                    catalog.note(db, inner, current_dialect, down)?;
                     break;
                 }
                 _ => {}
             }
 
-            if replicated_write_evaluates_volatile_function(inner)
-                || stmt_contains_volatile_function(inner)
+            // The rows of a top-level read are discarded, so replicas may compute different
+            // ones. COPY TO writes a node-local file and ANALYZE planner statistics.
+            if stmt_never_writes(inner)
+                || matches!(inner, Statement::CopyTo { .. } | Statement::AnalyzeTable { .. })
             {
+                break;
+            }
+            if replicated_write_evaluates_volatile_function(inner) {
                 return Err(volatile());
+            }
+            // Every replica fills an omitted column itself, as on the query route.
+            let mut omitted = defaults.omitted(db, inner);
+            if down && omitted.is_empty() {
+                // The failure may have come before the statements that changed the table.
+                omitted = insert_omitted_dynamic_default_columns(db, inner);
+            }
+            if !omitted.is_empty() {
+                return Err(DbError::InvalidArgument(format!(
+                    "{REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG}: {}",
+                    omitted.join(", ")
+                )));
             }
             let mut sources = lake_admission::source_names(inner);
             // Stored snapshot views are read as rows, except during REFRESH.
-            let query = match inner {
-                Statement::CreateMaterializedView { query_sql, .. } => Some(query_sql.clone()),
-                Statement::RefreshMaterializedView { name } => {
-                    let (_, bare) = crate::query::namespace::split_name(name, "default");
-                    db.migration_catalog_stored_view(bare)?.map(|view| view.query_sql)
+            let bodies = match inner {
+                Statement::CreateMaterializedView { query_sql, .. } => {
+                    vec![ViewBody::new(query_sql, current_dialect)]
                 }
-                _ => None,
+                Statement::RefreshMaterializedView { name } => {
+                    catalog.refreshed_bodies(db, name, down)?
+                }
+                _ => Vec::new(),
             };
-            if let Some(sql) = query {
-                let raw = sql.strip_prefix(crate::engine::LIVE_VIEW_PREFIX).unwrap_or(&sql);
-                let (body, _) = parse_view_sql_with_dialect(raw)?;
+            for body in bodies {
+                let body = body.parse()?;
                 if stmt_contains_volatile_function(&body) {
                     return Err(volatile());
                 }
@@ -37071,19 +37055,16 @@ fn pre_check_final_migration_sql(
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                let stored = db.migration_catalog_stored_view(&name)?;
-                let live = stored.as_ref()
-                    .and_then(|view| view.query_sql.strip_prefix(crate::engine::LIVE_VIEW_PREFIX));
-                // Either definition can be effective after CREATE IF NOT EXISTS
-                // or when compensating a partially completed migration.
-                for sql in live.into_iter().chain(views.get(&name).map(String::as_str)) {
-                    let (body, _) = parse_view_sql_with_dialect(sql)?;
+                for body in catalog.live_bodies(db, &name, down)? {
+                    let body = body.parse()?;
                     if stmt_contains_volatile_function(&body) {
                         return Err(volatile());
                     }
                     sources.extend(lake_admission::source_names(&body));
                 }
             }
+            catalog.note(db, inner, current_dialect, down)?;
+            defaults.note(db, inner);
             break;
         }
     }
@@ -64642,6 +64623,109 @@ mod tests {
         pre_check_final_migration_sql(
             &db, &down, None, 3, &CollectedPreparedStatements::default(),
         ).unwrap();
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A migration may read the clock when the rows are discarded, but not when a replica
+    /// would store them: through a view under any spelling, or by an omitted column default.
+    #[test]
+    fn migration_check_allows_discarded_reads_and_refuses_per_replica_values() {
+        const RECORD: &str = "/api/v1/admin/migrations/record";
+        let token = "migration_defaults_test";
+        let (dir, db, group) = elected_leader_with_admin_key("migration_defaults", token);
+        for sql in [
+            "CREATE TABLE audit (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE stamped (id Int64, seen_at DateTime DEFAULT now(), n Int64 DEFAULT 5) ENGINE = MergeTree ORDER BY id",
+        ] {
+            db.query(sql).unwrap();
+        }
+        let body = |key: &str, statements: &[&str], down: &[&str]| {
+            let list = |sqls: &[&str]| {
+                JsonValue::Array(sqls.iter().map(|s| JsonValue::String((*s).into())).collect())
+            };
+            JsonValue::Object(BTreeMap::from([
+                ("version".to_string(), JsonValue::String("m".into())),
+                (key.to_string(), list(statements)),
+                ("down".to_string(), list(down)),
+            ]))
+            .to_canonical_string()
+        };
+        let clock = "CREATE VIEW default.V AS SELECT id FROM audit WHERE ts < now()";
+        let accepted: [&[&str]; 7] = [
+            &["SELECT now()", "DELETE FROM audit WHERE id = 1"],
+            &["EXPLAIN ANALYZE SELECT now64(6)"],
+            &[clock, "SELECT id FROM v"],
+            &[clock, "CREATE OR REPLACE VIEW v AS SELECT id FROM audit", "DELETE FROM audit WHERE id IN (SELECT id FROM v)"],
+            &["INSERT INTO stamped (id, seen_at) VALUES (1, '2024-01-01 00:00:00')"],
+            &["CREATE TABLE fresh (id Int64, n Int64 DEFAULT 5) ENGINE = MergeTree ORDER BY id", "INSERT INTO fresh (id) VALUES (1)"],
+            &["ALTER TABLE stamped DROP COLUMN seen_at", "INSERT INTO stamped (id) VALUES (1)"],
+        ];
+        let volatile: [&[&str]; 3] = [
+            &[clock, "DELETE FROM audit WHERE id IN (SELECT id FROM default.v)"],
+            &[clock, "DELETE FROM audit WHERE id IN (SELECT id FROM v)"],
+            &[clock, "CREATE VIEW w AS SELECT id FROM V", "UPDATE audit SET ts = 1 WHERE id IN (SELECT id FROM w)"],
+        ];
+        let omitted: [&[&str]; 6] = [
+            &["INSERT INTO stamped (id) VALUES (1)"],
+            &["INSERT INTO stamped VALUES (1)"],
+            &["PREPARE p AS INSERT INTO stamped (id) VALUES ($1)", "EXECUTE p (1)"],
+            &["CREATE TABLE fresh (id Int64, seen_at DateTime DEFAULT now()) ENGINE = MergeTree ORDER BY id", "INSERT INTO fresh (id) VALUES (1)"],
+            &["ALTER TABLE audit ADD COLUMN seen_at DateTime DEFAULT now()", "INSERT INTO audit (id, ts) VALUES (1, 2)"],
+            &["RENAME TABLE stamped TO renamed", "INSERT INTO renamed (id) VALUES (1)"],
+        ];
+        for level in 1..=3 {
+            let check = |path: &str, body: &str| {
+                let req = post_req(path, "", &[], body);
+                pre_check_final_migration_sql(
+                    &db, &req, None, level, &CollectedPreparedStatements::default(),
+                )
+            };
+            for statements in accepted {
+                let result = check(RECORD, &body("statements", statements, &[]));
+                assert!(result.is_ok(), "level={level} {statements:?}: {result:?}");
+            }
+            for (cases, reason) in [(&volatile[..], "non-deterministic"), (&omitted[..], "omits columns")] {
+                for statements in cases {
+                    for (path, key) in [
+                        (RECORD, "statements"),
+                        ("/api/v1/admin/migrations/rollback", "inverse_sqls"),
+                    ] {
+                        let result = check(path, &body(key, statements, &[]));
+                        assert!(
+                            matches!(&result, Err(DbError::InvalidArgument(m)) if m.contains(reason)),
+                            "level={level} {path} {statements:?}: {result:?}"
+                        );
+                    }
+                }
+            }
+            // `down` may run before the column is gone.
+            let undo = body("statements", accepted[6], &["INSERT INTO stamped (id) VALUES (2)"]);
+            assert!(matches!(check(RECORD, &undo), Err(DbError::InvalidArgument(_))));
+        }
+
+        let last = || group.runtime.lock().unwrap().node.last_log_index();
+        let before = last();
+        let refused = group
+            .propose_cmd_local(
+                admin_http_post(token, RECORD, &body("statements", omitted[0], &[])),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&refused, DbError::InvalidArgument(m) if m.contains("omits columns") && m.ends_with(": seen_at")),
+            "{refused:?}"
+        );
+        assert_eq!(last(), before);
+        group
+            .propose_cmd_local(
+                admin_http_post(token, RECORD, &body("statements", accepted[0], &[])),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(last() > before);
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
