@@ -489,3 +489,37 @@ fn system_compact_refuses_an_unknown_table() {
         assert_eq!(replicated(db, "SYSTEM COMPACT no_such_table").rows[0][0], string("SYSTEM COMPACT"));
     });
 }
+
+#[test]
+fn explain_needs_the_same_grant_as_select() {
+    with_db(|db| {
+        run(db, "CREATE TABLE shared (id Int64, v Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO shared VALUES (1,1)");
+        run(db, "CREATE TABLE empty_left (id Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "CREATE ROLE reader");
+        run(db, "CREATE ROLE stranger");
+        run(db, "GRANT SELECT ON shared TO reader");
+        run(db, "GRANT SELECT ON empty_left TO reader");
+        let select = "SELECT id FROM shared WHERE v = 1";
+        for prefix in ["", "EXPLAIN ", "EXPLAIN ANALYZE ", "EXPLAIN ESTIMATE "] {
+            let sql = format!("{prefix}{select}");
+            db.query_as_role(&sql, Some("reader")).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let msg = db.query_as_role(&sql, Some("stranger")).unwrap_err().to_string();
+            assert!(msg.contains("permission denied"), "{sql}: {msg}");
+        }
+        // A replicated entry can hold EXPLAIN, and every build has to answer it alike.
+        assert!(
+            db.query_as_role_replicated_apply(&format!("EXPLAIN {select}"), Some("reader")).is_err()
+        );
+        // An inner join whose left side is empty checks its right table the same way.
+        assert_eq!(
+            db.query_as_role(
+                "SELECT s.id FROM empty_left e JOIN shared s ON s.id = e.id",
+                Some("reader")
+            )
+            .unwrap()
+            .rows,
+            Vec::<Vec<JsonValue>>::new()
+        );
+    });
+}

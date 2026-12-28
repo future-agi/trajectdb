@@ -10630,12 +10630,18 @@ fn enforce_explain_table_access_inner(
     let role_name_owned = role.role_name.clone();
     drop(guard);
 
+    // An object without an owner is readable with a table grant, which was checked above.
+    // `check_owner_access` refuses it to every non-admin, because it is also the rule for
+    // changing the object, so ask it only about objects that have an owner, as SELECT does.
+    // Replicated apply keeps the earlier refusal.
+    let check_unowned = keeps_replicated_rules();
     for candidate in [raw_name, Some(table_lower.as_str())]
         .into_iter()
         .flatten()
     {
         if let Some(actual) = resolve_custom_table_name(db, candidate)
             && let Ok(ct) = db.custom_tables().describe_table(&actual)
+            && (check_unowned || ct.owner_role.is_some() || ct.tenant_scope.is_some())
         {
             ct.check_owner_access(
                 Some(role_name_owned.as_str()),
@@ -10643,7 +10649,9 @@ fn enforce_explain_table_access_inner(
                 caller_tenant.as_deref(),
             )?;
         }
-        if let Some(mv) = db.mv_catalog().get_mv(candidate)? {
+        if let Some(mv) = db.mv_catalog().get_mv(candidate)?
+            && (check_unowned || mv.owner_role.is_some() || mv.tenant_scope.is_some())
+        {
             mv.check_owner_access(
                 Some(role_name_owned.as_str()),
                 is_admin,
