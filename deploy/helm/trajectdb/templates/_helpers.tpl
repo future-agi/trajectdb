@@ -54,6 +54,24 @@ Call with (dict "name" "engine.gcGraceSecs" "value" .Values.engine.gcGraceSecs).
 {{- end -}}
 {{- end -}}
 
+{{- /*
+objectStore.uri names a bucket. Every role gets its object prefix from objectStore.prefixRoot, and an
+explicit prefix makes the server ignore a path in the URI. Refuse such a path instead of dropping it:
+two releases that differ only in the path would share their objects. The path is never prepended to
+the prefixes, because existing objects live at <prefixRoot>/<release>-shard-<ordinal>.
+*/ -}}
+{{- define "trajectdb.validateObjectStoreUri" -}}
+{{- $uri := toString (.Values.objectStore.uri | default "") | trim -}}
+{{- if regexMatch "^(s3|gs)://" $uri -}}
+{{- $path := regexReplaceAll "^(s3|gs)://[^/]*" $uri "" | trimAll "/" -}}
+{{- if $path -}}
+{{- $root := toString .Values.objectStore.prefixRoot -}}
+{{- $bucket := regexFind "^(s3|gs)://[^/]*" $uri -}}
+{{- fail (printf "objectStore.uri must name only the bucket, got %q: the chart stores objects under objectStore.prefixRoot and never uses the path %q. Set objectStore.uri=%s. For a new release, put the path into objectStore.prefixRoot (for example %s/%s). For an existing release, keep objectStore.prefixRoot=%s, because its objects are at %s/%s-shard-<ordinal>" $uri $path $bucket $path $root $root $root (include "trajectdb.fullname" .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "trajectdb.shardPrefixes" -}}
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $root := .Values.objectStore.prefixRoot -}}

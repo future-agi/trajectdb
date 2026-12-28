@@ -18,10 +18,14 @@ objectStore:
   # Each publishing flush rotates a WAL segment into wal_archive/; see docs/operations/backup-restore-pitr.md.
   publishIntervalMs: 1000
   # Set to your own bucket, for example `--set objectStore.uri=s3://BUCKET` or `gs://BUCKET`.
-  # The placeholder below is not a valid bucket name.
+  # The placeholder below is not a valid bucket name. Name only the bucket: a path after it fails
+  # the render, because objects are stored under `prefixRoot`.
   uri: "s3://<your-bucket>"
   endpoint: ""
   region: "us-east-1"
+  # Objects of each shard pod are stored at <prefixRoot>/<release>-shard-<ordinal>. Give every
+  # release that shares a bucket its own prefixRoot; the namespace is not part of the path. Keep the
+  # value for the life of a release: a changed prefixRoot starts the shards without their objects.
   prefixRoot: "cluster-v3"
   # Set true when using AWS EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN auto-injected)
   useIrsa: false
