@@ -9867,6 +9867,7 @@ impl MerkleDagStore {
         }
         let solid_pack_id = self.active_pack_id | SOLID_PACK_BIT;
         let real_pack_id = self.active_pack_id;
+        let mut repaired: Vec<(Hash256, ChunkLocation)> = Vec::new();
 
         let (ram_chunks, ram_nodes) = {
             let mut idx_w = self
@@ -9883,6 +9884,7 @@ impl MerkleDagStore {
                 };
                 if cleared {
                     idx_w.chunks.insert(h, loc);
+                    repaired.push((h, loc));
                 } else {
                     idx_w.chunks.entry(h).or_insert(loc);
                 }
@@ -9903,6 +9905,7 @@ impl MerkleDagStore {
         for &(h, _, _) in &pre.toc_entries {
             self.queue_erased_journal_unmark(&h);
         }
+        self.replace_indexed_locations(&repaired)?;
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
@@ -9949,29 +9952,47 @@ impl MerkleDagStore {
             self.buffer_pending_remote_chunk(self.active_pack_id, offset, hash, buf);
         }
 
-        let (ram_chunks, ram_nodes) = {
+        let loc = ChunkLocation {
+            pack_id: self.active_pack_id,
+            offset,
+            compressed_len: comp.len() as u32,
+            raw_len: raw.len() as u32,
+        };
+        let (repaired, ram_chunks, ram_nodes) = {
             let mut idx_w = self
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            idx_w.corrupted_chunks.remove(&hash);
-            idx_w.chunks.insert(
-                hash,
-                ChunkLocation {
-                    pack_id: self.active_pack_id,
-                    offset,
-                    compressed_len: comp.len() as u32,
-                    raw_len: raw.len() as u32,
-                },
-            );
+            let repaired = idx_w.corrupted_chunks.remove(&hash).is_some();
+            idx_w.chunks.insert(hash, loc);
             idx_w.cache_insert(hash, raw.to_vec());
-            (idx_w.chunks.len(), idx_w.nodes.len())
+            (repaired, idx_w.chunks.len(), idx_w.nodes.len())
         };
         self.queue_erased_journal_unmark(&hash);
+        if repaired {
+            self.replace_indexed_locations(&[(hash, loc)])?;
+        }
         self.stats.total_physical_bytes += entry_len;
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.spill_if_needed()?;
         Ok(entry_len)
+    }
+
+    /// The disk index can still name the damaged record of a repaired chunk, and the next open
+    /// prefers that entry over a record found in the packs. Replace it once the new record is on
+    /// disk.
+    fn replace_indexed_locations(&mut self, repaired: &[(Hash256, ChunkLocation)]) -> Result<()> {
+        let batch: Vec<([u8; 32], [u8; CHUNK_LOC_VSIZE])> = repaired
+            .iter()
+            .filter(|(hash, _)| self.chunk_disk_idx.contains(&hash.0).unwrap_or(true))
+            .map(|(hash, loc)| (hash.0, loc.encode_fixed()))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.active_pack.sync_data()?;
+        self.pack_dirty = false;
+        self.chunk_disk_idx.insert_batch(&batch)
     }
 
     fn append_dag_node(&mut self, node: &DagNode) -> Result<()> {

@@ -51893,6 +51893,161 @@ mod tests {
         Ok(())
     }
 
+    /// Change every stored payload byte behind the first pack record header, as bit rot would.
+    fn damage_stored_payloads(db_dir: &Path) -> Result<()> {
+        let mut damaged = 0usize;
+        for entry in fs::read_dir(db_dir.join("chunks"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "pak") {
+                let mut bytes = fs::read(&path)?;
+                for byte in bytes.iter_mut().skip(44) {
+                    *byte ^= 0xFF;
+                    damaged += 1;
+                }
+                fs::write(&path, &bytes)?;
+            }
+        }
+        assert!(damaged > 0, "expected stored payload bytes");
+        Ok(())
+    }
+
+    /// Both receivers finish an install over local rows whose long values can no longer be read,
+    /// at the same version and below the snapshot's. The values are stored by content, so an
+    /// import that only reuses the stored copy would leave them unreadable. Covers every kind of
+    /// long value, with the value index in memory and on disk, live and reopened. A sibling whose
+    /// damaged value the snapshot does not have loses it, and the value is queued for reclaim. The
+    /// trace's local score stays.
+    #[test]
+    fn snapshot_install_replaces_unreadable_local_values() -> Result<()> {
+        let tid_equal = "dcf92f3577b34da6a3ce929d0e0e5736";
+        let sid_equal = "90f067aa0ba903b7";
+        let sid_sibling = "90f067aa0ba903b8";
+        let tid_older = "dcf92f3577b34da6a3ce929d0e0e5737";
+        let sid_older = "90f067aa0ba903b9";
+        let start = r#""start_ns":1760000000000000000"#;
+        let equal = format!(
+            r#"{{"trace_id":"{tid_equal}","span_id":"{sid_equal}","name":"long","output":"{}","tool_args":"{}","tool_result":"{}","input_messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":"{}"}}],"attributes":{{"notes":"{}","payload":{{"pad":"{}"}}}},"_version":1,{start}}}"#,
+            "o".repeat(5_000),
+            "a".repeat(5_000),
+            "r".repeat(5_000),
+            "q".repeat(5_000),
+            "s".repeat(5_000),
+            "n".repeat(300_000),
+            "p".repeat(5_000),
+        );
+        let sibling = format!(
+            r#"{{"trace_id":"{tid_equal}","span_id":"{sid_sibling}","name":"sibling","_version":1,{start}}}"#
+        );
+        let local_sibling = format!(
+            r#"{{"trace_id":"{tid_equal}","span_id":"{sid_sibling}","name":"sibling","output":"{}","_version":1,{start}}}"#,
+            "x".repeat(5_000),
+        );
+        let shared_text = "t".repeat(5_000);
+        let versioned = |name: &str, version: u64| {
+            format!(
+                r#"{{"trace_id":"{tid_older}","span_id":"{sid_older}","name":"{name}","output":"{shared_text}","_version":{version},{start}}}"#
+            )
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("snapshot_unreadable_values_l{apply_level}"));
+            let (leader_db, leader, _term) =
+                open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+            for body in [equal.clone(), sibling.clone(), versioned("leader_v2", 2)] {
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&body))?;
+            }
+            leader_db.flush()?;
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+            let long_values = |db: &TrajectDb| -> Result<Vec<String>> {
+                let mut out = Vec::new();
+                for tid in [tid_equal, tid_older] {
+                    let mut rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                    rows.sort_by_key(|sp| sp.span_id.to_hex());
+                    for sp in rows {
+                        out.push(sp.name.clone());
+                        out.push(sp.output_text.clone());
+                        out.push(sp.tool_args.clone());
+                        out.push(sp.tool_result.clone());
+                        out.push(format!("{:?}", sp.input_messages));
+                        for name in ["notes", "payload"] {
+                            out.push(format!("{:?}", sp.attributes.get(name)));
+                        }
+                    }
+                }
+                Ok(out)
+            };
+            let expected = long_values(&leader_db)?;
+            assert_eq!(expected.len(), 3 * 7);
+            assert!(expected.contains(&"o".repeat(5_000)));
+
+            for streamed in [true, false] {
+                for index_on_disk in [false, true] {
+                    let label = format!(
+                        "l{apply_level} streamed={streamed} index_on_disk={index_on_disk}"
+                    );
+                    let follower_dir = dir.join(format!("follower_{streamed}_{index_on_disk}"));
+                    {
+                        let (db, follower) =
+                            open_test_follower_at_level(&follower_dir, apply_level)?;
+                        db.ingest_spans_lww(vec![
+                            span_from_json_text(&equal)?,
+                            span_from_json_text(&local_sibling)?,
+                            span_from_json_text(&versioned("local_v1", 1))?,
+                        ])?;
+                        db.put_scores(vec![local_only_score("sc-unreadable", tid_equal)])?;
+                        db.flush()?;
+                        let replaced_value = db
+                            .get_trace_spans(&TraceId::from_hex(tid_equal).unwrap())?
+                            .iter()
+                            .find(|sp| sp.span_id.to_hex() == sid_sibling)
+                            .and_then(|sp| sp.output_blob_ref)
+                            .expect("the sibling's output is stored by content");
+                        if index_on_disk {
+                            db.inner.write().unwrap().merkle.spill_ram_index_to_disk()?;
+                        }
+                        damage_stored_payloads(&follower_dir.join("db"))?;
+                        for tid in [tid_equal, tid_older] {
+                            assert!(
+                                db.get_trace_spans_hydrated_by_str(tid).is_err(),
+                                "{label}: values of {tid} must be unreadable before the install"
+                            );
+                        }
+                        if streamed {
+                            install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                        } else {
+                            install_single_payload_onto(
+                                &follower,
+                                &manifest,
+                                snap_term,
+                                &chunks,
+                                apply_level,
+                            )?;
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                        assert!(!db.is_multi_raft_apply_halted(), "{label}");
+                        assert_eq!(long_values(&db)?, expected, "{label}: live");
+                        assert!(
+                            db.test_reclaim_pending_hashes()?.contains(&replaced_value),
+                            "{label}: the replaced value must be queued for reclaim"
+                        );
+                    }
+                    let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                    assert_eq!(long_values(&reopened)?, expected, "{label}: reopen");
+                    let scores = reopened
+                        .query(&format!(
+                            "SELECT score_id FROM scores WHERE trace_id = '{tid_equal}'"
+                        ))?
+                        .rows;
+                    assert_eq!(scores.len(), 1, "{label}: the local score must stay");
+                }
+            }
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
     /// A single-payload receiver must repair a same-key, same-version row whose content differs
     /// from the authoritative snapshot. Matching only the LWW key would leave the stale local
     /// value visible after the install.
@@ -52010,7 +52165,8 @@ mod tests {
     /// - two physical local rows matching one joined snapshot row,
     /// - raw email with PII redaction enabled only on the receiver,
     /// - opposite `auto_cost_estimation` settings (both directions) plus explicit cost,
-    /// - unreadable local long text (corrupted local pack bytes), and
+    /// - unreadable local long text (corrupted local pack bytes), which the second install
+    ///   replaces and the third leaves alone, and
     /// - a snapshot stream carrying two live rows for one key (not compared).
     #[test]
     fn copy_sends_receiver_repeated_installs_keep_last_lsn_unchanged() -> Result<()> {
@@ -52283,7 +52439,8 @@ mod tests {
                 let _ = fs::remove_dir_all(&dir);
             }
 
-            // --- Sub-test 10C: unreadable local long text (kept & logged, last_lsn unchanged) ---
+            // --- Sub-test 10C: unreadable local long text is replaced by the 2nd install, and the
+            // 3rd install finds nothing to change ---
             {
                 let dir = temp_dir(&format!("copy_receiver_idemp_10c_l{apply_level}"));
                 let leader_dir = dir.join("leader");
@@ -52348,7 +52505,13 @@ mod tests {
                 }
                 assert!(corrupted_packs >= 1, "expected at least one local Merkle pack file");
 
-                let lsn_before_2;
+                let check_readable = |db: &TrajectDb, stage: &str| -> Result<()> {
+                    let rows = db.get_trace_spans_hydrated_by_str(tid_bad)?;
+                    assert_eq!(rows.len(), 1, "l{apply_level} {stage}");
+                    assert_eq!(rows[0].output_text, long_out, "l{apply_level} {stage}");
+                    Ok(())
+                };
+                let lsn_after_2;
                 {
                     let (follower_db, follower) =
                         open_test_follower_at_level(&follower_dir, apply_level)?;
@@ -52356,32 +52519,25 @@ mod tests {
                         follower_db.get_trace_spans_hydrated_by_str(tid_bad).is_err(),
                         "l{apply_level}: local long text must be genuinely unreadable before 2nd install"
                     );
-                    lsn_before_2 = follower_db.wal_last_lsn();
 
-                    // Install #2: unreadable local text makes equivalence unknowable, so the
-                    // receiver must fail closed and leave the prior snapshot index durable.
-                    let err = install_real_chunks_onto(&follower, &m2, t2, &c2)
-                        .expect_err("unreadable local payload must reject snapshot install");
-                    assert!(
-                        err.to_string().contains("cannot compare local span")
-                            || err.to_string().contains("unreadable long value"),
-                        "unexpected refusal: {err}"
-                    );
-                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
-                    assert_eq!(follower_db.wal_last_lsn(), lsn_before_2);
+                    // Install #2: the snapshot row replaces the unreadable local row.
+                    install_real_chunks_onto(&follower, &m2, t2, &c2)?;
+                    assert_eq!(follower.status()?.snapshot_index, m2.applied_index);
+                    check_readable(&follower_db, "after 2nd install")?;
+                    lsn_after_2 = follower_db.wal_last_lsn();
                 }
                 {
                     let (follower_db, follower) =
                         open_test_follower_at_level(&follower_dir, apply_level)?;
-                    let err = install_real_chunks_onto(&follower, &m3, t3, &c3)
-                        .expect_err("unreadable local payload must reject retry");
-                    assert!(
-                        err.to_string().contains("cannot compare local span")
-                            || err.to_string().contains("unreadable long value"),
-                        "unexpected retry refusal: {err}"
+                    check_readable(&follower_db, "reopen")?;
+                    install_real_chunks_onto(&follower, &m3, t3, &c3)?;
+                    assert_eq!(follower.status()?.snapshot_index, m3.applied_index);
+                    check_readable(&follower_db, "after 3rd install")?;
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_after_2,
+                        "l{apply_level}: repaired text 3rd install must leave last_lsn unchanged"
                     );
-                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
-                    assert_eq!(follower_db.wal_last_lsn(), lsn_before_2);
                 }
 
                 drop((leader, leader_db));

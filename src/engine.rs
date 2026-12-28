@@ -46969,7 +46969,11 @@ impl TrajectDb {
     ///
     /// Returns keys whose traces should be refilled (along with local Merkle hashes of differing
     /// rows to queue for routine VACUUM reclaim) and keys whose local rows must be kept (local
-    /// row extends the copy at equal version, or a local long value is unreadable).
+    /// row extends the copy at equal version).
+    ///
+    /// A local row whose long value cannot be read is refilled too. Long values are stored by
+    /// content, so the copy's values are written again here first: the refilled row would
+    /// otherwise reuse the damaged ones.
     pub(crate) fn snapshot_rows_to_refill(
         &self,
         copy_rows: &[&Span],
@@ -47087,6 +47091,15 @@ impl TrajectDb {
 
         let import_would_redact = self.ingest_flags.enable_pii_redaction
             && snap_apply_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+        let redacted_as_imported = |c: &Span| -> Span {
+            let mut cr = c.clone();
+            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+            );
+            let _ = redact_span_pii(&mut cr);
+            cr
+        };
+        let mut replaced_values: Vec<Span> = Vec::new();
 
         for (key, c) in candidate_order {
             let Some(rows) = local_rows.remove(&key) else {
@@ -47110,6 +47123,32 @@ impl TrajectDb {
                 continue;
             }
             let c_ver = span_lww_version(c);
+            // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
+            // hydrate losslessly even for level-1 snapshots.
+            if span_has_unhydrated_refs(&l_span)
+                && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
+            {
+                let refs = local_refs.remove(&key).unwrap_or_default();
+                let quarantined = merkle_handle.quarantine_unreadable(&refs);
+                eprintln!(
+                    "[trajectdb] snapshot compare {} local span {}/{} (unreadable local long value: {err})",
+                    if quarantined.is_ok() { "replacing" } else { "keeping" },
+                    c.trace_id.to_hex(),
+                    c.span_id.to_hex(),
+                );
+                if quarantined.is_ok() {
+                    replaced_values.push(if import_would_redact {
+                        redacted_as_imported(c)
+                    } else {
+                        c.clone()
+                    });
+                    outcome.refill.push((key, c.trace_id, refs));
+                } else {
+                    // The value index itself is damaged, so a new copy could not be stored.
+                    outcome.kept.push((key, c.trace_id));
+                }
+                continue;
+            }
             match c_ver.cmp(&l_ver) {
                 std::cmp::Ordering::Greater => {
                     if !c.covers_older_part(&l_span) {
@@ -47128,17 +47167,6 @@ impl TrajectDb {
                     ));
                 }
                 std::cmp::Ordering::Equal => {
-                    // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
-                    // hydrate losslessly even for level-1 snapshots.
-                    if span_has_unhydrated_refs(&l_span)
-                        && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
-                    {
-                        return Err(DbError::Corruption(format!(
-                            "snapshot receiver cannot compare local span {}/{}: unreadable long value: {err}",
-                            c.trace_id.to_hex(),
-                            c.span_id.to_hex(),
-                        )));
-                    }
                     // Clear hydrated local ref pointers so loaded equality inspects inline values.
                     l_span.context_dag_head = None;
                     if l_span.input_messages.is_empty() {
@@ -47165,13 +47193,7 @@ impl TrajectDb {
                     }
 
                     let c_redacted = if import_would_redact {
-                        let mut cr = c.clone();
-                        {
-                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                            );
-                            let _ = redact_span_pii(&mut cr);
-                        }
+                        let cr = redacted_as_imported(c);
                         if is_equal(&cr)? {
                             continue;
                         }
@@ -47227,8 +47249,47 @@ impl TrajectDb {
                 }
             }
         }
+        self.store_long_values(replaced_values)?;
 
         Ok(outcome)
+    }
+
+    /// Store the long values of `rows` durably without storing the rows. The caller drops local
+    /// spans only afterwards, so an install that stops in between finds the values intact.
+    fn store_long_values(&self, rows: Vec<Span>) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.begin_solid_batch();
+        let stored = rows.iter().try_for_each(|sp| -> Result<()> {
+            db.merkle.intern_messages(&sp.input_messages)?;
+            for text in [&sp.output_text, &sp.tool_args, &sp.tool_result] {
+                if !text.is_empty() {
+                    db.merkle.intern_blob(text.as_bytes())?;
+                }
+            }
+            for (name, value) in &sp.attributes {
+                if inline_identity_attr(name) {
+                    continue;
+                }
+                let raw = match value {
+                    JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                    JsonValue::Object(_) | JsonValue::Array(_) => value.to_canonical_string().into(),
+                    _ => continue,
+                };
+                if raw.len() >= ATTR_INTERN_MIN_BYTES {
+                    db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+                }
+            }
+            Ok(())
+        });
+        db.merkle.end_solid_batch()?;
+        stored?;
+        db.merkle.flush_local_batch(true)
     }
 
     /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
@@ -71781,7 +71842,8 @@ fn f32_opt_slice_bit_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
 pub(crate) struct SnapshotPieceRefillOutcome {
     /// Differing keys whose traces must be refilled: `(key, trace_id, local_merkle_refs)`.
     pub(crate) refill: Vec<(SpanLwwKey, TraceId, Vec<Hash256>)>,
-    /// Keys whose local row must be kept (`L` extends `C` at equal version, or unreadable local text).
+    /// Keys whose local row must be kept (`L` extends `C` at equal version, or a damaged index of
+    /// long values that the copy could not be stored in either).
     pub(crate) kept: Vec<(SpanLwwKey, TraceId)>,
 }
 
