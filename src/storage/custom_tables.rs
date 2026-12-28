@@ -41749,6 +41749,11 @@ impl CustomTableStore {
         let mut new_metas = Vec::new();
         let mut written_paths: Vec<PathBuf> = Vec::new();
         let mut next_seg_id = state.next_seg_id;
+        // The manifest on disk may list a segment that this state does not know, when a rewrite
+        // stopped after its manifest was saved. An id that already has a file is never used again.
+        while path_exists_checked(&ctseg_path_in(&table_dir, next_seg_id))? {
+            next_seg_id = next_seg_id.saturating_add(1);
+        }
         let legacy_coercion = self.node_local_legacy_relational_coercion_for_table(state);
         let wide_int_numeric = !self.node_local_legacy_wide_int_topk_for_table(state);
         let part_spec = parse_time_partition_spec(&state.schema);
@@ -41817,6 +41822,12 @@ impl CustomTableStore {
                             };
                             written_paths.push(seg_path);
                             new_metas.push(meta);
+                            #[cfg(test)]
+                            if FLUSH_STOP_AFTER_FIRST_SEGMENT.with(|hook| hook.replace(false)) {
+                                return Err(DbError::Storage(
+                                    "flush stopped after its first segment file".into(),
+                                ));
+                            }
                             offset = end;
                         }
                     }
@@ -132516,6 +132527,10 @@ fn decode_wal_segment_commit(
 thread_local! {
     static REWRITE_STARTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static WAL_APPENDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// When set, the next flush of a time-partitioned table on this thread stops right after its
+    /// first segment file, before the manifest and without removing that file, as a process that
+    /// ends at this point does. Reset by the flush that stops.
+    static FLUSH_STOP_AFTER_FIRST_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs on this thread after `fold_catalog` folded the pending catalog records into
     /// `catalog.json`.
     static CATALOG_FOLDED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -149880,6 +149895,173 @@ mod compaction_rules_tests {
         });
         assert_eq!(replay.ttl_expired, 0, "a replayed entry must not compact again");
         assert_eq!(ids(store.scan_rows("ev", false).unwrap()), vec![1, 3]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn monthly_schema(name: &str) -> CustomTableSchema {
+        let mut schema = CustomTableSchema::new(
+            name,
+            vec![
+                CustomColDef::new("ts", CustomColType::DateTime(None)),
+                CustomColDef::new("id", CustomColType::Int64),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        schema.partition_by = Some("toYYYYMM(ts)".into());
+        schema
+    }
+
+    fn monthly_row(id: i64, day: &str) -> CustomRow {
+        CustomRow::from([
+            ("ts".into(), JsonValue::String(format!("{day} 00:00:00"))),
+            ("id".into(), JsonValue::Int(id)),
+        ])
+    }
+
+    /// Id 1 is flushed into segment 1. Ids 2 and 3 are in the memtable when `end_build` ends an
+    /// OPTIMIZE that has already flushed them into segment 2 and saved the manifest.
+    fn seed_interrupted_optimize(
+        store: &CustomTableStore,
+        end_build: impl Fn() -> Result<()>,
+    ) -> std::thread::Result<Result<()>> {
+        store.create_table(monthly_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![monthly_row(1, "2026-11-10")]).unwrap();
+        store.flush_table("t").unwrap();
+        store
+            .insert_rows("t", vec![monthly_row(2, "2026-11-11"), monthly_row(3, "2026-11-11")])
+            .unwrap();
+        let ended = interrupt_optimize(store, end_build);
+        assert_eq!(saved_segment_ids(store), vec![1, 2]);
+        let st = store.tables.get("t").unwrap();
+        assert_eq!(st.segments.iter().map(|s| s.seg_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(st.memtable.len(), 2);
+        ended
+    }
+
+    /// Flush the memtable and save the manifest, as an OPTIMIZE does first, and then let
+    /// `end_build` end it.
+    fn interrupt_optimize(
+        store: &CustomTableStore,
+        end_build: impl Fn() -> Result<()>,
+    ) -> std::thread::Result<Result<()>> {
+        let lease = store.tables.lease("t", false).unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease.rewrite(
+                "t",
+                |st| {
+                    store.flush_state_locked("t", st, false)?;
+                    end_build()
+                },
+                || panic!("the WAL must stay as it is when the build fails"),
+            )
+        }))
+    }
+
+    fn saved_segment_ids(store: &CustomTableStore) -> Vec<u64> {
+        let manifest_path = manifest_path_in(&store.table_dir("t"));
+        read_table_manifest(&manifest_path, "t", None).unwrap().active_seg_ids
+    }
+
+    /// Ids of the segment files in the directory of `t`.
+    fn segment_files(store: &CustomTableStore) -> Vec<u64> {
+        let mut found: Vec<u64> = fs::read_dir(store.table_dir("t"))
+            .unwrap()
+            .filter_map(|entry| parse_seg_id_from_filename(entry.unwrap().file_name().to_str()?))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// An OPTIMIZE saves a manifest that lists segment 2 and then fails. The next flush stops
+    /// between its first segment file and its manifest, as when the process ends there. The
+    /// segment file listed by the saved manifest is unchanged, so every row is there after open.
+    #[test]
+    fn crash_in_flush_after_failed_optimize_keeps_all_rows() {
+        let dir = temp_dir("failed_optimize_then_crash");
+        let (next_seg_id, wrote_segment_3);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let ended =
+                seed_interrupted_optimize(&store, || Err(DbError::Storage("injected".into())));
+            assert!(matches!(ended, Ok(Err(DbError::Storage(m))) if m == "injected"));
+            next_seg_id = store.tables.get("t").unwrap().next_seg_id;
+
+            // The first segment file of the next flush holds id 4, the last one id 5.
+            store.insert_rows("t", vec![monthly_row(4, "2026-10-05")]).unwrap();
+            store.insert_rows("t", vec![monthly_row(5, "2026-12-05")]).unwrap();
+            FLUSH_STOP_AFTER_FIRST_SEGMENT.with(|hook| hook.set(true));
+            let stopped = store.flush_table("t").unwrap_err();
+            assert!(!FLUSH_STOP_AFTER_FIRST_SEGMENT.with(std::cell::Cell::get));
+            assert!(stopped.to_string().contains("flush stopped after its first segment file"));
+            wrote_segment_3 = ctseg_path_in(&store.table_dir("t"), 3).is_file();
+            assert_eq!(saved_segment_ids(&store), vec![1, 2]);
+        }
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4, 5]);
+        assert_eq!((next_seg_id, wrote_segment_3), (3, true));
+        store.flush_table("t").unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4, 5]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each OPTIMIZE that fails after its flush writes the rows of the memtable to one more
+    /// segment. Of these files only the one that the saved manifest lists stays on disk. A
+    /// replaced one is removed when the last reader that may have read the earlier manifest is
+    /// done, and a flush that succeeds removes the last one.
+    #[test]
+    fn repeated_failed_optimize_keeps_only_the_listed_segment_file() {
+        let dir = temp_dir("failed_optimize_repeated");
+        let fail = || Err(DbError::Storage("injected".into()));
+        let store = CustomTableStore::open(&dir).unwrap();
+        seed_interrupted_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(segment_files(&store), vec![1, 2]);
+
+        interrupt_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(saved_segment_ids(&store), vec![1, 3]);
+        assert_eq!(segment_files(&store), vec![1, 3]);
+
+        let reader = store.tables.get("t").unwrap();
+        interrupt_optimize(&store, fail).unwrap().unwrap_err();
+        assert_eq!(saved_segment_ids(&store), vec![1, 4]);
+        assert_eq!(segment_files(&store), vec![1, 3, 4]);
+        drop(reader);
+        assert_eq!(segment_files(&store), vec![1, 4]);
+
+        store.flush_table("t").unwrap();
+        assert_eq!(saved_segment_ids(&store), vec![1, 5]);
+        assert_eq!(segment_files(&store), vec![1, 5]);
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3]);
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When a rewrite ends by a panic, the published state does not learn which segment ids it
+    /// used. The next flush leaves the segment file it finds unchanged and takes free ids.
+    #[test]
+    fn flush_does_not_replace_the_segment_file_of_a_rewrite_that_panicked() {
+        let dir = temp_dir("panicked_optimize");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let ended = seed_interrupted_optimize(&store, || panic!("injected"));
+        assert!(ended.is_err());
+        assert_eq!(store.tables.get("t").unwrap().next_seg_id, 2);
+        let listed = ctseg_path_in(&store.table_dir("t"), 2);
+        let before = fs::read(&listed).unwrap();
+
+        // The third row in the memtable makes the INSERT flush: id 4 first, then ids 2 and 3.
+        store.set_memtable_max_rows(3);
+        store.insert_rows("t", vec![monthly_row(4, "2026-10-05")]).unwrap();
+        assert_eq!(saved_segment_ids(&store), vec![1, 3, 4]);
+        assert_eq!(fs::read(&listed).unwrap(), before);
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4]);
+        drop(store);
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(ids(store.scan_rows("t", false).unwrap()), vec![1, 2, 3, 4]);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }

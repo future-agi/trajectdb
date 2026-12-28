@@ -41,6 +41,11 @@ pub(super) struct Slot {
     building: std::sync::atomic::AtomicBool,
     writer: Mutex<()>,
     published: RwLock<Option<Arc<TableState>>>,
+    /// Segment files that the manifest on disk lists and the published state does not hold: a
+    /// rewrite saved that manifest and then failed. The next state with a new segment replaces
+    /// that manifest, and then they are removed (see [`Self::swap_unpublished_files`]). When the
+    /// slot itself is replaced first, the next open removes them.
+    unpublished_files: Mutex<Vec<PathBuf>>,
     pins: Mutex<Pins>,
     drained: Condvar,
     // Set once a caller waits, or is about to wait, for every pin of this slot to drop. A long
@@ -62,6 +67,7 @@ impl Slot {
             building: std::sync::atomic::AtomicBool::new(false),
             writer: Mutex::new(()),
             published: RwLock::new(Some(Arc::new(state))),
+            unpublished_files: Mutex::default(),
             pins: Mutex::default(),
             drained: Condvar::new(),
             release_requested: std::sync::atomic::AtomicBool::new(false),
@@ -99,21 +105,67 @@ impl Slot {
     }
 
     fn publish(&self, mut state: TableState) {
-        let retired = std::mem::take(&mut state.retired_files);
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
+        let mut retired = std::mem::take(&mut state.retired_files);
+        let has_unpublished_files = !self
+            .unpublished_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+        if has_unpublished_files
+            && let Some(old) = published.as_ref()
+            && !added_files(old, &state).is_empty()
+        {
+            retired.append(&mut self.swap_unpublished_files(&state, Vec::new()));
+        }
+        *published = Some(Arc::new(state));
+        drop(published);
         bump(&self.writes);
-        if !retired.is_empty() {
-            let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-            if pins.count > 0 {
-                pins.retired.extend(retired);
-            } else {
-                drop(pins);
-                for p in retired {
-                    remove_ctseg_and_sidecars(&p);
-                }
+        self.remove_when_unpinned(retired);
+    }
+
+    /// Remove segment files that no manifest and no later state uses, once the readers that
+    /// pinned an earlier state are done.
+    fn remove_when_unpinned(&self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if pins.count > 0 {
+            pins.retired.extend(files);
+        } else {
+            drop(pins);
+            for p in files {
+                remove_ctseg_and_sidecars(&p);
             }
         }
     }
+
+    /// Put `files` in the place of `unpublished_files`, and return the earlier files for removal.
+    /// Call this only after a manifest that lists exactly the segments of `saved` was written:
+    /// the earlier files are in no manifest from then on.
+    fn swap_unpublished_files(&self, saved: &TableState, files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut unlisted = std::mem::replace(
+            &mut *self
+                .unpublished_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            files,
+        );
+        unlisted.retain(|file| !saved.segments.iter().any(|s| s.path == *file));
+        unlisted
+    }
+}
+
+/// Files of the segments that `next` holds and `old`, the state it was built from, does not. A
+/// state gets a new segment only after a manifest that lists exactly its segments was written.
+fn added_files(old: &TableState, next: &TableState) -> Vec<PathBuf> {
+    let held: HashSet<u64> = old.segments.iter().map(|s| s.seg_id).collect();
+    next.segments
+        .iter()
+        .filter(|s| !held.contains(&s.seg_id))
+        .map(|s| s.path.clone())
+        .collect()
 }
 
 pub(super) struct Snapshot {
@@ -581,7 +633,29 @@ impl Slot {
         let result = build(&mut staged);
         let _writer = self.writer.lock().map_err(poison)?;
         drop(building_guard);
-        let value = result?;
+        let value = match result {
+            Ok(value) => value,
+            Err(err) => {
+                // The build may have committed a manifest of its own before it failed, so the
+                // segment ids it took stay used. Nothing else of the failed build is published.
+                // The files that manifest lists stay on disk; those of an earlier failed build,
+                // which it no longer lists, are removed.
+                let mut unlisted = Vec::new();
+                let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = published.as_mut()
+                    && staged.next_seg_id > st.next_seg_id
+                {
+                    let added = added_files(st, &staged);
+                    if !added.is_empty() {
+                        unlisted = self.swap_unpublished_files(&staged, added);
+                    }
+                    Arc::make_mut(st).next_seg_id = staged.next_seg_id;
+                }
+                drop(published);
+                self.remove_when_unpinned(unlisted);
+                return Err(err);
+            }
+        };
         let current = self.current()?;
         staged.defer_wal_reset = false;
         let mut wal_reset_failed = false;
@@ -755,6 +829,47 @@ mod tests {
         assert!(panicked.is_err());
         assert!(!slot.building.load(Ordering::Acquire));
         assert_eq!(slot.current().unwrap().next_seq, 1);
+    }
+
+    /// The segment ids a failed build took stay used, because it may have committed a manifest
+    /// that lists them. Every other change of the failed build is dropped, and no state change
+    /// is counted.
+    #[test]
+    fn slot_rewrite_error_keeps_used_segment_ids() {
+        let slot = Slot::new(test_state("t_ids"));
+        let writes = slot.writes.load(Ordering::Acquire);
+        let err = slot
+            .rewrite::<()>(
+                "t_ids",
+                |staged| {
+                    assert_eq!((staged.next_seg_id, staged.next_seq), (1, 1));
+                    staged.next_seg_id = 7;
+                    staged.next_seq = 999;
+                    staged.wal_reset_pending = true;
+                    Err(DbError::Storage("simulated build I/O failure".into()))
+                },
+                || panic!("reset_wal must not run when build fails"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::Storage(m) if m == "simulated build I/O failure"));
+        let current = slot.current().unwrap();
+        assert_eq!(current.next_seg_id, 7);
+        assert_eq!(current.next_seq, 1);
+        assert!(!current.wal_reset_pending);
+        assert!(!slot.building.load(Ordering::Acquire));
+        assert_eq!(slot.writes.load(Ordering::Acquire), writes);
+
+        // A failed build that took fewer ids never lowers the published value.
+        slot.rewrite::<()>(
+            "t_ids",
+            |staged| {
+                staged.next_seg_id = 2;
+                Err(DbError::Storage("simulated build I/O failure".into()))
+            },
+            || panic!("reset_wal must not run when build fails"),
+        )
+        .unwrap_err();
+        assert_eq!(slot.current().unwrap().next_seg_id, 7);
     }
 
     #[test]
