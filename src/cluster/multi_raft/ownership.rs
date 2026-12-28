@@ -9,14 +9,14 @@ const KEYS: &str = "owned_keys.state";
 // Some writes are idempotent on retry (for example an already-created catalog object).
 // Their second execution need not touch any keys. Keep the original local effects indexed
 // by successful entry so a shorter replay can publish just its own prefix.
-#[derive(Default)]
-struct Effects {
+#[derive(Clone, Default)]
+pub(super) struct Effects {
     added: HashSet<TraceId>,
     removed: Option<TraceId>,
     keys: HashSet<String>,
 }
 
-type History = BTreeMap<u64, Effects>;
+pub(super) type History = BTreeMap<u64, Effects>;
 
 #[derive(Default)]
 pub(super) struct Changes {
@@ -123,10 +123,19 @@ impl Staged {
         }
     }
 
-    pub(super) fn publish(self, rt: &mut ShardRaftRuntime) {
+    /// Publish the ownership of a pass whose watermark `index` is durable.
+    pub(super) fn publish(mut self, rt: &mut ShardRaftRuntime, index: u64) {
         self.update_membership(&mut rt.owned_traces);
         rt.tombstone_traces.extend(self.tombs);
         rt.owned_keys.extend(self.keys);
+        rt.ownership_unpublished = self.history.split_off(&index.saturating_add(1));
+    }
+
+    /// Keep the effects of a pass that stopped before its watermark was durable. Its rows are
+    /// stored, but a second run of the same entries may report nothing.
+    pub(super) fn keep(self, rt: &mut ShardRaftRuntime, pending_through: u64) {
+        rt.ownership_pending_through = pending_through;
+        rt.ownership_unpublished = self.history;
     }
 
     pub(super) fn persist(
@@ -156,7 +165,9 @@ impl Staged {
             undo.capture(dir, KEYS, kr.is_some_and(|k| k.has_master_key()))?;
         }
         undo.history = std::mem::take(&mut self.history);
-        undo.save(dir, shard, kr)?;
+        let saved = undo.save(dir, shard, kr);
+        self.history = undo.history;
+        saved?;
         if let Some(keys) = &self.restore_keys {
             group.db.replace_raft_shard_keys(shard, keys)?;
         }
@@ -240,6 +251,8 @@ impl Undo {
     }
 
     fn save(&self, dir: &Path, shard: u32, kr: Option<&KeyRing>) -> Result<()> {
+        #[cfg(test)]
+        fail_step(4)?;
         let mut text = format!("OW1 {shard} {} {}\n", self.index, self.through);
         for (name, file) in &self.files {
             text.push_str(name);
@@ -413,15 +426,25 @@ pub(super) fn keep_boundary(
     undo.save(dir, shard, kr)
 }
 
-pub(super) fn retry(group: &ShardRaftGroup, applied: u64) -> Result<Changes> {
+/// Entry effects that the journal still holds. Call it after [`recover`].
+pub(super) fn journal_effects(dir: &Path, shard: u32, kr: Option<&KeyRing>) -> Result<History> {
+    Ok(Undo::load(dir, shard, kr)?
+        .map(|undo| undo.history)
+        .unwrap_or_default())
+}
+
+/// Start a pass over entries that an earlier pass already ran. The runtime holds every effect
+/// that is not published, also when the journal itself could not be written.
+pub(super) fn retry(group: &ShardRaftGroup) -> Result<Changes> {
     let dir = &group.persist_dir;
-    let kr = group.key_ring.as_ref();
-    recover(dir, group.shard_id, kr, applied)?;
-    let history = Undo::load(dir, group.shard_id, kr)?
-        .map(|u| u.history)
-        .unwrap_or_default();
+    let applied = load_applied_index(&dir.join("applied_index.state"))?;
+    recover(dir, group.shard_id, group.key_ring.as_ref(), applied)?;
+    let rt = group
+        .runtime
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
     Ok(Changes {
-        history,
+        history: rt.ownership_unpublished.clone(),
         ..Changes::default()
     })
 }
@@ -494,6 +517,164 @@ fn fail_step(step: u8) -> Result<()> {
 mod tests {
     use super::super::tests::temp_dir;
     use super::*;
+    use crate::engine::DbConfig;
+
+    /// One replica of shard 0 in a group of two voters.
+    struct Replica {
+        dir: PathBuf,
+        id: u64,
+        key: Option<KeyRing>,
+        shared: bool,
+    }
+
+    impl Replica {
+        fn new(root: &Path, id: u64) -> Self {
+            Self {
+                dir: root.join(format!("node_{id}")),
+                id,
+                key: None,
+                shared: false,
+            }
+        }
+
+        fn open(&self) -> Result<Arc<ShardRaftGroup>> {
+            let mut db = DbConfig::new(self.dir.join("db"));
+            db.key_ring = self.key.clone();
+            db.async_secondary_indexing = false;
+            let peers = HashMap::from([(3 - self.id, "127.0.0.1:19991".to_string())]);
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                self.id,
+                "127.0.0.1:0",
+                peers,
+                self.dir.join("raft"),
+                Arc::new(TrajectDb::open(db)?),
+            )
+            .with_shared_db(self.shared);
+            cfg.key_ring = self.key.clone();
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg)
+        }
+    }
+
+    /// Make node 1 the leader and apply the first entry of its term.
+    fn lead(group: &ShardRaftGroup) -> Result<u64> {
+        let term = {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.start_election()?;
+            let term = rt.node.current_term;
+            let vote = RequestVoteResp {
+                term,
+                vote_granted: true,
+            };
+            assert!(rt.node.handle_vote_response(2, &vote)?);
+            rt.on_became_leader()?;
+            rt.node.commit_index = rt.node.last_log_index();
+            term
+        };
+        group.apply_committed()?;
+        Ok(term)
+    }
+
+    /// Commit an entry on the leader without applying it.
+    fn commit(group: &ShardRaftGroup, cmd: &MultiRaftCmd) -> Result<u64> {
+        let mut rt = group.runtime.lock().unwrap();
+        let index = rt.node.propose(cmd.to_log_bytes(1))?;
+        rt.node.commit_index = index;
+        Ok(index)
+    }
+
+    fn span(trace_id: TraceId) -> Span {
+        Span {
+            trace_id,
+            span_id: SpanId::new_random(),
+            name: "stored".into(),
+            start_ns: now_unix_nanos(),
+            ..Span::default()
+        }
+    }
+
+    #[test]
+    fn effects_survive_a_failed_journal_write() -> Result<()> {
+        for key in [None, Some(KeyRing::new(1, [23; 32]))] {
+            let root = temp_dir("ownership_journal_write");
+            let mut replica = Replica::new(&root, 1);
+            replica.key = key.clone();
+            replica.shared = true;
+            let g = replica.open()?;
+            let term = lead(&g)?;
+            // No shard owns this memory, so only the delete can record its key. The second run
+            // of the delete finds no row and touches nothing.
+            let memory = r#"{"memory_id":"m1","user_id":"u1","valid_from_ns":1,"recorded_ns":100,"content":"c"}"#;
+            g.db.put_memory(crate::memory::MemoryRecord::from_json(&json::parse(memory)?)?)?;
+            let before = g.last_applied_index();
+            let at = commit(
+                &g,
+                &MultiRaftCmd::DeleteByFilter {
+                    fencing_term: term,
+                    trace_id: None,
+                    user_id: Some("u1".into()),
+                },
+            )?;
+            FAIL_STEP.set(4);
+            assert!(g.apply_committed().is_err());
+            assert_eq!(FAIL_STEP.get(), 0, "the journal write must have failed");
+            assert!(!g.persist_dir.join(PENDING).exists());
+            assert_eq!(g.last_applied_index(), before);
+            {
+                let rt = g.runtime.lock().unwrap();
+                assert!(!rt.owned_keys.contains("7:m1"));
+                assert!(check_compaction(&rt).is_err());
+            }
+            g.apply_committed()?;
+            assert_eq!(g.last_applied_index(), at);
+            {
+                let rt = g.runtime.lock().unwrap();
+                assert!(rt.owned_keys.contains("7:m1"));
+                assert!(rt.ownership_unpublished.is_empty());
+                check_compaction(&rt)?;
+            }
+            assert!(!g.persist_dir.join(PENDING).exists());
+            drop(g);
+            let g = replica.open()?;
+            assert!(g.runtime.lock().unwrap().owned_keys.contains("7:m1"));
+            drop(g);
+            let _ = fs::remove_dir_all(root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_ownership_recovery_is_reported_and_retried() -> Result<()> {
+        let root = temp_dir("ownership_recovery_report");
+        let g = Replica::new(&root, 1).open()?;
+        let term = lead(&g)?;
+        let id = TraceId::new_random();
+        let at = commit(&g, &MultiRaftCmd::from_spans(term, &[span(id)]))?;
+        FAIL_STEP.set(1);
+        assert!(g.apply_committed().is_err());
+        let journal = g.persist_dir.join(PENDING);
+        let bytes = fs::read(&journal)?;
+        fs::write(&journal, b"damaged")?;
+        assert!(g.apply_committed().is_err());
+        {
+            let rt = g.runtime.lock().unwrap();
+            let shown = rt.last_apply_error.as_deref().unwrap_or_default();
+            assert!(shown.contains("ownership recovery"), "{shown}");
+            assert!(rt.metadata_error_at.is_some());
+            assert!(!rt.owned_traces.contains(&id));
+        }
+        fs::write(&journal, bytes)?;
+        g.apply_committed()?;
+        assert_eq!(g.last_applied_index(), at);
+        let rt = g.runtime.lock().unwrap();
+        assert!(rt.last_apply_error.is_none());
+        assert!(rt.owned_traces.contains(&id));
+        drop(rt);
+        drop(g);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
 
     #[test]
     fn ownership_partial_append_rewinds_and_ambiguous_records_fail_closed() -> Result<()> {

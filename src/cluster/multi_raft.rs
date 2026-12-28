@@ -9301,6 +9301,8 @@ struct ShardRaftRuntime {
     metadata_error_at: Option<(u64, Instant)>,
     /// A failed ownership transaction must replay through this index before snapshot export.
     ownership_pending_through: u64,
+    /// Effects of entries that ran here but whose ownership is not published yet, by log index.
+    ownership_unpublished: ownership::History,
     /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses.
     peer_supported_ops: HashMap<u64, Vec<String>>,
     /// Per-entry apply outcome digests of this replica and, while leader, the comparison with
@@ -12182,6 +12184,8 @@ impl ShardRaftGroup {
                 "ownership recovery requires unavailable committed log entries".into(),
             ));
         }
+        let ownership_unpublished =
+            ownership::journal_effects(&persist_dir, cfg.shard_id, load_key_ring.as_ref())?;
         Self::sync_mv_canonical_non_finite_mode(&cfg.db, &active_features, active_apply_level);
 
         // Seed applied_terms for any persisted entries <= persisted_applied
@@ -12498,6 +12502,7 @@ impl ShardRaftGroup {
             peer_snapshot_repair_wait_logged: HashMap::new(),
             metadata_error_at: None,
             ownership_pending_through,
+            ownership_unpublished,
             peer_supported_ops: HashMap::new(),
             apply_results: ApplyResultsState::new(apply_results_floor),
             active_features,
@@ -16902,8 +16907,16 @@ impl ShardRaftGroup {
             rt.ownership_pending_through
         };
         if pending_through != 0 {
-            let applied = load_applied_index(&self.persist_dir.join("applied_index.state"))?;
-            changes = ownership::retry(self, applied)?;
+            changes = match ownership::retry(self) {
+                Ok(changes) => changes,
+                Err(err) => {
+                    let mut rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let from = rt.persisted_applied_index.saturating_add(1);
+                    let message = format!("index={from} ownership recovery: {err}");
+                    self.report_metadata_error(&mut rt, message, None);
+                    return Err(err);
+                }
+            };
         }
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
@@ -17023,7 +17036,7 @@ impl ShardRaftGroup {
                 pending_through = pending_through.max(last_idx);
                 if let Err(err) = staged.persist(self, last_idx, pending_through) {
                     let mut rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                    rt.ownership_pending_through = pending_through;
+                    staged.keep(&mut rt, pending_through);
                     let message = format!("index={last_idx} ownership sidecars: {err}");
                     self.report_metadata_error(&mut rt, message, halted_err.as_ref());
                     return Err(err);
@@ -17043,7 +17056,7 @@ impl ShardRaftGroup {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 if let Err(err) = rt.node.observe_higher_term(fence_term) {
-                    rt.ownership_pending_through = pending_through;
+                    staged.keep(&mut rt, pending_through);
                     let message = format!("index={fence_idx} fence term={fence_term}: {err}");
                     self.report_metadata_error(&mut rt, message, halted_err.as_ref());
                     return Err(err);
@@ -17068,7 +17081,7 @@ impl ShardRaftGroup {
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                rt.ownership_pending_through = pending_through;
+                staged.keep(&mut rt, pending_through);
                 let message = format!("index={last_idx} applied watermark: {err}");
                 self.report_metadata_error(&mut rt, message, halted_err.as_ref());
                 return Err(err);
@@ -17088,7 +17101,7 @@ impl ShardRaftGroup {
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                staged.publish(&mut rt);
+                staged.publish(&mut rt, last_idx);
                 rt.ownership_pending_through = pending_through;
                 record_applied(last_idx);
                 level_raised = rt.active_apply_level > start_apply_level;
