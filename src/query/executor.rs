@@ -127067,6 +127067,10 @@ fn try_vectorized_span_aggregation(
     let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
     // Read once here and used by the segment workers.
     let keep_earlier_sql = log_entry_keeps_earlier_sql();
+    // Such an entry keeps the sum of a segment modulo 2^64.
+    let int_sum = move |sum: u128| -> f64 {
+        if keep_earlier_sql { sum as u64 as f64 } else { sum as f64 }
+    };
     use crate::query::simd::{
         simd_agg_f64_masked, simd_bitmask_and, simd_bitmask_popcnt, simd_min_max_f64, simd_sum_f64,
     };
@@ -130740,34 +130744,34 @@ fn try_vectorized_span_aggregation(
                                     }
                                     "duration_ns" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "duration_ms" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.sum_unmasked() as f64 / 1e6;
+                                            *s += int_sum(v.sum_unmasked()) / 1e6;
                                         }
                                     }
                                     "input_tokens" => {
                                         if let Some(ref v) = proj.input_tokens {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "output_tokens" => {
                                         if let Some(ref v) = proj.output_tokens {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "cache_read_tokens" => {
                                         if let Some(ref v) = proj.cache_read_tokens {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "total_tokens" => {
                                         if let (Some(a), Some(b)) =
                                             (&proj.input_tokens, &proj.output_tokens)
                                         {
-                                            *s += (a.sum_unmasked() + b.sum_unmasked()) as f64;
+                                            *s += int_sum(a.sum_unmasked() + b.sum_unmasked());
                                         }
                                     }
                                     _ => {
@@ -130786,35 +130790,36 @@ fn try_vectorized_span_aggregation(
                                     }
                                     "duration_ns" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "duration_ms" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.agg_masked(mask).0 as f64 / 1e6;
+                                            *s += int_sum(v.agg_masked(mask).0) / 1e6;
                                         }
                                     }
                                     "input_tokens" => {
                                         if let Some(ref v) = proj.input_tokens {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "output_tokens" => {
                                         if let Some(ref v) = proj.output_tokens {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "cache_read_tokens" => {
                                         if let Some(ref v) = proj.cache_read_tokens {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "total_tokens" => {
                                         if let (Some(a), Some(b)) =
                                             (&proj.input_tokens, &proj.output_tokens)
                                         {
-                                            *s += (a.agg_masked(mask).0 + b.agg_masked(mask).0)
-                                                as f64;
+                                            *s += int_sum(
+                                                a.agg_masked(mask).0 + b.agg_masked(mask).0,
+                                            );
                                         }
                                     }
                                     _ => {
@@ -130846,29 +130851,29 @@ fn try_vectorized_span_aggregation(
                                     }
                                     "duration_ns" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "duration_ms" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.sum_unmasked() as f64 / 1e6;
+                                            *s += int_sum(v.sum_unmasked()) / 1e6;
                                         }
                                     }
                                     "input_tokens" => {
                                         if let Some(ref v) = proj.input_tokens {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "output_tokens" => {
                                         if let Some(ref v) = proj.output_tokens {
-                                            *s += v.sum_unmasked() as f64;
+                                            *s += int_sum(v.sum_unmasked());
                                         }
                                     }
                                     "total_tokens" => {
                                         if let (Some(a), Some(b)) =
                                             (&proj.input_tokens, &proj.output_tokens)
                                         {
-                                            *s += (a.sum_unmasked() + b.sum_unmasked()) as f64;
+                                            *s += int_sum(a.sum_unmasked() + b.sum_unmasked());
                                         }
                                     }
                                     _ => {
@@ -130887,30 +130892,31 @@ fn try_vectorized_span_aggregation(
                                     }
                                     "duration_ns" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "duration_ms" => {
                                         if let Some(ref v) = proj.duration_ns {
-                                            *s += v.agg_masked(mask).0 as f64 / 1e6;
+                                            *s += int_sum(v.agg_masked(mask).0) / 1e6;
                                         }
                                     }
                                     "input_tokens" => {
                                         if let Some(ref v) = proj.input_tokens {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "output_tokens" => {
                                         if let Some(ref v) = proj.output_tokens {
-                                            *s += v.agg_masked(mask).0 as f64;
+                                            *s += int_sum(v.agg_masked(mask).0);
                                         }
                                     }
                                     "total_tokens" => {
                                         if let (Some(a), Some(b)) =
                                             (&proj.input_tokens, &proj.output_tokens)
                                         {
-                                            *s += (a.agg_masked(mask).0 + b.agg_masked(mask).0)
-                                                as f64;
+                                            *s += int_sum(
+                                                a.agg_masked(mask).0 + b.agg_masked(mask).0,
+                                            );
                                         }
                                     }
                                     _ => {

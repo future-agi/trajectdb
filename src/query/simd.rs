@@ -235,25 +235,22 @@ unsafe fn min_max_f64_neon<const EARLIER: bool>(data: &[f64]) -> (f64, f64) {
     (mn, mx)
 }
 
-/// Vectorized sum of `u64` column using 4-way unrolled accumulators.
+/// Exact sum of a `u64` column. The low and high halves of the values are added in separate
+/// 64-bit lanes, which cannot overflow within one block, so the loop still vectorizes.
 #[inline]
-pub fn simd_sum_u64(data: &[u64]) -> u64 {
-    let mut s0 = 0u64;
-    let mut s1 = 0u64;
-    let mut s2 = 0u64;
-    let mut s3 = 0u64;
-    let (chunks, rem) = data.as_chunks::<4>();
-    for c in chunks {
-        s0 = s0.wrapping_add(c[0]);
-        s1 = s1.wrapping_add(c[1]);
-        s2 = s2.wrapping_add(c[2]);
-        s3 = s3.wrapping_add(c[3]);
+pub fn simd_sum_u64(data: &[u64]) -> u128 {
+    const BLOCK: usize = 1 << 20;
+    let mut total = 0u128;
+    for block in data.chunks(BLOCK) {
+        let mut lo = 0u64;
+        let mut hi = 0u64;
+        for &v in block {
+            lo += v & 0xFFFF_FFFF;
+            hi += v >> 32;
+        }
+        total += u128::from(lo) + (u128::from(hi) << 32);
     }
-    let mut sum = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
-    for &v in rem {
-        sum = sum.wrapping_add(v);
-    }
-    sum
+    total
 }
 
 /// Hardware SIMD `f64` comparison filter writing a 64-row packed bitmask (AVX2 / NEON / scalar).
@@ -340,8 +337,8 @@ pub fn simd_agg_f64_masked(data: &[f64], mask: &[u64]) -> (f64, f64, f64, u64) {
 
 /// Masked single-pass `u64` aggregation `(sum, min, max, count)` with dense-block SIMD acceleration.
 #[inline]
-pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
-    let mut sum = 0u64;
+pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u128, u64, u64, u64) {
+    let mut sum = 0u128;
     let mut mn = u64::MAX;
     let mut mx = 0u64;
     let mut cnt = 0u64;
@@ -353,7 +350,7 @@ pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
         let base = w_idx * 64;
         if word == u64::MAX && base + 64 <= n {
             let blk = &data[base..base + 64];
-            sum = sum.wrapping_add(simd_sum_u64(blk));
+            sum += simd_sum_u64(blk);
             for &v in blk {
                 if v < mn {
                     mn = v;
@@ -373,7 +370,7 @@ pub fn simd_agg_u64_masked(data: &[u64], mask: &[u64]) -> (u64, u64, u64, u64) {
                 break;
             }
             let v = data[idx];
-            sum = sum.wrapping_add(v);
+            sum += u128::from(v);
             if v < mn {
                 mn = v;
             }

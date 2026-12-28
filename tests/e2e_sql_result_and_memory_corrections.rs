@@ -563,6 +563,46 @@ fn min_and_max_of_the_cost_ignore_nan() {
     );
 }
 
+#[test]
+fn sums_of_integer_span_columns_do_not_wrap() {
+    let (_dir, db) = open("wide_sum");
+    db.ingest_spans(
+        (0..3)
+            .map(|i| Span {
+                start_ns: 1,
+                end_ns: i64::MAX as u64,
+                input_tokens: (1 << 62) + i,
+                output_tokens: 1 << 62,
+                ..span(i)
+            })
+            .collect(),
+    )
+    .unwrap();
+    let queries = [
+        ("SELECT sum(duration_ns) FROM spans", 3.0 * i64::MAX as f64),
+        ("SELECT avg(duration_ns) FROM spans", i64::MAX as f64),
+        ("SELECT sum(duration_ns) FROM spans WHERE input_tokens > 5", 3.0 * i64::MAX as f64),
+        ("SELECT sum(total_tokens) FROM spans", 6.0 * (1u64 << 62) as f64),
+        ("SELECT sum(total_tokens) FROM spans WHERE input_tokens > 5", 6.0 * (1u64 << 62) as f64),
+        ("SELECT sum(duration_ns) FROM spans GROUP BY kind", 3.0 * i64::MAX as f64),
+    ];
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.flush().unwrap();
+        }
+        for (sql, want) in queries {
+            let got = cell(&db, sql).as_f64().unwrap();
+            assert!((got / want - 1.0).abs() < 1e-12, "{stage}: {sql}: {got}, expected {want}");
+        }
+    }
+    // A log entry keeps the sum of a segment modulo 2^64.
+    let _entry = ApplyLevelScope::enter(3);
+    let kept = (3 * i64::MAX as u128) as u64 as f64;
+    for sql in [queries[0].0, queries[2].0] {
+        assert_eq!(cell(&db, sql).as_f64(), Some(kept), "{sql}");
+    }
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,
