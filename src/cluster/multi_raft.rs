@@ -9299,6 +9299,8 @@ struct ShardRaftRuntime {
     /// Durable applied index at which a fence or applied-watermark write last failed, with the
     /// time of its last log message (deduplicates retry-loop counter/log spam).
     metadata_error_at: Option<(u64, Instant)>,
+    /// A failed ownership transaction must replay through this index before snapshot export.
+    ownership_pending_through: u64,
     /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses.
     peer_supported_ops: HashMap<u64, Vec<String>>,
     /// Per-entry apply outcome digests of this replica and, while leader, the comparison with
@@ -10347,6 +10349,8 @@ fn run_before_any_policy_read_test_hook() {
 
 #[cfg(not(test))]
 fn run_before_any_policy_read_test_hook() {}
+
+mod ownership;
 
 struct ApplyEntryOutcome {
     applied_count: usize,
@@ -12167,6 +12171,17 @@ impl ShardRaftGroup {
         }
         // Activated replicated-entry features survive restarts, whatever the peers' liveness.
         let active_features = load_active_features(&persist_dir.join("features.state"))?;
+        let ownership_pending_through = ownership::recover(
+            &persist_dir,
+            cfg.shard_id,
+            load_key_ring.as_ref(),
+            persisted_applied,
+        )?;
+        if ownership_pending_through > max_known {
+            return Err(DbError::Corruption(
+                "ownership recovery requires unavailable committed log entries".into(),
+            ));
+        }
         Self::sync_mv_canonical_non_finite_mode(&cfg.db, &active_features, active_apply_level);
 
         // Seed applied_terms for any persisted entries <= persisted_applied
@@ -12265,6 +12280,14 @@ impl ShardRaftGroup {
                     &owned_traces,
                     kr,
                 )?;
+                if ownership_pending_through != 0 {
+                    ownership::keep_boundary(
+                        &persist_dir,
+                        cfg.shard_id,
+                        Some(kr),
+                        ownership_pending_through,
+                    )?;
+                }
             }
             if !tde_marker_path.exists() {
                 atomic_write_file(&tde_marker_path, b"TDE1\n")?;
@@ -12347,12 +12370,12 @@ impl ShardRaftGroup {
                         persisted_applied,
                     );
                     if !rebuilt.is_empty() {
-                        let _ = persist_owned_keys(
+                        persist_owned_keys(
                             &persist_dir.join("owned_keys.state"),
                             cfg.shard_id,
                             &rebuilt,
                             effective_kr,
-                        );
+                        )?;
                     }
                     rebuilt
                 }
@@ -12388,7 +12411,18 @@ impl ShardRaftGroup {
             effective_kr,
         )?
         .unwrap_or_default();
+        let old_scope_size = tombstone_traces.len();
         tombstone_traces.extend(owned_traces.iter().copied());
+        if tombstone_traces.len() != old_scope_size {
+            // A legacy or interrupted prior write may have recorded just live ownership.
+            // Retain the historical scope durably before any replay can remove a trace.
+            persist_owned_traces(
+                &persist_dir.join("tombstone_traces.state"),
+                cfg.shard_id,
+                &tombstone_traces,
+                effective_kr,
+            )?;
+        }
 
         let now = Instant::now();
         let seed = cfg
@@ -12454,6 +12488,7 @@ impl ShardRaftGroup {
             snapshot_sending: HashSet::new(),
             peer_snapshot_repair_wait_logged: HashMap::new(),
             metadata_error_at: None,
+            ownership_pending_through,
             peer_supported_ops: HashMap::new(),
             apply_results: ApplyResultsState::new(apply_results_floor),
             active_features,
@@ -14738,6 +14773,8 @@ impl ShardRaftGroup {
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
                         )?;
+                        ownership::clear(&self.persist_dir)?;
+                        rt.ownership_pending_through = 0;
                         self.clear_delete_subquery_cache()?;
                         clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                         rt.active_apply_level = next_level;
@@ -15740,6 +15777,8 @@ impl ShardRaftGroup {
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
                     )?;
+                    ownership::clear(&self.persist_dir)?;
+                    rt.ownership_pending_through = 0;
                     self.clear_delete_subquery_cache()?;
                     clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                     rt.active_apply_level = next_level;
@@ -16820,9 +16859,15 @@ impl ShardRaftGroup {
         let mut applied_errors_batch: Vec<(u64, AppliedEntryError)> = Vec::new();
         let mut applied_http_responses_batch: Vec<(u64, (u16, Vec<u8>))> = Vec::new();
         let mut applied_replays_batch: Vec<(u64, bool)> = Vec::new();
-        let mut added_traces: Vec<TraceId> = Vec::new();
-        let mut removed_traces: Vec<TraceId> = Vec::new();
-        let mut added_keys: Vec<String> = Vec::new();
+        let mut changes = ownership::Changes::default();
+        let mut pending_through = {
+            let rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            rt.ownership_pending_through
+        };
+        if pending_through != 0 {
+            let applied = load_applied_index(&self.persist_dir.join("applied_index.state"))?;
+            ownership::recover(&self.persist_dir, self.shard_id, self.key_ring.as_ref(), applied)?;
+        }
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
         // Record the highest committed migration index under `apply_lock` before executing any
@@ -16896,11 +16941,11 @@ impl ShardRaftGroup {
                     {
                         max_fence_bump = Some((entry.index, bt));
                     }
-                    added_traces.extend(outcome.added_traces);
-                    if let Some(del_tid) = outcome.removed_trace {
-                        removed_traces.push(del_tid);
-                    }
-                    added_keys.extend(outcome.touched_keyed);
+                    changes.record(
+                        outcome.added_traces,
+                        outcome.removed_trace,
+                        outcome.touched_keyed,
+                    );
                     if let Some(app_err) = outcome.apply_error {
                         MULTI_RAFT_APPLY_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
                         eprintln!(
@@ -16931,105 +16976,20 @@ impl ShardRaftGroup {
         }
 
         if last_idx > 0 {
-            let active_enc = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
-            let (
-                delta_added,
-                delta_removed,
-                full_owned_for_enc,
-                tomb_delta_added,
-                full_tomb_for_enc,
-                delta_added_keys,
-            ) = if !added_traces.is_empty()
-                || !removed_traces.is_empty()
-                || !added_keys.is_empty()
-            {
-                let mut rt = self
-                    .runtime
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let mut new_adds = Vec::new();
-                let mut new_removes = Vec::new();
-                let mut new_tomb_adds = Vec::new();
-                for tid in &added_traces {
-                    if rt.owned_traces.insert(*tid) {
-                        new_adds.push(*tid);
-                    }
-                    if rt.tombstone_traces.insert(*tid) {
-                        new_tomb_adds.push(*tid);
-                    }
-                }
-                for tid in &removed_traces {
-                    if rt.owned_traces.remove(tid) {
-                        new_removes.push(*tid);
-                    }
-                }
-                let mut new_key_adds = Vec::new();
-                for key in &added_keys {
-                    if rt.owned_keys.insert(key.clone()) {
-                        new_key_adds.push(key.clone());
-                    }
-                }
-                let snap = if active_enc && (!new_adds.is_empty() || !new_removes.is_empty()) {
-                    Some(rt.owned_traces.clone())
-                } else {
-                    None
-                };
-                let tomb_snap = if active_enc && !new_tomb_adds.is_empty() {
-                    Some(rt.tombstone_traces.clone())
-                } else {
-                    None
-                };
-                (
-                    new_adds,
-                    new_removes,
-                    snap,
-                    new_tomb_adds,
-                    tomb_snap,
-                    new_key_adds,
-                )
-            } else {
-                (Vec::new(), Vec::new(), None, Vec::new(), None, Vec::new())
+            let encrypted = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
+            let staged = {
+                let rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                changes.stage(&rt, encrypted)
             };
-            // Crash-safe persistence BEFORE persisting `applied_index.state`!
-            // When KMS at-rest encryption is active, `owned_traces.state` and
-            // `tombstone_traces.state` are rewritten as authenticated AEAD envelopes and
-            // `owned_keys.state` appends a length-prefixed `OKD1` AEAD delta frame so ZERO
-            // plaintext identifiers touch disk without O(N) rewrites per applied key.
-            if let Some(ref full_owned) = full_owned_for_enc {
-                persist_owned_traces(
-                    &self.persist_dir.join("owned_traces.state"),
-                    self.shard_id,
-                    full_owned,
-                    self.key_ring.as_ref(),
-                )?;
-            } else if !delta_added.is_empty() || !delta_removed.is_empty() {
-                append_owned_traces_delta(
-                    &self.persist_dir.join("owned_traces.state"),
-                    &delta_added,
-                    &delta_removed,
-                )?;
-            }
-            if let Some(ref full_tomb) = full_tomb_for_enc {
-                persist_owned_traces(
-                    &self.persist_dir.join("tombstone_traces.state"),
-                    self.shard_id,
-                    full_tomb,
-                    self.key_ring.as_ref(),
-                )?;
-            } else if !tomb_delta_added.is_empty() {
-                append_owned_traces_delta(
-                    &self.persist_dir.join("tombstone_traces.state"),
-                    &tomb_delta_added,
-                    &[],
-                )?;
-            }
-            if !delta_added_keys.is_empty() {
-                append_owned_keys_delta(
-                    &self.persist_dir.join("owned_keys.state"),
-                    self.shard_id,
-                    &delta_added_keys,
-                    self.key_ring.as_ref(),
-                )?;
+            if staged.has_changes() {
+                pending_through = pending_through.max(last_idx);
+                if let Err(err) = staged.persist(self, last_idx, pending_through) {
+                    let mut rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    rt.ownership_pending_through = pending_through;
+                    let message = format!("index={last_idx} ownership sidecars: {err}");
+                    self.report_metadata_error(&mut rt, message, halted_err.as_ref());
+                    return Err(err);
+                }
             }
             // A committed fence must be durable in `raft_meta.state` before its applied
             // watermark. If either write fails, return before publishing the
@@ -17045,6 +17005,7 @@ impl ShardRaftGroup {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 if let Err(err) = rt.node.observe_higher_term(fence_term) {
+                    rt.ownership_pending_through = pending_through;
                     let message = format!("index={fence_idx} fence term={fence_term}: {err}");
                     self.report_metadata_error(&mut rt, message, halted_err.as_ref());
                     return Err(err);
@@ -17069,21 +17030,29 @@ impl ShardRaftGroup {
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                rt.ownership_pending_through = pending_through;
                 let message = format!("index={last_idx} applied watermark: {err}");
                 self.report_metadata_error(&mut rt, message, halted_err.as_ref());
                 return Err(err);
+            }
+            if pending_through != 0 && last_idx >= pending_through {
+                // The durable watermark supersedes this journal, even if cleanup is interrupted.
+                let _ = ownership::clear(&self.persist_dir);
+                pending_through = 0;
             }
             if last_applied_was_migration {
                 let _ = fs::remove_file(self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE));
             }
             self.prune_delete_subquery_cache_through(last_idx);
-            record_applied(last_idx);
             self.record_observed_term(max_effective_term, leader_id, last_idx);
             {
                 let mut rt = self
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                staged.publish(&mut rt);
+                rt.ownership_pending_through = pending_through;
+                record_applied(last_idx);
                 level_raised = rt.active_apply_level > start_apply_level;
                 let prev_wake = rt.results_wake_through;
                 rt.persisted_applied_index = rt.persisted_applied_index.max(last_idx);
@@ -38424,10 +38393,7 @@ fn append_owned_traces_delta(
         buf.push_str(&t.to_hex());
         buf.push('\n');
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(buf.as_bytes())?;
-    f.sync_data()?;
-    Ok(())
+    ownership::append(path, buf.as_bytes())
 }
 
 fn load_owned_traces(
@@ -38466,21 +38432,25 @@ fn load_owned_traces(
             DbError::Corruption(format!("corrupt UTF-8 in owned_traces.state: {e}"))
         })?;
         let mut set = HashSet::new();
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(DbError::Corruption(format!(
+                "incomplete ownership record in {}: reconcile this shard before reopening",
+                path.display()
+            )));
+        }
         for line in text.lines() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
+            let hex = line.strip_prefix(['+', '-']).unwrap_or(line);
+            if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(DbError::Corruption(format!(
+                    "invalid ownership record in {}",
+                    path.display()
+                )));
             }
-            if let Some(hex) = t.strip_prefix('+') {
-                if !hex.is_empty() {
-                    set.insert(TraceId::parse_flexible(hex)?);
-                }
-            } else if let Some(hex) = t.strip_prefix('-') {
-                if !hex.is_empty() {
-                    set.remove(&TraceId::parse_flexible(hex)?);
-                }
+            let id = TraceId::from_hex(hex)?;
+            if line.starts_with('-') {
+                set.remove(&id);
             } else {
-                set.insert(TraceId::parse_flexible(t)?);
+                set.insert(id);
             }
         }
         Ok(Some(set))
@@ -38655,18 +38625,12 @@ fn append_owned_keys_delta(
         }
         let mut plain = buf.into_bytes();
         let frame = seal_owned_keys_frame(shard_id, &mut plain, kr)?;
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-        f.write_all(&frame)?;
-        f.sync_data()?;
-        return Ok(());
+        return ownership::append(path, &frame);
     }
     if !path.exists() || fs::metadata(path).is_ok_and(|m| m.len() == 0) {
         return atomic_write_file(path, buf.as_bytes());
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(buf.as_bytes())?;
-    f.sync_data()?;
-    Ok(())
+    ownership::append(path, buf.as_bytes())
 }
 
 fn load_owned_keys(
@@ -40098,6 +40062,7 @@ fn compact_snapshot_io(
                         .into(),
                 ));
             }
+            ownership::check_compaction(&rt)?;
             let target_idx = rt.persisted_applied_index.min(rt.node.commit_index);
             // Only activations the snapshot covers travel with it.
             let active_features: BTreeMap<String, u64> = rt
@@ -40876,6 +40841,7 @@ fn compact_snapshot_io(
                     .into(),
             ));
         }
+        ownership::check_compaction(&rt)?;
         if target_idx <= rt.node.snapshot_index {
             return Ok(rt.node.snapshot_index);
         }
@@ -41656,6 +41622,167 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ownership_order_matches_split_replay_and_snapshot_install() -> Result<()> {
+        for level in 1..=3 {
+            for split in [false, true] {
+                let root = temp_dir("ownership_order");
+                let (db, leader, term) = open_test_leader_at_level(&root.join("leader"), level)?;
+                let tid = TraceId::new_random();
+                let span = |name: &str| Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    start_ns: now_unix_nanos(),
+                    ..Span::default()
+                };
+                let first = span("original");
+                let last = span("replacement");
+                let delete = || MultiRaftCmd::DeleteByFilter {
+                    fencing_term: term,
+                    trace_id: Some(tid.to_hex()),
+                    user_id: None,
+                };
+                for cmd in [
+                    MultiRaftCmd::from_spans(term, std::slice::from_ref(&first)),
+                    delete(),
+                    MultiRaftCmd::from_spans(term, std::slice::from_ref(&last)),
+                ] {
+                    let mut rt = leader.runtime.lock().unwrap();
+                    let idx = rt.node.propose(cmd.to_log_bytes(level))?;
+                    rt.node.commit_index = idx;
+                    drop(rt);
+                    if split {
+                        leader.apply_committed()?;
+                    }
+                }
+                if !split {
+                    let (_, cut) = leader.apply_committed_pass()?;
+                    assert!(!cut, "the three transitions must fit in a single pass");
+                }
+                assert_eq!(leader.owned_traces(), HashSet::from([tid]));
+                assert!(leader.runtime.lock().unwrap().tombstone_traces.contains(&tid));
+                assert_eq!(db.get_trace_spans(&tid)?.len(), 1);
+                let at = leader.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+                assert_eq!(at, manifest.applied_index);
+                let (fdb, follower) = open_test_follower_at_level(&root.join("follower"), level)?;
+                if split {
+                    fdb.ingest_spans_lww_trusted(vec![first])?;
+                }
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.last_applied_index(), at);
+                let actual = fdb.get_trace_spans(&tid)?;
+                assert_eq!(actual.len(), 1);
+                assert_eq!(actual[0].span_id, last.span_id);
+                assert_eq!(actual[0].name, "replacement");
+                commit_cmd_at_level(&leader, level, delete())?;
+                assert!(!leader.owned_traces().contains(&tid));
+                assert!(leader.runtime.lock().unwrap().tombstone_traces.contains(&tid));
+                drop((db, leader, fdb, follower));
+                let (_, reopened, _) = open_test_leader_at_level(&root.join("leader"), level)?;
+                assert!(!reopened.owned_traces().contains(&tid));
+                assert!(reopened.runtime.lock().unwrap().tombstone_traces.contains(&tid));
+                drop(reopened);
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_sidecars_retry_before_publication_and_after_reopen() -> Result<()> {
+        for encrypted in [false, true] {
+            for fail in [1, 2, 3] {
+                for restart in [false, true] {
+                    let root = temp_dir("ownership_io");
+                    let kr = encrypted.then(|| KeyRing::new(1, [0x3D; 32]));
+                    let open = || -> Result<Arc<ShardRaftGroup>> {
+                        let mut db_cfg = test_fast_db_cfg(&root.join("db"));
+                        db_cfg.key_ring = kr.clone();
+                        let db = Arc::new(TrajectDb::open(db_cfg)?);
+                        let peers = HashMap::from([(2, "127.0.0.1:19991".to_string())]);
+                        let mut cfg = ShardRaftConfig::new(
+                            0, 1, "127.0.0.1:0", peers, root.join("raft"), db,
+                        );
+                        cfg.key_ring = kr.clone();
+                        cfg.snapshot_threshold = 0;
+                        ShardRaftGroup::open(cfg)
+                    };
+                    let mut g = open()?;
+                    let term = {
+                        let mut rt = g.runtime.lock().unwrap();
+                        rt.node.start_election()?;
+                        let term = rt.node.current_term;
+                        assert!(rt.node.handle_vote_response(2, &RequestVoteResp {
+                            term, vote_granted: true,
+                        })?);
+                        rt.on_became_leader()?;
+                        rt.node.commit_index = rt.node.last_log_index();
+                        term
+                    };
+                    g.apply_committed()?;
+                    let old = g.last_applied_index();
+                    let trace_id = TraceId::new_random();
+                    let sp = Span {
+                        trace_id,
+                        span_id: SpanId::new_random(),
+                        start_ns: now_unix_nanos(),
+                        name: "durable".into(),
+                        ..Span::default()
+                    };
+                    let at = {
+                        let mut rt = g.runtime.lock().unwrap();
+                        let cmd = MultiRaftCmd::from_spans(term, &[sp]);
+                        let idx = rt.node.propose(cmd.to_bytes())?;
+                        rt.node.commit_index = idx;
+                        idx
+                    };
+                    if fail == 3 {
+                        g.test_fail_next_persist_applied_index.store(true, Ordering::Release);
+                    } else {
+                        ownership::FAIL_STEP.set(fail);
+                    }
+                    assert!(g.apply_committed().is_err());
+                    assert_eq!(g.last_applied_index(), old);
+                    assert!(!g.owned_traces().contains(&trace_id));
+                    assert!(!g.runtime.lock().unwrap().tombstone_traces.contains(&trace_id));
+                    assert!(ownership::check_compaction(&g.runtime.lock().unwrap()).is_err());
+                    let dir = g.persist_dir.clone();
+                    assert_eq!(load_applied_index(&dir.join("applied_index.state"))?, old);
+                    assert_eq!(is_aead_envelope(&fs::read(dir.join("ownership_pending.state"))?), encrypted);
+                    if restart {
+                        drop(g);
+                        g = open()?;
+                        assert!(!g.owned_traces().contains(&trace_id));
+                        assert!(ownership::check_compaction(&g.runtime.lock().unwrap()).is_err());
+                        let mut rt = g.runtime.lock().unwrap();
+                        assert_eq!(rt.node.last_log_index(), at);
+                        rt.node.commit_index = at;
+                    }
+                    g.apply_committed()?;
+                    assert_eq!(g.last_applied_index(), at);
+                    assert!(g.owned_traces().contains(&trace_id));
+                    assert!(!dir.join("ownership_pending.state").exists());
+                    for file in ["owned_traces.state", "tombstone_traces.state"] {
+                        assert_eq!(load_owned_traces(&dir.join(file), 0, kr.as_ref())?,
+                            Some(HashSet::from([trace_id])));
+                    }
+                    drop(g);
+                    fs::remove_file(dir.join("tombstone_traces.state"))?;
+                    let next = open()?;
+                    assert_eq!(load_owned_traces(&dir.join("tombstone_traces.state"), 0, kr.as_ref())?,
+                        Some(HashSet::from([trace_id])));
+                    assert!(next.owned_traces().contains(&trace_id));
+                    drop(next);
+                    let _ = fs::remove_dir_all(root);
+                }
+            }
+        }
+        Ok(())
+    }
+
 
     fn purge_test_group(dir: &std::path::Path) -> Result<Arc<ShardRaftGroup>> {
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
