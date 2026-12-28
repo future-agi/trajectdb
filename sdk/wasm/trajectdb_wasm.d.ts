@@ -826,6 +826,11 @@ export class TrajectEdgeInstance {
     values: ArrayLike<number>
   ): { ok: boolean };
 
+  /**
+   * Trace ids that match a pattern such as `llm -> tool:bash`. Here `->` means "later in the
+   * trace"; the server uses `>>` for that and `->` for the very next span. Server operators (`>>`,
+   * `TOOL(name)`, `{>=3}`) throw. Write a name that contains `(` or `{` as `name:...`.
+   */
   matchTrajectory(pattern: string): string[];
   detectAgentLoops(minRepeats?: number): EdgeLoopFinding[];
   kvCacheStats(): EdgeKvCacheStats;

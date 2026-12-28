@@ -273,6 +273,8 @@ void traject_edge_close(TrajectEdgeHandle *handle);
  * - `"ingest_sensor_frame"`     : Lossless temporal float-XOR + RLE robotics sensor ring ingest
  * - `"get_sensor_frames"`       : Reconstruct lossless robotics sensor frames
  * - `"match_trajectory"`        : Match `->` step/tool/kind trajectory pattern across local traces
+ *   Here `->` means "later in the trace". The server uses `>>` for that and `->` for the very next span.
+ *   Server operators (`>>`, `TOOL(name)`, `{>=3}`) are an error. Write a name with `(` or `{` as `name:...`.
  * - `"detect_agent_loops"`      : On-device infinite agent tool/step loop detector
  * - `"kv_cache_stats"`          : Exact KV-cache reuse ratio & cache-bust cliff report
  * - `"dedup_stats"`             : Universal deduplication metrics across all 6 storage layers

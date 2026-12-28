@@ -4268,7 +4268,12 @@ impl TrajectEdgeDb {
     }
 
     /// Match `->` step/tool/kind sequences across local traces (e.g. `"llm -> tool:search -> error"`).
-    pub fn match_trajectory(&self, pattern: &str) -> Vec<String> {
+    ///
+    /// Here `->` means "later in the trace", with any number of spans in between. The server
+    /// writes that as `>>` and uses `->` for the very next span. Server operators (`>>`,
+    /// `TOOL(name)` and repeat counts such as `{>=3}`) are refused with an error. A name that
+    /// contains `(` or `{` is written as `name:...` or `tool:...`.
+    pub fn match_trajectory(&self, pattern: &str) -> Result<Vec<String>> {
         let mut steps: Vec<&str> = Vec::new();
         let pb = pattern.as_bytes();
         let mut start = 0usize;
@@ -4277,6 +4282,7 @@ impl TrajectEdgeDb {
             if pb[i] == b'-' && pb[i + 1] == b'>' {
                 let seg = pattern[start..i].trim();
                 if !seg.is_empty() {
+                    refuse_server_operator(seg)?;
                     steps.push(seg);
                 }
                 i += 2;
@@ -4287,10 +4293,11 @@ impl TrajectEdgeDb {
         }
         let tail = pattern[start..].trim();
         if !tail.is_empty() {
+            refuse_server_operator(tail)?;
             steps.push(tail);
         }
         if steps.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut matched = Vec::new();
         for trace_id in self.trace_spans.keys() {
@@ -4307,7 +4314,7 @@ impl TrajectEdgeDb {
             }
         }
         heapsort_ord(&mut matched);
-        matched
+        Ok(matched)
     }
 
     /// Detect on-device infinite agent tool/step loops (direct repeats and period-2/3 cycles).
@@ -10641,6 +10648,43 @@ fn j_strict_opt_str<'a>(val: &'a JsonValue, k: &str) -> Result<Option<&'a str>> 
     }
 }
 
+/// Refuse a trajectory step that uses pattern syntax of the server.
+#[inline(never)]
+fn refuse_server_operator(step: &str) -> Result<()> {
+    let b = step.as_bytes();
+    let is_open = |c: &u8| matches!(c, b'(' | b'{');
+    let found = if b.windows(2).any(|w| w == b">>") {
+        ">>"
+    } else if let Some(at) = b.iter().position(|c| is_open(c) || *c == b':')
+        && is_open(&b[at])
+    {
+        &step[at..=at]
+    } else if ends_with_repeat_count(b) {
+        "{"
+    } else {
+        return Ok(());
+    };
+    Err(qparse(&concat2(
+        &concat2("operator '", found),
+        "' is not supported in an edge trajectory; use steps such as llm -> tool:bash, and write \
+         a name with ( or { as name:... or tool:...",
+    )))
+}
+
+/// `{3}`, `{>=3}` or `{==3}` at the end, with optional spaces inside.
+fn ends_with_repeat_count(step: &[u8]) -> bool {
+    let Some(rest) = step.strip_suffix(b"}") else {
+        return false;
+    };
+    let Some(open) = rest.iter().rposition(|c| *c == b'{') else {
+        return false;
+    };
+    let count = rest[open + 1..].trim_ascii();
+    let count = count.strip_prefix(b"==").or(count.strip_prefix(b">=")).unwrap_or(count);
+    let digits = count.trim_ascii();
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
 #[inline(never)]
 fn parse_rehydrate_mode(mode: &str) -> Result<EdgeRehydrateMode> {
     let trimmed = mode.trim();
@@ -13731,7 +13775,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.match_trajectory("llm -> tool:motor_move"),
+            db.match_trajectory("llm -> tool:motor_move").unwrap(),
             vec!["tr-good".to_string()]
         );
         let loops = db.detect_agent_loops(3);

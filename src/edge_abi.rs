@@ -1941,7 +1941,7 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             Ok(JsonValue::Object(m))
         }
         "match_trajectory" => {
-            let traces = db.match_trajectory(j_str_req(req, "pattern")?);
+            let traces = db.match_trajectory(j_str_req(req, "pattern")?)?;
             let mut m = BTreeMap::new();
             j_set(&mut m, "traces", j_str_arr(&traces));
             Ok(JsonValue::Object(m))
