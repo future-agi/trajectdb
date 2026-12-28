@@ -20588,7 +20588,7 @@ fn handle_admin_record_migration(
     // The statements below run as replicated apply, which skips the per-statement intent, so the
     // whole migration takes one intent before anything runs. Applying a replicated
     // copy of this request skips it, as any replicated apply does.
-    if let Err(e) = db.require_audit_intent(role, &format!("migration.record:{version}")) {
+    if let Err(e) = db.require_operation_intent(role, "migration.record") {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
 
@@ -22759,9 +22759,7 @@ fn handle_admin_rollback_migration(
         let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
             return HttpResponse::error_json(500, "migration execution lock poisoned");
         };
-        if let Err(e) =
-            db.require_audit_intent(role, &format!("migration.clear_progress:{version}"))
-        {
+        if let Err(e) = db.require_operation_intent(role, "migration.clear_progress") {
             return HttpResponse::error_json(e.http_status(), &e.to_string());
         }
         // The progress is local to each node and is never read or written while a replicated
@@ -22792,7 +22790,7 @@ fn handle_admin_rollback_migration(
         return HttpResponse::error_json(500, "migration execution lock poisoned");
     };
     // One intent before any inverse statement runs or the record is removed.
-    if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
+    if let Err(e) = db.require_operation_intent(role, "migration.rollback") {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
     let mig_handle = crate::cluster::multi_raft::current_raft_apply_migration_handle();

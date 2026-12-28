@@ -11784,7 +11784,7 @@ impl TrajectDb {
             }
             // The statements run as replicated apply, which skips the per-statement intent, so
             // each migration takes one intent before its first statement.
-            self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
+            self.require_operation_intent(role, "migration.apply")?;
             let t0 = Instant::now();
             let stmts = if legacy_migration_split {
                 split_sql_statements(&mig.sql)

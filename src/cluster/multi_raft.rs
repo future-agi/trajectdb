@@ -185,6 +185,11 @@ const PROPOSE_DEFINITE_ERROR_CLASS: &str = "deterministic_client";
 /// `error_class` the `/propose` handler sets on a 404 for a command the leader refused before
 /// appending it while its catalog may lag. Nothing was appended; the router retries.
 const PROPOSE_NOT_PROPOSED_ERROR_CLASS: &str = "not_proposed";
+/// `error_class` the `/propose` handler sets on a 500 for a command the leader refused before
+/// appending it because its audit ledger needs an operator. Nothing was appended, and sending the
+/// command again cannot succeed before the ledger is repaired. An earlier release's router does
+/// not know the class and reports the outcome as unknown, as it does for every 500.
+const PROPOSE_AUDIT_REFUSED_ERROR_CLASS: &str = "audit_unavailable";
 /// Message prefix `send_propose` puts on the error for a [`PROPOSE_NOT_PROPOSED_ERROR_CLASS`]
 /// answer, so the router retries it without counting it as an attempt that may have committed.
 const PROPOSE_NOT_PROPOSED_PREFIX: &str = "propose refused before the log, retrying: ";
@@ -3080,6 +3085,9 @@ struct ClassifiedProposal {
     /// Active apply level observed under the leader's runtime lock when refusing a proposal with
     /// [`CHAT_INPUT_LEVEL_MISMATCH_REASON`].
     chat_input_mismatch_apply_level: Option<u32>,
+    /// The audit intent of a committed role-less command. Its number goes into the
+    /// `multi_raft.roleless_commit` record of the `/propose` handler.
+    roleless_intent: Option<crate::engine::audit::RecordedIntent>,
 }
 
 /// Text of the refusal a leader returns while it has not applied a schema change it appended
@@ -12072,6 +12080,9 @@ enum LocalProposeResult {
         term: u64,
         span_count: usize,
         http_idemp: Option<(String, u64)>,
+        /// The audit intent recorded for this entry, whose outcome is recorded once the entry
+        /// has committed.
+        audit_intent: Option<crate::engine::audit::RecordedIntent>,
     },
     Replayed(ProposeReceipt),
     NotLeader(NotLeader),
@@ -22259,10 +22270,10 @@ impl ShardRaftGroup {
     /// ([`catalog_change_wait_within`]), so that the leader answers before the router stops
     /// waiting for the reply.
     ///
-    /// It also reports how far the command got: `reached_log` is set just before the command is
-    /// handed to the Raft log. An error returned while it is still `false` is the leader's own
-    /// refusal of the command; nothing was appended, so the refusal is the definite answer and a
-    /// retry of the same command gets it again.
+    /// It also reports how far the command got: `reached_log` is set when the command is in the
+    /// Raft log, or when an append failed in a way that can leave it there. An error returned
+    /// while it is still `false` proves that nothing was appended: the leader refused the command,
+    /// or its append failed and was taken back.
     #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within(
         &self,
@@ -22293,6 +22304,8 @@ impl ShardRaftGroup {
         )
     }
 
+    /// Propose `cmd` once its checks pass, and close its audit intent when nothing was appended.
+    /// An intent without an outcome record belongs to an entry that is in the log, or may be.
     #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within_with_hints(
         &self,
@@ -22309,6 +22322,58 @@ impl ShardRaftGroup {
         reached_log: &mut bool,
         enable_http_idemp: bool,
         chat_input_mismatch_apply_level: &mut Option<u32>,
+    ) -> Result<LocalProposeResult> {
+        let mut intent = None;
+        let mut result = self.propose_cmd_local_with_intent(
+            cmd,
+            expected_fencing_term,
+            expected_spans_clear_apply_level,
+            expected_chat_input_level,
+            issuer,
+            rpc_omitted_start_hints,
+            catalog_wait,
+            propose_deadline,
+            proposal_budget,
+            leader_trial,
+            reached_log,
+            enable_http_idemp,
+            chat_input_mismatch_apply_level,
+            &mut intent,
+        );
+        match &mut result {
+            Ok(LocalProposeResult::Appended { audit_intent, .. }) => *audit_intent = intent,
+            _ if *reached_log => {}
+            _ => {
+                if let Some(intent) = intent {
+                    let resource =
+                        format!("shard={} intent={} not appended", self.shard_id, intent.number());
+                    intent.record_outcome(&self.db, &resource, "error");
+                }
+            }
+        }
+        result
+    }
+
+    /// [`Self::propose_cmd_local_within_with_hints`] without the end of the audit intent.
+    /// `audit_intent` holds the intent once it is recorded, so a second pass after a level change
+    /// or a promote scan does not record another one.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_cmd_local_with_intent(
+        &self,
+        cmd: MultiRaftCmd,
+        expected_fencing_term: Option<u64>,
+        expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
+        issuer: Option<&ProposalIssuer>,
+        rpc_omitted_start_hints: &[(usize, bool)],
+        catalog_wait: Duration,
+        propose_deadline: Instant,
+        proposal_budget: Option<(Instant, Duration)>,
+        leader_trial: bool,
+        reached_log: &mut bool,
+        enable_http_idemp: bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
+        audit_intent: &mut Option<crate::engine::audit::RecordedIntent>,
     ) -> Result<LocalProposeResult> {
         // Compute ONE end time and ONE scan budget for the whole request so neither a level
         // change nor a promote scan re-check can grant a fresh budget.
@@ -22364,6 +22429,7 @@ impl ShardRaftGroup {
                 source_rows.as_ref(),
                 &mut level_changed,
                 chat_input_mismatch_apply_level,
+                audit_intent,
             );
             if level_changed
                 && !*reached_log
@@ -22523,6 +22589,7 @@ impl ShardRaftGroup {
         source_rows: Option<&lake_admission::SourceRows>,
         apply_level_changed: &mut bool,
         chat_input_mismatch_apply_level: &mut Option<u32>,
+        audit_intent: &mut Option<crate::engine::audit::RecordedIntent>,
     ) -> Result<LocalProposeStep> {
         // Hard-reject stale explicit fencing token EVEN on followers!
         if let Some(ft) = expected_fencing_term {
@@ -22709,6 +22776,9 @@ impl ShardRaftGroup {
         let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
         let mut needs_promote_scan: Option<(String, String, u32, bool, Vec<TraceId>)> = None;
         let mut collected_prepared = CollectedPreparedStatements::default();
+        // The audit intent of a mutation, recorded after the last check below. Span batches and
+        // rows sent as rows take none.
+        let mut pending_intent: Option<crate::engine::audit::PendingIntent> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -22998,6 +23068,12 @@ impl ShardRaftGroup {
                     geo_overlay_spans.extend(bspans);
                     geo_precheck_branch_ops = ddl_branch_ops;
                 }
+                pending_intent = crate::engine::audit::PendingIntent::for_statement(
+                    &self.db,
+                    command_audit_labels(caller_role.as_deref(), issuer),
+                    &stmt,
+                    sql,
+                );
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -23309,12 +23385,24 @@ impl ShardRaftGroup {
                 batch_needs_non_finite_float = rows_arr.needs_internal_encoding();
                 *rows_json = rows_arr.to_internal_string();
             }
-            MultiRaftCmd::DeleteByFilter { trace_id, .. } => {
+            MultiRaftCmd::DeleteByFilter { trace_id, user_id, .. } => {
                 if let Some(tid_str) = trace_id {
                     let _ = TraceId::parse_flexible(tid_str)?;
                 }
                 // Applied as `purge_trace` and `delete_user_data`.
                 erasure = true;
+                let operation = match (trace_id.is_some(), user_id.is_some()) {
+                    (true, true) => Some("trace.purge gdpr.delete"),
+                    (true, false) => Some("trace.purge"),
+                    (false, true) => Some("gdpr.delete"),
+                    (false, false) => None,
+                };
+                pending_intent = operation.map(|operation| {
+                    crate::engine::audit::PendingIntent::for_operation(
+                        command_audit_labels(None, issuer),
+                        operation,
+                    )
+                });
             }
             MultiRaftCmd::ApplyLocalHttpWrite {
                 method,
@@ -23392,6 +23480,13 @@ impl ShardRaftGroup {
                     Ok(pair) => pair,
                     Err(err_resp) => {
                         let msg = String::from_utf8_lossy(&err_resp.body).into_owned();
+                        // The audit ledger needs an operator: the same definite refusal as for an
+                        // audit intent that cannot be recorded.
+                        if err_resp.status == 500
+                            && let Some(refusal) = audit_refusal_text(&msg)
+                        {
+                            return Err(DbError::Storage(refusal));
+                        }
                         return match err_resp.status {
                             401 => Err(DbError::PermissionDenied(format!("HTTP 401: {msg}"))),
                             403 => Err(DbError::PermissionDenied(msg)),
@@ -24384,6 +24479,13 @@ impl ShardRaftGroup {
                         }
                     }
                 }
+                pending_intent = replicated_http_write_intent(
+                    &self.db,
+                    &auth_req,
+                    &verified,
+                    effective_level,
+                    !kms_check_wrapped,
+                );
                 *auth_token = None;
                 *query = clean_query;
                 let keep_iceberg_commit_rules =
@@ -24802,6 +24904,26 @@ impl ShardRaftGroup {
             } else {
                 None
             };
+
+        // Record the audit intent as the last step before the append: every check has passed,
+        // the runtime lock is not held, and a write whose intent cannot be recorded never enters
+        // the log. Only the leader records one. A write with a refusal waiting below, and an HTTP
+        // write whose answer is already known or still pending, append nothing and take none.
+        if audit_intent.is_none()
+            && deferred_http_write_precheck_err.is_none()
+            && let Some(pending) = pending_intent
+        {
+            if let Some(ref ck) = http_idemp_key {
+                if let Some(answered) =
+                    self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+                {
+                    return Ok(LocalProposeStep::Done(answered));
+                }
+            } else if let Some(not_leader) = self.not_leader_hint_if_not_leader() {
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(not_leader)));
+            }
+            *audit_intent = Some(pending.record(&self.db)?);
+        }
 
         run_before_append_test_hook();
 
@@ -25248,6 +25370,7 @@ impl ShardRaftGroup {
                         term: existing_term,
                         span_count,
                         http_idemp: None,
+                        audit_intent: None,
                     }));
                 }
                 rt.in_flight_custom_ops.remove(oid);
@@ -25663,13 +25786,15 @@ impl ShardRaftGroup {
                     .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
                 rt.non_finite_float_proposed = Some((activation_idx, cur_term));
             }
-            // A leader whose log is exhausted retires inside `propose`, and one whose log cannot
-            // be written retires here: wake its waiters.
-            *reached_log = true;
-            let idx = rt
+            // A leader whose log is exhausted, or whose log file is in an unknown state, retires
+            // inside `propose`, and one whose log cannot be written retires here: wake its waiters.
+            let mut may_be_in_log = false;
+            let proposed = rt
                 .node
-                .propose(cmd_bytes)
-                .inspect_err(|err| self.on_local_append_failure(&mut rt, err))?;
+                .propose_tracked(cmd_bytes, &mut may_be_in_log)
+                .inspect_err(|err| self.on_local_append_failure(&mut rt, err));
+            *reached_log = proposed.is_ok() || may_be_in_log;
+            let idx = proposed?;
             if effect == CatalogEffect::Changes {
                 rt.last_catalog_change_index = idx;
             }
@@ -25716,6 +25841,7 @@ impl ShardRaftGroup {
             term,
             span_count,
             http_idemp,
+            audit_intent: None,
         }))
     }
 
@@ -26138,6 +26264,37 @@ impl ShardRaftGroup {
         }
         conflicts.sort();
         (conflicts, unparseable_idx)
+    }
+
+    /// Best-effort audit record of what became of the entry an intent was recorded for. The answer
+    /// of the handler is added when it is an error: such an entry is committed all the same, and
+    /// can have changed something before it was refused.
+    fn record_intent_outcome(
+        &self,
+        intent: &crate::engine::audit::RecordedIntent,
+        index: u64,
+        term: u64,
+        http_status: Option<u16>,
+        outcome: &str,
+    ) {
+        let mut resource = format!(
+            "shard={} term={term} index={index} intent={}",
+            self.shard_id,
+            intent.number()
+        );
+        if let Some(status) = http_status.filter(|status| *status >= 400) {
+            resource.push_str(&format!(" http_status={status}"));
+        }
+        intent.record_outcome(&self.db, &resource, outcome);
+    }
+
+    /// Whether the entry of `term` at `index` committed and its apply recorded an error.
+    fn entry_failed_at_apply(&self, index: u64, term: u64) -> bool {
+        self.runtime.lock().is_ok_and(|rt| {
+            rt.applied_errors.contains_key(&index)
+                && (rt.applied_terms.get(&index).copied() == Some(term)
+                    || rt.node.term_at(index) == term)
+        })
     }
 
     /// Block on `commit_cv` until `target_idx` in `proposed_term` is committed AND applied to `TrajectDb`
@@ -27370,15 +27527,21 @@ impl MultiRaftManager {
         let group = self
             .get_group(shard_id)
             .ok_or_else(|| DbError::NotFound(format!("shard {shard_id} not hosted on node {}", self.node_id)))?;
-        self.propose_cmd_quorum_classified(
-            &group,
-            cmd,
-            expected_fencing_term,
-            None,
-            issuer,
-            timeout,
-        )
-        .result
+        let ClassifiedProposal { result, roleless_intent, .. } = self
+            .propose_cmd_quorum_classified(
+                &group,
+                cmd,
+                expected_fencing_term,
+                None,
+                issuer,
+                timeout,
+            );
+        // Only the `/propose` handler writes the role-less commit record.
+        if let (Some(intent), Ok(ProposeOutcome::Committed(receipt))) = (&roleless_intent, &result)
+        {
+            group.record_intent_outcome(intent, receipt.index, receipt.term, None, "committed");
+        }
+        result
     }
 
     /// [`Self::propose_cmd_quorum_issued`] on an already resolved `group`, also reporting what
@@ -27466,6 +27629,7 @@ impl MultiRaftManager {
                     not_found_class,
                     refused_before_log: !reached_log,
                     chat_input_mismatch_apply_level,
+                    roleless_intent: None,
                 }
             }
             Ok(LocalProposeResult::NotLeader(not_leader)) => ClassifiedProposal {
@@ -27473,18 +27637,21 @@ impl MultiRaftManager {
                 not_found_class: None,
                 refused_before_log: false,
                 chat_input_mismatch_apply_level: None,
+                roleless_intent: None,
             },
             Ok(LocalProposeResult::Replayed(receipt)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::Committed(receipt)),
                 not_found_class: None,
                 refused_before_log: false,
                 chat_input_mismatch_apply_level: None,
+                roleless_intent: None,
             },
             Ok(LocalProposeResult::Appended {
                 index: target_idx,
                 term: proposed_term,
                 span_count,
                 http_idemp,
+                audit_intent,
             }) => {
                 let mut idemp_guard = http_idemp
                     .map(|(ck, t)| ProposerHttpIdempGuard::new(group, ck, t));
@@ -27508,11 +27675,26 @@ impl MultiRaftManager {
                         }
                         // Immediately push updated `leader_commit` so followers apply without heartbeat delay!
                         self.wake_peers();
+                        let roleless_intent = match audit_intent {
+                            Some(intent) if issuer.is_some() => Some(intent),
+                            Some(intent) => {
+                                group.record_intent_outcome(
+                                    &intent,
+                                    target_idx,
+                                    proposed_term,
+                                    receipt.http_status,
+                                    "committed",
+                                );
+                                None
+                            }
+                            None => None,
+                        };
                         ClassifiedProposal {
                             result: Ok(ProposeOutcome::Committed(receipt)),
                             not_found_class: None,
                             refused_before_log: false,
                             chat_input_mismatch_apply_level: None,
+                            roleless_intent,
                         }
                     }
                     Err(e) => {
@@ -27526,11 +27708,25 @@ impl MultiRaftManager {
                         }
                         let not_found_class = matches!(e, DbError::NotFound(_))
                             .then_some(PROPOSE_DEFINITE_ERROR_CLASS);
+                        // Only an entry that failed at apply has a known outcome here. After any
+                        // other error the entry may still commit, so its intent stays open.
+                        if let Some(intent) = audit_intent
+                            && group.entry_failed_at_apply(target_idx, proposed_term)
+                        {
+                            group.record_intent_outcome(
+                                &intent,
+                                target_idx,
+                                proposed_term,
+                                None,
+                                "error",
+                            );
+                        }
                         ClassifiedProposal {
                             result: Err(e),
                             not_found_class,
                             refused_before_log: false,
                             chat_input_mismatch_apply_level: None,
+                            roleless_intent: None,
                         }
                     }
                 }
@@ -28617,6 +28813,12 @@ impl MultiRaftTransport {
             504 if v.get("processed").and_then(|x| x.as_bool()) == Some(false) => {
                 return Ok(ProposeAttempt::PreLogTimeout(err_msg));
             }
+            500 if v.get(PROPOSE_ERROR_CLASS_KEY).and_then(|x| x.as_str())
+                == Some(PROPOSE_AUDIT_REFUSED_ERROR_CLASS)
+                && err_msg.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX) =>
+            {
+                return Err(DbError::Storage(err_msg));
+            }
             _ => {}
         }
         Err(DbError::Http(format!(
@@ -29363,6 +29565,7 @@ impl MultiRaftTransport {
                     not_found_class,
                     refused_before_log,
                     chat_input_mismatch_apply_level,
+                    roleless_intent,
                 } = manager.propose_cmd_quorum_classified_with_hints(
                     &group,
                     cmd,
@@ -29392,13 +29595,16 @@ impl MultiRaftTransport {
                         // The leader's audit record of who issued a committed role-less command.
                         // Written after the commit, on the leader only, never during apply.
                         if let Some(ref iss) = issuer {
+                            let intent = roleless_intent.map_or_else(String::new, |intent| {
+                                format!(" term={} intent={}", receipt.term, intent.number())
+                            });
                             let _ = group.db.audit_logger().log_event(
                                 iss.actor.clone().unwrap_or_else(|| iss.transport.clone()),
                                 "multi_raft_issuer",
                                 "",
                                 "multi_raft.roleless_commit",
                                 format!(
-                                    "shard={shard_id} index={} op={op_name} transport={}",
+                                    "shard={shard_id} index={} op={op_name} transport={}{intent}",
                                     receipt.index, iss.transport
                                 ),
                                 "committed",
@@ -29494,6 +29700,21 @@ impl MultiRaftTransport {
                         msg,
                     }) if refused_before_log => {
                         propose_not_processed_response(reason, &msg, retry_after_ms)
+                    }
+                    // The audit ledger of this leader needs an operator. The class tells the
+                    // router that nothing was appended.
+                    Err(DbError::Storage(msg))
+                        if refused_before_log
+                            && msg.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX) =>
+                    {
+                        let mut m = BTreeMap::new();
+                        m.insert("error".into(), JsonValue::String(msg));
+                        m.insert(
+                            PROPOSE_ERROR_CLASS_KEY.into(),
+                            JsonValue::String(PROPOSE_AUDIT_REFUSED_ERROR_CLASS.into()),
+                        );
+                        m.insert("processed".into(), JsonValue::Bool(false));
+                        HttpResponse::json(500, JsonValue::Object(m).to_canonical_string())
                     }
                     Err(e) => HttpResponse::error_json(500, &e.to_string()),
                 }
@@ -33388,7 +33609,23 @@ impl ShardLeaderRouter {
                             // a build that writes it, so capability caches stay; an untagged 503
                             // is `ProposeAttempt::Unclassified503` above.
                             self.tracker.record_success(&target_addr);
+                            if had_ambiguous_attempt
+                                && let Some(refusal) = audit_refusal_text(&e.to_string())
+                            {
+                                return Err(audit_refusal_after_unknown(shard_id, &refusal));
+                            }
                             return Err(e);
+                        }
+                        Err(DbError::Storage(msg))
+                            if msg.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX) =>
+                        {
+                            // The leader appended nothing because its audit ledger needs an
+                            // operator. It stays the leader, so a retry gets the same answer.
+                            self.tracker.record_success(&target_addr);
+                            if had_ambiguous_attempt {
+                                return Err(audit_refusal_after_unknown(shard_id, &msg));
+                            }
+                            return Err(DbError::Storage(msg));
                         }
                         Err(e) => {
                             // A refused connection proves nothing was sent; any other error here
@@ -34288,6 +34525,139 @@ fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool 
         dialect,
     )
     .is_ok_and(|stmt| crate::query::executor::replicated_write_evaluates_volatile_function(&stmt))
+}
+
+/// Who a command without an HTTP principal is recorded for in the audit ledger: its role, or the
+/// issuer of a role-less command.
+fn command_audit_labels(
+    caller_role: Option<&str>,
+    issuer: Option<&ProposalIssuer>,
+) -> crate::engine::audit::AuditLabels {
+    let actor = issuer.map(|i| i.actor.as_deref().unwrap_or(&i.transport));
+    crate::engine::audit::AuditLabels::current(actor.filter(|_| caller_role.is_none()), caller_role)
+}
+
+/// The router's answer when a leader refuses a command for its audit ledger after an earlier
+/// attempt of the same command whose outcome is unknown.
+fn audit_refusal_after_unknown(shard_id: u32, refusal: &str) -> DbError {
+    DbError::QueryExec(format!(
+        "{PROPOSE_OUTCOME_UNKNOWN_PREFIX}the outcome of an earlier attempt on shard {shard_id} is unknown and it may have committed; the leader now reports: {refusal}"
+    ))
+}
+
+/// Name under which a REST write is recorded in the audit ledger, never with its target: the
+/// deletes and drops, and the changes for which a single server records an intent as well.
+fn audited_rest_operation(method: &str, path: &str) -> Option<&'static str> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let method = method.to_ascii_uppercase();
+    Some(match (method.as_str(), segments.as_slice()) {
+        ("DELETE", ["api", "v1", "traces", _, ..]) => "trace.purge",
+        ("DELETE", ["api", "v1", "branches", _, ..])
+        | ("POST", ["api", "v1", "branches", "drop"]) => "branch.drop",
+        ("DELETE", ["api", "v1", "streaming", "rollups", _]) => "rollup.drop",
+        ("DELETE", ["api", "v1", "lake", "external-tables", _]) => "external_table.drop",
+        ("DELETE", ["v1", "namespaces", _] | ["v1", "trajectdb", "namespaces", _]) => {
+            "iceberg.namespace.drop"
+        }
+        (
+            "DELETE",
+            ["v1", "namespaces", _, "tables", _]
+            | ["v1", "trajectdb", "namespaces", _, "tables", _],
+        ) => "iceberg.table.drop",
+        ("POST", ["api", "v1", "admin", "retention"]) => "retention.apply",
+        ("DELETE", ["api", "v1", "cluster", "geo", "policies", _]) => "geo.residency.delete",
+        ("POST", ["api", "v1", "cluster", "geo", "policies"]) => "geo.residency.set",
+        ("POST", ["api", "v1", "security", "kms", "rotate"]) => "kms.rotate",
+        _ => return None,
+    })
+}
+
+/// Same for a call of an MCP tool other than the SQL tool.
+fn audited_mcp_operation(tool: &str, args: Option<&JsonValue>) -> Option<&'static str> {
+    let action = args?.get("action")?.as_str()?.trim().to_ascii_lowercase();
+    match (tool, action.as_str()) {
+        ("manage_branch", "drop" | "delete") => Some("branch.drop"),
+        ("manage_rollup_view", "drop" | "delete") => Some("rollup.drop"),
+        ("manage_geo_residency", "drop" | "delete") => Some("geo.residency.delete"),
+        ("manage_geo_residency", "set") => Some("geo.residency.set"),
+        _ => None,
+    }
+}
+
+/// The audit intent a leader records before it appends a replicated HTTP write, or `None` for a
+/// write that takes none: the statement of a SQL request, or a fixed name for a migration and for
+/// a REST delete or drop ([`audited_rest_operation`]). A migration that is already applied changes
+/// nothing. SQL that does not parse is refused by the handler on every replica.
+fn replicated_http_write_intent(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &crate::engine::AuthenticatedPrincipal,
+    apply_level: u32,
+    migration_already_applied: bool,
+) -> Option<crate::engine::audit::PendingIntent> {
+    use crate::engine::audit::{AuditLabels, PendingIntent};
+    let labels = AuditLabels::of_principal(principal);
+    if let Some(operation) = audited_rest_operation(&req.method, &req.path) {
+        return Some(PendingIntent::for_operation(labels, operation));
+    }
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    let body = || {
+        std::str::from_utf8(&req.body).ok().and_then(|text| json::parse(text).ok())
+    };
+    let (sql, dialect) = match req.path.as_str() {
+        "/api/v1/query" => replicated_query_body_sql(req)?,
+        "/" => {
+            let (_, prepared) = crate::server::routes::clickhouse_http_request_sql(req)?;
+            (prepared?, crate::query::lexer::SqlDialect::ClickHouse)
+        }
+        "/mcp" => {
+            let call = body()?;
+            let params = call.get("params")?;
+            let tool = params.get("name")?.as_str()?;
+            if tool != "trajectdb_query_sql" {
+                return audited_mcp_operation(tool, params.get("arguments"))
+                    .map(|operation| PendingIntent::for_operation(labels, operation));
+            }
+            let args = params.get("arguments")?;
+            let sql = args.get("query").or_else(|| args.get("sql"))?.as_str()?;
+            (sql.to_string(), replicated_request_sql_dialect(req))
+        }
+        path @ ("/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback") => {
+            let body = body()?;
+            body.get("version").and_then(|v| v.as_str())?;
+            let operation = if path.ends_with("/record") {
+                if migration_already_applied {
+                    return None;
+                }
+                "migration.record"
+            } else {
+                if body.get("clear_progress").and_then(|v| v.as_bool()) == Some(true) {
+                    return None;
+                }
+                "migration.rollback"
+            };
+            return Some(PendingIntent::for_operation(labels, operation));
+        }
+        _ => return None,
+    };
+    let stmt = {
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+        crate::query::parser::parse_query_with_dialect(sql.trim(), dialect).ok()?
+    };
+    PendingIntent::for_statement(db, labels, &stmt, &sql)
+}
+
+/// The refusal text in the body of a request that was refused because its audit record could not
+/// be written: a JSON `error`, or the plain text of the ClickHouse interface.
+fn audit_refusal_text(body: &str) -> Option<String> {
+    let error = json::parse(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+    let text = error.as_deref().unwrap_or(body);
+    let start = text.find(crate::engine::audit::AUDIT_REFUSAL_PREFIX)?;
+    Some(text[start..].trim_end().to_string())
 }
 
 /// The statement that `stmt` runs: without `EXPLAIN ANALYZE`, and with `EXECUTE` replaced by the
@@ -83330,6 +83700,862 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Folder at the name of the ledger checkpoint's temporary file: every append then fails with
+    /// an I/O error, from which the ledger recovers once the folder is gone.
+    fn audit_io_fault(db: &TrajectDb) -> PathBuf {
+        crate::security::enterprise::audit_anchor_paths(&db.audit_logger().path())
+            .1
+            .with_extension("json.tmp")
+    }
+
+    fn audit_records(db: &TrajectDb, action: &str) -> Vec<crate::security::enterprise::AuditEvent> {
+        db.audit_logger().query_logs(1_000, Some(action)).unwrap()
+    }
+
+    /// Leader of a single-node group with a custom table `ct` (ids 1 to 3) and one span trace.
+    fn audited_leader(dir: &Path, pii: bool) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>, TraceId) {
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.enable_pii_redaction = pii;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let trace = TraceId::new_random();
+        db.ingest_spans(vec![Span {
+            trace_id: trace,
+            span_id: SpanId::new_random(),
+            name: "audited".into(),
+            ..Span::default()
+        }])
+        .unwrap();
+        db.query("CREATE TABLE ct (id Int64, note String) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("INSERT INTO ct VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+        group.apply_committed().unwrap();
+        (db, group, trace)
+    }
+
+    /// Texts with the shape of an access key, a password setting, an email address and an
+    /// identity number. They are put together here, so that the source holds none of them.
+    fn sensitive_shaped_texts() -> [String; 4] {
+        [
+            format!("{}{}", ["AK", "IA"].concat(), "Z".repeat(16)),
+            [["pass", "word"].concat(), "placeholder".into()].join("="),
+            ["first.last", "mail.invalid"].join("@"),
+            ["123", "45", "6789"].join("-"),
+        ]
+    }
+
+    /// Propose `cmd` and wait for its commit, as the `/propose` handler does.
+    fn propose_and_wait(group: &ShardRaftGroup, cmd: MultiRaftCmd) -> Result<ProposeOutcome> {
+        MultiRaftManager::new(1, group.persist_dir.join("manager"), "127.0.0.1:0")
+            .propose_cmd_quorum_classified(group, cmd, None, None, None, Duration::from_secs(10))
+            .result
+    }
+
+    /// A delete whose audit intent cannot be written never enters the log, whatever form it has.
+    /// An I/O error can be tried again; a damaged ledger needs an operator.
+    #[test]
+    fn replicated_delete_is_refused_before_log_when_intent_cannot_be_written() {
+        let dir = temp_dir("audit_intent_refused");
+        let (db, group, trace) = audited_leader(&dir, false);
+        let ddl = |sql: &str| MultiRaftCmd::execute_ddl(0, sql.into(), None);
+        let deletes = || {
+            vec![
+                ddl("DELETE FROM ct WHERE id = 1"),
+                ddl("ALTER TABLE ct DELETE WHERE id = 1"),
+                ddl("TRUNCATE TABLE ct"),
+                ddl("DELETE USER 'u1'"),
+                ddl(&format!("PURGE TRACE '{}'", trace.to_hex())),
+                MultiRaftCmd::DeleteByFilter {
+                    fencing_term: 0,
+                    trace_id: Some(trace.to_hex()),
+                    user_id: None,
+                },
+                MultiRaftCmd::DeleteByFilter {
+                    fencing_term: 0,
+                    trace_id: None,
+                    user_id: Some("u1".into()),
+                },
+            ]
+        };
+        let state = || {
+            (
+                group.runtime.lock().unwrap().node.log.len(),
+                db.query("SELECT count() FROM ct").unwrap().rows,
+                db.get_trace_spans(&trace).unwrap().len(),
+            )
+        };
+        let before = state();
+        assert_eq!(before.2, 1);
+
+        let fault = audit_io_fault(&db);
+        fs::create_dir_all(&fault).unwrap();
+        for cmd in deletes() {
+            let err = group.propose_cmd_local(cmd.clone(), None).unwrap_err();
+            assert!(
+                matches!(&err, DbError::ResourceExhausted(m) if m.contains("SQLSTATE 58030")),
+                "{cmd:?}: {err:?}"
+            );
+            assert_eq!(state(), before, "{cmd:?}");
+        }
+        fs::remove_dir(&fault).unwrap();
+
+        // The ledger recovers, and each delete is recorded once, before it runs.
+        for cmd in deletes() {
+            group.propose_cmd_local(cmd, None).unwrap().unwrap();
+        }
+        let intents: Vec<String> =
+            audit_records(&db, "mutation.intent").into_iter().map(|e| e.resource).collect();
+        let recorded = &intents[intents.len() - 7..];
+        assert_eq!(
+            recorded,
+            [
+                "DELETE FROM ct WHERE id = 1",
+                "ALTER TABLE ct DELETE WHERE id = 1",
+                "TRUNCATE TABLE ct",
+                "DELETE USER 'u1'",
+                &format!("PURGE TRACE '{}'", trace.to_hex()),
+                "trace.purge",
+                "gdpr.delete",
+            ]
+        );
+
+        // A changed ledger file stays refused until an operator repairs it.
+        let before = state();
+        let ledger = db.audit_logger().path();
+        fs::OpenOptions::new().append(true).open(&ledger).unwrap().write_all(b"x\n").unwrap();
+        for cmd in deletes() {
+            let err = group.propose_cmd_local(cmd.clone(), None).unwrap_err();
+            assert!(
+                matches!(&err, DbError::Storage(m)
+                    if m.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX)
+                        && m.contains("SQLSTATE 58030")),
+                "{cmd:?}: {err:?}"
+            );
+            assert_eq!(state(), before, "{cmd:?}");
+        }
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Applying a committed delete neither writes nor needs an intent, so a follower with a broken
+    /// ledger ends with the rows of a healthy one.
+    #[test]
+    fn follower_audit_fault_does_not_change_apply_of_a_delete() {
+        let dir = temp_dir("audit_intent_followers");
+        let apply = |label: &str, faulty: bool| {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(label).join("db"))).unwrap());
+            db.query("CREATE TABLE ct (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            db.query("INSERT INTO ct VALUES (1), (2), (3)").unwrap();
+            let intents = audit_records(&db, "mutation.intent").len();
+            let fault = audit_io_fault(&db);
+            if faulty {
+                fs::create_dir_all(&fault).unwrap();
+            }
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19964".to_string())]),
+                dir.join(label).join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            let entry = |index: u64, cmd: MultiRaftCmd| RaftLogEntry {
+                index,
+                term: 1,
+                command: cmd.to_bytes(),
+            };
+            let request = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    entry(1, MultiRaftCmd::execute_ddl(1, "DELETE FROM ct WHERE id = 1".into(), None)),
+                    entry(
+                        2,
+                        MultiRaftCmd::DeleteByFilter {
+                            fencing_term: 1,
+                            trace_id: None,
+                            user_id: Some("u1".into()),
+                        },
+                    ),
+                ],
+                leader_commit: 2,
+            };
+            assert!(group.handle_append_entries_deferred(&request).unwrap().0.success, "{label}");
+            group.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted(), "{label}");
+            if faulty {
+                fs::remove_dir(&fault).unwrap();
+            }
+            assert_eq!(audit_records(&db, "mutation.intent").len(), intents, "{label}");
+            let rows = db.query("SELECT id FROM ct ORDER BY id").unwrap().rows;
+            (group.last_applied_index(), rows)
+        };
+        let healthy = apply("healthy", false);
+        assert_eq!(healthy, (2, vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(3)]]));
+        assert_eq!(apply("faulty", true), healthy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A statement that goes through the checks twice, because the apply level changed or because
+    /// it needs a scan first, is recorded once.
+    #[test]
+    fn level_retry_and_promote_scan_write_one_intent() {
+        let dir = temp_dir("audit_intent_once");
+        let (db, group, _) = {
+            let raft = dir.join("raft").join("multi_raft").join("shard_0");
+            fs::create_dir_all(&raft).unwrap();
+            fs::write(
+                raft.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(2),
+            )
+            .unwrap();
+            audited_leader(&dir, false)
+        };
+        assert_eq!(group.apply_level(), 2);
+        let intents = || audit_records(&db, "mutation.intent").len();
+        let before = intents();
+        let raised = Arc::new(AtomicBool::new(false));
+        BEFORE_APPEND_TEST_HOOK.with(|hook| {
+            let (group, raised) = (group.clone(), raised.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                group.runtime.lock().unwrap().active_apply_level = 3;
+                raised.store(true, Ordering::SeqCst);
+            }));
+        });
+        let (index, _, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "DELETE FROM ct WHERE id = 1".into(), None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(raised.load(Ordering::SeqCst));
+        let level = {
+            let rt = group.runtime.lock().unwrap();
+            let entry = rt.node.log.iter().find(|e| e.index == index).unwrap();
+            MultiRaftCmd::from_log_bytes(&entry.command).unwrap().2
+        };
+        assert_eq!(level, 3, "the statement was checked again at the new level");
+        assert_eq!(intents(), before + 1);
+
+        // A promote needs a scan outside the locks before it can pass the checks.
+        db.put_dataset(
+            crate::model::eval::DatasetSnapshot::from_json(
+                &json::parse(r#"{"name":"golden","items":[]}"#).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'").unwrap();
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+        let before = intents();
+        let scanned = Arc::new(AtomicBool::new(false));
+        {
+            let scanned = scanned.clone();
+            group.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                scanned.store(true, Ordering::SeqCst);
+            })));
+        }
+        group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(scanned.load(Ordering::SeqCst));
+        assert_eq!(intents(), before + 1);
+        let intent = audit_records(&db, "mutation.intent").pop().unwrap();
+        assert_eq!((intent.actor.as_str(), intent.role.as_str()), ("tenant_b", "tenant_b"));
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The text of a replicated intent is the text a single server records: without secrets,
+    /// without personal data when the server redacts it, and cut only after both.
+    #[test]
+    fn replicated_audit_intent_is_redacted_and_cut_like_single_node() {
+        let dir = temp_dir("audit_intent_text");
+        let (db, group, _) = audited_leader(&dir, true);
+        let filler = "x".repeat(215);
+        let [_, _, mail, _] = sensitive_shaped_texts();
+        let hidden = ["hidden", "text"].join("-");
+        for sql in [
+            format!("DELETE FROM ct WHERE note = '{mail}'"),
+            format!("DELETE FROM ct WHERE note = '{filler}' OR note = '{mail}'"),
+            format!("DELETE FROM ct WHERE note = '{}'", "y".repeat(400)),
+            format!("CREATE ROLE audited_role WRITE API_KEY '{hidden}'"),
+        ] {
+            let single_dir = temp_dir("audit_intent_text_single");
+            let single = {
+                let mut cfg = DbConfig::new(single_dir.join("db"));
+                cfg.enable_pii_redaction = true;
+                TrajectDb::open(cfg).unwrap()
+            };
+            single
+                .query("CREATE TABLE ct (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            single.query(&sql).unwrap();
+            // CREATE ROLE records a second intent of its own on a single server.
+            let expected = audit_records(&single, "mutation.intent")
+                .into_iter()
+                .map(|e| e.resource)
+                .find(|r| r.starts_with(&sql[..11]))
+                .unwrap();
+
+            let http = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(sql.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            for cmd in [MultiRaftCmd::execute_ddl(0, sql.clone(), None), http] {
+                // The second CREATE ROLE is refused at apply, after its intent.
+                let _ = group.propose_cmd_local(cmd, None);
+                let recorded = audit_records(&db, "mutation.intent")
+                    .into_iter()
+                    .rev()
+                    .find(|e| e.resource.starts_with(&sql[..11]))
+                    .unwrap();
+                assert_eq!(recorded.resource, expected);
+                assert!(recorded.resource.chars().count() <= 256);
+                for part in mail.split('@').chain([hidden.as_str()]) {
+                    assert!(!recorded.resource.contains(part), "{}", recorded.resource);
+                }
+            }
+            drop(single);
+            let _ = fs::remove_dir_all(&single_dir);
+        }
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--audit-on-failure continue` lets a delete through without its intent, and `shutdown`
+    /// stops the process before the delete enters the log.
+    #[test]
+    fn audit_on_failure_continue_lets_the_delete_through() {
+        use crate::security::enterprise::AuditFailurePolicy;
+        const CHILD: &str = "TDB_TEST_AUDIT_INTENT_SHUTDOWN_DIR";
+        let delete = || MultiRaftCmd::execute_ddl(0, "DELETE FROM ct WHERE id = 1".into(), None);
+        if let Ok(dir) = std::env::var(CHILD) {
+            let (db, group, _) = audited_leader(Path::new(&dir), false);
+            db.audit_logger().set_failure_policy(AuditFailurePolicy::Shutdown);
+            fs::create_dir_all(audit_io_fault(&db)).unwrap();
+            let _ = group.propose_cmd_local(delete(), None);
+            println!("still running after the audit failure");
+            return;
+        }
+
+        let dir = temp_dir("audit_intent_continue");
+        let (db, group, _) = audited_leader(&dir, false);
+        db.audit_logger().set_failure_policy(AuditFailurePolicy::Continue);
+        let fault = audit_io_fault(&db);
+        fs::create_dir_all(&fault).unwrap();
+        group.propose_cmd_local(delete(), None).unwrap().unwrap();
+        fs::remove_dir(&fault).unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM ct ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(3)]]
+        );
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+
+        let child_dir = temp_dir("audit_intent_shutdown");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("cluster::multi_raft::tests::audit_on_failure_continue_lets_the_delete_through")
+            .env(CHILD, &child_dir)
+            .output()
+            .unwrap();
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{output}");
+        assert!(output.contains("--audit-on-failure shutdown"), "{output}");
+        assert!(!output.contains("still running after the audit failure"), "{output}");
+        let db = TrajectDb::open(DbConfig::new(child_dir.join("db"))).unwrap();
+        assert_eq!(
+            db.query("SELECT count() FROM ct").unwrap().rows,
+            vec![vec![JsonValue::Int(3)]]
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&child_dir);
+    }
+
+    /// What became of an intent is recorded with its number: `error` when the append is refused
+    /// after it, and the position of the entry when it commits. A repeated request with the same
+    /// `Idempotency-Key` and a follower record nothing.
+    #[test]
+    fn refusal_after_the_intent_writes_an_error_outcome() {
+        let dir = temp_dir("audit_intent_outcome");
+        let (db, group, _) = audited_leader(&dir, false);
+        let delete = |id: i64| {
+            MultiRaftCmd::execute_ddl(0, format!("DELETE FROM ct WHERE id = {id}"), None)
+        };
+        let last = |action: &str| audit_records(&db, action).pop().unwrap();
+
+        let ProposeOutcome::Committed(receipt) = propose_and_wait(&group, delete(1)).unwrap() else {
+            panic!("not committed");
+        };
+        let intent = last("mutation.intent");
+        let outcome = last("mutation.outcome");
+        assert_eq!(outcome.outcome, "committed");
+        assert_eq!(
+            outcome.resource,
+            format!("shard=0 term={} index={} intent={}", receipt.term, receipt.index, intent.seq)
+        );
+        assert_eq!((outcome.actor, outcome.role), (intent.actor, intent.role));
+
+        let mutations = || db.audit_logger().query_logs(1_000, Some("mutation.")).unwrap().len();
+        let insert = || MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"query":"INSERT INTO ct VALUES (9, 'z')"}"#),
+            headers: BTreeMap::from([("idempotency-key".to_string(), "k1".to_string())]),
+            auth_token: None,
+            principal: None,
+        };
+        let before = mutations();
+        for (replayed, recorded) in [(false, before + 2), (true, before + 2)] {
+            let ProposeOutcome::Committed(receipt) = propose_and_wait(&group, insert()).unwrap()
+            else {
+                panic!("not committed");
+            };
+            assert_eq!(receipt.idempotency_replayed, replayed);
+            assert_eq!(mutations(), recorded, "a replayed answer records nothing");
+        }
+
+        // An entry whose handler refuses it is committed all the same.
+        let outcome = |status: Option<u16>| {
+            group.record_intent_outcome(
+                &crate::engine::audit::PendingIntent::for_operation(
+                    command_audit_labels(None, None),
+                    "trace.purge",
+                )
+                .record(&db)
+                .unwrap(),
+                9,
+                1,
+                status,
+                "committed",
+            );
+            let record = last("mutation.outcome");
+            (record.outcome, record.resource.contains(" http_status=403"))
+        };
+        assert_eq!(outcome(Some(200)), ("committed".to_string(), false));
+        assert_eq!(outcome(Some(403)), ("committed".to_string(), true));
+
+        // The node loses its leadership between the intent and the append.
+        let log_len = group.runtime.lock().unwrap().node.log.len();
+        BEFORE_APPEND_TEST_HOOK.with(|hook| {
+            let group = group.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                group.runtime.lock().unwrap().node.step_down_quorum_lost();
+            }));
+        });
+        assert!(matches!(
+            propose_and_wait(&group, delete(2)).unwrap(),
+            ProposeOutcome::NotLeader(_)
+        ));
+        assert_eq!(group.runtime.lock().unwrap().node.log.len(), log_len);
+        let intent = last("mutation.intent");
+        let outcome = last("mutation.outcome");
+        assert_eq!(outcome.outcome, "error");
+        assert_eq!(outcome.resource, format!("shard=0 intent={} not appended", intent.seq));
+
+        // A node that does not lead records nothing at all.
+        let recorded = mutations();
+        assert!(group.propose_cmd_local(delete(2), None).unwrap().is_err());
+        assert_eq!(mutations(), recorded);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write or sync of the log file that fails and is taken back leaves no entry, so the
+    /// intent ends with an error. When the bytes may still be in the file the entry can come back
+    /// after a restart, and the intent stays open.
+    #[test]
+    fn failed_log_append_closes_the_intent_only_when_nothing_was_appended() {
+        use crate::cluster::raft::AppendFault;
+        let dir = temp_dir("audit_intent_append_fault");
+        let (db, group, _) = audited_leader(&dir, false);
+        let log_file = group.persist_dir.join("raft_log.bin");
+        let state = || {
+            let rt = group.runtime.lock().unwrap();
+            (rt.node.log.len(), rt.node.last_log_index(), rt.node.commit_index)
+        };
+        let rows = || db.query("SELECT count() FROM ct").unwrap().rows;
+        let http = |key: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(b"DELETE FROM ct WHERE id = 1"),
+            headers: BTreeMap::from([("idempotency-key".to_string(), key.to_string())]),
+            auth_token: None,
+            principal: None,
+        };
+        let sql = MultiRaftCmd::execute_ddl(0, "DELETE FROM ct WHERE id = 1".into(), None);
+        let purge = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 0,
+            trace_id: None,
+            user_id: Some("u1".into()),
+        };
+        // The barrier before the first HTTP write of a term is an entry of its own.
+        propose_and_wait(&group, http("k1")).unwrap();
+        db.query("INSERT INTO ct VALUES (1, 'a')").unwrap();
+        let propose = |cmd: MultiRaftCmd| {
+            MultiRaftManager::new(1, group.persist_dir.join("manager"), "127.0.0.1:0")
+                .propose_cmd_quorum_classified(&group, cmd, None, None, None, Duration::from_secs(10))
+        };
+        for fault in [AppendFault::Write, AppendFault::Sync] {
+            for cmd in [&sql, &purge, &http("k2")] {
+                let before = (state(), rows(), fs::read(&log_file).unwrap());
+                let outcomes = audit_records(&db, "mutation.outcome").len();
+                group.runtime.lock().unwrap().node.fail_next_append_for_test(fault);
+                let failed = propose(cmd.clone());
+                assert!(matches!(&failed.result, Err(DbError::Io(_))), "{fault:?} {cmd:?}");
+                assert!(failed.refused_before_log, "{fault:?} {cmd:?}");
+                let after = (state(), rows(), fs::read(&log_file).unwrap());
+                assert!(before == after, "{fault:?} {cmd:?}: the log changed");
+                let intent = audit_records(&db, "mutation.intent").pop().unwrap();
+                let recorded = audit_records(&db, "mutation.outcome");
+                assert_eq!(recorded.len(), outcomes + 1, "{fault:?} {cmd:?}");
+                let outcome = recorded.last().unwrap();
+                assert_eq!(outcome.outcome, "error");
+                assert_eq!(
+                    outcome.resource,
+                    format!("shard=0 intent={} not appended", intent.seq)
+                );
+            }
+        }
+        // The leader goes on, and the same request with its key runs once.
+        let ProposeOutcome::Committed(receipt) = propose(http("k2")).result.unwrap() else {
+            panic!("not committed");
+        };
+        assert!(!receipt.idempotency_replayed);
+        assert_eq!(rows(), vec![vec![JsonValue::Int(2)]]);
+
+        let outcomes = audit_records(&db, "mutation.outcome").len();
+        let before = (state(), fs::metadata(&log_file).unwrap().len());
+        group.runtime.lock().unwrap().node.fail_next_append_for_test(AppendFault::SyncAndRollback);
+        let failed = propose(sql.clone());
+        assert!(matches!(&failed.result, Err(DbError::Io(_))));
+        assert!(!failed.refused_before_log, "the entry may be in the file");
+        assert_eq!(state(), before.0);
+        assert!(fs::metadata(&log_file).unwrap().len() > before.1);
+        assert_eq!(audit_records(&db, "mutation.outcome").len(), outcomes);
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When an entry may be in the file after its append failed, the leader retires. It refuses
+    /// the next write without an intent and without a byte in the file, and does not lead again
+    /// before a restart. Then the entry is there once, commits, and its intent was never closed.
+    #[test]
+    fn unknown_append_outcome_stops_the_shard_leader_until_restart() {
+        use crate::cluster::raft::AppendFault;
+        for fault in [AppendFault::SyncAndRollback, AppendFault::SyncDir] {
+            let dir = temp_dir("audit_intent_unknown_append");
+            let (db, group, _) = audited_leader(&dir, false);
+            let log_file = group.persist_dir.join("raft_log.bin");
+            let delete = |id: u32| {
+                MultiRaftCmd::execute_ddl(0, format!("DELETE FROM ct WHERE id = {id}"), None)
+            };
+            let count = || db.query("SELECT count() FROM ct").unwrap().rows;
+            let records = |action: &str| audit_records(&db, action).len();
+            let propose = |cmd: MultiRaftCmd| {
+                MultiRaftManager::new(1, dir.join("manager"), "127.0.0.1:0")
+                    .propose_cmd_quorum_classified(
+                        &group,
+                        cmd,
+                        None,
+                        None,
+                        None,
+                        Duration::from_secs(10),
+                    )
+            };
+            // Anything that goes before the first delete of a term is in the log already.
+            propose(delete(1)).result.unwrap();
+
+            let before = (records("mutation.intent"), records("mutation.outcome"));
+            let next = {
+                let rt = group.runtime.lock().unwrap();
+                rt.node.fail_next_append_for_test(fault);
+                rt.node.last_log_index() + 1
+            };
+            let failed = propose(delete(2));
+            assert!(matches!(&failed.result, Err(DbError::Io(_))), "{fault:?}");
+            assert!(!failed.refused_before_log, "{fault:?}: the entry may be in the file");
+            assert_eq!(group.status().unwrap().role, RaftRole::Follower);
+            let after = (records("mutation.intent"), records("mutation.outcome"));
+            assert_eq!(after, (before.0 + 1, before.1), "{fault:?}: the intent stays open");
+            let stored = fs::read(&log_file).unwrap();
+
+            for _ in 0..2 {
+                let second = propose(delete(3));
+                assert!(matches!(second.result, Ok(ProposeOutcome::NotLeader(_))), "{fault:?}");
+                assert!(group.trigger_election().is_err());
+                group.runtime.lock().unwrap().election_deadline = Instant::now();
+                group.tick_timer();
+                assert_eq!(group.status().unwrap().role, RaftRole::Follower);
+            }
+            assert_eq!(fs::read(&log_file).unwrap(), stored, "{fault:?}: nothing was appended");
+            assert_eq!((records("mutation.intent"), records("mutation.outcome")), after);
+            assert_eq!(count(), vec![vec![JsonValue::Int(2)]]);
+            drop(group);
+
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            {
+                let rt = group.runtime.lock().unwrap();
+                assert_eq!(rt.node.last_log_index(), next, "{fault:?}");
+                assert_eq!(rt.node.log.iter().filter(|e| e.index == next).count(), 1);
+            }
+            assert!(group.trigger_election().unwrap().is_none());
+            group.apply_committed().unwrap();
+            assert_eq!(count(), vec![vec![JsonValue::Int(1)]], "{fault:?}");
+            propose_and_wait(&group, delete(3)).unwrap();
+            assert_eq!(count(), vec![vec![JsonValue::Int(0)]], "{fault:?}");
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The entry that goes before the first write of a term can be the one whose append has an
+    /// unknown outcome. The leader retires as well, and the write itself, which was not appended,
+    /// closes its intent.
+    #[test]
+    fn unknown_outcome_of_the_barrier_append_stops_the_leader_and_closes_the_intent() {
+        use crate::cluster::raft::AppendFault;
+        let dir = temp_dir("audit_intent_unknown_barrier");
+        let (db, group, _) = audited_leader(&dir, false);
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.routed_barrier_term = None;
+            rt.node.fail_next_append_for_test(AppendFault::SyncAndRollback);
+        }
+        let write = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(b"DELETE FROM ct WHERE id = 1"),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let failed = MultiRaftManager::new(1, dir.join("manager"), "127.0.0.1:0")
+            .propose_cmd_quorum_classified(&group, write, None, None, None, Duration::from_secs(10));
+        assert!(matches!(&failed.result, Err(DbError::Io(_))));
+        assert!(failed.refused_before_log);
+        assert_eq!(group.status().unwrap().role, RaftRole::Follower);
+        assert!(group.trigger_election().is_err());
+        let intent = audit_records(&db, "mutation.intent").pop().unwrap();
+        let outcome = audit_records(&db, "mutation.outcome").pop().unwrap();
+        assert_eq!(outcome.outcome, "error");
+        assert_eq!(outcome.resource, format!("shard=0 intent={} not appended", intent.seq));
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A migration is recorded under a fixed name. Its version is text of the caller and never
+    /// gets into the ledger, however long it is and whether or not the server redacts.
+    #[test]
+    fn migration_audit_name_never_holds_the_version() {
+        for pii in [false, true] {
+            let dir = temp_dir("audit_intent_migration");
+            let (db, group, _) = audited_leader(&dir, pii);
+            let long = "9".repeat(100_000);
+            let shaped = sensitive_shaped_texts();
+            let plain = ["001", long.as_str(), "line\\nbreak"];
+            for version in plain.into_iter().chain(shaped.iter().map(String::as_str)) {
+                for (path, body, name) in [
+                    (
+                        "/api/v1/admin/migrations/record",
+                        format!(
+                            r#"{{"version":"{version}","sql":"DELETE FROM ct WHERE id = 1"}}"#
+                        ),
+                        "migration.record",
+                    ),
+                    (
+                        "/api/v1/admin/migrations/rollback",
+                        format!(r#"{{"version":"{version}"}}"#),
+                        "migration.rollback",
+                    ),
+                ] {
+                    let before = audit_records(&db, "mutation.intent").len();
+                    let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: path.into(),
+                        query: String::new(),
+                        body_b64: base64_encode(body.as_bytes()),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: None,
+                    };
+                    let answer = group.propose_cmd_local(cmd, None);
+                    let intents = audit_records(&db, "mutation.intent");
+                    let shown = &version[..version.len().min(30)];
+                    assert_eq!(intents.len(), before + 1, "{path} {shown}: {answer:?}");
+                    assert_eq!(intents.last().unwrap().resource, name, "{path} {shown}");
+                }
+            }
+            let ledger = fs::read_to_string(db.audit_logger().path()).unwrap();
+            for part in shaped.iter().map(String::as_str).chain(["99999999"]) {
+                let intents = ledger.lines().filter(|l| l.contains("mutation."));
+                assert!(!intents.into_iter().any(|l| l.contains(part)), "{part}");
+            }
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// REST writes that delete or drop something are recorded under a fixed name, so are the
+    /// changes for which a single server records an intent, and nothing else is.
+    #[test]
+    fn rest_deletes_and_drops_have_a_fixed_audit_name() {
+        for (method, path, name) in [
+            ("DELETE", "/api/v1/traces/0102030405060708090a0b0c0d0e0f10", Some("trace.purge")),
+            ("DELETE", "/api/v1/branches/exp/one", Some("branch.drop")),
+            ("POST", "/api/v1/branches/drop", Some("branch.drop")),
+            ("DELETE", "/api/v1/streaming/rollups/r1", Some("rollup.drop")),
+            ("DELETE", "/api/v1/lake/external-tables/x", Some("external_table.drop")),
+            ("DELETE", "/v1/namespaces/ns", Some("iceberg.namespace.drop")),
+            ("DELETE", "/v1/trajectdb/namespaces/ns", Some("iceberg.namespace.drop")),
+            ("DELETE", "/v1/namespaces/ns/tables/t", Some("iceberg.table.drop")),
+            ("DELETE", "/v1/trajectdb/namespaces/ns/tables/t", Some("iceberg.table.drop")),
+            ("POST", "/api/v1/admin/retention", Some("retention.apply")),
+            ("DELETE", "/api/v1/cluster/geo/policies/t1", Some("geo.residency.delete")),
+            ("POST", "/api/v1/cluster/geo/policies", Some("geo.residency.set")),
+            ("POST", "/api/v1/security/kms/rotate", Some("kms.rotate")),
+            ("POST", "/api/v1/branches", None),
+            ("POST", "/api/v1/spans", None),
+            ("DELETE", "/api/v1/alerts/a1", None),
+            ("GET", "/api/v1/traces/0102030405060708090a0b0c0d0e0f10", None),
+        ] {
+            assert_eq!(audited_rest_operation(method, path), name, "{method} {path}");
+        }
+        for (tool, action, name) in [
+            ("manage_branch", "drop", Some("branch.drop")),
+            ("manage_branch", " Delete ", Some("branch.drop")),
+            ("manage_branch", "create", None),
+            ("manage_rollup_view", "drop", Some("rollup.drop")),
+            ("manage_geo_residency", "set", Some("geo.residency.set")),
+            ("trajectdb_store_memory", "drop", None),
+        ] {
+            let args = json::parse(&format!(r#"{{"action":"{action}"}}"#)).unwrap();
+            assert_eq!(audited_mcp_operation(tool, Some(&args)), name, "{tool} {action}");
+        }
+    }
+
+    /// An audit refusal that follows an attempt with an unknown outcome does not say that the
+    /// write was not started, whether the ledger fails for a moment or needs an operator.
+    #[test]
+    fn audit_refusal_after_an_unknown_attempt_keeps_the_outcome_unknown() {
+        let prefix = crate::engine::audit::AUDIT_REFUSAL_PREFIX;
+        for (status, body) in [
+            (
+                503,
+                format!(
+                    r#"{{"error":"{prefix}write not started (SQLSTATE 58030): disk","reason":"resource_exhausted"}}"#
+                ),
+            ),
+            (
+                500,
+                format!(
+                    r#"{{"error":"{prefix}write not started (SQLSTATE 58030): changed","error_class":"{PROPOSE_AUDIT_REFUSED_ERROR_CLASS}","processed":false}}"#
+                ),
+            ),
+        ] {
+            let leader = MockReplica::spawn(1, true, move |n| {
+                if n == 0 {
+                    (500, r#"{"error":"quorum commit timed out"}"#.to_string())
+                } else {
+                    (status, body.clone())
+                }
+            });
+            // A statement that the router may send again.
+            let err = mock_router(&[(1, &leader)])
+                .propose_cmd_with_failover(0, &mock_ddl_cmd(), None, Duration::from_secs(10))
+                .unwrap_err();
+            assert_eq!(leader.proposals(), 2, "{err:?}");
+            assert!(
+                matches!(&err, DbError::QueryExec(m)
+                    if m.starts_with(PROPOSE_OUTCOME_UNKNOWN_PREFIX) && m.contains("58030")),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
+    /// The router returns a leader's audit refusal as the definite answer it is: once, without
+    /// marking the outcome unknown.
+    #[test]
+    fn router_returns_an_audit_refusal_as_a_definite_answer() {
+        let refusal = format!(
+            "{}write not started (SQLSTATE 58030): audit ledger length changed",
+            crate::engine::audit::AUDIT_REFUSAL_PREFIX
+        );
+        let body = format!(
+            r#"{{"error":"{refusal}","error_class":"{PROPOSE_AUDIT_REFUSED_ERROR_CLASS}","processed":false}}"#
+        );
+        let delete = MultiRaftCmd::execute_ddl(0, "DELETE FROM ct WHERE id = 1".into(), None);
+        let propose = |leader: &MockReplica| {
+            mock_router(&[(1, leader)])
+                .propose_cmd_with_failover(0, &delete, None, Duration::from_secs(5))
+                .unwrap_err()
+        };
+        let leader = MockReplica::spawn(1, true, move |_| (500, body.clone()));
+        let err = propose(&leader);
+        assert!(matches!(&err, DbError::Storage(m) if *m == refusal), "{err:?}");
+        assert_eq!(leader.proposals(), 1);
+
+        // Any other 500 may come from a write that was processed.
+        let other = MockReplica::spawn(1, true, |_| {
+            (500, r#"{"error":"Storage error: disk"}"#.to_string())
+        });
+        let err = propose(&other);
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&err), "{err:?}");
+    }
+
     /// The check follows the actions of one statement in order, and skips a column that the
     /// statement itself adds or that does not exist, because it holds no stored values.
     #[test]
@@ -97724,7 +98950,7 @@ mod tests {
                 )
                 .unwrap();
             let receipt = match result {
-                LocalProposeResult::Appended { index, term, span_count, http_idemp } => {
+                LocalProposeResult::Appended { index, term, span_count, http_idemp, .. } => {
                     group.apply_committed().unwrap();
                     let receipt = group
                         .wait_for_commit(index, term, span_count, Duration::from_secs(5))
@@ -148381,6 +149607,7 @@ mod routed_replication_tests {
             term,
             span_count,
             http_idemp: Some((cache_key, cache_term)),
+            ..
         } = first
         else {
             panic!("expected Appended with http_idemp slot");
@@ -163589,6 +164816,7 @@ mod routed_replication_tests {
                 None,
                 &mut apply_level_changed,
                 &mut chat_input_mismatch,
+                &mut None,
             );
             BEFORE_APPEND_TEST_HOOK.with(|slot| {
                 *slot.borrow_mut() = None;

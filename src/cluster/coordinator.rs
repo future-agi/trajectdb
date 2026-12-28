@@ -8352,6 +8352,11 @@ fn propose_http_write_via_multiraft_full(
                 .into_bytes(),
         )),
         Err(e) if is_chat_input_level_mismatch(&e) => Err(e),
+        Err(DbError::Storage(msg))
+            if msg.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX) =>
+        {
+            Ok(multiraft_audit_refusal_reply(sid, &msg))
+        }
         Err(e) => {
             let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&e) {
                 429
@@ -9014,6 +9019,9 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         // A refusal that carries a retry hint, such as an overloaded leader, keeps its reason and
         // hint in a JSON body, so a reply that is this body alone gets a `Retry-After` header.
         e @ DbError::Unavailable { .. } => (503, multiraft_write_failure_body(sid, &e)),
+        DbError::Storage(msg) if msg.starts_with(crate::engine::audit::AUDIT_REFUSAL_PREFIX) => {
+            multiraft_audit_refusal_reply(sid, &msg)
+        }
         other => {
             let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&other) {
                 429
@@ -9026,6 +9034,13 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
             )
         }
     }
+}
+
+/// Reply for a write that a shard leader refused before its log because its audit ledger needs an
+/// operator: 500 as on a single server, not a 503 that asks for a retry.
+fn multiraft_audit_refusal_reply(sid: u32, msg: &str) -> (u16, Vec<u8>) {
+    let error = JsonValue::String(format!("shard {sid}: {msg}")).to_canonical_string();
+    (500, format!(r#"{{"error":{error},"retryable":false}}"#).into_bytes())
 }
 
 /// Reply for a missing table or database that a Multi-Raft shard leader reported as a definite
@@ -18931,6 +18946,61 @@ mod shard_fanout_routing_tests {
                 .iter()
                 .any(|l| l.contains("limit=3") && l.contains("format=json") && !l.contains("cef")),
             "{shard_reads:?}"
+        );
+    }
+
+    /// A write that a shard leader refused because its audit ledger needs an operator gets a 500
+    /// that asks for no retry, both as a command and as a replicated HTTP request.
+    #[test]
+    fn audit_refusal_of_a_shard_leader_is_a_500_on_every_write_path() {
+        let refusal = format!(
+            "{}write not started (SQLSTATE 58030): audit ledger length changed",
+            crate::engine::audit::AUDIT_REFUSAL_PREFIX
+        );
+        let check = |(status, body): (u16, Vec<u8>)| {
+            assert_eq!(status, 500);
+            let doc = json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+            assert_eq!(doc.get("retryable").and_then(|v| v.as_bool()), Some(false));
+            let error = doc.get("error").and_then(|v| v.as_str()).unwrap();
+            assert!(error.contains(&refusal), "{error}");
+        };
+        check(map_multiraft_propose_err_to_http(3, DbError::Storage(refusal.clone())));
+
+        let reply = format!(
+            r#"{{"error":"{refusal}","error_class":"audit_unavailable","processed":false}}"#
+        );
+        let (leader, _) = spawn_http_stub(move |line, _body| {
+            if line.contains("/propose") {
+                (500, reply.clone())
+            } else {
+                (
+                    200,
+                    r#"{"shard_id":3,"node_id":1,"role":"LEADER","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0,"protocol_version":3,"supported_ops":["apply_local_http_write"]}"#
+                        .to_string(),
+                )
+            }
+        });
+        let replica = crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+            1,
+            3,
+            leader.as_str(),
+            leader.as_str(),
+        );
+        let router = ShardLeaderRouter::with_replicas(
+            HashMap::from([(3u32, vec![replica])]),
+            None,
+            "",
+        );
+        check(
+            propose_http_write_via_multiraft(
+                &router,
+                3,
+                "DELETE",
+                "/api/v1/traces/0102030405060708090a0b0c0d0e0f10",
+                b"",
+                &[],
+            )
+            .unwrap(),
         );
     }
 

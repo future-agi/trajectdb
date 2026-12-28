@@ -375,6 +375,28 @@ pub struct RaftNode {
     admission_anchor: Instant,
     /// Fixed time since the anchor, used instead of the clock when set (deterministic tests).
     admission_elapsed_override: Option<Duration>,
+    /// Set after a write of the log file failed in a way that leaves unknown what the file holds:
+    /// it can have an entry that `log` does not. Until the file is written anew from `log`, or
+    /// loaded again by a restart, this node appends nothing at the end of it and does not lead or
+    /// campaign, because it would use the index of that entry a second time.
+    log_file_unknown: std::cell::Cell<bool>,
+    /// Fault that the next durable log append meets.
+    #[cfg(test)]
+    test_append_fault: std::cell::Cell<Option<AppendFault>>,
+}
+
+/// A fault of the log file in tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendFault {
+    /// The disk is full after half of the bytes.
+    Write,
+    /// All bytes are written, and the sync fails.
+    Sync,
+    /// The sync fails, and the bytes cannot be taken back either.
+    SyncAndRollback,
+    /// The bytes are written and synced, and the sync of the folder fails.
+    SyncDir,
 }
 
 /// Upper bound on encoded JSON wire size for a single `AppendEntries` HTTP RPC body (`8 MiB`,
@@ -439,6 +461,9 @@ impl RaftNode {
             admission_anchor_term: 0,
             admission_anchor: Instant::now(),
             admission_elapsed_override: None,
+            log_file_unknown: std::cell::Cell::new(false),
+            #[cfg(test)]
+            test_append_fault: std::cell::Cell::new(None),
         };
         if let Some(dir) = &persist_dir {
             fs::create_dir_all(dir)?;
@@ -576,8 +601,15 @@ impl RaftNode {
         }
     }
 
-    /// Next free log index, or an error once the log has reached `MAX_RAFT_LOG_INDEX`.
+    /// Next free log index, or an error once the log has reached `MAX_RAFT_LOG_INDEX` or while
+    /// the log file can hold an entry that this node does not know (`log_file_unknown`).
     fn next_log_index(&self) -> Result<u64> {
+        if self.log_file_unknown.get() {
+            return Err(DbError::Storage(
+                "a failed write left the Raft log file in an unknown state; this node does not lead until it restarts or receives entries from another leader"
+                    .into(),
+            ));
+        }
         self.last_log_index()
             .checked_add(1)
             .filter(|&idx| idx <= MAX_RAFT_LOG_INDEX)
@@ -585,7 +617,8 @@ impl RaftNode {
     }
 
     /// The term the next election would use. Fails at `MAX_RAFT_TERM`, and also when the log has
-    /// no index left for the current-term barrier a new leader must append.
+    /// no index left for the current-term barrier a new leader must append, or its file is in an
+    /// unknown state.
     pub(crate) fn next_election_term(&self) -> Result<u64> {
         self.next_log_index()?;
         self.current_term
@@ -605,6 +638,13 @@ impl RaftNode {
         self.role = RaftRole::Follower;
         self.leader_id = None;
         self.voters_granted.clear();
+    }
+
+    /// Stop leading or campaigning once the log file is in an unknown state.
+    fn retire_if_log_file_unknown(&mut self) {
+        if self.log_file_unknown.get() && self.role != RaftRole::Follower {
+            self.retire_campaign();
+        }
     }
 
     /// Trigger election timeout: increment term, vote for self, and produce RequestVote RPC.
@@ -693,8 +733,21 @@ impl RaftNode {
     }
 
     /// Propose a new replicated command on the Leader (O(1) append-only log fsync!).
-    /// A leader whose log has no index left retires to Follower.
+    /// A leader whose log has no index left, or whose log file is in an unknown state after a
+    /// failed append, retires to Follower.
     pub fn propose(&mut self, command: Vec<u8>) -> Result<u64> {
+        self.propose_tracked(command, &mut false)
+    }
+
+    /// [`Self::propose`] that also says what an error leaves behind. `may_be_in_log` is set when
+    /// the entry can still be in the log file, so that it can come back, and commit, after a
+    /// restart. The node then no longer leads and refuses to campaign, so that no other entry gets
+    /// the same index. An error that leaves it `false` proves that nothing was appended.
+    pub(crate) fn propose_tracked(
+        &mut self,
+        command: Vec<u8>,
+        may_be_in_log: &mut bool,
+    ) -> Result<u64> {
         if self.role != RaftRole::Leader {
             return Err(DbError::Storage(format!(
                 "node {} is {:?}, not Raft leader (leader={:?})",
@@ -709,7 +762,11 @@ impl RaftNode {
             term: self.current_term,
             command,
         };
-        self.append_log_entry_durable(&entry)?;
+        if let Err(e) = self.append_log_entries_durable(std::slice::from_ref(&entry)) {
+            *may_be_in_log = self.log_file_unknown.get();
+            self.retire_if_log_file_unknown();
+            return Err(e);
+        }
         self.log.push(entry);
         if self.quorum() == 1 {
             self.commit_index = idx;
@@ -831,7 +888,10 @@ impl RaftNode {
         };
         // Crash-safe ordering: persist snapshot FIRST, then rewritten truncated log, BEFORE mutating RAM!
         self.persist_snapshot_parts(up_to_index, snap_term, &snapshot_bytes)?;
-        self.persist_log_slice(&remaining)?;
+        if let Err(e) = self.persist_log_slice(&remaining) {
+            self.retire_if_log_file_unknown();
+            return Err(e);
+        }
         self.snapshot_index = up_to_index;
         self.snapshot_term = snap_term;
         self.snapshot_data = snapshot_bytes;
@@ -1064,6 +1124,13 @@ impl RaftNode {
             candidate.extend(newly_appended);
             self.persist_log_slice(&candidate)?;
             self.log = candidate;
+        } else if !newly_appended.is_empty() && self.log_file_unknown.get() {
+            // Appending would put these entries behind one that only the file has. Writing the
+            // whole log anew drops that entry and makes the file known again.
+            let mut candidate = self.log.clone();
+            candidate.extend(newly_appended);
+            self.persist_log_slice(&candidate)?;
+            self.log = candidate;
         } else if !newly_appended.is_empty() {
             self.append_log_entries_durable(&newly_appended)?;
             self.log.extend(newly_appended);
@@ -1232,32 +1299,91 @@ impl RaftNode {
         Ok(frame)
     }
 
-    fn append_log_entry_durable(&self, e: &RaftLogEntry) -> Result<()> {
-        self.append_log_entries_durable(std::slice::from_ref(e))
-    }
-
+    /// Append `entries` to the log file and sync it. A failed write or sync is taken back, and
+    /// only when the shorter file is synced too are the entries gone for certain. Otherwise, and
+    /// when the folder of a new file cannot be synced, they can still be in the file, and
+    /// `log_file_unknown` is set.
     fn append_log_entries_durable(&self, entries: &[RaftLogEntry]) -> Result<()> {
         let Some(dir) = &self.persist_dir else {
             return Ok(());
         };
         let dst = dir.join("raft_log.bin");
-        let existed = dst.exists();
         let mut buf = Vec::new();
         for e in entries {
             buf.extend_from_slice(&self.encode_log_entry_frame(e)?);
         }
         let mut f = OpenOptions::new().create(true).append(true).open(&dst)?;
         let orig_len = f.metadata()?.len();
-        if let Err(e) = f.write_all(&buf).and_then(|_| f.sync_data()) {
-            let _ = f.set_len(orig_len);
+        if let Err(e) = self.write_log_frames(&mut f, &buf) {
+            if let Err(rollback) = self.take_back_log_frames(&f, orig_len) {
+                self.mark_log_file_unknown(&rollback);
+            }
             return Err(e.into());
         }
-        if !existed {
+        self.sync_log_dir(dir, orig_len == 0)
+            .inspect_err(|e| self.mark_log_file_unknown(e))?;
+        Ok(())
+    }
+
+    fn mark_log_file_unknown(&self, cause: &std::io::Error) {
+        if !self.log_file_unknown.replace(true) {
+            eprintln!(
+                "ERROR: shard {}: a failed write left the Raft log file in an unknown state ({cause}); node {} does not lead until it restarts or receives entries from another leader",
+                self.shard_id, self.node_id
+            );
+        }
+    }
+
+    /// Sync the folder of the log file when it can have a new name in it. That is the case after a
+    /// rename and after the first append: an empty file can be left from an append that was taken
+    /// back before the folder was synced.
+    fn sync_log_dir(&self, dir: &Path, new_name: bool) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.test_append_fault.get() == Some(AppendFault::SyncDir) {
+            self.test_append_fault.set(None);
+            return Err(std::io::Error::other("injected folder sync failure"));
+        }
+        if new_name {
             crate::storage::kernel_io::sync_dir(dir)?;
         }
         Ok(())
     }
 
+    fn write_log_frames(&self, f: &mut File, buf: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        match self.test_append_fault.get() {
+            Some(AppendFault::Write) => {
+                self.test_append_fault.set(None);
+                f.write_all(&buf[..buf.len() / 2])?;
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Some(AppendFault::Sync | AppendFault::SyncAndRollback) => {
+                f.write_all(buf)?;
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            Some(AppendFault::SyncDir) | None => {}
+        }
+        f.write_all(buf)?;
+        f.sync_data()
+    }
+
+    fn take_back_log_frames(&self, f: &File, orig_len: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.test_append_fault.take() == Some(AppendFault::SyncAndRollback) {
+            return Err(std::io::Error::other("injected rollback failure"));
+        }
+        f.set_len(orig_len)?;
+        f.sync_data()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_append_for_test(&self, fault: AppendFault) {
+        self.test_append_fault.set(Some(fault));
+    }
+
+    /// Replace the log file with one that holds exactly `entries`. Afterwards the content of the
+    /// file is known again. When the folder cannot be synced, either file can be there after a
+    /// crash, and entries appended to the new one could be lost.
     fn persist_log_slice(&self, entries: &[RaftLogEntry]) -> Result<()> {
         let Some(dir) = &self.persist_dir else {
             return Ok(());
@@ -1278,7 +1404,9 @@ impl RaftNode {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        crate::storage::kernel_io::sync_dir(dir)?;
+        self.sync_log_dir(dir, true)
+            .inspect_err(|e| self.mark_log_file_unknown(e))?;
+        self.log_file_unknown.set(false);
         Ok(())
     }
 
@@ -1579,6 +1707,12 @@ impl RaftNode {
                     let f = OpenOptions::new().write(true).open(&log_path)?;
                     f.set_len(pos as u64)?;
                     f.sync_data()?;
+                }
+                // An append whose sync failed before the restart can be among these entries. They
+                // count as stored from here on, so sync the file and its folder.
+                if !self.log.is_empty() {
+                    crate::storage::kernel_io::open_file_for_sync(&log_path)?.sync_data()?;
+                    crate::storage::kernel_io::sync_dir(dir)?;
                 }
             }
         }
@@ -2265,5 +2399,164 @@ mod tests {
         };
         assert!(node.handle_append_entries(&ok).unwrap().success);
         assert_eq!((node.current_term, node.log.len()), (3, 2));
+    }
+
+    /// Index and command of every entry that a restart reads from the log file in `dir`.
+    fn stored_entries(id: u64, peers: Vec<u64>, dir: &Path) -> Vec<(u64, Vec<u8>)> {
+        let node = RaftNode::new(id, peers, Some(dir.to_path_buf())).unwrap();
+        node.log.iter().map(|e| (e.index, e.command.clone())).collect()
+    }
+
+    fn raft_test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "trajectdb_raft_{name}_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ))
+    }
+
+    /// When an append fails and its entry can still be in the file, the leader retires and
+    /// appends nothing more, so no index is stored twice. A restart reads the file again. The
+    /// failed append is the first of a new file, or follows other entries.
+    #[test]
+    fn unknown_append_outcome_retires_the_leader_until_it_restarts() {
+        let entry = |index: u64, text: &str| (index, text.as_bytes().to_vec());
+        for fault in [AppendFault::SyncAndRollback, AppendFault::SyncDir] {
+            for earlier in [0u64, 2] {
+                let dir = raft_test_dir("unknown_append");
+                let file = dir.join("raft_log.bin");
+                let mut node = RaftNode::new(1, vec![], Some(dir.clone())).unwrap();
+                node.start_election().unwrap();
+                for n in 1..=earlier {
+                    assert_eq!(node.propose(b"before".to_vec()).unwrap(), n);
+                }
+
+                node.fail_next_append_for_test(fault);
+                let mut may_be_in_log = false;
+                let failed = node.propose_tracked(b"unknown".to_vec(), &mut may_be_in_log);
+                assert!(matches!(failed, Err(DbError::Io(_))), "{fault:?} {earlier}");
+                assert!(may_be_in_log);
+                assert_eq!((node.role, node.leader_id), (RaftRole::Follower, None));
+                let state = |node: &RaftNode| {
+                    (node.last_log_index(), node.commit_index, node.current_term, node.voted_for)
+                };
+                assert_eq!(state(&node), (earlier, earlier, 1, Some(1)));
+
+                // A second write, and every way to lead again, changes nothing.
+                let stored = fs::read(&file).unwrap();
+                let mut second_in_log = false;
+                assert!(node.propose_tracked(b"second".to_vec(), &mut second_in_log).is_err());
+                assert!(!second_in_log);
+                assert!(node.next_election_term().is_err());
+                assert!(node.start_election().is_err());
+                node.role = RaftRole::Leader;
+                assert!(node.propose(b"second".to_vec()).is_err());
+                assert_eq!(node.role, RaftRole::Follower);
+                assert_eq!(state(&node), (earlier, earlier, 1, Some(1)));
+                assert_eq!(fs::read(&file).unwrap(), stored, "{fault:?} {earlier}");
+                drop(node);
+
+                // The restarted node has the entry once, leads again and goes on behind it.
+                let mut node = RaftNode::new(1, vec![], Some(dir.clone())).unwrap();
+                assert_eq!(node.last_log_index(), earlier + 1);
+                node.start_election().unwrap();
+                assert_eq!(node.role, RaftRole::Leader);
+                assert_eq!(node.propose(b"after".to_vec()).unwrap(), earlier + 2);
+                drop(node);
+                let mut expected: Vec<_> = (1..=earlier).map(|n| entry(n, "before")).collect();
+                expected.extend([entry(earlier + 1, "unknown"), entry(earlier + 2, "after")]);
+                assert_eq!(stored_entries(1, vec![], &dir), expected, "{fault:?} {earlier}");
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// An append that is taken back proves that nothing is in the file: the leader goes on.
+    #[test]
+    fn append_that_was_taken_back_keeps_the_leader() {
+        for fault in [AppendFault::Write, AppendFault::Sync] {
+            let dir = raft_test_dir("taken_back_append");
+            let mut node = RaftNode::new(1, vec![], Some(dir.clone())).unwrap();
+            node.start_election().unwrap();
+            node.fail_next_append_for_test(fault);
+            let mut may_be_in_log = false;
+            assert!(node.propose_tracked(b"lost".to_vec(), &mut may_be_in_log).is_err());
+            assert!(!may_be_in_log, "{fault:?}");
+            assert_eq!(node.role, RaftRole::Leader);
+            assert_eq!(node.propose(b"kept".to_vec()).unwrap(), 1);
+            drop(node);
+            assert_eq!(stored_entries(1, vec![], &dir), vec![(1, b"kept".to_vec())]);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// In a group the next leader's entries make the file of the retired one known again: it is
+    /// written anew without the entry that nobody else has, and the node can lead again. A
+    /// follower whose own append fails that way recovers the same way.
+    #[test]
+    fn entries_of_another_leader_replace_an_unknown_log_file() {
+        for fault in [AppendFault::SyncAndRollback, AppendFault::SyncDir] {
+            let dir = raft_test_dir("unknown_append_group");
+            let mut group = RaftClusterGroup::new(&[1, 2, 3], Some(&dir)).unwrap();
+            assert!(group.elect(1).unwrap());
+            group.propose_and_replicate(b"one".to_vec()).unwrap();
+
+            let retired = group.nodes.get_mut(&1).unwrap();
+            retired.fail_next_append_for_test(fault);
+            assert!(retired.propose(b"unknown".to_vec()).is_err());
+            assert_eq!(group.leader_id(), None);
+            assert!(group.elect(1).is_err(), "{fault:?}: an unknown file must not lead");
+
+            assert!(group.elect(2).unwrap());
+            // A heartbeat brings no entry, so the file stays unknown.
+            group.sync_leader_to_followers(2).unwrap();
+            assert!(group.nodes[&1].next_election_term().is_err());
+
+            // This follower's own append fails too, and the leader sends the entry again.
+            group.nodes[&3].fail_next_append_for_test(fault);
+            group.nodes.get_mut(&2).unwrap().propose(b"two".to_vec()).unwrap();
+            assert!(group.sync_leader_to_followers(2).is_err());
+            assert!(group.nodes[&3].next_election_term().is_err());
+            assert_eq!(group.nodes[&3].last_log_index(), 1);
+            group.sync_leader_to_followers(2).unwrap();
+            group.propose_and_replicate(b"three".to_vec()).unwrap();
+
+            let expected: Vec<(u64, Vec<u8>)> =
+                (1..).zip([b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]).collect();
+            for id in 1..=3u64 {
+                assert_eq!(group.nodes[&id].commit_index, 3);
+                let peers = group.nodes[&id].peers.clone();
+                let node_dir = group.nodes[&id].persist_dir.clone().unwrap();
+                assert_eq!(stored_entries(id, peers, &node_dir), expected, "{fault:?} node {id}");
+            }
+            assert!(group.elect(1).unwrap());
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Compaction writes the log file anew. When its folder cannot be synced, entries appended
+    /// to the new file could be lost in a crash, so the leader retires. The next compaction that
+    /// succeeds makes the file known again.
+    #[test]
+    fn failed_compaction_of_the_log_file_retires_the_leader() {
+        let dir = raft_test_dir("unknown_compaction");
+        let mut node = RaftNode::new(1, vec![], Some(dir.clone())).unwrap();
+        node.start_election().unwrap();
+        for _ in 0..3 {
+            node.propose(b"entry".to_vec()).unwrap();
+        }
+        node.fail_next_append_for_test(AppendFault::SyncDir);
+        assert!(node.compact_log(2, b"state".to_vec()).is_err());
+        assert_eq!((node.role, node.snapshot_index, node.log.len()), (RaftRole::Follower, 0, 3));
+        assert!(node.start_election().is_err());
+        node.compact_log(2, b"state".to_vec()).unwrap();
+        node.start_election().unwrap();
+        assert_eq!(node.propose(b"next".to_vec()).unwrap(), 4);
+        drop(node);
+        assert_eq!(
+            stored_entries(1, vec![], &dir),
+            vec![(3, b"entry".to_vec()), (4, b"next".to_vec())]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 //! observability. Authorization continues to use the original role and request.
 use super::*;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct AuditLabels {
     actor: String,
     role: String,
@@ -48,17 +48,8 @@ pub(crate) struct AuditRequest {
 
 impl AuditRequest {
     pub(crate) fn enter(principal: &AuthenticatedPrincipal) -> Self {
-        let labels = AuditLabels {
-            actor: principal.actor.clone(),
-            role: principal
-                .resolved_role
-                .as_deref()
-                .unwrap_or("admin")
-                .to_owned(),
-            tenant: principal.tenant_label(),
-        };
         Self {
-            previous: LABELS.replace(Some(labels)),
+            previous: LABELS.replace(Some(AuditLabels::of_principal(principal))),
             _actor: AuditActorGuard::enter(&principal.actor),
         }
     }
@@ -71,6 +62,18 @@ impl Drop for AuditRequest {
 }
 
 impl AuditLabels {
+    pub(crate) fn of_principal(principal: &AuthenticatedPrincipal) -> Self {
+        Self {
+            actor: principal.actor.clone(),
+            role: principal
+                .resolved_role
+                .as_deref()
+                .unwrap_or("admin")
+                .to_owned(),
+            tenant: principal.tenant_label(),
+        }
+    }
+
     pub(crate) fn current(actor: Option<&str>, role: Option<&str>) -> Self {
         LABELS
             .with_borrow(|labels| labels.clone())
@@ -212,6 +215,118 @@ pub(crate) fn requires_intent(stmt: &crate::query::ast::Statement) -> bool {
         || !crate::query::executor::stmt_never_writes(stmt)
 }
 
+/// Start of every refusal of an operation whose audit record could not be written. The propose
+/// path reads it to tell this refusal from other storage errors.
+pub(crate) const AUDIT_REFUSAL_PREFIX: &str = "audit record could not be written; ";
+
+/// Longest statement text in an audit record, in characters.
+const AUDIT_STATEMENT_CHARS: usize = 256;
+
+/// The intent a shard leader records before it appends a replicated mutation to the Raft log: who
+/// asked, and the statement or, where the target is personal data, a fixed operation name.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingIntent {
+    labels: AuditLabels,
+    resource: String,
+}
+
+impl PendingIntent {
+    /// Intent for a SQL statement, or `None` when it does not need one. The text follows the rule
+    /// of the statement record on a single server: secrets are removed, then personal data when
+    /// the server redacts it, and only then the text is cut.
+    pub(crate) fn for_statement(
+        db: &TrajectDb,
+        labels: AuditLabels,
+        stmt: &crate::query::ast::Statement,
+        sql: &str,
+    ) -> Option<Self> {
+        requires_intent(stmt).then(|| Self {
+            labels,
+            resource: db
+                .sql_audit_resource(crate::server::routes::format_safe_stmt_for_audit(
+                    stmt,
+                    sql.trim(),
+                ))
+                .chars()
+                .take(AUDIT_STATEMENT_CHARS)
+                .collect(),
+        })
+    }
+
+    /// Intent for an operation that is recorded under a fixed name, never with its target or any
+    /// other text of the request, which could be long, secret or personal.
+    pub(crate) fn for_operation(labels: AuditLabels, operation: &'static str) -> Self {
+        Self { labels, resource: operation.into() }
+    }
+
+    /// Write and sync the record, and apply `--audit-on-failure` when that fails: `continue`
+    /// warns and goes on, `shutdown` stops the process, and `fail-operation` refuses the mutation
+    /// with SQLSTATE 58030. An I/O error, from which the ledger recovers by itself, is refused as
+    /// `ResourceExhausted`, which can be sent again; any other failure needs an operator and is
+    /// refused as `Storage`.
+    pub(crate) fn record(self, db: &TrajectDb) -> Result<RecordedIntent> {
+        use crate::security::enterprise::AuditFailurePolicy;
+        let logged = db.audit_logger().log_event(
+            &self.labels.actor,
+            &self.labels.role,
+            &self.labels.tenant,
+            "mutation.intent",
+            &self.resource,
+            "requested",
+        );
+        let err = match logged {
+            Ok(event) => return Ok(RecordedIntent { labels: self.labels, seq: Some(event.seq) }),
+            Err(err) => err,
+        };
+        match db.audit_logger().failure_policy() {
+            AuditFailurePolicy::Continue => {
+                if db.audit_logger().append_failures().is_power_of_two() {
+                    eprintln!(
+                        "WARN: replicating writes without their mutation.intent audit record (--audit-on-failure continue): {err}"
+                    );
+                }
+                Ok(RecordedIntent { labels: self.labels, seq: None })
+            }
+            AuditFailurePolicy::Shutdown => {
+                eprintln!(
+                    "FATAL: mutation.intent audit record could not be written; stopping (--audit-on-failure shutdown): {err}"
+                );
+                std::process::exit(1);
+            }
+            AuditFailurePolicy::FailOperation => {
+                let msg =
+                    format!("{AUDIT_REFUSAL_PREFIX}write not started (SQLSTATE 58030): {err}");
+                Err(if matches!(err, DbError::Io(_)) {
+                    DbError::ResourceExhausted(msg)
+                } else {
+                    DbError::Storage(msg)
+                })
+            }
+        }
+    }
+}
+
+/// A [`PendingIntent`] after its record was written, or was allowed to be missing
+/// (`--audit-on-failure continue`).
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedIntent {
+    labels: AuditLabels,
+    seq: Option<u64>,
+}
+
+impl RecordedIntent {
+    /// Sequence number of the intent in this server's ledger, or `none`.
+    pub(crate) fn number(&self) -> String {
+        self.seq.map_or_else(|| "none".into(), |seq| seq.to_string())
+    }
+
+    /// Best-effort record of what became of the mutation. A failure is only reported, because an
+    /// error for a committed write could prompt an unsafe retry.
+    pub(crate) fn record_outcome(&self, db: &TrajectDb, resource: &str, outcome: &str) {
+        self.labels.record(db, "mutation.outcome", resource, outcome, false);
+    }
+}
+
 impl TrajectDb {
     /// Append the intent before starting a client mutation. Replicated apply
     /// must not make a committed command depend on a replica's local sink.
@@ -234,6 +349,16 @@ impl TrajectDb {
                 eprintln!("[trajectdb] audit intent append failed: {err}");
                 DbError::Storage("audit intent unavailable, mutation not started".into())
             })
+    }
+
+    /// [`Self::require_audit_intent`] for an operation that is recorded under a fixed name, never
+    /// with its target or any other text of the request, which could be long, secret or personal.
+    pub(crate) fn require_operation_intent(
+        &self,
+        actor: Option<&str>,
+        operation: &'static str,
+    ) -> Result<()> {
+        self.require_audit_intent(actor, operation)
     }
 
     pub(crate) fn audited_statement<T>(
