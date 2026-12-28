@@ -141033,6 +141033,13 @@ mod routed_replication_tests {
             assert_eq!(last(), before);
             group.lake_source_reads.fetch_sub(100, Ordering::AcqRel);
             propose(delete).unwrap();
+
+            // A template is stored with any source, and only its EXECUTE would read it.
+            propose(&format!("PREPARE p AS SELECT id FROM parquet('{second}') WHERE id = $1"))
+                .unwrap();
+            let before = last();
+            assert!(propose("EXECUTE p(60)").is_err(), "level {level}");
+            assert_eq!(last(), before);
             drop(group);
             drop(db);
             let _ = fs::remove_dir_all(&dir);

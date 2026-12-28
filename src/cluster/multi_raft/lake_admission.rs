@@ -451,14 +451,7 @@ impl<'a> Sources<'a> {
             // Plain EXPLAIN only plans, so nothing it names is read, created or dropped.
             Statement::Explain(_) => return Ok(false),
             Statement::PrepareStmt { name, sql_template } => {
-                // A template is logged verbatim. A direct URI cannot be safely
-                // materialized before its parameters are supplied.
-                let template = replace_prepared_placeholders_with_zero(sql_template);
-                if let Ok(body) = parse_query_with_dialect(&template, dialect)
-                    && source_names(&body).iter().any(|n| is_direct_uri(n))
-                {
-                    return Err(refuse());
-                }
+                // Apply only stores the text. The EXECUTE that runs it is checked below.
                 self.prepared.insert(
                     name.to_ascii_lowercase(),
                     Some((sql_template.clone(), dialect)),
@@ -1560,6 +1553,43 @@ mod tests {
                 ),
                 Ok(Admission::Local)
             ));
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Apply only stores the text of a template, so a PREPARE is accepted with any source. Each
+    /// EXECUTE of it is checked, also in the request that prepares it.
+    #[test]
+    fn prepared_lake_source_is_checked_when_it_runs() {
+        let (dir, db) = open_db("lake_prepared");
+        let read = format!("{LAKE} WHERE id = $1");
+        let delete = format!("DELETE FROM dst WHERE id IN ({LAKE})");
+        for (name, template) in [("stored_read", &read), ("stored_delete", &delete)] {
+            db.prepare_statement(name, template).unwrap();
+        }
+        for level in 1..=3 {
+            let query = |sql: &str| {
+                admit(&db, &post("/api/v1/query", &[], &format!(r#"{{"query":"{sql}"}}"#)), level)
+            };
+            for (template, execute) in [(&read, "EXECUTE p(1)"), (&delete, "EXECUTE p")] {
+                let prepare = format!("PREPARE p AS {template}");
+                let result = ddl(&db, &prepare, None, level, None);
+                assert!(matches!(result, Ok(Admission::Local)), "{level} {prepare}: {result:?}");
+                for result in [query(&prepare), admit(&db, &migration(&[&prepare], &[]), level)] {
+                    assert!(matches!(result, Ok(false)), "{level} {prepare}: {result:?}");
+                }
+                let both = migration(&[&prepare, execute], &[]);
+                assert_refused(admit(&db, &both, level), &format!("{level} {prepare} {execute}"));
+            }
+            for execute in ["EXECUTE stored_read(1)", "EXECUTE stored_delete"] {
+                assert_refused(query(execute), &format!("{level} {execute}"));
+                let result = ddl(&db, execute, None, level, None);
+                assert!(
+                    matches!(&result, Err(DbError::InvalidArgument(m)) if m == REFUSAL),
+                    "{level} {execute}: {result:?}"
+                );
+            }
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);
