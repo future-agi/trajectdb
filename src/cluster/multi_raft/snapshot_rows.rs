@@ -133,9 +133,12 @@ pub(super) struct SplitSpans {
     hasher: std::hash::RandomState,
     seen: HashSet<u64>,
     split: HashSet<u64>,
+    /// Spans with several live rows in one piece.
+    repeated: HashSet<u64>,
     max_seen: usize,
     max_split: usize,
     incomplete: bool,
+    repeats_incomplete: bool,
 }
 
 impl SplitSpans {
@@ -148,9 +151,11 @@ impl SplitSpans {
             hasher: std::hash::RandomState::new(),
             seen: HashSet::new(),
             split: HashSet::new(),
+            repeated: HashSet::new(),
             max_seen,
             max_split,
             incomplete: false,
+            repeats_incomplete: false,
         }
     }
 
@@ -159,11 +164,18 @@ impl SplitSpans {
     }
 
     pub(super) fn add_piece(&mut self, spans: &[Span]) {
-        let piece: HashSet<u64> = spans
-            .iter()
-            .filter(|sp| !sp.span_id.is_zero() && !sp.is_lww_deleted())
-            .map(|sp| self.hash(sp))
-            .collect();
+        let mut piece: HashSet<u64> = HashSet::new();
+        for sp in spans.iter().filter(|sp| !sp.span_id.is_zero() && !sp.is_lww_deleted()) {
+            let hash = self.hash(sp);
+            if piece.insert(hash) {
+                continue;
+            }
+            if self.repeated.len() < self.max_split {
+                self.repeated.insert(hash);
+            } else if !self.repeated.contains(&hash) {
+                self.repeats_incomplete = true;
+            }
+        }
         for hash in piece {
             let (set, limit) = if self.seen.contains(&hash) {
                 (&mut self.split, self.max_split)
@@ -176,6 +188,13 @@ impl SplitSpans {
                 self.incomplete = true;
             }
         }
+    }
+
+    /// Count spans repeated inside one piece as well. The import joins such rows without the
+    /// delete marks of the snapshot, so a stream with marks has to join them before.
+    pub(super) fn add_repeats(&mut self) {
+        self.split.extend(self.repeated.drain());
+        self.incomplete |= self.repeats_incomplete;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -494,6 +513,17 @@ mod tests {
             few_split.add_piece(std::slice::from_ref(&b));
         }
         assert!(few_split.is_incomplete() && few_split.contains(&a) && !few_split.contains(&b));
+
+        let mut repeats = SplitSpans::with_limits(8, 1);
+        repeats.add_piece(&[a.clone(), b.clone(), b.clone()]);
+        assert!(repeats.is_empty());
+        repeats.add_repeats();
+        assert!(!repeats.is_incomplete() && repeats.contains(&b) && !repeats.contains(&a));
+        let mut few_repeats = SplitSpans::with_limits(8, 1);
+        few_repeats.add_piece(&[a.clone(), a.clone(), b.clone(), b.clone()]);
+        assert!(!few_repeats.is_incomplete(), "without delete marks repeats do not matter");
+        few_repeats.add_repeats();
+        assert!(few_repeats.is_incomplete() && few_repeats.contains(&a) && !few_repeats.contains(&b));
     }
 
     /// Spans stored without an ID share one key, and joining them would leave only one of them.

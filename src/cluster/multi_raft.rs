@@ -11759,7 +11759,7 @@ struct PendingStreamInstall {
     /// Total number of spans staged across `data_chunks`, used to select bounded-memory
     /// bulk replay without holding span keys in RAM during chunk staging.
     staged_span_count: usize,
-    /// Spans with live rows in more than one staged chunk, tracked in bounded memory.
+    /// Spans whose live rows have to be joined before the import, tracked in bounded memory.
     split_spans: snapshot_rows::SplitSpans,
     fencing_term: u64,
     fencing_leader_id: u64,
@@ -15325,6 +15325,12 @@ impl ShardRaftGroup {
             });
         }
 
+        if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
+            && !session.tombstone_chunks.is_empty()
+        {
+            session.split_spans.add_repeats();
+        }
+
         // Final chunk received: reconcile full AND partial-trace deletions strictly within this
         // shard's trace ownership (`owned_traces ∪ seen_traces`), promote staged chunks, and commit Raft state!
         let (resp, did_install) = {
@@ -15430,7 +15436,7 @@ impl ShardRaftGroup {
                     || !session.split_spans.is_empty();
                 if session.split_spans.is_incomplete() {
                     eprintln!(
-                        "[trajectdb][multi-raft][shard={}] snapshot stream has too many spans to find every span sent in several pieces; a new span can lack its later rows until the next install",
+                        "[trajectdb][multi-raft][shard={}] snapshot stream has too many spans to find every span sent in several rows; a new span can lack its later rows or show values from before a delete until the next install",
                         self.shard_id
                     );
                 }
@@ -15489,7 +15495,7 @@ impl ShardRaftGroup {
                     let cold_detached = self.db.has_pending_cold_segments()?;
 
                     // Only track per-span keys for traces that already exist locally and for spans
-                    // sent in several pieces, keeping reconciliation memory bounded to the existing
+                    // sent in several rows, keeping reconciliation memory bounded to the existing
                     // local overlap. Each entry counts the rows seen for that key. A span with one
                     // live row is compared at once, one with several live rows after the first pass
                     // has counted them all.
@@ -16493,39 +16499,38 @@ impl ShardRaftGroup {
                 partially_deleted_traces.insert(tid);
             }
         }
+        // Spans sent in several live rows are compared and imported as one joined row, as in a
+        // streamed install. The import would join them without the delete marks of the snapshot.
+        let mut counts: HashMap<SpanLwwKey, snapshot_rows::RowCount> = HashMap::new();
+        for sp in &snap.spans {
+            counts.entry(sp.lww_key()).or_default().add(sp);
+        }
+        let mut rows_to_join = snapshot_rows::rows_to_join(&counts);
+        drop(counts);
+        if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+            snapshot_rows::add_delete_marks(&mut rows_to_join, &snap.lww_tombstones);
+        }
+        let joined_keys: HashSet<SpanLwwKey> = rows_to_join.keys().cloned().collect();
+        let mut several_rows: Vec<Span> = snap
+            .spans
+            .iter()
+            .filter(|sp| joined_keys.contains(&sp.lww_key()))
+            .cloned()
+            .collect();
+        let mut joiner = snapshot_rows::RowJoiner::new(rows_to_join, snap_apply_level, usize::MAX);
+        let joined = joiner.take_joined(&mut several_rows);
+        joiner.finish()?;
         // A matching key is not enough: the snapshot can carry other fields at the same version,
         // and importing them over the local row would leave the old value visible.
         let mut row_diff = snapshot_rows::SnapshotRowDiff::default();
         if !cold_detached {
-            let mut counts: HashMap<SpanLwwKey, snapshot_rows::RowCount> = HashMap::new();
-            for sp in &snap.spans {
-                let key = sp.lww_key();
-                if local_keys.contains_key(&key) {
-                    counts.entry(key).or_default().add(sp);
-                }
-            }
-            let mut compare_rows: Vec<&Span> = Vec::new();
-            let mut several_rows: Vec<Span> = Vec::new();
-            for sp in &snap.spans {
-                let Some(count) = counts.get(&sp.lww_key()) else {
-                    continue;
-                };
-                if count.is_several() {
-                    several_rows.push(sp.clone());
-                } else if !sp.is_lww_deleted() {
-                    compare_rows.push(sp);
-                }
-            }
-            // The import below takes the payload as one batch and joins such rows by itself.
-            let mut rows_to_join = snapshot_rows::rows_to_join(&counts);
-            if snap_apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
-                snapshot_rows::add_delete_marks(&mut rows_to_join, &snap.lww_tombstones);
-            }
-            let mut joiner =
-                snapshot_rows::RowJoiner::new(rows_to_join, snap_apply_level, usize::MAX);
-            let joined = joiner.take_joined(&mut several_rows);
-            joiner.finish()?;
+            let mut compare_rows: Vec<&Span> = snap
+                .spans
+                .iter()
+                .filter(|sp| !sp.is_lww_deleted() && !joined_keys.contains(&sp.lww_key()))
+                .collect();
             compare_rows.extend(joined.iter().map(|j| &j.row));
+            compare_rows.retain(|sp| local_keys.contains_key(&sp.lww_key()));
             row_diff.compare(&self.db, &compare_rows, snap_apply_level)?;
         }
         // Also purge any score-only trace previously owned by this shard that is no longer in `snap`!
@@ -16590,16 +16595,19 @@ impl ShardRaftGroup {
         // a span ID has no version order, and a delete row still in the memtable is re-applied
         // with a flush. A delete row next to live rows of its key always goes along, because it
         // keeps the older ones out of the newer ones.
-        let to_insert: Vec<Span> = snap
+        let mut to_insert: Vec<Span> = snap
             .spans
             .iter()
             .filter(|s| {
+                let key = s.lww_key();
+                if joined_keys.contains(&key) {
+                    return false;
+                }
                 if partially_deleted_traces.contains(&s.trace_id)
                     || refilled_traces.contains(&s.trace_id)
                 {
                     return true;
                 }
-                let key = s.lww_key();
                 let Some(newest_delete) = local_keys.get(&key) else {
                     return true;
                 };
@@ -16610,6 +16618,7 @@ impl ShardRaftGroup {
             })
             .cloned()
             .collect();
+        to_insert.extend(joined.into_iter().flat_map(snapshot_rows::JoinedRow::into_rows));
         if !to_insert.is_empty() {
             // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so pre-adoption
             // level-1 tombstone rows in `snap.spans` never seed the durable store (durable
@@ -52734,7 +52743,8 @@ mod tests {
 
     /// A snapshot can carry the delete mark of a span without a stored delete row. The mark still
     /// separates the rows below it from the ones above when the rows of the span are joined, so
-    /// the receiver does not show values that the leader hides.
+    /// the receiver does not show values that the leader hides. Holds for rows in two pieces of a
+    /// stream, in one piece and in a single payload.
     #[test]
     fn streamed_install_joins_rows_only_above_the_delete_mark() -> Result<()> {
         let tid = "ebf92f3577b34da6a3ce929d0e0e5901";
@@ -52745,10 +52755,15 @@ mod tests {
         };
         let below = row(1, r#""name":"before","user_id":"alice""#)?;
         let above = row(3, r#""output":"after""#)?;
+        let cases = ["two_pieces", "one_piece", "single_payload"]
+            .into_iter()
+            .flat_map(|sent_as| [(sent_as, false), (sent_as, true)]);
         for apply_level in [2u32, 3] {
-            for has_local_row in [false, true] {
-                let label = format!("l{apply_level} has_local_row={has_local_row}");
-                let dir = temp_dir(&format!("stream_join_mark_l{apply_level}_{has_local_row}"));
+            for (sent_as, has_local_row) in cases.clone() {
+                let label = format!("l{apply_level} {sent_as} has_local_row={has_local_row}");
+                let dir = temp_dir(&format!(
+                    "stream_join_mark_l{apply_level}_{sent_as}_{has_local_row}"
+                ));
                 let check = |db: &TrajectDb, stage: &str| -> Result<()> {
                     let rows = db.get_trace_spans_hydrated_by_str(tid)?;
                     assert_eq!(rows.len(), 1, "{label} {stage}");
@@ -52766,15 +52781,20 @@ mod tests {
                         db.ingest_spans(vec![below.clone()])?;
                         db.flush()?;
                     }
-                    let (manifest, mut chunks) = snapshot_pieces(
-                        5,
-                        apply_level,
-                        vec![vec![above.clone()], vec![below.clone()]],
-                    );
-                    let (_, last, bytes) = &mut chunks[1];
+                    let pieces = if sent_as == "one_piece" {
+                        vec![vec![above.clone(), below.clone()]]
+                    } else {
+                        vec![vec![above.clone()], vec![below.clone()]]
+                    };
+                    let (manifest, mut chunks) = snapshot_pieces(5, apply_level, pieces);
+                    let (_, last, bytes) = chunks.last_mut().unwrap();
                     last.lww_tombstones = vec![(below.lww_key(), 2)];
                     *bytes = last.to_bytes_at_level(Some(apply_level));
-                    install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                    if sent_as == "single_payload" {
+                        install_single_payload_onto(&follower, &manifest, 3, &chunks, apply_level)?;
+                    } else {
+                        install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                    }
                     assert_eq!(follower.status()?.snapshot_index, 5, "{label}");
                     check(&db, "live")?;
                 }
