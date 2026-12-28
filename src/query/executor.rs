@@ -3558,10 +3558,33 @@ impl ResolvedSourceSchema {
     }
 }
 
+const MAX_METADATA_VIEW_HINT_DEPTH: usize = 8;
+const MAX_METADATA_VIEW_HINT_LOOKUPS: usize = 64;
+
+struct MetadataHintWalkCtx {
+    active_views: HashSet<String>,
+    completed_views: HashMap<(String, String), ResolvedSourceSchema>,
+    budget_remaining: usize,
+    saw_cycle_or_exhaustion: bool,
+}
+
+impl MetadataHintWalkCtx {
+    fn new() -> Self {
+        Self {
+            active_views: HashSet::new(),
+            completed_views: HashMap::new(),
+            budget_remaining: MAX_METADATA_VIEW_HINT_LOOKUPS,
+            saw_cycle_or_exhaustion: false,
+        }
+    }
+}
+
 fn lookup_table_schema_columns(
     db: Option<&TrajectDb>,
     schema_override: Option<(&str, &[(String, String)])>,
     table_name: &str,
+    depth: usize,
+    walk: &mut MetadataHintWalkCtx,
 ) -> ResolvedSourceSchema {
     let mut out = ResolvedSourceSchema::default();
     if let Some((ov_tbl, cols)) = schema_override {
@@ -3656,20 +3679,52 @@ fn lookup_table_schema_columns(
     if let Some(view) = view
         && let Ok(_nested) = LiveViewDepthGuard::enter(&low)
     {
+        let vlow = view.name.to_ascii_lowercase();
         let live_body = view.query_sql.strip_prefix(LIVE_VIEW_PREFIX);
         let (clean, _) = strip_view_dialect_prefix(live_body.unwrap_or(&view.query_sql));
-        let vhints = extract_sql_column_type_hints_with_db(Some(db), Some(clean));
-        let mut res = ResolvedSourceSchema::from_hints(&vhints);
-        if res.ordered.is_empty() {
-            res.unresolved_wildcard_from = Some(0);
+        let cache_key = (vlow.clone(), clean.to_string());
+        if let Some(cached) = walk.completed_views.get(&cache_key) {
+            return cached.clone();
         }
-        // Only a live view has a declared list. A snapshot view records the names that its body
-        // returned, which are the names already found here.
-        return if live_body.is_some() {
-            res.renamed(&view.columns)
-        } else {
-            res
+        if depth >= MAX_METADATA_VIEW_HINT_DEPTH
+            || walk.budget_remaining == 0
+            || walk.active_views.contains(&vlow)
+        {
+            walk.saw_cycle_or_exhaustion = true;
+            out.unresolved_wildcard_from = Some(0);
+            return out;
+        }
+        walk.budget_remaining -= 1;
+        walk.active_views.insert(vlow.clone());
+        let vhints = {
+            let _stored = NonDirectReadGuard::enter();
+            let clean_sql = strip_trailing_format_clause(clean);
+            crate::query::parser::parse_query_with_dialect(
+                clean_sql,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )
+            .or_else(|_| crate::query::parser::parse_query(clean_sql))
+            .ok()
+            .map(|stmt| extract_stmt_column_type_hints(&stmt, Some(db), None, depth + 1, walk))
         };
+        walk.active_views.remove(&vlow);
+        if let Some(vhints) = vhints {
+            let mut res = ResolvedSourceSchema::from_hints(&vhints);
+            if res.ordered.is_empty() {
+                res.unresolved_wildcard_from = Some(0);
+            }
+            // Only a live view has a declared list. A snapshot view records the names that its body
+            // returned, which are the names already found here.
+            if live_body.is_some() {
+                res = res.renamed(&view.columns);
+            }
+            if !walk.saw_cycle_or_exhaustion {
+                walk.completed_views.insert(cache_key, res.clone());
+            }
+            return res;
+        }
+        out.unresolved_wildcard_from = Some(0);
+        return out;
     }
     out.unresolved_wildcard_from = Some(0);
     out
@@ -3865,6 +3920,7 @@ fn extract_select_column_type_hints(
     schema_override: Option<(&str, &[(String, String)])>,
     outer_ctes: &HashMap<String, SqlColumnTypeHints>,
     depth: usize,
+    walk: &mut MetadataHintWalkCtx,
 ) -> (SqlColumnTypeHints, HashMap<String, SqlColumnTypeHints>) {
     let mut out = SqlColumnTypeHints::default();
     let mut visible_ctes: HashMap<String, SqlColumnTypeHints> = outer_ctes.clone();
@@ -3880,6 +3936,7 @@ fn extract_select_column_type_hints(
             schema_override,
             &visible_ctes,
             depth + 1,
+            walk,
         );
         visible_ctes.insert(cte.name.to_ascii_lowercase(), cte_hints);
     }
@@ -3892,6 +3949,7 @@ fn extract_select_column_type_hints(
                 schema_override,
                 &visible_ctes,
                 depth + 1,
+                walk,
             );
             // Outer query reads from the subquery's projected schema, NOT a built-in table directly.
             (None, ResolvedSourceSchema::from_hints(&ih))
@@ -3905,7 +3963,7 @@ fn extract_select_column_type_hints(
             } else if let Some(ref name) = th {
                 (
                     Some(name.clone()),
-                    lookup_table_schema_columns(db, schema_override, name),
+                    lookup_table_schema_columns(db, schema_override, name, depth + 1, walk),
                 )
             } else {
                 (
@@ -3959,6 +4017,7 @@ fn extract_select_column_type_hints(
                 schema_override,
                 &visible_ctes,
                 depth + 1,
+                walk,
             );
             let jh = ResolvedSourceSchema::from_hints(&jh).renamed(&j.column_aliases);
             if let Some(ref alias) = j.alias {
@@ -3994,7 +4053,7 @@ fn extract_select_column_type_hints(
                     join_tup_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             } else {
-                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl)
+                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl, depth + 1, walk)
                     .renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
                     register_qual_map(alias, &jschema.map);
@@ -4327,6 +4386,7 @@ fn extract_select_column_type_hints(
             schema_override,
             &visible_ctes,
             depth + 1,
+            walk,
         );
         out = merge_set_op_hints(out, rhs_hints);
     }
@@ -4338,8 +4398,10 @@ fn extract_stmt_column_type_hints(
     db: Option<&TrajectDb>,
     schema_override: Option<(&str, &[(String, String)])>,
     depth: usize,
+    walk: &mut MetadataHintWalkCtx,
 ) -> SqlColumnTypeHints {
     if depth >= 16 {
+        walk.saw_cycle_or_exhaustion = true;
         return SqlColumnTypeHints {
             unresolved_wildcard_from: Some(0),
             ..Default::default()
@@ -4348,13 +4410,13 @@ fn extract_stmt_column_type_hints(
     match stmt {
         Statement::Select(s) => {
             let empty_ctes = HashMap::new();
-            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth).0
+            extract_select_column_type_hints(s, db, schema_override, &empty_ctes, depth, walk).0
         }
         Statement::SetOp { left, right, .. } => {
             // Top-level SetOp branches execute independently without sharing left-branch CTEs,
             // so never let a left-side CTE shadow a real table in the right branch.
-            let lh = extract_stmt_column_type_hints(left, db, schema_override, depth + 1);
-            let rh = extract_stmt_column_type_hints(right, db, schema_override, depth + 1);
+            let lh = extract_stmt_column_type_hints(left, db, schema_override, depth + 1, walk);
+            let rh = extract_stmt_column_type_hints(right, db, schema_override, depth + 1, walk);
             merge_set_op_hints(lh, rh)
         }
         _ => SqlColumnTypeHints::default(),
@@ -4384,7 +4446,8 @@ fn extract_sql_column_type_hints_with_override(
     .or_else(|_| crate::query::parser::parse_query(clean_sql)) else {
         return SqlColumnTypeHints::default();
     };
-    extract_stmt_column_type_hints(&stmt, db, schema_override, 0)
+    let mut walk = MetadataHintWalkCtx::new();
+    extract_stmt_column_type_hints(&stmt, db, schema_override, 0, &mut walk)
 }
 
 fn mv_group_key_ch_type(gk: &MvGroupKey) -> String {
@@ -156705,7 +156768,7 @@ mod tests {
             else {
                 panic!("expected SELECT");
             };
-            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0);
+            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0, &mut MetadataHintWalkCtx::new());
             assert_eq!(hints.positional[0].1.as_deref(), Some("Int64"));
             assert_eq!(hints.positional[1].1.as_deref(), Some("UInt64"));
             assert_eq!(hints.positional[2].1.as_deref(), None);
@@ -156759,7 +156822,7 @@ mod tests {
             else {
                 panic!("expected SELECT");
             };
-            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0);
+            let (hints, _) = extract_select_column_type_hints(&sel_stmt, Some(&db), None, &HashMap::new(), 0, &mut MetadataHintWalkCtx::new());
             assert_eq!(hints.positional[0].1.as_deref(), Some("Int128"));
             assert_eq!(hints.positional[1].1.as_deref(), Some("UInt128"));
             assert_eq!(hints.positional[2].1.as_deref(), Some("Int128"));
