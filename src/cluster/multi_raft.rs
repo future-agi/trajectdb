@@ -23602,7 +23602,20 @@ impl ShardRaftGroup {
                         &self.db, &final_req, &verified, effective_level, propose_deadline,
                     ) {
                         Ok(Some(body)) => {
-                            *body_b64 = base64_encode(&body);
+                            final_req.body = body;
+                            if is_migration_path(path) {
+                                pre_check_final_migration_sql(
+                                    &self.db,
+                                    &final_req,
+                                    verified.resolved_role.as_deref(),
+                                    effective_level,
+                                    &collected_prepared,
+                                )?;
+                            }
+                            *body_b64 = base64_encode(&final_req.body);
+                            if let Some((_, request, _)) = migration_precheck.as_mut() {
+                                *request = final_req;
+                            }
                             lake_frozen = true;
                             pre_check_apply_level = Some(effective_level);
                         }
