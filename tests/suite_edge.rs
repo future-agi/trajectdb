@@ -78,3 +78,5 @@ mod edge_zero_vector_regression;
 mod edge_sq8_range_regression;
 #[path = "edge_trajectory_regression.rs"]
 mod edge_trajectory_regression;
+#[path = "edge_prompt_head_regression.rs"]
+mod edge_prompt_head_regression;

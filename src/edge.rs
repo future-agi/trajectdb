@@ -4174,7 +4174,12 @@ impl TrajectEdgeDb {
         } else {
             None
         };
-
+        // A link to a missing turn cannot be read, and a sync receiver refuses the span.
+        if span.messages.as_ref().is_none_or(Vec::is_empty)
+            && prompt_head_hash.is_some_and(|h| !self.merkle_nodes.contains_key(&h))
+        {
+            return Err(not_found("Merkle node not found"));
+        }
 
         let (ts, ts_used_seq) = self.peek_timestamp_ms(span.timestamp_ms);
         let meta = EdgeSpanMeta {
@@ -6368,7 +6373,14 @@ impl TrajectEdgeDb {
                 continue;
             }
             let val = json::parse(trimmed)?;
-            let span = parse_span_from_json(&val)?;
+            let mut span = parse_span_from_json(&val)?;
+            // An export holds a hash without messages when the conversation could not be read.
+            // Store such a span without the link, or half of the file would be imported.
+            if let Some(hash) = &span.prompt_head_hash
+                && !self.merkle_nodes.contains_key(&parse_hash32(hash)?)
+            {
+                span.prompt_head_hash = None;
+            }
             self.ingest_span(span)?;
             count += 1;
         }
@@ -12544,6 +12556,12 @@ pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
         .and_then(JsonValue::as_array)
         .map(parse_messages_arr)
         .filter(|m| !m.is_empty());
+    // Messages decide the link themselves: the hash is built from them.
+    let prompt_head_hash = if messages.is_some() {
+        None
+    } else {
+        j_strict_opt_str(val, "prompt_head_hash")?.filter(|s| !s.is_empty())
+    };
     Ok(EdgeSpan {
         span_id: meta.span_id.unwrap_or_default(),
         trace_id: j_opt_s(val, "trace_id").unwrap_or_default(),
@@ -12561,7 +12579,7 @@ pub(crate) fn parse_span_from_json(val: &JsonValue) -> Result<EdgeSpan> {
         input_tokens: meta.input_tokens,
         output_tokens: meta.output_tokens,
         cost_usd: meta.cost_usd,
-        prompt_head_hash: None,
+        prompt_head_hash: prompt_head_hash.map(str::to_string),
         output_text: meta.output_text,
         messages,
         attrs: meta.attrs,
