@@ -418,19 +418,21 @@ export async function runWasmHardeningTests(rt) {
   );
   validCheckDb.close();
 
-  // Verify TypeScript definitions keep autoFlush options on OpenOpfsWithWalOptions only
-  // and omit prompt_head_hash from EdgeSpanInput.
+  // Verify TypeScript definitions allow deprecated false/null compat on OpenSnapshotOptions
+  // and null-only prompt_head_hash on EdgeSpanInput, while keeping boolean autoFlush on OpenOpfsWithWalOptions.
   const dtsSource = await readFile(path.join(__dirname, "trajectdb_wasm.d.ts"), "utf8");
   const openSnapBlock = dtsSource.match(/export interface OpenSnapshotOptions \{[\s\S]*?\}/);
   assert.ok(openSnapBlock, "OpenSnapshotOptions must exist in trajectdb_wasm.d.ts");
-  assert.equal(/autoFlushOnWrite|autoFlushOnPageHide/.test(openSnapBlock[0]), false);
+  assert.match(openSnapBlock[0], /autoFlushOnWrite\?:\s*false\s*\|\s*null/);
+  assert.match(openSnapBlock[0], /autoFlushOnPageHide\?:\s*false\s*\|\s*null/);
+  assert.match(openSnapBlock[0], /onFlushError\?:\s*null/);
   const openWalBlock = dtsSource.match(/export interface OpenOpfsWithWalOptions[\s\S]*?\}/);
   assert.ok(openWalBlock, "OpenOpfsWithWalOptions must exist in trajectdb_wasm.d.ts");
-  assert.match(openWalBlock[0], /autoFlushOnWrite/);
-  assert.match(openWalBlock[0], /autoFlushOnPageHide/);
+  assert.match(openWalBlock[0], /autoFlushOnWrite\?:\s*boolean/);
+  assert.match(openWalBlock[0], /autoFlushOnPageHide\?:\s*boolean/);
   const spanInputBlock = dtsSource.match(/export interface EdgeSpanInput \{[\s\S]*?\}/);
   assert.ok(spanInputBlock, "EdgeSpanInput must exist in trajectdb_wasm.d.ts");
-  assert.equal(/prompt_head_hash/.test(spanInputBlock[0]), false);
+  assert.match(spanInputBlock[0], /prompt_head_hash\?:\s*null\s*\|\s*undefined/);
 
   // null options and null field values behave like undefined.
   const nullOptDb = rt.open(null);
@@ -1829,6 +1831,163 @@ export async function runWasmHardeningTests(rt) {
       );
       wPlain.close();
     }
+
+    // 11. External WAL append before rotation, second key change during delayed save
+    //     with empty WAL, and crash interruption between snapshot promotion and WAL replacement.
+    {
+      const installOpfsStub = () => {
+        const stub = createFakeOpfs({ writeDelayMs: 5 });
+        const stubLocks = createFakeNavigatorLocks();
+        setGlobal("navigator", { storage: stub.storage, locks: stubLocks.api });
+        return stub;
+      };
+      // 11a. External WAL write before key rotation must be rejected without clobbering WAL.
+      const rotationExt = installOpfsStub();
+      const fnA = "rotation_ext_rot.tedge";
+      const dA = await rt.openFromOpfs(fnA);
+      dA.ingestSpan({ span_id: "rotation_s1", trace_id: "t", name: "n" });
+      await dA.saveToOpfs(fnA);
+      // External writer creates/appends sibling WAL after clean open.
+      const externalWal = new Uint8Array([9, 8, 7, 6, 5, 4]);
+      rotationExt.files.set(`${fnA}.wal`, externalWal);
+      dA.setEncryptionKeyHex("11".repeat(32));
+      await assert.rejects(
+        () => dA.saveToOpfs(fnA),
+        (err) => err instanceof OpfsLockError && err.code === "OPFS_CONCURRENT_WRITE",
+        "rotation saveToOpfs must refuse overwriting externally modified sibling WAL"
+      );
+      assert.deepEqual(
+        rotationExt.files.get(`${fnA}.wal`),
+        externalWal,
+        "external WAL bytes must remain preserved on rotation conflict"
+      );
+      dA.close();
+
+      // 11b. Second key rotation during delayed save with empty WAL must NOT clear barrier
+      //      or restart auto-flush under the newer key.
+      const k1 = "aa".repeat(32);
+      const k2 = "bb".repeat(32);
+      const k3 = "cc".repeat(32);
+      const fnB = "rotation_race_rot.tedge";
+      const rotationRace = installOpfsStub();
+      const dB = await rt.openFromOpfsWithWal(fnB, { encryptionKeyHex: k1, autoFlushOnWrite: true });
+      dB.ingestSpan({ span_id: "r1", trace_id: "t", name: "n" });
+      dB.checkpoint();
+      await dB.saveToOpfs(fnB);
+      await dB.saveWalToOpfs(fnB);
+
+      // Pause OPFS writes inside getDirectory so a second key rotation runs while saveToOpfs is in flight
+      // with an empty in-memory WAL.
+      let releaseSave;
+      let hitDelay = false;
+      const origGetDir = navigator.storage.getDirectory;
+      navigator.storage.getDirectory = async () => {
+        const dir = await origGetDir();
+        if (!hitDelay) {
+          hitDelay = true;
+          await new Promise((r) => {
+            releaseSave = r;
+          });
+        }
+        return dir;
+      };
+      try {
+        dB.setEncryptionKeyHex(k2);
+        const savePromise = dB.saveToOpfs(fnB);
+        await new Promise((r) => setTimeout(r, 10));
+        // Second rotation while WAL is empty and save(k2) is in flight!
+        dB.setEncryptionKeyHex(k3);
+        releaseSave();
+        await savePromise;
+        assert.equal(
+          dB._opfsCheckpointPending,
+          true,
+          "stale save under k2 must not clear checkpoint barrier after k3 rotation with empty WAL"
+        );
+        assert.equal(
+          dB._opfsKeyRotationPending,
+          true,
+          "stale save under k2 must not clear key rotation barrier after k3 rotation"
+        );
+        // Writing under k3 must remain blocked from saveWalToOpfs until a k3 snapshot is saved.
+        dB.ingestSpan({ span_id: "r2", trace_id: "t", name: "n" });
+        await assert.rejects(
+          () => dB.saveWalToOpfs(fnB),
+          (err) => err instanceof OpfsCheckpointError,
+          "saveWalToOpfs under k3 must remain blocked until k3 saveToOpfs succeeds"
+        );
+        await dB.saveToOpfs(fnB);
+        assert.equal(dB._opfsCheckpointPending, false);
+        assert.equal(dB._opfsKeyRotationPending, false);
+      } finally {
+        navigator.storage.getDirectory = origGetDir;
+      }
+      await dB.closeAsync();
+      const dBReopen = await rt.openFromOpfsWithWal(fnB, { encryptionKeyHex: k3 });
+      assert.deepEqual(spanIds(dBReopen), ["r1", "r2"]);
+      await dBReopen.closeAsync();
+
+      // 11c. Crash interrupted right after snapshot promotion (before WAL replacement) recovers cleanly
+      //      via the staged commit marker without leaving a mixed-key snapshot + WAL pair.
+      const rotationCrash = installOpfsStub();
+      const fnC = "rotation_crash_rot.tedge";
+      const dC = await rt.openFromOpfsWithWal(fnC, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+      dC.ingestSpan({ span_id: "c1", trace_id: "t", name: "n" });
+      await dC.saveToOpfs(fnC);
+      await dC.saveWalToOpfs(fnC);
+      // Add a WAL-only row under k1 so `<fnC>.wal` is non-empty k1 ciphertext.
+      dC.ingestSpan({ span_id: "c2", trace_id: "t", name: "n" });
+      await dC.saveWalToOpfs(fnC);
+      const oldK1Wal = new Uint8Array(rotationCrash.files.get(`${fnC}.wal`));
+      assert.ok(oldK1Wal.length > 0);
+
+      // Rotate to k2 and inject a failure right when writing/removing `<fnC>.wal` AFTER snapshot promotion.
+      dC.setEncryptionKeyHex(k2);
+      const origGetDirCrash = navigator.storage.getDirectory;
+      let failWalStep = true;
+      let snapWrittenAfterCommit = false;
+      navigator.storage.getDirectory = async () => {
+        const dir = await origGetDirCrash();
+        return {
+          ...dir,
+          getFileHandle: async (name, opts) => {
+            if (name === fnC && opts && opts.create && rotationCrash.files.has(`${fnC}.rot.commit`)) {
+              snapWrittenAfterCommit = true;
+            }
+            if (failWalStep && snapWrittenAfterCommit && name === `${fnC}.wal` && opts && opts.create) {
+              failWalStep = false;
+              throw new Error("Simulated crash between snapshot promotion and WAL replacement");
+            }
+            return dir.getFileHandle(name, opts);
+          },
+          removeEntry: async (name) => {
+            if (failWalStep && snapWrittenAfterCommit && name === `${fnC}.wal`) {
+              throw new Error("Simulated crash during WAL removal");
+            }
+            return dir.removeEntry(name);
+          },
+        };
+      };
+      try {
+        await assert.rejects(
+          () => dC.saveToOpfs(fnC),
+          /Simulated crash/,
+          "injected crash between snapshot promotion and WAL cleanup must surface"
+        );
+      } finally {
+        navigator.storage.getDirectory = origGetDirCrash;
+      }
+      // At this crash point, `<fnC>` is k2, `<fnC>.wal` is stale k1, AND `<fnC>.rot.commit` is present!
+      assert.ok(rotationCrash.files.has(`${fnC}.rot.commit`), "commit marker must remain on interrupted rotation");
+      dC.close();
+
+      // Reopening with k2 rolls forward the commit marker, cleans stale k1 WAL, and recovers c1 + c2!
+      const dCRecovered = await rt.openFromOpfsWithWal(fnC, { encryptionKeyHex: k2 });
+      assert.deepEqual(spanIds(dCRecovered), ["c1", "c2"]);
+      assert.equal(rotationCrash.files.has(`${fnC}.rot.commit`), false, "commit marker cleaned after recovery");
+      await dCRecovered.closeAsync();
+    }
+
   } finally {
     if (origNavDesc) {
       Object.defineProperty(globalThis, "navigator", origNavDesc);

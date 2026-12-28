@@ -35,6 +35,12 @@ export interface EdgeSpanInput {
   output_tokens?: number;
   cost_usd?: number;
   output_text?: string;
+  /**
+   * @deprecated Unsupported on `ingestSpan()`. Pass `messages` on the span or call
+   * `ingestMessages()` to link a prompt head. Only `null` / `undefined` are accepted for
+   * migration compatibility; non-null values throw `TypeError` at runtime.
+   */
+  prompt_head_hash?: null | undefined;
   messages?: EdgeMessage[] | [string, string][];
   attrs?: Record<string, unknown>;
 }
@@ -381,12 +387,28 @@ export interface EnableWalOptions {
 }
 
 export interface OpenSnapshotOptions {
-  encryptionKeyHex?: string;
+  encryptionKeyHex?: string | null;
+  /**
+   * @deprecated Non-WAL opens do not perform automatic WAL flushing. Only `false` / `null` /
+   * `undefined` are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` to enable auto-flushing.
+   */
+  autoFlushOnWrite?: false | null;
+  /**
+   * @deprecated Non-WAL opens do not perform automatic pagehide WAL flushing. Only `false` / `null` /
+   * `undefined` are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` instead.
+   */
+  autoFlushOnPageHide?: false | null;
+  /**
+   * @deprecated Non-WAL opens do not register WAL flush error callbacks. Only `null` / `undefined`
+   * are accepted for v1.13.2 compatibility; use `openFromOpfsWithWal()` instead.
+   */
+  onFlushError?: null;
 }
 
-export interface OpenOpfsWithWalOptions extends OpenSnapshotOptions {
-  autoFlushOnWrite?: boolean;
-  autoFlushOnPageHide?: boolean;
+export interface OpenOpfsWithWalOptions
+  extends Omit<OpenSnapshotOptions, "autoFlushOnWrite" | "autoFlushOnPageHide" | "onFlushError"> {
+  autoFlushOnWrite?: boolean | null;
+  autoFlushOnPageHide?: boolean | null;
   onFlushError?: ((error: unknown) => void) | null;
 }
 

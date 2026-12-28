@@ -847,6 +847,41 @@ export class TrajectEdgeWasm {
       const root = await navigator.storage.getDirectory();
       const snapBuf = await readOpfsFileBytesIfExists(root, normName);
       const prevBuf = await readOpfsFileBytesIfExists(root, `${normName}.prev`);
+      // Recover any interrupted key-rotation commit marker (`<name>.rot.commit`) before
+      // opening the snapshot or reading `<name>.wal`, guaranteeing a consistent generation pair.
+      const rotCommitName = `${normName}.rot.commit`;
+      const rotWalStageName = `${normName}.wal.stage`;
+      const rotMarkerBytes = await readOpfsFileBytesIfExists(root, rotCommitName);
+      if (rotMarkerBytes !== null) {
+        let marker = null;
+        try {
+          marker = JSON.parse(textDecoder.decode(rotMarkerBytes));
+        } catch {
+          marker = null;
+        }
+        const curSnapFp = fingerprintBytes(snapBuf);
+        if (marker && typeof marker === "object" && marker.snap_fp === curSnapFp) {
+          // Snapshot promotion already succeeded; roll forward staged WAL replacement / removal.
+          if (marker.wal_staged) {
+            const stagedWal = await readOpfsFileBytesIfExists(root, rotWalStageName);
+            if (stagedWal && fingerprintWalBytes(stagedWal) === marker.wal_fp) {
+              await writeOpfsFileBytes(root, `${normName}.wal`, stagedWal);
+            } else {
+              throw new OpfsSnapshotCorruptError(
+                normName,
+                `OPFS rotation recovery for '${normName}' found missing or mismatched staged WAL '${rotWalStageName}'; refusing mixed generation pair.`
+              );
+            }
+          } else {
+            await removeOpfsEntryBestEffort(root, `${normName}.wal`);
+            if ((await readOpfsFileBytesIfExists(root, `${normName}.wal`)) !== null) {
+              await writeOpfsFileBytes(root, `${normName}.wal`, new Uint8Array(0));
+            }
+          }
+        }
+        await removeOpfsEntryBestEffort(root, rotWalStageName);
+        await removeOpfsEntryBestEffort(root, rotCommitName);
+      }
       const snapFp = fingerprintBytes(snapBuf);
 
       const openFresh = () => {
@@ -1197,14 +1232,12 @@ export class TrajectEdgeInstance {
       this._opfsFilename !== null &&
       ((this._opfsExpectedSnapFp !== undefined && this._opfsExpectedSnapFp !== "missing") ||
         (this._opfsExpectedWalFp !== undefined && this._opfsExpectedWalFp !== "empty"));
-    if (hasPersistedOpfsState) {
-      if (!this._opfsCheckpointPending) {
-        this._markCheckpointPending();
-      }
-      this._opfsKeyGen += 1;
-      this._opfsKeyRotationPending = true;
-    } else if (this._opfsCheckpointPending) {
-      this._opfsKeyGen += 1;
+    // Always advance BOTH key generation and checkpoint generation on every key change
+    // for any persisted, WAL-attached, or checkpoint-pending handle so an in-flight save
+    // captured under an older key can never clear the barrier or restart auto-flush.
+    this._opfsKeyGen += 1;
+    if (hasPersistedOpfsState || this._opfsCheckpointPending || this._opfsWalFilename !== null) {
+      this._markCheckpointPending();
       this._opfsKeyRotationPending = true;
     }
   }
@@ -1424,11 +1457,23 @@ export class TrajectEdgeInstance {
     const fallbackCheckpointGen = this._opfsCheckpointGen;
     const fallbackKeyGen = this._opfsKeyGen;
     const fallbackKeyRotationPending = this._opfsKeyRotationPending;
+    const exportWalForSave = (requireWal) => {
+      try {
+        return this.exportWalBytes();
+      } catch (err) {
+        if (requireWal) {
+          throw err;
+        }
+        const msg = err && err.message ? String(err.message).toLowerCase() : "";
+        if (msg.includes("not enabled") || msg.includes("disabled")) {
+          return null;
+        }
+        throw err;
+      }
+    };
     let attemptWalBytes = null;
     if (this._opfsWalFilename || fallbackKeyRotationPending) {
-      try {
-        attemptWalBytes = this.exportWalBytes();
-      } catch (_) {}
+      attemptWalBytes = exportWalForSave(Boolean(this._opfsWalFilename));
     }
     this._cancelAutoFlushTimer();
     const prev = this._opfsWriteChain || Promise.resolve();
@@ -1456,9 +1501,7 @@ export class TrajectEdgeInstance {
           keyGen = this._opfsKeyGen;
           keyRotationPending = this._opfsKeyRotationPending;
           if (this._opfsWalFilename || keyRotationPending) {
-            try {
-              attemptWalBytes = this.exportWalBytes();
-            } catch (_) {}
+            attemptWalBytes = exportWalForSave(Boolean(this._opfsWalFilename));
           }
         }
         const root = await navigator.storage.getDirectory();
@@ -1473,24 +1516,45 @@ export class TrajectEdgeInstance {
           }
         }
         const walName = `${normName}.wal`;
-        if (ownsFile && this._opfsExpectedWalFp !== undefined && !this._opfsWalFilename && !keyRotationPending) {
+        // Always check the expected WAL fingerprint before modifying snapshot or WAL,
+        // including on WAL-attached handles and key rotations.
+        if (ownsFile && this._opfsExpectedWalFp !== undefined) {
           const diskWalBytes = await readOpfsFileBytesIfExists(root, walName);
           if (fingerprintWalBytes(diskWalBytes) !== this._opfsExpectedWalFp) {
             throw new OpfsLockError(
               normName,
-              `OPFS WAL '${walName}' was modified externally since this handle opened or last saved it; refusing to orphan concurrent WAL writes.`,
+              `OPFS WAL '${walName}' was modified externally since this handle opened or last saved it; refusing to overwrite or orphan concurrent WAL writes.`,
               { code: "OPFS_CONCURRENT_WRITE" }
             );
           }
+        }
+        const transitionedToEncrypted =
+          isEncryptedSnapshotBytes(bytes) && diskBytes !== null && !isEncryptedSnapshotBytes(diskBytes);
+        const needsWalReplace = Boolean(keyRotationPending || transitionedToEncrypted);
+        const rotCommitName = `${normName}.rot.commit`;
+        const rotWalStageName = `${normName}.wal.stage`;
+        const hasNewWal = Boolean(attemptWalBytes && attemptWalBytes.length > 0);
+        if (needsWalReplace) {
+          if (hasNewWal) {
+            await writeOpfsFileBytes(root, rotWalStageName, attemptWalBytes);
+          } else {
+            await removeOpfsEntryBestEffort(root, rotWalStageName);
+          }
+          const markerPayload = textEncoder.encode(
+            JSON.stringify({
+              snap_fp: fingerprintBytes(bytes),
+              wal_staged: hasNewWal,
+              wal_fp: hasNewWal ? fingerprintWalBytes(attemptWalBytes) : "empty",
+            })
+          );
+          await writeOpfsFileBytes(root, rotCommitName, markerPayload);
         }
         await writeOpfsSnapshotAtomic(root, normName, bytes, diskBytes);
         if (ownsFile) {
           this._opfsExpectedSnapFp = fingerprintBytes(bytes);
         }
-        const transitionedToEncrypted =
-          isEncryptedSnapshotBytes(bytes) && diskBytes !== null && !isEncryptedSnapshotBytes(diskBytes);
-        if (keyRotationPending || transitionedToEncrypted) {
-          if (attemptWalBytes && attemptWalBytes.length > 0) {
+        if (needsWalReplace) {
+          if (hasNewWal) {
             await writeOpfsFileBytes(root, walName, attemptWalBytes);
             if (ownsFile) {
               this._opfsExpectedWalFp = fingerprintWalBytes(attemptWalBytes);
@@ -1510,11 +1574,14 @@ export class TrajectEdgeInstance {
               this._lastSavedWalBytes = new Uint8Array(0);
             }
           }
+          await removeOpfsEntryBestEffort(root, rotWalStageName);
+          await removeOpfsEntryBestEffort(root, rotCommitName);
           if (this._opfsKeyGen === keyGen && (hadNoOpfsOwner || ownsFile)) {
             this._opfsKeyRotationPending = false;
           }
         }
-        if (this._opfsCheckpointGen === checkpointGen) {
+        // Require BOTH checkpointGen AND keyGen to match before clearing barrier or marking saved.
+        if (this._opfsCheckpointGen === checkpointGen && this._opfsKeyGen === keyGen) {
           this._opfsCheckpointSavedFiles.add(normName);
           if (hadNoOpfsOwner || ownsFile) {
             this._opfsCheckpointPending = false;
@@ -2413,7 +2480,8 @@ export class TrajectEdgeInstance {
       !this._handle ||
       !this._opfsWalFilename ||
       !this._autoFlushOnWrite ||
-      this._opfsCheckpointPending
+      this._opfsCheckpointPending ||
+      this._opfsKeyRotationPending
     ) {
       return;
     }
@@ -2437,6 +2505,7 @@ export class TrajectEdgeInstance {
       !this._handle ||
       !this._opfsWalFilename ||
       this._opfsCheckpointPending ||
+      this._opfsKeyRotationPending ||
       _activeOpfsWalOwners.get(this._opfsWalFilename) !== this
     ) {
       return this._opfsWriteChain || Promise.resolve();
@@ -2460,6 +2529,7 @@ export class TrajectEdgeInstance {
         if (
           _activeOpfsWalOwners.get(filename) !== this ||
           this._opfsCheckpointPending ||
+          this._opfsKeyRotationPending ||
           this._walBytesMatchLastSaved(snapshot)
         ) {
           return 0;
