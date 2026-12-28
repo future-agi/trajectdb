@@ -27319,7 +27319,7 @@ impl<'a> JshredResolver<'a> {
                     "JSONEXTRACTBOOL" | "SIMPLEJSONEXTRACTBOOL" => Some((CustomColType::Bool, true)),
                     _ => None,
                 }?;
-                let Expr::Column(ref doc_col) = args[0] else {
+                let Expr::Column(doc_col) = own_column_arg(&args[0]).unwrap_or(&args[0]) else {
                     return None;
                 };
                 let pdef = self.find_json_parent(doc_col)?;
@@ -34850,9 +34850,10 @@ fn infer_select_subscript_types(
 }
 
 /// One `FROM` or `JOIN` source of a statement for map-subscript binding: the lowercase names a
-/// qualifier may use for it, and its column types (`None` for a built-in table such as `spans`,
-/// whose `attributes` a subscript keeps reading).
-type MapSubscriptSource = (Vec<String>, Option<HashMap<String, CustomColType>>);
+/// qualifier may use for it, its column types (`None` for a built-in table such as `spans`,
+/// whose `attributes` a subscript keeps reading), and whether it is a custom table itself, so
+/// that those types are declared ones rather than inferred through a CTE, view or derived table.
+type MapSubscriptSource = (Vec<String>, Option<HashMap<String, CustomColType>>, bool);
 
 /// Whether map subscripts stay span attribute lookups because a replicated or Multi-Raft log
 /// entry is being applied on this thread. Such an entry then applies the way it did when an
@@ -34864,14 +34865,20 @@ fn custom_map_subscript_binding_skipped() -> bool {
 
 /// Whether `expr`, outside any subquery, holds a map subscript or `mapContains` the parser read
 /// as a span attribute lookup and that records its written column name
-/// ([`crate::query::ast::SubscriptSource`]), or a `mapKeys`, `mapValues` or `mapContains` call
-/// on a column named like a span attribute map ([`span_map_function_column`]).
+/// ([`crate::query::ast::SubscriptSource`]), or a `mapKeys`, `mapValues`, `mapContains` or JSON
+/// function call on a column named like a span attribute map ([`span_map_function_column`],
+/// [`span_json_doc_column`]).
 fn expr_has_written_map_subscript(expr: &Expr) -> bool {
     match expr {
         Expr::JsonExtract { source_column, .. } => {
             source_column.0.is_some() && source_column.1 != SubscriptForm::Arrow
         }
-        Expr::Function { name, args } if span_map_function_column(name, args).is_some() => true,
+        Expr::Function { name, args }
+            if span_map_function_column(name, args).is_some()
+                || span_json_doc_column(name, args).is_some() =>
+        {
+            true
+        }
         Expr::Function { args, .. } => args.iter().any(expr_has_written_map_subscript),
         Expr::Window {
             args,
@@ -34953,14 +34960,14 @@ fn resolve_map_subscript_column(
     match qualifier {
         Some(q) => {
             let q_low = q.to_ascii_lowercase();
-            let (_, types) = sources.iter().find(|(names, _)| names.contains(&q_low))?;
+            let (_, types, _) = sources.iter().find(|(names, ..)| names.contains(&q_low))?;
             takes(types).then(|| format!("{q}.{written}"))
         }
         None => {
-            if sources.iter().any(|(_, types)| types.is_none()) {
+            if sources.iter().any(|(_, types, _)| types.is_none()) {
                 return None;
             }
-            let binding = sources.iter().filter(|(_, types)| takes(types)).count();
+            let binding = sources.iter().filter(|(_, types, _)| takes(types)).count();
             (binding == 1).then(|| written.to_string())
         }
     }
@@ -35040,6 +35047,73 @@ fn bind_map_function_call(expr: &Expr, sources: &[MapSubscriptSource]) -> Option
     }
 }
 
+/// The document column of a JSON function call when it is named like a span attribute map other
+/// than `attributes` itself. [`eval_json_doc_arg`] reads the `attributes` column by those names.
+fn span_json_doc_column<'a>(name: &str, args: &'a [Expr]) -> Option<&'a str> {
+    let json_fn = matches!(name, "JSONHAS" | "JSONLENGTH" | "JSONTYPE")
+        || name.starts_with("JSONEXTRACT")
+        || name.starts_with("SIMPLEJSON");
+    let col = match args.first() {
+        Some(Expr::Column(col)) if json_fn => col,
+        _ => return None,
+    };
+    let base = col.rsplit('.').next().unwrap_or(col).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+    )
+    .then_some(col.as_str())
+}
+
+/// Whether `col`, the document column of a JSON function ([`span_json_doc_column`]), names a
+/// column of a custom source in `sources`. Unlike a subscript it may have any type, as a JSON
+/// document is often a `String`. A qualified name binds to the source with that name or alias,
+/// an unqualified one only when no source is a built-in table. A statement applied from a
+/// replicated log keeps the span attribute lookup, as its map subscripts do.
+fn json_doc_column_is_custom(sources: &[MapSubscriptSource], col: &str) -> bool {
+    if keeps_replicated_rules() {
+        return false;
+    }
+    let low = col.to_ascii_lowercase();
+    let (qualifier, name) = match low.rsplit_once('.') {
+        Some((q, n)) => (Some(q.to_string()), n),
+        None => (None, low.as_str()),
+    };
+    let has_column = |(_, types, is_table): &MapSubscriptSource| {
+        types.as_ref().and_then(|t| t.get(name)).is_some_and(|ty| {
+            // A CTE, view or derived table over `spans` reports `attrs_string` and its siblings
+            // as maps with nullable values, while the values themselves stay in `attributes`.
+            *is_table
+                || !matches!(
+                    unwrap_custom_col_type(ty),
+                    CustomColType::Map(_, value) if matches!(**value, CustomColType::Nullable(_))
+                )
+        })
+    };
+    match qualifier {
+        Some(q) => sources
+            .iter()
+            .find(|(names, ..)| names.contains(&q))
+            .is_some_and(has_column),
+        None => {
+            sources.iter().all(|(_, types, _)| types.is_some()) && sources.iter().any(has_column)
+        }
+    }
+}
+
+/// Internal function that binding puts around the document column of a JSON function when a
+/// custom source has that column ([`json_doc_column_is_custom`]). It returns the column's own
+/// value, so [`eval_json_doc_arg`] does no span attribute lookup by name.
+const OWN_COLUMN_FN: &str = "OWN_COLUMN";
+
+/// The column inside [`OWN_COLUMN_FN`], if `expr` is a call to it.
+fn own_column_arg(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Function { name, args } if name == OWN_COLUMN_FN => args.first(),
+        _ => None,
+    }
+}
+
 /// The entries of a `Map` value: an object, or a JSON object held as a string.
 fn map_value_entries(value: JsonValue) -> Option<BTreeMap<String, JsonValue>> {
     match value {
@@ -35057,7 +35131,8 @@ fn map_value_entries(value: JsonValue) -> Option<BTreeMap<String, JsonValue>> {
 /// source in `sources` ([`resolve_map_subscript_column`]). `arrayElement` returns the declared
 /// value type's default for a missing key, as ClickHouse does for `m[k]`. `mapContains`,
 /// `mapKeys` and `mapValues` on such a column bind to calls that read it
-/// ([`bind_map_function_call`]). Subqueries are left alone; each binds against its own sources
+/// ([`bind_map_function_call`]), and a JSON function on a custom column of any type reads that
+/// column ([`OWN_COLUMN_FN`]). Subqueries are left alone; each binds against its own sources
 /// when it runs. Returns whether anything changed.
 fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) -> bool {
     if let Some(bound) = bind_map_function_call(expr, sources) {
@@ -35093,7 +35168,17 @@ fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) 
         _ => {
             let mut changed = false;
             match expr {
-                Expr::Function { args, .. } => {
+                Expr::Function { name, args } => {
+                    if span_json_doc_column(name, args)
+                        .is_some_and(|col| json_doc_column_is_custom(sources, col))
+                    {
+                        let doc = std::mem::replace(&mut args[0], Expr::Literal(Literal::Null));
+                        args[0] = Expr::Function {
+                            name: OWN_COLUMN_FN.into(),
+                            args: vec![doc],
+                        };
+                        changed = true;
+                    }
                     for a in args {
                         changed |= bind_map_subscripts_in_expr(a, sources);
                     }
@@ -35214,8 +35299,14 @@ fn select_map_subscript_source(
         }
     }
     if is_builtin_subscript_source(table) {
-        return (names, None);
+        return (names, None, false);
     }
+    let is_table = matches!(
+        table,
+        TableRef::MaterializedView(name)
+            if !ctes.contains_key(&name.to_ascii_lowercase())
+                && resolve_custom_table_name(db, name).is_some()
+    );
     let mut probe = stmt.clone();
     probe.ctes = Vec::new();
     probe.set_ops = Vec::new();
@@ -35225,7 +35316,7 @@ fn select_map_subscript_source(
     probe.from_alias = None;
     probe.from_column_aliases = col_aliases.to_vec();
     probe.joins = Vec::new();
-    (names, Some(infer_select_subscript_types(db, &probe, ctes, 0)))
+    (names, Some(infer_select_subscript_types(db, &probe, ctes, 0)), is_table)
 }
 
 fn select_level_has_written_map_subscript(stmt: &SelectStmt) -> bool {
@@ -35275,7 +35366,7 @@ fn bind_select_map_subscripts(db: &TrajectDb, stmt: &mut SelectStmt, ctes: &CteM
             ),
         ));
     }
-    if sources.iter().all(|(_, types)| types.is_none()) {
+    if sources.iter().all(|(_, types, _)| types.is_none()) {
         // Only built-in tables such as `spans`: every subscript stays the span lookup.
         return;
     }
@@ -35333,7 +35424,7 @@ fn bind_custom_table_map_subscripts<'a>(
         .iter()
         .map(|c| (c.name.to_ascii_lowercase(), c.col_type.clone()))
         .collect();
-    let sources = [(qualifiers, Some(types))];
+    let sources = [(qualifiers, Some(types), true)];
     for e in exprs {
         bind_map_subscripts_in_expr(e, &sources);
     }
@@ -72834,7 +72925,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     _ => eval_expr(&args[1], row, ctx),
                 }
             }
-            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" => args
+            "TONULLABLE" | "ASSUMENOTNULL" | "IDENTITY" | "UNWRITTEN_VALUE" | OWN_COLUMN_FN => args
                 .first()
                 .map(|a| eval_expr(a, row, ctx))
                 .unwrap_or(JsonValue::Null),
@@ -77853,6 +77944,9 @@ fn value_to_unix_ns(v: &JsonValue) -> Option<i64> {
 }
 
 fn eval_json_doc_arg(arg: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    if let Some(column) = own_column_arg(arg) {
+        return eval_expr(column, row, ctx);
+    }
     if let Expr::Column(c) = arg {
         let base = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
         if base == "attributes_extra" {
@@ -81672,6 +81766,10 @@ pub(crate) fn default_expr_name(expr: &Expr) -> String {
             format!("CAST({} AS {target_type})", default_expr_name(expr))
         }
         Expr::Function { name, args } => {
+            // A bound document column keeps its own name in the JSON function's label.
+            if let Some(column) = own_column_arg(expr) {
+                return default_expr_name(column);
+            }
             let a = args.iter().map(default_expr_name).collect::<Vec<_>>().join(",");
             // A map function bound to a custom column (`bind_map_function_call`) keeps the label
             // it has on any other `Map` column.

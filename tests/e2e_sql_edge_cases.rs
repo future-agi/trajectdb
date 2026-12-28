@@ -1994,3 +1994,300 @@ mod wire_types_of_qualified_tables {
         });
     }
 }
+
+mod json_functions_on_custom_columns {
+    use std::collections::BTreeMap;
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::codec::json::JsonValue::{self, Bool, Int, Null};
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+    use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+
+    /// A store with the result cache off, so that a query repeated after a flush runs again.
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir = std::env::temp_dir().join(format!("json-doc-{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
+        db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+    }
+
+    fn string(s: &str) -> JsonValue {
+        JsonValue::String(s.to_owned())
+    }
+
+    /// The same statement on the twin table, whose columns have names of their own.
+    fn twin(sql: &str) -> String {
+        sql.replace("attrs_string", "m_string")
+            .replace("attrs_number", "m_number")
+            .replace("attrs_bool", "m_bool")
+            .replace("attributes_extra", "m_extra")
+            .replace("named", "plain")
+    }
+
+    /// Creates `named`, whose columns are named like the span attribute maps, and its twin
+    /// `plain`. Both have an `attributes` column that holds other values for the same keys.
+    fn create_tables(db: &TrajectDb) {
+        for sql in [
+            "CREATE TABLE named (id UInt64, seen UInt64, attributes Map(String, String), \
+             attrs_string Map(String, String), attrs_number Map(String, Float64), \
+             attrs_bool Map(String, Bool), attributes_extra String) \
+             ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO named VALUES \
+             (1, 0, map('tier', 'span-side', 'n', '99', 'flag', '0'), map('tier', 'gold'), \
+              map('n', 1.5), map('flag', true), '{\"tier\":\"extra\",\"l\":[1,2]}'), \
+             (2, 0, map('tier', 'span-side', 'n', '99', 'flag', '1'), map(), map(), map(), '{}')",
+            "CREATE VIEW v_named AS SELECT * FROM named",
+            "CREATE TABLE json_named (id UInt64, attributes JSON, attributes_extra JSON, \
+             attrs_string Nullable(String)) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO json_named VALUES \
+             (1, '{\"tier\":\"span-side\"}', '{\"tier\":\"extra\",\"n\":5}', '{\"tier\":\"gold\"}'), \
+             (2, '{\"tier\":\"span-side\"}', '{}', NULL)",
+        ] {
+            rows(db, sql);
+            rows(db, &twin(sql));
+        }
+        rows(
+            db,
+            "CREATE TABLE accounts (id UInt64, attributes Map(String, String)) \
+             ENGINE = MergeTree ORDER BY id",
+        );
+        rows(
+            db,
+            "INSERT INTO accounts VALUES (1, map('tier', 'account')), (3, map('tier', 'account'))",
+        );
+    }
+
+    /// Every JSON function on a custom column named like a span attribute map gives what it
+    /// gives on a column with any other name, under the same label, whatever else the statement
+    /// reads.
+    #[test]
+    fn json_functions_read_a_custom_tables_own_span_named_column() {
+        let tier = "JSONExtractString(attrs_string, 'tier')";
+        let mut statements: Vec<String> = [
+            "JSONHas(attrs_string, 'tier')",
+            "JSONLength(attrs_string)",
+            "JSONType(attrs_string, 'tier')",
+            "JSONExtract(attrs_string, 'tier', 'String')",
+            "JSONExtractString(attrs_string, 'tier')",
+            "JSONExtractRaw(attrs_string, 'tier')",
+            "JSONExtractKeys(attrs_string)",
+            "JSONExtractKeysAndValues(attrs_string, 'String')",
+            "JSONExtractKeysAndValuesRaw(attrs_string)",
+            "JSONExtractFloat(attrs_number, 'n')",
+            "JSONExtractInt(attrs_number, 'n')",
+            "JSONExtractUInt(attrs_number, 'n')",
+            "JSONExtractBool(attrs_bool, 'flag')",
+            "JSONExtractString(attributes_extra, 'tier')",
+            "JSONExtractArrayRaw(attributes_extra, 'l')",
+            "simpleJSONHas(attrs_string, 'tier')",
+            "simpleJSONExtractString(attributes_extra, 'tier')",
+            "simpleJSONExtractRaw(attributes_extra, 'tier')",
+            "simpleJSONExtractInt(attrs_number, 'n')",
+            "simpleJSONExtractFloat(attrs_number, 'n')",
+            "simpleJSONExtractBool(attrs_bool, 'flag')",
+        ]
+        .iter()
+        .map(|call| format!("SELECT id, attributes['tier'], {call} FROM named ORDER BY id"))
+        .collect();
+        statements.extend([
+            format!("SELECT attributes, {tier} FROM named ORDER BY id"),
+            "SELECT t.attributes, JSONExtractString(t.attrs_string, 'tier') \
+             FROM named AS t ORDER BY t.id"
+                .to_string(),
+            format!("SELECT id FROM named WHERE attributes['tier'] = 'span-side' AND {tier} = 'gold'"),
+            format!(
+                "SELECT {tier} AS k, any(attributes['tier']), count() FROM named GROUP BY k ORDER BY k"
+            ),
+            format!(
+                "SELECT {tier}, any(attributes['tier']), count() FROM named \
+                 GROUP BY {tier} HAVING {tier} = 'gold' ORDER BY {tier}"
+            ),
+            format!(
+                "SELECT attributes['tier'], count(DISTINCT {tier}), \
+                 max(JSONExtractFloat(attrs_number, 'n')) FROM named GROUP BY attributes['tier']"
+            ),
+            format!("SELECT DISTINCT attributes['tier'], {tier} FROM named ORDER BY 2"),
+            format!(
+                "SELECT id, attributes['tier'] FROM named ORDER BY {tier} DESC LIMIT 1 BY {tier}"
+            ),
+            format!("SELECT id, attributes['tier'], max({tier}) OVER (ORDER BY id) FROM named ORDER BY id"),
+            format!(
+                "SELECT id, attributes['tier'], {tier} || '!' FROM named WHERE id = 1 \
+                 UNION ALL SELECT id, attributes['tier'], {tier} FROM named WHERE id = 2 ORDER BY id"
+            ),
+            // Sources that stay derived: a LIMIT keeps the inner level from being merged.
+            format!(
+                "SELECT id, attributes['tier'], {tier} \
+                 FROM (SELECT * FROM named ORDER BY id LIMIT 10) AS d ORDER BY id"
+            ),
+            "SELECT id, d.attributes, JSONExtractString(d.attributes_extra, 'tier') FROM \
+             (SELECT id, attributes, attributes_extra FROM named ORDER BY id LIMIT 10) AS d ORDER BY id"
+                .to_string(),
+            format!("WITH c AS (SELECT * FROM named) SELECT id, attributes, {tier} FROM c ORDER BY id"),
+            format!("SELECT id, attributes, {tier} FROM v_named ORDER BY id"),
+            // Joins, with an `attributes` column on both sides.
+            format!(
+                "SELECT a.id, a.attributes, {tier} FROM accounts AS a \
+                 LEFT JOIN named AS b ON a.id = b.id ORDER BY a.id"
+            ),
+            "SELECT b.id, b.attributes FROM accounts AS a JOIN named AS b ON a.id = b.id \
+             WHERE JSONExtractString(b.attrs_string, 'tier') = 'gold'"
+                .to_string(),
+            // `JSON` and `Nullable(String)` columns, with an empty and a NULL document.
+            "SELECT id, attributes, JSONExtractString(attributes_extra, 'tier'), \
+             JSONExtractInt(attributes_extra, 'n'), JSONExtractString(attrs_string, 'tier') \
+             FROM json_named ORDER BY id"
+                .to_string(),
+            "SELECT count() FROM json_named WHERE JSONExtractString(attributes, 'tier') = 'span-side' \
+             AND JSONExtractString(attributes_extra, 'tier') IS NULL"
+                .to_string(),
+        ]);
+        with_db(|db| {
+            create_tables(db);
+            for flushed in [false, true] {
+                if flushed {
+                    for table in ["named", "plain", "json_named", "json_plain"] {
+                        db.custom_tables().flush_table(table).unwrap();
+                    }
+                }
+                assert_eq!(
+                    rows(db, &format!("SELECT attributes['tier'], {tier} FROM named ORDER BY id")),
+                    vec![vec![string("span-side"), string("gold")], vec![string("span-side"), Null]],
+                    "flushed={flushed}"
+                );
+                for sql in &statements {
+                    let run = |sql: &str| db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    let (named, plain) = (run(sql), run(&twin(sql)));
+                    assert_eq!(named.rows, plain.rows, "{sql} flushed={flushed}");
+                    let labels: Vec<String> = named.columns.iter().map(|c| twin(c)).collect();
+                    assert_eq!(labels, plain.columns, "{sql} flushed={flushed}");
+                }
+            }
+        });
+    }
+
+    /// `spans` keeps the span attribute lookup by these names: read directly, through a derived
+    /// table, a CTE or a view, and next to a custom table that has such columns itself.
+    #[test]
+    fn json_functions_on_spans_keep_the_attribute_lookup_next_to_a_custom_table() {
+        with_db(|db| {
+            create_tables(db);
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                attributes: BTreeMap::from([("tier".to_string(), string("sp"))]),
+                ..Default::default()
+            })
+            .unwrap();
+            rows(db, "CREATE VIEW v_spans AS SELECT name, attributes, attrs_string FROM spans");
+            for flushed in [false, true] {
+                if flushed {
+                    db.flush().unwrap();
+                    db.custom_tables().flush_table("named").unwrap();
+                }
+                let from_spans = "SELECT JSONExtractString(attrs_string, 'tier'), \
+                                  JSONHas(attributes_extra, 'tier') FROM";
+                for source in [
+                    "spans",
+                    "(SELECT attributes, attrs_string, attributes_extra FROM spans LIMIT 5) AS x",
+                ] {
+                    let sql = format!("{from_spans} {source}");
+                    assert_eq!(
+                        rows(db, &sql),
+                        vec![vec![string("sp"), Bool(true)]],
+                        "{sql} flushed={flushed}"
+                    );
+                }
+                for sql in [
+                    "WITH x AS (SELECT attributes, attrs_string FROM spans) \
+                     SELECT JSONExtractString(attrs_string, 'tier') FROM x",
+                    "SELECT JSONExtractString(v.attrs_string, 'tier') FROM v_spans AS v",
+                ] {
+                    assert_eq!(rows(db, sql), vec![vec![string("sp")]], "{sql} flushed={flushed}");
+                }
+                let sql = "SELECT s.attributes, c.id, JSONExtractString(s.attrs_string, 'tier'), \
+                           JSONExtractString(attrs_string, 'tier'), \
+                           JSONExtractString(c.attrs_string, 'tier'), \
+                           JSONHas(c.attributes_extra, 'tier') \
+                           FROM spans AS s CROSS JOIN named AS c ORDER BY c.id";
+                let joined: Vec<Vec<JsonValue>> =
+                    rows(db, sql).into_iter().map(|r| r[1..].to_vec()).collect();
+                assert_eq!(
+                    joined,
+                    vec![
+                        vec![Int(1), string("sp"), string("sp"), string("gold"), Bool(true)],
+                        vec![Int(2), string("sp"), string("sp"), Null, Bool(false)],
+                    ],
+                    "flushed={flushed}"
+                );
+            }
+        });
+    }
+
+    /// `UPDATE`, `DELETE` and their `ALTER TABLE` forms read the custom column too. A statement
+    /// applied from a replicated log keeps reading `attributes` at every apply level.
+    #[test]
+    fn json_predicates_bind_in_direct_writes_and_not_in_replicated_apply() {
+        for flush in [false, true] {
+            with_db(|db| {
+                create_tables(db);
+                if flush {
+                    db.custom_tables().flush_table("named").unwrap();
+                }
+                let seen = || rows(db, "SELECT id, seen FROM named ORDER BY id");
+                let tier = "JSONExtractString(attrs_string, 'tier')";
+                let read = format!("SELECT attributes['tier'], {tier} FROM named ORDER BY id");
+                let by_name = vec![vec![string("span-side"), string("span-side")]; 2];
+
+                for level in 1..=3u32 {
+                    let _level = ApplyLevelScope::enter(level);
+                    let apply = |sql: &str| {
+                        db.query_as_role_replicated_apply(sql, None)
+                            .unwrap_or_else(|e| panic!("level {level}: {sql}: {e}"))
+                            .rows
+                    };
+                    apply(&format!("UPDATE named SET seen = {level} WHERE {tier} = 'span-side'"));
+                    apply(&format!("UPDATE named SET seen = 99 WHERE {tier} = 'gold'"));
+                    apply(&format!("ALTER TABLE named DELETE WHERE {tier} = 'gold'"));
+                    apply(&format!("DELETE FROM named WHERE {tier} = 'gold'"));
+                    let level_seen = Int(i64::from(level));
+                    assert_eq!(
+                        apply("SELECT id, seen FROM named ORDER BY id"),
+                        vec![vec![Int(1), level_seen.clone()], vec![Int(2), level_seen]],
+                        "level {level} flush={flush}"
+                    );
+                    // Only the JSON call is compared: how `attributes['tier']` itself applies is
+                    // not part of this test.
+                    let applied: Vec<JsonValue> =
+                        apply(&read).into_iter().map(|r| r[1].clone()).collect();
+                    assert_eq!(applied, vec![string("span-side"); 2], "level {level} flush={flush}");
+                }
+                assert_eq!(
+                    with_ct_int_expr_legacy_for_test(true, || rows(db, &read)),
+                    by_name,
+                    "a pool worker of a replicated apply, flush={flush}"
+                );
+
+                rows(db, &format!("UPDATE named SET seen = 10 WHERE {tier} = 'gold'"));
+                assert_eq!(seen(), vec![vec![Int(1), Int(10)], vec![Int(2), Int(3)]], "UPDATE");
+                rows(db, &format!("ALTER TABLE named UPDATE seen = 11 WHERE {tier} IS NULL"));
+                assert_eq!(seen(), vec![vec![Int(1), Int(10)], vec![Int(2), Int(11)]], "ALTER UPDATE");
+                rows(db, &format!("DELETE FROM named WHERE {tier} = 'span-side'"));
+                assert_eq!(seen().len(), 2, "DELETE by the value in attributes matches nothing");
+                rows(db, &format!("DELETE FROM named WHERE {tier} = 'gold'"));
+                assert_eq!(seen(), vec![vec![Int(2), Int(11)]], "DELETE");
+                rows(db, &format!("ALTER TABLE named DELETE WHERE {tier} IS NULL"));
+                assert_eq!(seen(), Vec::<Vec<JsonValue>>::new(), "ALTER DELETE");
+            });
+        }
+    }
+}
