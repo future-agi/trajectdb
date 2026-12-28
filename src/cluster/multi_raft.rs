@@ -19859,6 +19859,7 @@ impl ShardRaftGroup {
                             .iter()
                             .find(|s| !s.starts_with("rls:") && !s.is_empty())
                             .map(String::as_str);
+                        let _audit = crate::engine::audit::AuditRequest::enter(principal);
                         if self.pre_check_leader_sql_objects_at_level(
                             &stmt,
                             principal.resolved_role.as_deref(),
@@ -19867,6 +19868,7 @@ impl ShardRaftGroup {
                             explicit_db.as_deref(),
                             dialect,
                             apply_level,
+                            Some(req),
                         )? {
                             analyze_prechecked = true;
                         }
@@ -20488,13 +20490,15 @@ impl ShardRaftGroup {
             active_database,
             dialect,
             self.effective_apply_level_snapshot(),
+            None,
         )
         .map(|_| ())
     }
 
     /// Pre-check object ownership and target existence/access at a snapshotted `apply_level`,
     /// returning `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran (including via
-    /// `EXPLAIN*` or `EXECUTE <prepared>`).
+    /// `EXPLAIN*` or `EXECUTE <prepared>`). `request` is the HTTP request that carries the
+    /// statement, and `None` for an `ExecuteDdl` command.
     #[allow(clippy::too_many_arguments)]
     fn pre_check_leader_sql_objects_at_level(
         &self,
@@ -20505,6 +20509,7 @@ impl ShardRaftGroup {
         active_database: Option<&str>,
         dialect: crate::query::lexer::SqlDialect,
         apply_level: u32,
+        request: Option<&HttpRequest>,
     ) -> Result<bool> {
         let mut analyze_prechecked = false;
         use crate::query::ast::{AlterTableAction, Statement};
@@ -20933,8 +20938,45 @@ impl ShardRaftGroup {
                     }
                 }
             }
+            Statement::DropExternalTable { .. }
+            | Statement::DropRollupView { .. }
+            | Statement::DropContinuousAlert { .. }
+            | Statement::DropGeoResidencyPolicy { .. }
+            | Statement::DropBranch { .. }
+            | Statement::Replay { .. } => {
+                if self.leader_ready_for_catalog_check()? {
+                    let branch = request.and_then(|req| {
+                        let body = std::str::from_utf8(&req.body).ok().and_then(|s| json::parse(s).ok());
+                        crate::server::routes::resolve_request_branch_opt(req, body.as_ref())
+                    });
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                    let res = crate::query::executor::pre_check_named_target(
+                        &self.db,
+                        target,
+                        active_role,
+                        active_database,
+                        branch.as_deref(),
+                    );
+                    // The delete audits a missing policy, and it does not run for this statement.
+                    // Without current catalog reads the router sends the statement again.
+                    if let Statement::DropGeoResidencyPolicy { tenant_id, .. } = target
+                        && matches!(res, Err(DbError::NotFound(_)))
+                        && self.leader_catalog_reads_are_current()
+                    {
+                        self.db.record_missing_geo_residency_policy(tenant_id, active_role);
+                    }
+                    res?;
+                }
+            }
             Statement::ReloadDictionary { name } => {
                 if self.leader_ready_for_catalog_check()? {
+                    crate::query::executor::pre_check_named_target(
+                        &self.db,
+                        target,
+                        active_role,
+                        active_database,
+                        None,
+                    )?;
                     let dicts = self.db.dictionaries();
                     let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
                     if let Some(def) = dicts.get_dictionary(bare)? {
@@ -22120,6 +22162,10 @@ impl ShardRaftGroup {
         // the proposer `Idempotency-Key` lookup so repeated writes still replay their cached receipt.
         let mut deferred_http_write_precheck_err: Option<DbError> = None;
         let mut deferred_target_response = None;
+        // Whether that response is the stored reply to an earlier request with the same key.
+        let mut target_response_is_repeat = false;
+        // Tenant and caller of a geo policy delete that is answered without the delete.
+        let mut missing_geo_policy: Option<(String, crate::engine::AuthenticatedPrincipal)> = None;
         let mut target_checked_level = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
@@ -22324,6 +22370,7 @@ impl ShardRaftGroup {
                             None,
                             crate::query::lexer::SqlDialect::Standard,
                             kms_level,
+                            None,
                         )
                     },
                 )?;
@@ -22832,7 +22879,7 @@ impl ShardRaftGroup {
                 )? {
                     pre_check_apply_level = Some(effective_level);
                 }
-                match crate::cluster::apply_level::with_forwarded_apply_level(
+                let pre_authorized = crate::cluster::apply_level::with_forwarded_apply_level(
                     Some(effective_level),
                     || {
                         self.pre_authorize_local_http_write_at_level(
@@ -22841,7 +22888,22 @@ impl ShardRaftGroup {
                             effective_level,
                         )
                     },
-                )? {
+                );
+                // The repeat of a keyed statement whose target is gone by now, such as a drop,
+                // gets the reply of the first request, not the missing-object refusal.
+                if enable_http_idemp
+                    && matches!(pre_authorized, Err(DbError::NotFound(_)))
+                    && let Some(ck) = crate::server::routes::proposer_http_idempotency_key(
+                        &self.db,
+                        &auth_req,
+                        verified.resolved_role.as_deref(),
+                    )
+                    && let Some(replayed) =
+                        self.try_replay_proposer_http_idemp(&ck, expected_fencing_term)?
+                {
+                    return Ok(LocalProposeStep::Done(replayed));
+                }
+                match pre_authorized? {
                     crate::query::executor::DdlPreCheckOutcome::Proceed => {}
                     crate::query::executor::DdlPreCheckOutcome::ProceedPinned => {
                         pre_check_apply_level = Some(effective_level);
@@ -23112,9 +23174,35 @@ impl ShardRaftGroup {
                     && self.leader_ready_for_catalog_check()?
                 {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
-                    deferred_target_response =
+                    if let Some(resp) =
                         crate::server::routes::preflight_catalog_write(&self.db, &auth_req, &verified)
-                            .map(|resp| (resp.status, resp.body));
+                    {
+                        // At the first apply level every replica stores the reply of a keyed write
+                        // when it applies it, so a new leader can answer the repeat of a write
+                        // whose target is gone by now.
+                        let stored = (effective_level == crate::cluster::apply_level::APPLY_LEVEL_MIN)
+                            .then(|| {
+                                crate::server::routes::stored_level1_http_reply(
+                                    &self.db,
+                                    &auth_req,
+                                    verified.resolved_role.as_deref(),
+                                )
+                            })
+                            .flatten();
+                        target_response_is_repeat = stored.is_some();
+                        deferred_target_response = Some(match stored {
+                            Some(reply) => (reply.status, reply.body),
+                            None => {
+                                missing_geo_policy =
+                                    crate::server::routes::missing_geo_policy_tenant(
+                                        &auth_req,
+                                        resp.status,
+                                    )
+                                    .map(|tenant| (tenant, verified.clone()));
+                                (resp.status, resp.body)
+                            }
+                        });
+                    }
                     target_checked_level = Some(effective_level);
                 }
                 if deferred_http_write_precheck_err.is_none()
@@ -24648,7 +24736,18 @@ impl ShardRaftGroup {
                     )));
                 }
                 if let Some(response) = deferred_target_response.take() {
-                    return self.catalog_receipt_locked(&rt, Some(response)).map(LocalProposeStep::Done);
+                    let mut done = self.catalog_receipt_locked(&rt, Some(response))?;
+                    drop(rt);
+                    if let LocalProposeResult::Replayed(receipt) = &mut done {
+                        receipt.idempotency_replayed = target_response_is_repeat;
+                        // The delete audits a missing policy, and it does not run for this
+                        // answer. A refused answer is not audited, as the router repeats it.
+                        if let Some((tenant, caller)) = &missing_geo_policy {
+                            let _audit = crate::engine::audit::AuditRequest::enter(caller);
+                            self.db.record_missing_geo_residency_policy(tenant, None);
+                        }
+                    }
+                    return Ok(LocalProposeStep::Done(done));
                 }
             }
             // The values of a source hold only for the catalog that they were read with.
@@ -95712,8 +95811,11 @@ mod tests {
         .unwrap();
         let _ = group.trigger_election().unwrap();
         let _ = group.apply_committed().unwrap();
-        let propose = || {
-            let mut cmd = admin_http_post(token, "/v1/namespaces/absent", "");
+        let audited = || {
+            db.audit_logger().query_logs(100, Some("geo.residency.delete")).unwrap()
+        };
+        let propose = |path: &str| {
+            let mut cmd = admin_http_post(token, path, "");
             if let MultiRaftCmd::ApplyLocalHttpWrite { method, .. } = &mut cmd {
                 *method = "DELETE".into();
             }
@@ -95725,36 +95827,418 @@ mod tests {
             assert!(!logged, "nothing may reach the log: {result:?}");
             result
         };
-        let elected_again = group.clone();
-        BEFORE_APPEND_TEST_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move || {
-                elected_again.runtime.lock().unwrap().node.step_down_quorum_lost();
-                elected_again.trigger_election().unwrap();
-            }));
-        });
-        let err = propose().unwrap_err();
-        BEFORE_APPEND_TEST_HOOK.with(|h| *h.borrow_mut() = None);
-        let msg = err.to_string();
-        assert!(
-            matches!(err, DbError::ResourceExhausted(_))
-                && msg.contains(CATALOG_CHANGED_IN_PREFLIGHT_MSG),
-            "{msg}"
-        );
-        assert_eq!(
-            ProposeRefusalClass::of_refusal(&msg),
-            Some(ProposeRefusalClass::Unavailable),
-            "{msg}"
-        );
+        for path in ["/v1/namespaces/absent", "/api/v1/cluster/geo/policies/absent"] {
+            let elected_again = group.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    elected_again.runtime.lock().unwrap().node.step_down_quorum_lost();
+                    elected_again.trigger_election().unwrap();
+                }));
+            });
+            let err = propose(path).unwrap_err();
+            BEFORE_APPEND_TEST_HOOK.with(|h| *h.borrow_mut() = None);
+            let msg = err.to_string();
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_))
+                    && msg.contains(CATALOG_CHANGED_IN_PREFLIGHT_MSG),
+                "{msg}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&msg),
+                Some(ProposeRefusalClass::Unavailable),
+                "{msg}"
+            );
+            assert!(audited().is_empty(), "a request that the router repeats is not audited");
 
-        let _ = group.apply_committed().unwrap();
-        let LocalProposeResult::Replayed(receipt) = propose().unwrap() else {
-            panic!("the retry must get the missing-object answer")
-        };
-        assert_eq!(receipt.http_status, Some(404));
+            let _ = group.apply_committed().unwrap();
+            let LocalProposeResult::Replayed(receipt) = propose(path).unwrap() else {
+                panic!("the retry must get the missing-object answer")
+            };
+            assert_eq!(receipt.http_status, Some(404), "{path}");
+        }
+        let events = audited();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            (events[0].resource.as_str(), events[0].outcome.as_str()),
+            ("absent", "not_found")
+        );
 
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The repeat of a keyed write gets the first reply when its target is gone by now, and a
+    /// write with another key gets the missing-object answer. At the first apply level each
+    /// replica stores the reply when it applies the write, so this also holds in a later term.
+    #[test]
+    fn keyed_repeat_of_a_write_to_a_dropped_target_gets_the_first_reply() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_STATE_FILE, encode_apply_level_state};
+
+        let token = "stored-reply-admin";
+        let refs = "/api/v1/iceberg/v1/namespaces/lake/tables/t/refs";
+        let dir = temp_dir("stored_reply_l1");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.set_api_key(vec![token.to_string()]).unwrap();
+        let raft_dir = dir.join("raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(persist_dir.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(1)).unwrap();
+        let mut cfg =
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        cfg.apply_level_max_override = Some(1);
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        let _ = group.trigger_election().unwrap();
+        let _ = group.apply_committed().unwrap();
+        let send = |method: &str, path: &str, body: &str, key: Option<&str>| {
+            let mut cmd = admin_http_post(token, path, body);
+            if let MultiRaftCmd::ApplyLocalHttpWrite { method: m, headers, .. } = &mut cmd {
+                *m = method.into();
+                if let Some(key) = key {
+                    headers.insert("idempotency-key".into(), key.into());
+                }
+            }
+            let mut logged = false;
+            let result = group
+                .propose_cmd_local_within(
+                    cmd, None, None, None, Duration::from_secs(2), Duration::from_secs(2),
+                    &mut logged, true,
+                )
+                .unwrap();
+            let receipt = match result {
+                LocalProposeResult::Appended { index, term, span_count, http_idemp } => {
+                    group.apply_committed().unwrap();
+                    let receipt = group
+                        .wait_for_commit(index, term, span_count, Duration::from_secs(5))
+                        .unwrap();
+                    if let Some((ck, term)) = http_idemp {
+                        group.finish_proposer_http_idemp(&ck, term, Some(receipt.clone()));
+                    }
+                    receipt
+                }
+                LocalProposeResult::Replayed(receipt) => receipt,
+                other => panic!("{method} {path}: {other:?}"),
+            };
+            (logged, receipt)
+        };
+        let commit = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"timestamp-ms":1000,"summary":{"operation":"append"},"manifest-list":"s3://b/m1.avro","schema-id":0}}]}"#;
+        let new_ref = r#"{"ref_name":"b","snapshot_id":1}"#;
+        for (path, body) in [
+            ("/v1/namespaces", r#"{"namespace":["lake"]}"#),
+            (
+                "/v1/namespaces/lake/tables",
+                r#"{"name":"t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long"}]}}"#,
+            ),
+            ("/v1/namespaces/lake/tables/t", commit),
+        ] {
+            assert!(send("POST", path, body, None).0, "{path}");
+        }
+        let (logged, first) = send("POST", refs, new_ref, Some("k1"));
+        assert!(logged && first.http_status == Some(200), "{first:?}");
+        assert!(send("DELETE", "/v1/namespaces/lake/tables/t", "", None).0);
+
+        group.runtime.lock().unwrap().node.step_down_quorum_lost();
+        group.trigger_election().unwrap();
+        group.apply_committed().unwrap();
+        let (logged, repeat) = send("POST", refs, new_ref, Some("k1"));
+        assert!(!logged);
+        assert_eq!(repeat.http_status, Some(200));
+        assert_eq!(repeat.http_body_b64, first.http_body_b64);
+        assert!(repeat.idempotency_replayed);
+        let (logged, other) = send("POST", refs, new_ref, Some("k2"));
+        assert!(!logged);
+        assert_eq!(other.http_status, Some(404));
+        assert!(!other.idempotency_replayed);
+
+        // Within one term the leader's own receipts answer the repeat, also for a SQL drop.
+        assert!(send("POST", "/api/v1/query", r#"{"query":"CREATE BRANCH 'b1'"}"#, None).0);
+        let drop_branch = r#"{"query":"DROP BRANCH 'b1'"}"#;
+        let (logged, first) = send("POST", "/api/v1/query", drop_branch, Some("k3"));
+        assert!(logged && first.http_status == Some(200), "{first:?}");
+        let (logged, repeat) = send("POST", "/api/v1/query", drop_branch, Some("k3"));
+        assert!(!logged && repeat.idempotency_replayed, "{repeat:?}");
+        assert_eq!(repeat.http_body_b64, first.http_body_b64);
+        let again = admin_http_post(token, "/api/v1/query", drop_branch);
+        let err = group.propose_cmd_local(again, None).map(|r| r.is_ok()).unwrap_err();
+        assert!(matches!(err, DbError::NotFound(_)), "{err:?}");
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A replay of a trace without spans gets the reply of the direct request without a log entry,
+    /// over the route, as SQL and on a branch. A replay of a stored trace commits on every replica.
+    #[test]
+    fn replay_of_a_missing_trace_is_answered_before_append_across_levels() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::server::routes::handle_request_with_principal;
+
+        let token = "replay-admin";
+        let (stored, on_branch, absent) =
+            ("00000000000000000000000000000a01", "00000000000000000000000000000a02", "00000000000000000000000000000a03");
+        let span = Span {
+            trace_id: TraceId::from_hex(stored).unwrap(),
+            span_id: SpanId::from_hex("0000000000000a01").unwrap(),
+            name: "replayed".into(),
+            start_ns: 1_770_000_000_000_000_000,
+            ..Span::default()
+        };
+        let branch_span = format!(
+            r#"[{{"trace_id":"{on_branch}","span_id":"0000000000000a02","name":"branch only","start_time_unix_nano":1770000000000000000}}]"#
+        );
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("missing_replay_l{level}"));
+            let plain = TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap();
+            let direct = |path: &str, query: &str, body: &str| {
+                let _level = ApplyLevelScope::enter(level);
+                handle_request_with_principal(
+                    &plain,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: path.into(),
+                        query: query.into(),
+                        headers: HashMap::new(),
+                        body: body.as_bytes().to_vec(),
+                    },
+                    superuser_replicated_principal_for_test().into_principal(),
+                )
+            };
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let post = |path: &str, query: &str, body: &str| {
+                let mut cmd = admin_http_post(token, path, body);
+                if let MultiRaftCmd::ApplyLocalHttpWrite { query: q, .. } = &mut cmd {
+                    *q = query.into();
+                }
+                cmd
+            };
+            let commits = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(cmd, None)
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt = leader
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"));
+                assert!(
+                    receipt.http_status.is_none_or(|s| (200..300).contains(&s)),
+                    "{label} at level {level}: {receipt:?}"
+                );
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{label} at level {level}");
+                }
+            };
+            plain.ingest_spans(vec![span.clone()]).unwrap();
+            commits(MultiRaftCmd::from_spans(0, std::slice::from_ref(&span)), "ingest");
+            plain.query("CREATE BRANCH 'b1'").unwrap();
+            commits(MultiRaftCmd::execute_ddl(0, "CREATE BRANCH 'b1'".into(), None), "branch");
+            let added = direct("/api/v1/branches/b1/spans", "", &branch_span);
+            assert!((200..300).contains(&added.status), "{:?}", String::from_utf8_lossy(&added.body));
+            commits(post("/api/v1/branches/b1/spans", "", &branch_span), "branch spans");
+
+            let sql_body = |sql: &str| {
+                format!(r#"{{"query":{}}}"#, JsonValue::String(sql.into()).to_canonical_string())
+            };
+            let replay = |trace: &str| format!("/api/v1/replay/{trace}/3");
+            let before = last_index();
+            for (trace, query) in [
+                (absent, ""),
+                (on_branch, ""),
+                (on_branch, "branch=main"),
+                (absent, "branch=b1"),
+                (stored, "branch=nope"),
+            ] {
+                let expected = direct(&replay(trace), query, "");
+                assert_eq!(expected.status, 404, "{trace} {query} at level {level}");
+                sync_three_replicas(&leader, &f1, &f2);
+                let mut logged = false;
+                let result = leader
+                    .propose_cmd_local_within(
+                        post(&replay(trace), query, ""), None, None, None,
+                        Duration::from_secs(2), Duration::from_secs(2), &mut logged, true,
+                    )
+                    .unwrap();
+                let LocalProposeResult::Replayed(receipt) = result else {
+                    panic!("{trace} {query} at level {level}: {result:?}")
+                };
+                assert!(!logged, "{trace} {query} at level {level}");
+                assert_eq!(receipt.http_status, Some(404), "{trace} {query} at level {level}");
+                assert_eq!(
+                    receipt.http_body_b64,
+                    Some(base64_encode(&expected.body)),
+                    "{trace} {query} at level {level}"
+                );
+            }
+            let sql = format!("REPLAY '{absent}' FROM STEP 3");
+            let expected = plain.query(&sql).unwrap_err().to_string();
+            for cmd in [
+                MultiRaftCmd::execute_ddl(0, sql.clone(), None),
+                post("/api/v1/query", "", &sql_body(&sql)),
+                post("/api/v1/query", "branch=b1", &sql_body(&sql)),
+            ] {
+                sync_three_replicas(&leader, &f1, &f2);
+                let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                assert!(matches!(err, DbError::NotFound(_)), "level {level}: {err:?}");
+                assert_eq!(err.to_string(), expected, "level {level}");
+            }
+            assert_eq!(last_index(), before, "level {level}");
+
+            commits(post(&replay(stored), "", ""), "replay of a stored trace");
+            commits(post(&replay(on_branch), "branch=b1", ""), "replay on the branch");
+            commits(
+                MultiRaftCmd::execute_ddl(0, format!("REPLAY '{stored}' FROM STEP 3"), None),
+                "SQL replay",
+            );
+            let sql = sql_body(&format!("REPLAY '{on_branch}' FROM STEP 3"));
+            commits(post("/api/v1/query", "branch=b1", &sql), "SQL replay on the branch");
+            drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// SQL drops and reloads of missing objects outside the table and view catalogs are refused
+    /// before the append with the executor's text, in every form of the statement. Drops with
+    /// `IF EXISTS` and drops of stored objects commit on every replica.
+    #[test]
+    fn sql_drops_of_missing_objects_are_refused_before_append_across_levels() {
+        use crate::storage::iceberg_catalog::ExternalTableEngine;
+
+        let token = "sql-drop-admin";
+        let missing = [
+            ("d_rollup", "DROP ROLLUP VIEW absent"),
+            ("d_rollup_default", "DROP ROLLUP VIEW default.absent"),
+            ("d_rollup_other", "DROP ROLLUP VIEW other.absent"),
+            ("d_rollup_tenant", "DROP ROLLUP VIEW absent TENANT 'acme'"),
+            ("d_alert", "DROP CONTINUOUS ALERT 'absent'"),
+            ("d_alert_tenant", "DROP CONTINUOUS ALERT 'absent' TENANT 'acme'"),
+            ("d_geo", "DROP GEO RESIDENCY POLICY 'absent'"),
+            ("d_external", "DROP EXTERNAL TABLE absent"),
+            ("d_branch", "DROP BRANCH 'absent'"),
+            ("d_reload", "SYSTEM RELOAD DICTIONARY absent"),
+            ("d_reload_default", "SYSTEM RELOAD DICTIONARY default.absent"),
+        ];
+        let accepted = [
+            "DROP ROLLUP VIEW IF EXISTS absent",
+            "DROP ROLLUP VIEW IF EXISTS other.absent",
+            "DROP CONTINUOUS ALERT IF EXISTS 'absent'",
+            "DROP GEO RESIDENCY POLICY IF EXISTS 'absent'",
+            "DROP EXTERNAL TABLE IF EXISTS absent",
+            "DROP BRANCH IF EXISTS 'absent'",
+            "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+            "DROP ROLLUP VIEW default.rv",
+            "CREATE CONTINUOUS ALERT 'a1' ON 'latency_ms' CONDITION 'GT' THRESHOLD 500.0",
+            "DROP CONTINUOUS ALERT 'a1'",
+            "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'",
+            "DROP GEO RESIDENCY POLICY 'ACME'",
+            "DROP EXTERNAL TABLE labels",
+            "CREATE BRANCH 'b1'",
+            "DROP BRANCH 'b1'",
+            "CREATE DICTIONARY d (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
+            "SYSTEM RELOAD DICTIONARY default.d",
+        ];
+        let sql_http = |key: &str, sql: &str| {
+            let sql = JsonValue::String(sql.into()).to_canonical_string();
+            admin_http_post(key, "/api/v1/query", &format!(r#"{{"query":{sql}}}"#))
+        };
+        let geo_events = |db: &TrajectDb| {
+            db.audit_logger().query_logs(100, Some("geo.residency.delete")).unwrap()
+        };
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("sql_drops_l{level}"));
+            let plain = TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap();
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let ddl = |sql: &str| MultiRaftCmd::execute_ddl(0, sql.into(), None);
+            let refused = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let before = last_index();
+                let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                assert_eq!(last_index(), before, "{label} at level {level}: {err:?}");
+                err
+            };
+            for db in &dbs {
+                for (name, sql) in missing {
+                    db.prepare_statement_as_role(name, sql, None).unwrap();
+                }
+                db.create_role(crate::security::RoleDef {
+                    role_name: "ops".into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: true,
+                    allowed_tables: HashSet::from(["*".to_string()]),
+                    api_key: Some("ops_key".into()),
+                    created_ns: 1,
+                })
+                .unwrap();
+                // Only SQL drops look in the registry of `ENGINE =` tables.
+                let files = db.external_allowed_dir();
+                fs::create_dir_all(&files).unwrap();
+                let file = files.join("labels.parquet");
+                crate::codec::arrow_parquet::write_zstd_parquet_file(
+                    &file, &["id".to_string()], &[vec![JsonValue::Int(1)]],
+                )
+                .unwrap();
+                db.register_external_table(
+                    "labels", ExternalTableEngine::Parquet, &file.display().to_string(), false,
+                )
+                .unwrap();
+            }
+
+            for (name, sql) in missing {
+                let expected = plain.query(sql).unwrap_err();
+                assert!(matches!(expected, DbError::NotFound(_)), "{sql}: {expected:?}");
+                for form in [
+                    sql.to_string(),
+                    format!("EXECUTE {name}"),
+                    format!("EXPLAIN ANALYZE {sql}"),
+                    format!("EXPLAIN ANALYZE EXECUTE {name}"),
+                ] {
+                    for cmd in [ddl(&form), sql_http(token, &form)] {
+                        let err = refused(cmd, &form);
+                        assert!(matches!(err, DbError::NotFound(_)), "{form} at level {level}: {err:?}");
+                        assert_eq!(err.to_string(), expected.to_string(), "{form} at level {level}");
+                    }
+                }
+            }
+            // The delete would have audited each missing policy.
+            let events = geo_events(&leader.db);
+            assert_eq!(events.len(), 8, "level {level}: {events:?}");
+            assert!(events.iter().all(|e| e.resource == "absent" && e.outcome == "not_found"));
+            assert!(geo_events(&dbs[1]).is_empty(), "level {level}");
+            let err = refused(
+                sql_http("ops_key", "DROP CONTINUOUS ALERT 'absent' TENANT '*'"),
+                "wildcard alert",
+            );
+            assert!(
+                matches!(&err, DbError::PermissionDenied(m) if m.contains("requires SUPERUSER")),
+                "level {level}: {err:?}"
+            );
+
+            for sql in accepted {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(sql_http(token, sql), None)
+                    .unwrap_or_else(|e| panic!("{sql} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt = leader
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{sql} at level {level}: {e:?}"));
+                assert_eq!(receipt.http_status, Some(200), "{sql} at level {level}: {receipt:?}");
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{sql} at level {level}");
+                }
+            }
+            for db in &dbs {
+                assert!(!db.has_external_table("labels").unwrap(), "level {level}");
+                assert!(!db.has_geo_residency_policy("acme").unwrap(), "level {level}");
+            }
+            drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     /// Every form of a change to another role's table or view is refused before the append:
@@ -157798,6 +158282,17 @@ mod routed_replication_tests {
                     );
                     idx += 1;
                 }
+                // The same holds for the reload of a missing dictionary. Its proposer records the
+                // miss, and a follower halts on it as a miss, not as its own blocked state.
+                let reload = format!(r#"{{"query":"SYSTEM RELOAD DICTIONARY '{phrase}'"}}"#);
+                let entry = http_entry(idx, "POST", "/api/v1/query", reload.as_bytes());
+                let outcome = group.apply_single_entry(&entry, true).unwrap_or_else(|e| {
+                    panic!("a committed reload of {phrase:?} must be recorded: {e:?}")
+                });
+                assert_eq!(outcome.http_response.map(|(status, _)| status), Some(400), "{phrase:?}");
+                let halted = group.apply_single_entry(&entry, false).map(|_| ()).unwrap_err();
+                assert!(matches!(halted, DbError::NotFound(_)), "{phrase:?}: {halted:?}");
+                idx += 1;
             }
             // Dictionary store marked read-only while the database itself stays writable:
             // apply_single_entry returns Err and records nothing, both as proposer and follower.

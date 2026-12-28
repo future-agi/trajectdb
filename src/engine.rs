@@ -14611,6 +14611,15 @@ impl TrajectDb {
         }
     }
 
+    /// The stored reply for a key. Unlike [`Self::begin_idempotency`], it reserves nothing.
+    pub(crate) fn completed_idempotency(&self, composite_key: &str) -> Option<CachedIdempResponse> {
+        let st = self.idempotency.lock().ok()?;
+        match st.entries.get(composite_key) {
+            Some(IdempEntry::Done(resp, ts)) if ts.elapsed() < st.ttl => Some(resp.clone()),
+            _ => None,
+        }
+    }
+
     /// Commit or abort an in-flight `Idempotency-Key` reservation (caches 2xx responses, clears on transient 5xx!).
     pub fn finish_idempotency(
         &self,
@@ -68728,6 +68737,33 @@ impl TrajectDb {
         Ok(plan)
     }
 
+    /// The refusal that a replay plan gives for a missing branch or a trace without spans, where
+    /// `branch` is a branch and its tenant. Reads the trace without the limits of a query, like
+    /// the replicated replay.
+    pub(crate) fn check_replay_source(
+        &self,
+        trace_id: &TraceId,
+        branch: Option<(&str, &str)>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<()> {
+        let spans = match branch {
+            Some((branch, tenant_id)) => {
+                self.branches.check_branch_exists(branch, tenant_id)?;
+                self.get_trace_spans_hydrated_on_branch_for_role(
+                    trace_id, branch, tenant_id, role, extra_rls,
+                )?
+            }
+            None => {
+                self.get_trace_spans_with_ctx(trace_id, &QueryExecutionContext::new(None, 0, None))?
+            }
+        };
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
+        }
+        Ok(())
+    }
+
     /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
     /// against live base spans and evaluation scores on `main`.
     pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
@@ -69101,13 +69137,19 @@ impl TrajectDb {
         is_superuser: bool,
     ) -> Result<bool> {
         self.ensure_writable()?;
+        Self::check_alert_drop_scope(tenant_id, is_superuser)?;
+        self.streaming_alerts.drop_rule(tenant_id, name)
+    }
+
+    /// Tenant rule of a continuous alert drop.
+    pub(crate) fn check_alert_drop_scope(tenant_id: &str, is_superuser: bool) -> Result<()> {
         if tenant_id == GLOBAL_TENANT_SCOPE && !is_superuser {
             return Err(DbError::PermissionDenied(
                 "dropping wildcard tenant '*' continuous alert requires SUPERUSER privileges"
                     .into(),
             ));
         }
-        self.streaming_alerts.drop_rule(tenant_id, name)
+        Ok(())
     }
 
     /// List registered continuous alert rules, filtered by `tenant_filter` when `Some`.
@@ -77754,6 +77796,18 @@ impl TrajectDb {
         Ok(reg.get_policy(tenant_id)?.is_some())
     }
 
+    /// Audit record of [`Self::delete_geo_residency_policy`] for a missing policy, for a Multi-Raft
+    /// leader that answers the request without the delete.
+    pub(crate) fn record_missing_geo_residency_policy(&self, tenant_id: &str, actor: Option<&str>) {
+        audit::AuditLabels::current(actor, None).record(
+            self,
+            "geo.residency.delete",
+            tenant_id,
+            "not_found",
+            false,
+        );
+    }
+
     /// List all registered tenant geo-residency policies sorted by `tenant_id`.
     pub fn list_geo_residency_policies(&self) -> Result<Vec<JsonValue>> {
         let reg = self
@@ -78298,6 +78352,16 @@ impl TrajectDb {
             )));
         }
         Ok(dropped)
+    }
+
+    /// Whether SQL `DROP EXTERNAL TABLE` would find `name`, in the lake catalog or in the
+    /// `ENGINE =` registry.
+    pub(crate) fn has_external_table(&self, name: &str) -> Result<bool> {
+        match self.external_lake_catalog()?.resolve_table("default", true, name) {
+            Ok(_) => Ok(true),
+            Err(DbError::NotFound(_)) => Ok(self.external_tables.get(name)?.is_some()),
+            Err(e) => Err(e),
+        }
     }
 
     /// List external tables visible to `(tenant_id, is_superuser)` with fail-closed isolation:

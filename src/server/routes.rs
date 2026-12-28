@@ -172,6 +172,25 @@ fn is_legacy_level1_mutating_rest_post(raw_path: &str) -> bool {
             && raw_path.ends_with("/replay-dlq"))
 }
 
+/// The reply that this replica stored for the `Idempotency-Key` of `req` when it applied an entry
+/// at the first apply level. Entries at later levels store no reply on the replicas.
+pub(crate) fn stored_level1_http_reply(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+) -> Option<crate::engine::CachedIdempResponse> {
+    if req.method != "POST" || !is_legacy_level1_mutating_rest_post(&req.path) {
+        return None;
+    }
+    let raw_key = req
+        .headers
+        .get("idempotency-key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let role_tag = resolved_role.unwrap_or("_");
+    db.completed_idempotency(&format!("{role_tag}|{}|{}|{raw_key}", req.method, req.path))
+}
+
 /// Whether the current thread is executing inside replicated state-machine apply.
 #[inline]
 fn in_replicated_http_apply() -> bool {
@@ -2960,31 +2979,17 @@ fn handle_dynamic_routes(
 
     // POST /api/v1/replay/<trace_id>/<step>
     if req.method == "POST" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "replay" {
-        let raw_id = url_decode_path_segment(segs[3]);
-        let Ok(tid) = TraceId::parse_flexible(&raw_id) else {
-            return HttpResponse::error_json(400, "invalid trace_id");
+        let (tid, step, branch) = match parse_replay_request(db, req, principal, segs[3], segs[4]) {
+            Ok(v) => v,
+            Err(resp) => return resp,
         };
-        let Ok(step) = segs[4].parse::<u32>() else {
-            return HttpResponse::error_json(400, "invalid step");
-        };
-        let branch_opt = resolve_request_branch_opt(req, None);
-        if let Some(ref br) = branch_opt
-            && br != crate::storage::branching::MAIN_BRANCH
-        {
-            let req_tenant = parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            let scope =
-                match resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => return db_err_to_http_resp(e),
-                };
-            let eff_tenant = db.resolve_existing_branch_tenant(br, &scope);
+        if let Some((ref br, ref eff_tenant)) = branch {
             let (role_opt, extra_rls) = principal_read_rls_args(principal);
             return match db.create_replay_plan_on_branch_for_role(
                 &tid,
                 step,
                 br,
-                &eff_tenant,
+                eff_tenant,
                 role_opt,
                 &extra_rls,
             ) {
@@ -2992,7 +2997,7 @@ fn handle_dynamic_routes(
                     let mut jv = plan.to_json();
                     if let JsonValue::Object(ref mut m) = jv {
                         m.insert("branch".into(), JsonValue::String(br.clone()));
-                        if let Ok(meta) = db.branches.get_branch(br, &eff_tenant) {
+                        if let Ok(meta) = db.branches.get_branch(br, eff_tenant) {
                             let bid = meta
                                 .to_json()
                                 .get("branch_id")
@@ -3006,13 +3011,13 @@ fn handle_dynamic_routes(
                     }
                     HttpResponse::json(200, jv.to_canonical_string())
                 }
-                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+                Err(e) => replay_error_resp(true, &e),
             };
         }
         let qctx = db.default_query_ctx(None);
         return match db.create_replay_plan_with_ctx(&tid, step, &qctx) {
             Ok(plan) => HttpResponse::json(200, plan.to_json().to_canonical_string()),
-            Err(e) => db_err_json_resp(&e),
+            Err(e) => replay_error_resp(false, &e),
         };
     }
 
@@ -3042,6 +3047,44 @@ fn handle_dynamic_routes(
     }
 
     HttpResponse::error_json(404, &format!("route not found: {} {}", req.method, req.path))
+}
+
+/// Trace, step and branch with its tenant. `None` for the branch is `main`.
+type ReplayTarget = (TraceId, u32, Option<(String, String)>);
+
+/// What a `POST /api/v1/replay/<trace_id>/<step>` replays.
+fn parse_replay_request(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    raw_id: &str,
+    raw_step: &str,
+) -> std::result::Result<ReplayTarget, HttpResponse> {
+    let Ok(tid) = TraceId::parse_flexible(&url_decode_path_segment(raw_id)) else {
+        return Err(HttpResponse::error_json(400, "invalid trace_id"));
+    };
+    let Ok(step) = raw_step.parse::<u32>() else {
+        return Err(HttpResponse::error_json(400, "invalid step"));
+    };
+    let Some(br) = resolve_request_branch_opt(req, None)
+        .filter(|br| br != crate::storage::branching::MAIN_BRANCH)
+    else {
+        return Ok((tid, step, None));
+    };
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+        .map_err(db_err_to_http_resp)?;
+    let tenant = db.resolve_existing_branch_tenant(&br, &scope);
+    Ok((tid, step, Some((br, tenant))))
+}
+
+fn replay_error_resp(on_branch: bool, e: &crate::error::DbError) -> HttpResponse {
+    if on_branch {
+        HttpResponse::error_json(e.http_status(), &e.to_string())
+    } else {
+        db_err_json_resp(e)
+    }
 }
 
 const MAX_HTTP_BLOB_DECODED_BYTES: usize = 32 * 1024 * 1024;
@@ -30465,8 +30508,9 @@ fn exec_list_continuous_alerts_json(
 }
 
 /// Whether [`preflight_catalog_write`] looks up the target of `req`: the writes to the Iceberg
-/// REST catalog, and the drops and runs of schedules, alerts, stream sources, CDC sinks, geo
-/// policies and lake tables. Other routes with a stored target have their own checks.
+/// REST catalog, the drops and runs of schedules, alerts, stream sources, CDC sinks, geo
+/// policies and lake tables, and the replay of a trace. Other routes with a stored target have
+/// their own checks.
 pub(crate) fn is_catalog_target_write(req: &HttpRequest) -> bool {
     let path = req.path.as_str();
     match req.method.as_str() {
@@ -30488,9 +30532,20 @@ pub(crate) fn is_catalog_target_write(req: &HttpRequest) -> bool {
             matches!(path, "/api/v1/alerts/drop" | "/api/v1/iceberg/schedules")
                 || path.starts_with("/api/v1/iceberg/v1/namespaces/")
                 || path.starts_with("/api/v1/streaming/cdc-sinks/")
+                || path.starts_with("/api/v1/replay/")
         }
         _ => false,
     }
+}
+
+/// Tenant of a geo policy delete that [`preflight_catalog_write`] answered with `status` because
+/// no such policy is stored.
+pub(crate) fn missing_geo_policy_tenant(req: &HttpRequest, status: u16) -> Option<String> {
+    if req.method != "DELETE" || status != 404 {
+        return None;
+    }
+    let raw = req.path.strip_prefix("/api/v1/cluster/geo/policies/")?;
+    Some(url_decode_path_segment(raw.trim_end_matches('/')))
 }
 
 /// Leader-only check of a request that [`is_catalog_target_write`] accepts. `Some` is the reply of
@@ -30642,17 +30697,6 @@ fn preflight_registry_drop(
         ["api", "v1", "cluster", "geo", "policies", id] if superuser => {
             let id = url_decode_path_segment(id);
             let found = db.has_geo_residency_policy(&id);
-            if !if_exists && matches!(found, Ok(false)) {
-                // The delete audits a missing policy too, and it no longer runs for this request.
-                let _audit = crate::engine::audit::AuditRequest::enter(principal);
-                crate::engine::audit::AuditLabels::current(None, None).record(
-                    db,
-                    "geo.residency.delete",
-                    &id,
-                    "not_found",
-                    false,
-                );
-            }
             ("geo residency policy for tenant", id, found, if_exists)
         }
         ["api", "v1", "lake", "external-tables", id] if superuser && !if_exists => {
@@ -30676,7 +30720,8 @@ fn preflight_registry_drop(
     }
 }
 
-/// `POST` requests that run a stored schedule or replay the failed deliveries of a CDC sink.
+/// `POST` requests that run a stored schedule, replay the failed deliveries of a CDC sink or
+/// replay a trace.
 fn preflight_registry_post(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -30700,6 +30745,20 @@ fn preflight_registry_post(
                 Ok(found) => (!found).then(|| format!("CDC sink '{id}' not found")),
                 Err(e) => return Some(db_err_to_http_resp(e)),
             }
+        }
+        ["api", "v1", "replay", raw_id, raw_step] => {
+            let resp = match parse_replay_request(db, req, principal, raw_id, raw_step) {
+                Ok((tid, _, branch)) => {
+                    let source = branch.as_ref().map(|(br, tenant)| (br.as_str(), tenant.as_str()));
+                    let (role, extra_rls) = principal_read_rls_args(principal);
+                    let e = db.check_replay_source(&tid, source, role, &extra_rls).err()?;
+                    replay_error_resp(source.is_some(), &e)
+                }
+                Err(resp) => resp,
+            };
+            // Every replica records a malformed request alike, and a failed read says nothing
+            // about the trace on the other replicas.
+            return matches!(resp.status, 403 | 404).then_some(resp);
         }
         _ => None,
     };

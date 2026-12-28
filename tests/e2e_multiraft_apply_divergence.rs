@@ -6030,11 +6030,38 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         "PROVE TRACE 'key ring is locked'",
     ];
     let statements = [
-        "SYSTEM RELOAD DICTIONARY 'read-only replica'",
-        "SYSTEM RELOAD DICTIONARY 'key ring is locked'",
         "REFRESH MATERIALIZED VIEW 'read-only replica'",
         "REFRESH MATERIALIZED VIEW 'keyring is locked'",
     ];
+    // The leader looks up the dictionary of a reload before the append.
+    let assert_reloads_refused_before_log =
+        |router: &ShardLeaderRouter, leader: &MultiRaftClusterNode| {
+            for name in ["read-only replica", "key ring is locked"] {
+                let before_commit = leader.shard_status(0).unwrap().commit_index;
+                let body = format!(r#"{{"query":"SYSTEM RELOAD DICTIONARY '{name}'"}}"#);
+                let err = router
+                    .propose_local_http_write_quorum(
+                        0,
+                        "POST".into(),
+                        "/api/v1/query".into(),
+                        String::new(),
+                        body.as_bytes(),
+                        admin_headers(),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .expect_err("the reload of a missing dictionary must be refused");
+                assert!(
+                    matches!(&err, DbError::NotFound(m) if m.contains(name)),
+                    "expected NotFound for the reload of {name:?}, got {err:?}"
+                );
+                assert_eq!(
+                    leader.shard_status(0).unwrap().commit_index,
+                    before_commit,
+                    "the reload of {name:?} must not enter the Raft log"
+                );
+            }
+        };
 
     // Part 1 (apply level 3): leader shares proposer-side refusals so nobody stops and no
     // snapshot copy is sent.
@@ -6042,6 +6069,7 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         let dir = make_temp_dir("missing_name_phrases_level3");
         let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
         let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        assert_reloads_refused_before_log(&router, &nodes[leader_idx]);
 
         for sql in &statements {
             let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
@@ -6169,6 +6197,8 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
             "leader-local missing-name statement `{sql}` must leave commit_index unchanged"
         );
     }
+
+    assert_reloads_refused_before_log(&router, &nodes[leader_idx]);
 
     for (stmt_i, sql) in statements.iter().enumerate() {
         let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;

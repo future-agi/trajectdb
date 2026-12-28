@@ -6059,6 +6059,93 @@ pub(crate) fn pre_check_statement_rights(
     Ok(())
 }
 
+/// Refuse on a Multi-Raft leader, before the log, a statement whose target is missing or outside
+/// the caller's tenant scope, with the error that [`execute_statement_inner`] gives. Covers the
+/// objects outside the table and view catalogs, and the trace of a `REPLAY` on `branch`.
+pub(crate) fn pre_check_named_target(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    active_database: Option<&str>,
+    branch: Option<&str>,
+) -> Result<()> {
+    let mut stmt = stmt.clone();
+    let active_database = active_database.unwrap_or("default");
+    let bound = super::namespace::bind_statement(db, &mut stmt, active_database, false);
+    if let Statement::DropExternalTable { if_exists: true, .. }
+    | Statement::DropRollupView { if_exists: true, .. } = &stmt
+        && matches!(bound, Err(DbError::NotFound(_)))
+    {
+        return Ok(());
+    }
+    bound?;
+    match &stmt {
+        Statement::DropExternalTable { name, if_exists: false } => {
+            if !db.has_external_table(name)? {
+                return Err(DbError::NotFound(format!("external table '{name}' not found")));
+            }
+        }
+        Statement::DropRollupView { name, if_exists, tenant } => {
+            let scope = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            db.resolve_rollup_view_drop_slot(name, scope.as_deref(), *if_exists, false)?;
+        }
+        Statement::DropContinuousAlert { name, if_exists, tenant } => {
+            let (eff_tenant, is_superuser) =
+                resolve_alert_drop_scope(db, tenant.as_deref(), active_role)?;
+            TrajectDb::check_alert_drop_scope(&eff_tenant, is_superuser)?;
+            if !*if_exists && db.streaming_alerts.get_rule(&eff_tenant, name).is_none() {
+                return Err(DbError::NotFound(format!(
+                    "continuous alert '{name}' not found for tenant '{eff_tenant}'"
+                )));
+            }
+        }
+        Statement::DropGeoResidencyPolicy { tenant_id, if_exists: false } => {
+            if !db.has_geo_residency_policy(tenant_id)? {
+                return Err(DbError::NotFound(format!(
+                    "geo residency policy for tenant '{tenant_id}' not found"
+                )));
+            }
+        }
+        Statement::DropBranch { name, if_exists, tenant } => {
+            let scope = resolve_branch_tenant_scope_required(db, tenant.as_deref(), active_role)?;
+            let owner = db.resolve_existing_branch_tenant(name, &scope);
+            match db.branches.check_branch_exists(name, &owner) {
+                Err(DbError::NotFound(_)) if *if_exists => {}
+                res => res?,
+            }
+        }
+        Statement::ReloadDictionary { name } => {
+            if db.dictionaries().get_dictionary(name)?.is_none() {
+                let caller = resolve_caller_identity(db, active_role)?;
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, name));
+                }
+                return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+            }
+        }
+        Statement::Replay { trace_id, .. } => {
+            let tid = TraceId::parse_flexible(trace_id)?;
+            let branch = match branch.filter(|br| *br != crate::storage::branching::MAIN_BRANCH) {
+                Some(br) => {
+                    let scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
+                    Some((br, db.resolve_existing_branch_tenant(br, &scope)))
+                }
+                None => None,
+            };
+            let source = branch.as_ref().map(|(br, tenant)| (*br, tenant.as_str()));
+            // Only a refusal ends the statement here. A failed read says nothing about the trace
+            // on the other replicas.
+            if let Err(e @ (DbError::NotFound(_) | DbError::PermissionDenied(_))) =
+                db.check_replay_source(&tid, source, None, &[])
+            {
+                return Err(e);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn pre_check_enum_literal(expr: &Expr) -> Option<JsonValue> {
     match expr {
         Expr::Literal(Literal::Null) => Some(JsonValue::Null),
@@ -21996,13 +22083,8 @@ fn execute_statement_inner_body(
             if_exists,
             tenant,
         } => {
-            let is_superuser = resolve_role_is_superuser(db, active_role)?;
-            let eff_tenant = if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
-                crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
-            } else {
-                resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?
-                    .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
-            };
+            let (eff_tenant, is_superuser) =
+                resolve_alert_drop_scope(db, tenant.as_deref(), active_role)?;
             let removed = db.drop_continuous_alert(&name, &eff_tenant, is_superuser)?;
             if !removed && !if_exists {
                 return Err(DbError::NotFound(format!(
@@ -22193,6 +22275,22 @@ fn execute_statement_inner_body(
             })
         }
     }
+}
+
+/// Tenant of a `DROP CONTINUOUS ALERT`, and whether the caller is a superuser.
+fn resolve_alert_drop_scope(
+    db: &TrajectDb,
+    tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<(String, bool)> {
+    let is_superuser = resolve_role_is_superuser(db, active_role)?;
+    let eff_tenant = if tenant == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
+        crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
+    } else {
+        resolve_alert_tenant_scope(db, tenant, active_role)?
+            .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
+    };
+    Ok((eff_tenant, is_superuser))
 }
 
 fn resolve_role_is_superuser(db: &TrajectDb, active_role: Option<&str>) -> Result<bool> {
