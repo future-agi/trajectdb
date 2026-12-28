@@ -63545,7 +63545,7 @@ fn execute_select_leaf_inner(
         && stmt.joins.len() >= 2
         && stmt.joins.iter().all(|j| matches!(j.kind, JoinKind::Inner) && !j.any_strictness)
     {
-        reorder_inner_joins_with_cbo(db, &mut stmt);
+        reorder_inner_joins_with_cbo(db, &mut stmt, qctx)?;
     }
 
     // Execute JOINs (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` with O(N+M) Multi-Key Hash Join,
@@ -144355,14 +144355,16 @@ fn cbo_where_signature(where_clause: Option<&Expr>) -> String {
     }
 }
 
-/// Build a costed [`JoinPlanNode`] using live segment/table statistics, Online Adaptive Plan
-/// Feedback (`AdaptivePlanFeedback`), and DPccp/greedy CBO.
-fn build_cbo_join_plan_locked(
+/// Snapshot owned CBO table statistics and join edges under `DbInner` read lock, returning
+/// `None` immediately when relation or edge counts exceed the CBO admission budget.
+fn snapshot_cbo_join_inputs_locked(
     inner: &crate::engine::DbInner,
     db: &TrajectDb,
     sel: &SelectStmt,
-) -> Option<JoinPlanNode> {
-    if sel.joins.is_empty() {
+) -> Option<(Vec<TableStats>, Vec<JoinEdge>)> {
+    if sel.joins.is_empty()
+        || sel.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS
+    {
         return None;
     }
     let mut rel_names: Vec<String> = Vec::with_capacity(sel.joins.len() + 1);
@@ -144484,7 +144486,38 @@ fn build_cbo_join_plan_locked(
         }
     }
 
-    Some(CostBasedJoinOptimizer::optimize(&tables, &edges))
+    if edges.len() > crate::query::cbo::DEFAULT_MAX_CBO_EDGES {
+        return None;
+    }
+    Some((tables, edges))
+}
+
+/// Run DPccp / bounded greedy CBO optimization outside any `DbInner` lock, polling `qctx`
+/// for cooperative cancellation and deadline checks.
+fn optimize_cbo_join_plan_unlocked(
+    tables: &[TableStats],
+    edges: &[JoinEdge],
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<Option<JoinPlanNode>> {
+    if let Some(qc) = qctx {
+        qc.check()?;
+    }
+    let check_fn = || qctx.is_some_and(|qc| qc.check().is_err());
+    let opts = crate::query::cbo::CboOptimizeOptions {
+        check_cancel: qctx.map(|_| &check_fn as &dyn Fn() -> bool),
+        ..Default::default()
+    };
+    let out = CostBasedJoinOptimizer::optimize_with_options(tables, edges, &opts);
+    if out.stats.cancelled {
+        if let Some(qc) = qctx {
+            qc.check()?;
+        }
+        return Ok(None);
+    }
+    if out.stats.fell_back_to_written_order {
+        return Ok(None);
+    }
+    Ok(Some(out.plan))
 }
 
 /// Extract leaf scan visitation order from a [`JoinPlanNode`] (smallest build sides first).
@@ -145231,14 +145264,20 @@ fn optimize_custom_inner_join_order(
 
 /// Reorder multi-table `INNER JOIN` clauses using [`CostBasedJoinOptimizer`] while strictly
 /// guaranteeing that every `ON` clause only references aliases already joined to its left.
-fn reorder_inner_joins_with_cbo(db: &TrajectDb, stmt: &mut SelectStmt) {
+fn reorder_inner_joins_with_cbo(
+    db: &TrajectDb,
+    stmt: &mut SelectStmt,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    qctx.check()?;
     if stmt.joins.len() < 2
+        || stmt.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS
         || !stmt.joins.iter().all(|j| matches!(j.kind, JoinKind::Inner) && !j.any_strictness && j.alias.is_some())
     {
-        return;
+        return Ok(());
     }
     let Some(from_alias) = stmt.from_alias.as_ref().map(|a| a.to_ascii_lowercase()) else {
-        return;
+        return Ok(());
     };
     let mut known_aliases: HashSet<String> = HashSet::with_capacity(stmt.joins.len() + 1);
     known_aliases.insert(from_alias.clone());
@@ -145252,21 +145291,24 @@ fn reorder_inner_joins_with_cbo(db: &TrajectDb, stmt: &mut SelectStmt) {
         if let Some(ref on_expr) = jc.on {
             let mut probe_refs = HashSet::new();
             if !collect_expr_alias_refs(on_expr, &known_aliases, &mut probe_refs) {
-                return;
+                return Ok(());
             }
         }
     }
-    let cbo_order: Vec<usize> = {
+    let snapshot = {
         let Ok(inner) = db.inner.read() else {
-            return;
+            return Ok(());
         };
-        let Some(plan) = build_cbo_join_plan_locked(&inner, db, stmt) else {
-            return;
-        };
-        let mut ord = Vec::with_capacity(stmt.joins.len() + 1);
-        collect_cbo_plan_rel_order(&plan, &mut ord);
-        ord
+        snapshot_cbo_join_inputs_locked(&inner, db, stmt)
     };
+    let Some((tables, edges)) = snapshot else {
+        return Ok(());
+    };
+    let Some(plan) = optimize_cbo_join_plan_unlocked(&tables, &edges, Some(qctx))? else {
+        return Ok(());
+    };
+    let mut cbo_order = Vec::with_capacity(stmt.joins.len() + 1);
+    collect_cbo_plan_rel_order(&plan, &mut cbo_order);
 
     // Map CBO priority rank per join index (0..stmt.joins.len()).
     let mut rank: HashMap<usize, usize> = HashMap::with_capacity(stmt.joins.len());
@@ -145317,6 +145359,7 @@ fn reorder_inner_joins_with_cbo(db: &TrajectDb, stmt: &mut SelectStmt) {
         ordered.push(chosen);
     }
     stmt.joins = ordered;
+    Ok(())
 }
 
 /// Collect `TRAJECTORY` patterns and verify that a `WHERE` expression in `ANALYZE KV_CACHE` /
@@ -151703,9 +151746,16 @@ fn render_explain_statement(
                 crate::codec::simd_arch::active_hw_simd_isa(),
                 crate::storage::io_uring_io::io_uring_available()
             ));
-            if sees_scan_counters
-                && !sel.joins.is_empty()
-                && let Some(cbo_plan) = build_cbo_join_plan_locked(&inner_guard, db, sel)
+            let cbo_snapshot = if sees_scan_counters && !sel.joins.is_empty() {
+                snapshot_cbo_join_inputs_locked(&inner_guard, db, sel)
+            } else {
+                None
+            };
+            drop(inner_guard);
+            let explain_qctx = ACTIVE_QUERY_EXEC_CTX.with(|cell| cell.borrow().clone());
+            if let Some((tables, edges)) = cbo_snapshot
+                && let Some(cbo_plan) =
+                    optimize_cbo_join_plan_unlocked(&tables, &edges, explain_qctx.as_ref())?
             {
                 rendered.push_str("\n  CBO JoinPlan:\n");
                 for line in cbo_plan.format_explain().lines() {

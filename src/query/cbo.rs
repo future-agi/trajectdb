@@ -439,6 +439,7 @@ impl JoinPlanNode {
 }
 
 /// Evaluates join cost, cardinality, build/probe orientation, and Bloom pushdown eligibility.
+#[derive(Clone, Copy)]
 struct JoinEval {
     build_is_s1: bool,
     join_type: CboJoinType,
@@ -565,64 +566,266 @@ fn evaluate_join_pair(
     })
 }
 
+/// Default maximum number of relations admitted to cost-based join reordering before
+/// preserving written SQL join order.
+pub const DEFAULT_MAX_CBO_RELATIONS: usize = 64;
+/// Default maximum number of join edges admitted to cost-based join reordering before
+/// preserving written SQL join order.
+pub const DEFAULT_MAX_CBO_EDGES: usize = 256;
+/// Default maximum number of candidate pair cost evaluations in greedy join ordering.
+pub const DEFAULT_MAX_GREEDY_EVALS: usize = 4096;
+
+/// Limits and optional cooperative cancellation hook for [`CostBasedJoinOptimizer`].
+pub struct CboOptimizeOptions<'a> {
+    pub max_relations: usize,
+    pub max_edges: usize,
+    pub max_greedy_evals: usize,
+    pub check_cancel: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Default for CboOptimizeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            max_relations: DEFAULT_MAX_CBO_RELATIONS,
+            max_edges: DEFAULT_MAX_CBO_EDGES,
+            max_greedy_evals: DEFAULT_MAX_GREEDY_EVALS,
+            check_cancel: None,
+        }
+    }
+}
+
+/// Execution telemetry returned by [`CostBasedJoinOptimizer::optimize_with_options`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CboOptimizeStats {
+    pub greedy_pair_evals: usize,
+    pub fell_back_to_written_order: bool,
+    pub cancelled: bool,
+}
+
+/// Output of [`CostBasedJoinOptimizer::optimize_with_options`].
+#[derive(Debug, Clone)]
+pub struct CboOptimizeOutput {
+    pub plan: JoinPlanNode,
+    pub stats: CboOptimizeStats,
+}
+
+struct GreedyBudget<'a> {
+    max_evals: usize,
+    evals: usize,
+    exhausted: bool,
+    cancelled: bool,
+    check_cancel: Option<&'a dyn Fn() -> bool>,
+}
+
+impl<'a> GreedyBudget<'a> {
+    fn from_opts(opts: &CboOptimizeOptions<'a>) -> Self {
+        Self {
+            max_evals: opts.max_greedy_evals,
+            evals: 0,
+            exhausted: false,
+            cancelled: false,
+            check_cancel: opts.check_cancel,
+        }
+    }
+
+    #[inline]
+    fn poll_cancel(&mut self) -> bool {
+        if self.cancelled {
+            return true;
+        }
+        if self.check_cancel.is_some_and(|f| f()) {
+            self.cancelled = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn try_consume_eval(&mut self) -> bool {
+        if self.poll_cancel() {
+            return false;
+        }
+        if self.evals >= self.max_evals {
+            self.exhausted = true;
+            return false;
+        }
+        self.evals += 1;
+        true
+    }
+}
+
+/// Build a left-deep join plan strictly preserving written relation order `0..tables.len()`
+/// in O(n + e) time without quadratic pair enumeration.
+pub fn build_written_order_plan(tables: &[TableStats], edges: &[JoinEdge]) -> JoinPlanNode {
+    if tables.is_empty() {
+        return JoinPlanNode::Scan {
+            rel_idx: 0,
+            table_name: "<empty>".to_string(),
+            estimated_rows: 0.0,
+            bloom_filters_pushed: Vec::new(),
+        };
+    }
+    let n = tables.len();
+    let mut edges_by_max: Vec<Vec<&JoinEdge>> = vec![Vec::new(); n];
+    for e in edges {
+        if e.left_rel < n && e.right_rel < n && e.left_rel != e.right_rel {
+            edges_by_max[e.left_rel.max(e.right_rel)].push(e);
+        }
+    }
+    let mut acc = JoinPlanNode::Scan {
+        rel_idx: 0,
+        table_name: tables[0].name.clone(),
+        estimated_rows: tables[0].effective_rows(),
+        bloom_filters_pushed: Vec::new(),
+    };
+    for rel_idx in 1..n {
+        let right = JoinPlanNode::Scan {
+            rel_idx,
+            table_name: tables[rel_idx].name.clone(),
+            estimated_rows: tables[rel_idx].effective_rows(),
+            bloom_filters_pushed: Vec::new(),
+        };
+        let mut join_keys = Vec::new();
+        let mut join_type = CboJoinType::Inner;
+        for &e in &edges_by_max[rel_idx] {
+            if e.join_type != CboJoinType::Inner {
+                join_type = e.join_type;
+            }
+            if e.left_rel < rel_idx {
+                join_keys.push((e.left_col.clone(), e.right_col.clone()));
+            } else {
+                join_keys.push((e.right_col.clone(), e.left_col.clone()));
+            }
+        }
+        let b_rows = acc.estimated_rows();
+        let p_rows = right.estimated_rows();
+        let out_rows = if join_keys.is_empty() {
+            (b_rows * p_rows).min(MAX_EST_ROWS)
+        } else {
+            b_rows.max(p_rows).min(MAX_EST_ROWS)
+        };
+        let step_cost = b_rows * 2.0 + p_rows * 1.0 + out_rows * 0.5;
+        let total_cost = acc.estimated_cost() + right.estimated_cost() + step_cost;
+        acc = JoinPlanNode::HashJoin {
+            build: Box::new(acc),
+            probe: Box::new(right),
+            join_keys,
+            join_type,
+            estimated_rows: out_rows,
+            estimated_cost: total_cost,
+            push_bloom_to_probe: false,
+        };
+    }
+    acc
+}
+
 /// Cost-based multi-table join optimizer using exact DPccp (`<= 12` tables) and
-/// polynomial-time greedy connected-pair ordering (`> 12` tables).
+/// bounded adjacency-cached greedy connected-pair ordering (`> 12` tables).
 pub struct CostBasedJoinOptimizer;
 
 impl CostBasedJoinOptimizer {
     /// Compute the lowest-cost physical [`JoinPlanNode`] tree for `tables` and `edges`.
     pub fn optimize(tables: &[TableStats], edges: &[JoinEdge]) -> JoinPlanNode {
+        Self::optimize_with_options(tables, edges, &CboOptimizeOptions::default()).plan
+    }
+
+    /// Compute a physical [`JoinPlanNode`] tree under explicit relation, edge, greedy-evaluation,
+    /// and cancellation bounds. Preserves written order when over budget or cancelled.
+    pub fn optimize_with_options(
+        tables: &[TableStats],
+        edges: &[JoinEdge],
+        opts: &CboOptimizeOptions<'_>,
+    ) -> CboOptimizeOutput {
         if tables.is_empty() {
-            return JoinPlanNode::Scan {
-                rel_idx: 0,
-                table_name: "<empty>".to_string(),
-                estimated_rows: 0.0,
-                bloom_filters_pushed: Vec::new(),
+            return CboOptimizeOutput {
+                plan: JoinPlanNode::Scan {
+                    rel_idx: 0,
+                    table_name: "<empty>".to_string(),
+                    estimated_rows: 0.0,
+                    bloom_filters_pushed: Vec::new(),
+                },
+                stats: CboOptimizeStats::default(),
             };
         }
         if tables.len() == 1 {
-            return JoinPlanNode::Scan {
-                rel_idx: 0,
-                table_name: tables[0].name.clone(),
-                estimated_rows: tables[0].effective_rows(),
-                bloom_filters_pushed: Vec::new(),
+            return CboOptimizeOutput {
+                plan: JoinPlanNode::Scan {
+                    rel_idx: 0,
+                    table_name: tables[0].name.clone(),
+                    estimated_rows: tables[0].effective_rows(),
+                    bloom_filters_pushed: Vec::new(),
+                },
+                stats: CboOptimizeStats::default(),
+            };
+        }
+        if opts.check_cancel.is_some_and(|f| f()) {
+            return CboOptimizeOutput {
+                plan: build_written_order_plan(tables, edges),
+                stats: CboOptimizeStats {
+                    greedy_pair_evals: 0,
+                    fell_back_to_written_order: true,
+                    cancelled: true,
+                },
+            };
+        }
+        if tables.len() > opts.max_relations || edges.len() > opts.max_edges {
+            return CboOptimizeOutput {
+                plan: build_written_order_plan(tables, edges),
+                stats: CboOptimizeStats {
+                    greedy_pair_evals: 0,
+                    fell_back_to_written_order: true,
+                    cancelled: false,
+                },
             };
         }
 
-        // Filter valid, non-self edges.
         let n = tables.len();
         let valid_edges: Vec<&JoinEdge> = edges
             .iter()
             .filter(|e| e.left_rel < n && e.right_rel < n && e.left_rel != e.right_rel)
             .collect();
 
-        // Restrict free DPccp / greedy reordering strictly to pure `Inner` join subgraphs.
-        // Whenever any `Left`/`Semi`/`Anti` boundary exists, optimize only the leading pure-`Inner`
-        // subgraph and preserve explicit join order across every non-`Inner` boundary so
-        // non-associative rewrites like `(A LEFT JOIN B) INNER JOIN C -> A LEFT JOIN (B INNER JOIN C)`
-        // can NEVER occur!
+        let mut budget = GreedyBudget::from_opts(opts);
+
         let has_non_inner = valid_edges
             .iter()
             .any(|e| e.join_type != CboJoinType::Inner);
         let mut root = if !has_non_inner {
-            optimize_inner_subgraph(tables, &(0..n).collect::<Vec<_>>(), &valid_edges)
+            optimize_inner_subgraph_budgeted(
+                tables,
+                &(0..n).collect::<Vec<_>>(),
+                &valid_edges,
+                &mut budget,
+            )
         } else {
-            optimize_preserving_non_inner_boundaries(tables, &valid_edges)
+            optimize_preserving_non_inner_boundaries_budgeted(tables, &valid_edges, &mut budget)
         };
 
-        // Push Bloom semi-join filter annotations down into the exact target Scan nodes.
-        attach_bloom_filters(&mut root, &valid_edges);
-        root
+        let fell_back = budget.exhausted || budget.cancelled;
+        if fell_back {
+            root = build_written_order_plan(tables, edges);
+        } else {
+            attach_bloom_filters(&mut root, &valid_edges);
+        }
+        CboOptimizeOutput {
+            plan: root,
+            stats: CboOptimizeStats {
+                greedy_pair_evals: budget.evals,
+                fell_back_to_written_order: fell_back,
+                cancelled: budget.cancelled,
+            },
+        }
     }
 }
 
 /// Optimize a pure-`Inner` relation subset using connected-component DPccp (`<= 12` relations)
 /// or greedy connected-pair ordering (`> 12` relations), combining disconnected components via
 /// lowest-cost cross-join ordering.
-fn optimize_inner_subgraph(
+fn optimize_inner_subgraph_budgeted(
     tables: &[TableStats],
     rels: &[usize],
     all_edges: &[&JoinEdge],
+    budget: &mut GreedyBudget<'_>,
 ) -> JoinPlanNode {
     if rels.is_empty() {
         return JoinPlanNode::Scan {
@@ -667,8 +870,11 @@ fn optimize_inner_subgraph(
         } else if comp.len() <= MAX_DPCCP_RELATIONS {
             optimize_component_dpccp(tables, &comp, &inner_edges)
         } else {
-            optimize_component_greedy(tables, &comp, &inner_edges)
+            optimize_component_greedy_budgeted(tables, &comp, &inner_edges, budget)
         };
+        if budget.exhausted || budget.cancelled {
+            return build_written_order_plan(tables, &[]);
+        }
         comp_plans.push((comp, plan));
     }
 
@@ -732,9 +938,10 @@ fn optimize_inner_subgraph(
 
 /// Preserve explicit join order across `Left`/`Semi`/`Anti` boundaries while still optimizing
 /// any leading pure-`Inner` prefix subgraph with DPccp/greedy.
-fn optimize_preserving_non_inner_boundaries(
+fn optimize_preserving_non_inner_boundaries_budgeted(
     tables: &[TableStats],
     valid_edges: &[&JoinEdge],
+    budget: &mut GreedyBudget<'_>,
 ) -> JoinPlanNode {
     let n = tables.len();
     // Establish a deterministic join order respecting every non-Inner `left_rel -> right_rel`
@@ -791,7 +998,7 @@ fn optimize_preserving_non_inner_boundaries(
 
     // Optimize the maximal pure-`Inner` prefix `order[..first_non_inner_pos]` freely!
     let prefix_rels = &order[..first_non_inner_pos];
-    let mut current_plan = optimize_inner_subgraph(tables, prefix_rels, valid_edges);
+    let mut current_plan = optimize_inner_subgraph_budgeted(tables, prefix_rels, valid_edges, budget);
     let mut current_rels: HashSet<usize> = prefix_rels.iter().copied().collect();
 
     // Advance strictly one relation at a time across/after non-Inner boundaries so no `Inner`
@@ -1157,162 +1364,142 @@ fn optimize_component_dpccp(
 
 // ── Greedy Lowest-Cost Connected-Pair Optimizer (`> 12` relations) ───────────────────────────────
 
+/// Bounded adjacency-cached greedy connected-pair optimizer.
+///
+/// Maintains only adjacent active cluster pairs and caches each pair's [`JoinEval`] across merge
+/// rounds so unaffected pairs are never re-evaluated and edges are never rescanned globally.
+/// Polls cancellation and checks the evaluation budget on every round and candidate evaluation.
 fn optimize_component_greedy(
     tables: &[TableStats],
     comp: &[usize],
     all_edges: &[&JoinEdge],
 ) -> JoinPlanNode {
-    let mut forest: Vec<(HashSet<usize>, JoinPlanNode)> = comp
-        .iter()
-        .map(|&rel| {
-            let mut set = HashSet::with_capacity(1);
-            set.insert(rel);
-            let node = JoinPlanNode::Scan {
-                rel_idx: rel,
-                table_name: tables[rel].name.clone(),
-                estimated_rows: tables[rel].effective_rows(),
-                bloom_filters_pushed: Vec::new(),
-            };
-            (set, node)
-        })
-        .collect();
+    let opts = CboOptimizeOptions::default();
+    let mut budget = GreedyBudget::from_opts(&opts);
+    optimize_component_greedy_budgeted(tables, comp, all_edges, &mut budget)
+}
 
-    struct GreedyCandidate<'a> {
-        i: usize,
-        j: usize,
-        eval: JoinEval,
-        connecting: Vec<(&'a JoinEdge, bool)>,
+fn optimize_component_greedy_budgeted(
+    tables: &[TableStats],
+    comp: &[usize],
+    all_edges: &[&JoinEdge],
+    budget: &mut GreedyBudget<'_>,
+) -> JoinPlanNode {
+    let m = comp.len();
+    let mut rel_to_cluster: HashMap<usize, usize> = HashMap::with_capacity(m);
+    let mut nodes: Vec<Option<JoinPlanNode>> = Vec::with_capacity(m);
+    let mut min_rel: Vec<usize> = Vec::with_capacity(m);
+    for (cid, &rel) in comp.iter().enumerate() {
+        rel_to_cluster.insert(rel, cid);
+        min_rel.push(rel);
+        nodes.push(Some(JoinPlanNode::Scan {
+            rel_idx: rel,
+            table_name: tables[rel].name.clone(),
+            estimated_rows: tables[rel].effective_rows(),
+            bloom_filters_pushed: Vec::new(),
+        }));
     }
 
-    while forest.len() > 1 {
-        let mut best: Option<GreedyCandidate<'_>> = None;
+    let mut pair_edges: HashMap<(usize, usize), Vec<(&JoinEdge, bool)>> = HashMap::new();
+    let mut neighbors: Vec<HashSet<usize>> = vec![HashSet::new(); m];
+    for &edge in all_edges {
+        if let (Some(&u0), Some(&v0)) = (
+            rel_to_cluster.get(&edge.left_rel),
+            rel_to_cluster.get(&edge.right_rel),
+        ) && u0 != v0
+        {
+            let (u, v, left_in_u) = if u0 < v0 {
+                (u0, v0, true)
+            } else {
+                (v0, u0, false)
+            };
+            pair_edges.entry((u, v)).or_default().push((edge, left_in_u));
+            neighbors[u].insert(v);
+            neighbors[v].insert(u);
+        }
+    }
 
-        for i in 0..forest.len() {
-            for j in (i + 1)..forest.len() {
-                let mut connecting = Vec::new();
-                for &edge in all_edges {
-                    if forest[i].0.contains(&edge.left_rel)
-                        && forest[j].0.contains(&edge.right_rel)
-                    {
-                        connecting.push((edge, true));
-                    } else if forest[j].0.contains(&edge.left_rel)
-                        && forest[i].0.contains(&edge.right_rel)
-                    {
-                        connecting.push((edge, false));
-                    }
+    let mut pair_evals: HashMap<(usize, usize), JoinEval> =
+        HashMap::with_capacity(pair_edges.len());
+    let mut init_pairs: Vec<(usize, usize)> = pair_edges.keys().copied().collect();
+    init_pairs.sort_unstable();
+    for (u, v) in init_pairs {
+        if !budget.try_consume_eval() {
+            return build_written_order_plan(tables, &[]);
+        }
+        let r_u = nodes[u].as_ref().expect("active cluster").estimated_rows();
+        let r_v = nodes[v].as_ref().expect("active cluster").estimated_rows();
+        if let Some(ev) = evaluate_join_pair(tables, r_u, r_v, &pair_edges[&(u, v)]) {
+            pair_evals.insert((u, v), ev);
+        }
+    }
+
+    let mut active_count = m;
+    while active_count > 1 {
+        if budget.poll_cancel() {
+            return build_written_order_plan(tables, &[]);
+        }
+
+        let mut best: Option<((usize, usize), JoinEval)> = None;
+        for (&(u, v), &ev) in &pair_evals {
+            let is_better = match best {
+                None => true,
+                Some(((bu, bv), prev)) => {
+                    ev.step_cost < prev.step_cost
+                        || (ev.step_cost == prev.step_cost
+                            && (ev.output_rows < prev.output_rows
+                                || (ev.output_rows == prev.output_rows
+                                    && (min_rel[u], min_rel[v]) < (min_rel[bu], min_rel[bv]))))
                 }
-                if connecting.is_empty() {
-                    continue;
-                }
-                if let Some(eval) = evaluate_join_pair(
-                    tables,
-                    forest[i].1.estimated_rows(),
-                    forest[j].1.estimated_rows(),
-                    &connecting,
-                ) {
-                    let is_better = match &best {
-                        None => true,
-                        Some(prev) => {
-                            eval.step_cost < prev.eval.step_cost
-                                || (eval.step_cost == prev.eval.step_cost
-                                    && eval.output_rows < prev.eval.output_rows)
-                        }
-                    };
-                    if is_better {
-                        best = Some(GreedyCandidate {
-                            i,
-                            j,
-                            eval,
-                            connecting,
-                        });
-                    }
-                }
+            };
+            if is_better {
+                best = Some(((u, v), ev));
             }
         }
 
-        // Inside a connected pure-`Inner` component, a connected pair always exists.
-        // Never drop connecting predicates into a keyless CROSS JOIN!
-        let GreedyCandidate {
-            i,
-            j,
-            eval,
-            connecting,
-        } = match best {
-            Some(found) => found,
-            None => {
-                // Only reached if a caller invoked `optimize_component_greedy` directly on a
-                // disconnected subset; preserve any connecting edges if present.
-                let mut fallback_pair = (0usize, 1usize);
-                let mut fallback_eval = evaluate_join_pair(
-                    tables,
-                    forest[0].1.estimated_rows(),
-                    forest[1].1.estimated_rows(),
-                    &[],
-                )
-                .unwrap();
-                let mut fallback_conn: Vec<(&JoinEdge, bool)> = Vec::new();
-                for i in 0..forest.len() {
-                    for j in (i + 1)..forest.len() {
-                        let mut conn = Vec::new();
-                        for &edge in all_edges {
-                            if forest[i].0.contains(&edge.left_rel)
-                                && forest[j].0.contains(&edge.right_rel)
-                            {
-                                conn.push((edge, true));
-                            } else if forest[j].0.contains(&edge.left_rel)
-                                && forest[i].0.contains(&edge.right_rel)
-                            {
-                                conn.push((edge, false));
-                            }
-                        }
-                        if !conn.is_empty() {
-                            let r1 = forest[i].1.estimated_rows();
-                            let r2 = forest[j].1.estimated_rows();
-                            let dom = conn
-                                .iter()
-                                .find_map(|(e, _)| {
-                                    (e.join_type != CboJoinType::Inner).then_some(e.join_type)
-                                })
-                                .unwrap_or(CboJoinType::Inner);
-                            fallback_pair = (i, j);
-                            fallback_eval = JoinEval {
-                                build_is_s1: r1 <= r2,
-                                join_type: dom,
-                                output_rows: r1.max(r2).min(MAX_EST_ROWS),
-                                step_cost: r1 * 2.0 + r2 * 2.0,
-                                push_bloom_to_probe: false,
-                            };
-                            fallback_conn = conn;
-                            break;
-                        }
-                        let ev = evaluate_join_pair(
-                            tables,
-                            forest[i].1.estimated_rows(),
-                            forest[j].1.estimated_rows(),
-                            &[],
-                        )
-                        .unwrap();
-                        if ev.step_cost < fallback_eval.step_cost {
-                            fallback_pair = (i, j);
-                            fallback_eval = ev;
-                        }
-                    }
-                    if !fallback_conn.is_empty() {
-                        break;
-                    }
-                }
-                GreedyCandidate {
-                    i: fallback_pair.0,
-                    j: fallback_pair.1,
-                    eval: fallback_eval,
-                    connecting: fallback_conn,
-                }
+        let Some(((u, v), eval)) = best else {
+            let active_ids: Vec<usize> = (0..m).filter(|&id| nodes[id].is_some()).collect();
+            if active_ids.len() < 2 {
+                break;
             }
+            let u = active_ids[0];
+            let v = active_ids[1];
+            let node_u = nodes[u].take().expect("active u");
+            let node_v = nodes[v].take().expect("active v");
+            let r_u = node_u.estimated_rows();
+            let r_v = node_v.estimated_rows();
+            let (build, probe) = if r_u <= r_v {
+                (node_u, node_v)
+            } else {
+                (node_v, node_u)
+            };
+            let b_rows = build.estimated_rows();
+            let p_rows = probe.estimated_rows();
+            let out_rows = (b_rows * p_rows).min(MAX_EST_ROWS);
+            let step_cost = b_rows * 2.0 + p_rows * 1.0 + out_rows * 0.5;
+            let total_cost = build.estimated_cost() + probe.estimated_cost() + step_cost;
+            nodes[u] = Some(JoinPlanNode::HashJoin {
+                build: Box::new(build),
+                probe: Box::new(probe),
+                join_keys: Vec::new(),
+                join_type: CboJoinType::Inner,
+                estimated_rows: out_rows,
+                estimated_cost: total_cost,
+                push_bloom_to_probe: false,
+            });
+            min_rel[u] = min_rel[u].min(min_rel[v]);
+            active_count -= 1;
+            continue;
         };
 
+        let connecting = pair_edges.remove(&(u, v)).unwrap_or_default();
+        pair_evals.remove(&(u, v));
+        neighbors[u].remove(&v);
+        neighbors[v].remove(&u);
+
         let mut join_keys = Vec::with_capacity(connecting.len());
-        for &(edge, left_in_i) in &connecting {
-            let left_in_build = if eval.build_is_s1 { left_in_i } else { !left_in_i };
+        for &(edge, left_in_u) in &connecting {
+            let left_in_build = if eval.build_is_s1 { left_in_u } else { !left_in_u };
             if left_in_build {
                 join_keys.push((edge.left_col.clone(), edge.right_col.clone()));
             } else {
@@ -1320,30 +1507,75 @@ fn optimize_component_greedy(
             }
         }
 
-        let (set_j, plan_j) = forest.remove(j);
-        let (mut set_i, plan_i) = forest.remove(i);
+        let node_u = nodes[u].take().expect("active u");
+        let node_v = nodes[v].take().expect("active v");
         let (build, probe) = if eval.build_is_s1 {
-            (plan_i, plan_j)
+            (node_u, node_v)
         } else {
-            (plan_j, plan_i)
+            (node_v, node_u)
         };
         let total_cost = build.estimated_cost() + probe.estimated_cost() + eval.step_cost;
-        set_i.extend(set_j);
-        forest.push((
-            set_i,
-            JoinPlanNode::HashJoin {
-                build: Box::new(build),
-                probe: Box::new(probe),
-                join_keys,
-                join_type: eval.join_type,
-                estimated_rows: eval.output_rows,
-                estimated_cost: total_cost,
-                push_bloom_to_probe: eval.push_bloom_to_probe,
-            },
-        ));
+        let merged = JoinPlanNode::HashJoin {
+            build: Box::new(build),
+            probe: Box::new(probe),
+            join_keys,
+            join_type: eval.join_type,
+            estimated_rows: eval.output_rows,
+            estimated_cost: total_cost,
+            push_bloom_to_probe: eval.push_bloom_to_probe,
+        };
+        nodes[u] = Some(merged);
+        min_rel[u] = min_rel[u].min(min_rel[v]);
+        active_count -= 1;
+
+        let v_neighbors: Vec<usize> = neighbors[v].drain().collect();
+        for w in v_neighbors {
+            neighbors[w].remove(&v);
+            let old_key = if v < w { (v, w) } else { (w, v) };
+            pair_evals.remove(&old_key);
+            let moved = pair_edges.remove(&old_key).unwrap_or_default();
+            if w == u {
+                continue;
+            }
+            let new_key = if u < w { (u, w) } else { (w, u) };
+            let entry = pair_edges.entry(new_key).or_default();
+            for (edge, left_in_old_first) in moved {
+                let left_in_v = if v < w { left_in_old_first } else { !left_in_old_first };
+                let left_in_new_first = if u < w { left_in_v } else { !left_in_v };
+                entry.push((edge, left_in_new_first));
+            }
+            neighbors[u].insert(w);
+            neighbors[w].insert(u);
+        }
+
+        let mut u_neighbors: Vec<usize> = neighbors[u].iter().copied().collect();
+        u_neighbors.sort_unstable();
+        for w in u_neighbors {
+            if !budget.try_consume_eval() {
+                return build_written_order_plan(tables, &[]);
+            }
+            let key = if u < w { (u, w) } else { (w, u) };
+            let (first, second) = key;
+            let r1 = nodes[first].as_ref().expect("active first").estimated_rows();
+            let r2 = nodes[second].as_ref().expect("active second").estimated_rows();
+            if let Some(ev) = evaluate_join_pair(tables, r1, r2, &pair_edges[&key]) {
+                pair_evals.insert(key, ev);
+            } else {
+                pair_evals.remove(&key);
+            }
+        }
     }
 
-    forest.pop().unwrap().1
+    nodes
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_else(|| JoinPlanNode::Scan {
+            rel_idx: comp[0],
+            table_name: tables[comp[0]].name.clone(),
+            estimated_rows: tables[comp[0]].effective_rows(),
+            bloom_filters_pushed: Vec::new(),
+        })
 }
 
 // ── Bloom Semi-Join Filter Pushdown Pass ─────────────────────────────────────────────────────────
