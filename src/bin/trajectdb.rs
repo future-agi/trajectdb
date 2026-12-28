@@ -1651,7 +1651,7 @@ fn print_serve_usage() {
            --multi-raft-sni NAME                TLS SNI override for IP-addressed Multi-Raft peers\n\
            --raft-peer-token TOKEN              Shared secret for Multi-Raft peer RPC auth (env: TRAJECTDB_RAFT_PEER_TOKEN)\n\
            --multi-raft-allowed-peers CSV       Explicit allowed mTLS peer identities (CSV of <id>=<san_or_cn> or <san_or_cn>; env: TRAJECTDB_RAFT_ALLOWED_PEERS)\n\
-           --multi-raft-max-connections-per-address N  Open Multi-Raft connections from one IPv4 address or IPv6 /64 network before 503; default 192 (env: TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS)\n\
+           --multi-raft-max-connections-per-address N  Open Multi-Raft connections from one IPv4 address or IPv6 /64 network before 503; at most 256 wait over all addresses; default 192 (env: TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS)\n\
            --tls-cert PEM --tls-key PEM         Server TLS 1.3 certificate & private key\n\
            --tls-client-ca PEM                  Optional client CA for mutual TLS (mTLS)\n\
            --api-keys-file PATH                 RBAC API keys file (env: TRAJECTDB_API_KEYS_FILE)\n\

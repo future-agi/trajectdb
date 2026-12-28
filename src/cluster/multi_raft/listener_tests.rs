@@ -417,6 +417,49 @@ fn a_write_whose_tls_connection_was_refused_goes_to_the_next_replica() {
     }
 }
 
+/// A reader gets free when less than the time for a handshake is left. The proposal is not read
+/// then, and its sender knows that nothing was sent.
+#[test]
+fn a_proposal_that_waited_too_long_for_its_handshake_was_not_sent() {
+    let dir = temp_dir("listener_late_handshake");
+    let (server, client) = mtls_pair();
+    let mut cfg = node_cfg(&dir);
+    cfg.workers = 2;
+    cfg.tls_server = Some(server);
+    cfg.allowed_peer_identities = vec!["localhost".into()];
+    let budget = cfg.admission_budget;
+    let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let group = node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+    let client = MultiRaftTransport::new(Some(client), "localhost");
+    let send = |method, action| {
+        let path = format!("/raft/group/0/{action}");
+        client.send_http_request(node.addr(), method, &path, b"", Duration::from_secs(10))
+    };
+    thread::scope(|scope| {
+        // The two workers stop at this lock, and every reader waits for one of them.
+        let held = group.runtime.lock().unwrap();
+        let busy: Vec<_> = (0..8).map(|_| scope.spawn(|| send("GET", "status"))).collect();
+        wait_until("every reader is busy", || node.admission_counts().reading == 8);
+        let proposal = scope.spawn(|| send("POST", "propose"));
+        wait_until("the proposal waits", || node.admission_counts().waiting == 1);
+        node.admission.age_waiting(budget - budget / 12);
+        drop(held);
+        let sent = proposal.join().unwrap();
+        assert!(
+            matches!(&sent, Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "{sent:?}"
+        );
+        for request in busy {
+            assert_eq!(request.join().unwrap().unwrap().0, 200);
+        }
+    });
+    assert_eq!(node.admission_counts().timed_out, 1);
+    node.stop();
+    drop((group, db));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A request found the queue of the consensus workers without room.
 #[test]
 fn a_full_consensus_queue_answers_that_nothing_was_processed() {
@@ -432,6 +475,7 @@ fn a_full_consensus_queue_answers_that_nothing_was_processed() {
         waiting: 1,
         per_address: 1,
         budget: Duration::from_secs(5),
+        min_left: Duration::ZERO,
         min_age: Duration::from_secs(1),
         ready: admission::http_head_complete,
         refusal: Vec::new(),

@@ -4,11 +4,12 @@
 //! its body. Only complete requests are sent to the consensus pool.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,14 +25,16 @@ const MAX_KNOWN: usize = 1024;
 /// How often waiting sockets are checked for new bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Closed connections that may discard the rest of their request at the same time.
-const MAX_CLOSING: usize = 64;
+const MAX_CLOSING: usize = 128;
+/// How many of them one address may have.
+const MAX_CLOSING_PER_ADDRESS: usize = 64;
 /// Covers the largest request a listener accepts (96 MiB) and its headers.
 const CLOSING_BYTES: usize = 97 * 1024 * 1024;
 const CLOSING_TIME: Duration = Duration::from_secs(30);
 /// A peer that has read the reply closes, so a silent socket is not kept for the whole time.
 const CLOSING_SILENCE: Duration = Duration::from_secs(2);
-/// The same for a socket whose reading side was ended, where the peer's close is not visible.
-const CUT_SILENCE: Duration = Duration::from_millis(500);
+/// Time for the reader of a checked request to notice the end of its deadline on its own.
+const STOP_GRACE: Duration = Duration::from_millis(500);
 /// Shortest time between two log lines of a listener about connections it closed early.
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -115,6 +118,10 @@ pub(crate) struct Limits {
     pub(crate) per_address: usize,
     /// Time from accept to the end of the request headers.
     pub(crate) budget: Duration,
+    /// Least part of `budget` that is left when a reader takes a connection. One that still waits
+    /// then is turned away. A peer finishes the TLS handshake before the listener does, so after a
+    /// late one it may have sent a request that nobody reads or answers.
+    pub(crate) min_left: Duration,
     /// A connection that has not passed the access check keeps its reader for at least this long.
     pub(crate) min_age: Duration,
     /// Whether these first bytes are enough to run the access check.
@@ -162,6 +169,7 @@ struct Waiting {
     origin: IpAddr,
     socket: TcpStream,
     since: Instant,
+    /// Latest time for a reader to take the socket.
     deadline: Instant,
     /// At least one byte arrived.
     heard: bool,
@@ -213,7 +221,8 @@ struct Slot {
 
 impl Slot {
     // On Unix this ends only the reading side, which also wakes a blocked read. The reader can
-    // then still tell the peer that nothing was processed.
+    // then still tell the peer that nothing was processed. Linux no longer tells the peer that
+    // there is room for more, so one that is sending a large body may not get to the reply.
     fn stop(&mut self) {
         self.stopped = true;
         self.cut = true;
@@ -241,12 +250,15 @@ impl State {
     /// Take the next socket for a free reader. Sockets that can be checked at once go first, then
     /// addresses that hold fewer readers, then known peers. While connections without a passed
     /// access check hold their share of the readers, only a known peer's complete request fits.
+    /// A socket that waited too long is left for the listener to turn away.
     fn pick(&mut self, limits: &Limits) -> Option<Waiting> {
         let State { waiting, slots, known, .. } = self;
+        let now = Instant::now();
         let open = slots.values().filter(|s| !s.verified).count() < limits.unverified();
         let (best, _) = waiting
             .iter()
             .enumerate()
+            .filter(|(_, w)| now < w.deadline)
             .filter(|(_, w)| open || (w.ready && known.contains_key(&w.origin)))
             .min_by_key(|(at, w)| {
                 let held = slots.values().filter(|s| s.origin == w.origin).count();
@@ -308,6 +320,7 @@ pub(crate) struct Admission {
     state: Mutex<State>,
     wake: Condvar,
     closed: [AtomicU64; 4],
+    closers: Closers,
 }
 
 pub(crate) struct Permit {
@@ -315,7 +328,6 @@ pub(crate) struct Permit {
     id: u64,
     budget: Duration,
     pub(crate) deadline: Instant,
-    closing: mpsc::SyncSender<Closing>,
 }
 
 impl Drop for Permit {
@@ -435,8 +447,10 @@ impl Permit {
         // dropped without decrypting it.
         drop(stream);
         let slot = self.owner.state.lock().ok().and_then(|mut state| state.slots.remove(&self.id));
-        if let (Ok(socket), Some(slot)) = (socket, slot) {
-            let _ = self.closing.try_send(Closing::new(socket, Vec::new(), slot.cut));
+        if let (Ok(socket), Some(slot)) = (socket, slot)
+            && let Some(closing) = Closing::start(socket, slot.origin, &[], slot.cut)
+        {
+            self.owner.closers.add(closing);
         }
     }
 }
@@ -444,7 +458,6 @@ impl Permit {
 pub(crate) struct Readers {
     admission: Arc<Admission>,
     limits: Arc<Limits>,
-    closing: mpsc::SyncSender<Closing>,
     /// When the last log line was written, and the totals it covered.
     reported: Cell<(Option<Instant>, [u64; 3])>,
 }
@@ -484,15 +497,14 @@ impl Admission {
         }
         let limits = Arc::new(limits);
         let read = Arc::new(read);
-        let (closing, queue) = mpsc::sync_channel(MAX_CLOSING);
-        joins.push(thread::spawn(move || run_closing(&queue)));
+        let admission = self.clone();
+        joins.push(thread::spawn(move || admission.closers.run()));
         for _ in 0..limits.readers {
             let admission = self.clone();
             let limits = limits.clone();
             let read = read.clone();
-            let closing = closing.clone();
             joins.push(thread::spawn(move || {
-                while let Some((socket, permit)) = admission.next(&limits, &closing) {
+                while let Some((socket, permit)) = admission.next(&limits) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         read(socket, permit);
                     }));
@@ -502,30 +514,30 @@ impl Admission {
         Readers {
             admission: self.clone(),
             limits,
-            closing,
             reported: Cell::default(),
         }
     }
 
     /// Wait for the next socket. `None` once the listener has stopped.
-    fn next(
-        self: &Arc<Self>,
-        limits: &Limits,
-        closing: &mpsc::SyncSender<Closing>,
-    ) -> Option<(TcpStream, Permit)> {
+    fn next(self: &Arc<Self>, limits: &Limits) -> Option<(TcpStream, Permit)> {
         let mut state = self.state.lock().ok()?;
         loop {
             if state.closed {
                 return None;
             }
-            let Some(Waiting { origin, socket, deadline, .. }) = state.pick(limits) else {
+            let Some(waiter) = state.pick(limits) else {
                 state = self.wake.wait(state).ok()?;
                 continue;
             };
-            let Ok(watch) = socket.try_clone() else {
+            let Ok(watch) = waiter.socket.try_clone() else {
+                drop(state);
                 self.count(Outcome::Refused);
+                self.turn_away(limits, waiter);
+                state = self.state.lock().ok()?;
                 continue;
             };
+            let Waiting { origin, socket, deadline, .. } = waiter;
+            let deadline = deadline + limits.min_left;
             let _ = socket.set_nonblocking(false);
             state.sequence += 1;
             let id = state.sequence;
@@ -549,9 +561,30 @@ impl Admission {
                 id,
                 budget: limits.budget,
                 deadline,
-                closing: closing.clone(),
             };
             return Some((socket, permit));
+        }
+    }
+
+    /// Close a connection whose request was not read. The reply is written here, so it does not
+    /// depend on how many connections are closing. A peer that is still sending a large body can
+    /// miss it when more than [`MAX_CLOSING_PER_ADDRESS`] connections of its address close at once.
+    fn turn_away(&self, limits: &Limits, waiter: Waiting) {
+        if !limits.refusal.is_empty()
+            && let Some(closing) =
+                Closing::start(waiter.socket, waiter.origin, &limits.refusal, false)
+        {
+            self.closers.add(closing);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Admission {
+    /// Make the waiting sockets older than they are.
+    pub(crate) fn age_waiting(&self, by: Duration) {
+        for waiter in &mut self.state.lock().unwrap().waiting {
+            waiter.deadline -= by;
         }
     }
 }
@@ -565,7 +598,7 @@ impl Readers {
             origin,
             socket,
             since: now,
-            deadline: now + self.limits.budget,
+            deadline: now + self.limits.budget.saturating_sub(self.limits.min_left),
             heard: false,
             ready: false,
         };
@@ -602,7 +635,7 @@ impl Readers {
         self.admission.wake.notify_one();
         if let Some(surplus) = surplus {
             self.admission.count(Outcome::Refused);
-            self.turn_away(surplus.socket);
+            self.admission.turn_away(&self.limits, surplus);
         }
     }
 
@@ -612,10 +645,16 @@ impl Readers {
         let now = Instant::now();
         let mut late = Vec::new();
         if let Ok(mut state) = self.admission.state.lock() {
-            for slot in state.slots.values_mut() {
-                if !slot.stopped && slot.phase != Phase::Dispatching && now >= slot.deadline {
-                    slot.stop();
+            for slot in state.slots.values_mut().filter(|s| s.phase != Phase::Dispatching) {
+                if !slot.stopped && now >= slot.deadline {
+                    slot.stopped = true;
                     self.admission.count(Outcome::TimedOut);
+                }
+                // A checked request may be in its body, and its reader has the same deadline. It
+                // is only woken when single bytes, for example inside a TLS record, keep it busy.
+                let grace = if slot.verified { STOP_GRACE } else { Duration::ZERO };
+                if slot.stopped && !slot.cut && now >= slot.deadline + grace {
+                    slot.stop();
                 }
             }
             let poll = state.polled.is_none_or(|at| now.duration_since(at) >= POLL_INTERVAL);
@@ -641,7 +680,7 @@ impl Readers {
             }
         }
         for waiter in late {
-            self.turn_away(waiter.socket);
+            self.admission.turn_away(&self.limits, waiter);
         }
         if let Some(line) = self.report(now) {
             eprintln!("{line}");
@@ -666,13 +705,6 @@ impl Readers {
             self.limits.listener.name()
         ))
     }
-
-    fn turn_away(&self, socket: TcpStream) {
-        if !self.limits.refusal.is_empty() {
-            let closing = Closing::new(socket, self.limits.refusal.clone(), false);
-            let _ = self.closing.try_send(closing);
-        }
-    }
 }
 
 impl Drop for Readers {
@@ -685,6 +717,7 @@ impl Drop for Readers {
             }
         }
         self.admission.wake.notify_all();
+        self.admission.closers.stop();
     }
 }
 
@@ -714,37 +747,36 @@ pub(crate) fn http_head_complete(bytes: &[u8]) -> bool {
 /// peer still writes its request, so the rest of the request is read and dropped first.
 struct Closing {
     socket: TcpStream,
-    /// Not written yet. Empty when the reader has already answered.
-    reply: Vec<u8>,
+    origin: IpAddr,
     /// The reading side was ended, so a read without data is not the end of the request.
     cut: bool,
     left: usize,
     until: Instant,
-    silence: Duration,
     silent_until: Instant,
 }
 
 impl Closing {
-    fn new(socket: TcpStream, reply: Vec<u8>, cut: bool) -> Self {
+    /// Send `reply`, which is empty when the reader has already answered, and drop what has
+    /// arrived. `None` when the socket can be closed.
+    fn start(mut socket: TcpStream, origin: IpAddr, reply: &[u8], cut: bool) -> Option<Self> {
+        // A refused socket was not written to before, so its send buffer has room for the reply
+        // and this does not wait for the peer.
+        socket.set_nonblocking(true).ok()?;
+        socket.write_all(reply).ok()?;
+        // With both sides ended, Linux would answer more request bytes with a reset.
+        if !cut {
+            socket.shutdown(Shutdown::Write).ok()?;
+        }
         let now = Instant::now();
-        let silence = if cut { CUT_SILENCE } else { CLOSING_SILENCE };
-        Self {
+        let mut closing = Self {
             socket,
-            reply,
+            origin,
             cut,
             left: CLOSING_BYTES,
             until: now + CLOSING_TIME,
-            silence,
-            silent_until: now + silence,
-        }
-    }
-
-    fn start(&mut self) -> bool {
-        // A refused socket was not written to before, so its send buffer has room for the reply.
-        // With both sides ended, Linux would answer more request bytes with a reset.
-        self.socket.set_nonblocking(true).is_ok()
-            && self.socket.write_all(&self.reply).is_ok()
-            && (self.cut || self.socket.shutdown(Shutdown::Write).is_ok())
+            silent_until: now + CLOSING_SILENCE,
+        };
+        closing.discard(&mut [0; 16 * 1024], now).then_some(closing)
     }
 
     /// Drop what arrived. Returns `false` when the socket can be closed.
@@ -754,7 +786,7 @@ impl Closing {
                 Ok(0) if self.cut => break,
                 Ok(0) => return false,
                 Ok(n) => {
-                    self.silent_until = now + self.silence;
+                    self.silent_until = now + CLOSING_SILENCE;
                     self.left = self.left.saturating_sub(n);
                     if self.left == 0 {
                         return false;
@@ -769,28 +801,105 @@ impl Closing {
     }
 }
 
-/// Serve all closing sockets from one thread, so that they hold neither a reader nor the accept
-/// loop. Returns when the listener has stopped.
-fn run_closing(queue: &mpsc::Receiver<Closing>) {
-    let mut open: Vec<Closing> = Vec::new();
-    let mut scratch = vec![0u8; 64 * 1024];
-    loop {
-        let next = if open.is_empty() {
-            queue.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        } else {
-            queue.recv_timeout(Duration::from_millis(2))
+/// The closing sockets of one listener. One thread serves them all, so that they hold neither a
+/// reader nor the accept loop.
+#[derive(Default)]
+struct Closers {
+    state: Mutex<ClosersState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct ClosersState {
+    open: VecDeque<Closing>,
+    stopped: bool,
+}
+
+impl ClosersState {
+    /// Take out a socket when there is no room for one more from `origin`: the oldest one of the
+    /// address that has the most, or of `origin` when that is at its limit. A new one always gets
+    /// in, because its peer had the least time to read the reply.
+    fn make_room(&mut self, origin: IpAddr) -> Option<Closing> {
+        let held = |origin| self.open.iter().filter(|c| c.origin == origin).count();
+        let own = held(origin) >= MAX_CLOSING_PER_ADDRESS;
+        if !own && self.open.len() < MAX_CLOSING {
+            return None;
+        }
+        let (oldest, _) = self
+            .open
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !own || c.origin == origin)
+            .min_by_key(|(_, c)| (Reverse(held(c.origin)), c.until))?;
+        self.open.remove(oldest)
+    }
+}
+
+impl Closers {
+    fn add(&self, closing: Closing) {
+        let surplus = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.stopped {
+                return;
+            }
+            let surplus = state.make_room(closing.origin);
+            state.open.push_back(closing);
+            surplus
         };
-        match next {
-            Ok(mut closing) => {
-                if open.len() < MAX_CLOSING && closing.start() {
-                    open.push(closing);
+        self.wake.notify_one();
+        // Unread bytes would turn this close into a reset, which can destroy the reply.
+        if let Some(mut surplus) = surplus {
+            surplus.discard(&mut [0; 16 * 1024], Instant::now());
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stopped = true;
+            state.open.clear();
+        }
+        self.wake.notify_all();
+    }
+
+    /// Serve the sockets until the listener stops.
+    fn run(&self) {
+        let mut scratch = vec![0u8; 64 * 1024];
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        loop {
+            if state.stopped {
+                return;
+            }
+            if state.open.is_empty() {
+                let Ok(woken) = self.wake.wait(state) else {
+                    return;
+                };
+                state = woken;
+                continue;
+            }
+            // Nothing is read under the lock, because the accept loop takes it to add a socket.
+            for _ in 0..state.open.len() {
+                let Some(mut closing) = state.open.pop_front() else {
+                    break;
+                };
+                drop(state);
+                let unfinished = closing.discard(&mut scratch, Instant::now());
+                let Ok(locked) = self.state.lock() else {
+                    return;
+                };
+                state = locked;
+                if unfinished && !state.stopped {
+                    state.open.push_back(closing);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            let Ok((woken, _)) = self.wake.wait_timeout(state, Duration::from_millis(2)) else {
+                return;
+            };
+            state = woken;
         }
-        let now = Instant::now();
-        open.retain_mut(|closing| closing.discard(&mut scratch, now));
     }
 }
 
@@ -798,11 +907,13 @@ fn run_closing(queue: &mpsc::Receiver<Closing>) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::mpsc;
 
     /// A listener without an accept loop: `connect` submits sockets under a chosen address and
     /// `until` runs the ticks. A peer sends a four-byte word first. `peer` passes the access check
     /// and has a four-byte body. `idle` and `work` pass it and then wait between two requests or
-    /// in dispatch, until the socket is closed. `long` passes it and has a body without an end.
+    /// in dispatch, until the socket is closed. `long` passes it and has a body without an end,
+    /// which is read until the time is over. `deny` does not pass it and is answered at once.
     struct Rig {
         admission: Arc<Admission>,
         readers: Readers,
@@ -822,6 +933,7 @@ mod tests {
                 waiting: 64,
                 per_address: 64,
                 budget: Duration::from_secs(60),
+                min_left: Duration::ZERO,
                 min_age: Duration::from_secs(3600),
                 ready: |bytes| bytes.len() >= 4,
                 refusal: b"busy".to_vec(),
@@ -853,11 +965,20 @@ mod tests {
                         }
                         b"long" => {
                             assert!(permit.verified());
-                            let read = std::io::copy(&mut socket, &mut std::io::sink());
-                            let stopped = read.is_ok() && permit.stopped();
+                            // The request parsers do not block past their deadline either.
+                            let _ = socket.set_read_timeout(Some(Duration::from_millis(10)));
+                            while !permit.stopped() {
+                                let _ = socket.read(&mut rest);
+                            }
                             let replied = socket.write_all(b"late").is_ok();
                             permit.close(MaybeTlsStream::Plain(socket));
-                            stopped && replied
+                            replied
+                        }
+                        b"deny" => {
+                            permit.reject();
+                            let replied = socket.write_all(b"denied").is_ok();
+                            permit.close(MaybeTlsStream::Plain(socket));
+                            replied
                         }
                         _ => {
                             permit.reject();
@@ -1040,8 +1161,27 @@ mod tests {
         rig.stop();
     }
 
-    /// Elsewhere the system does not accept more bytes once the reading side has ended.
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_request_is_only_cut_off_when_its_reader_misses_the_deadline() {
+        let rig = Rig::new(|_| ());
+        let _slow = rig.connect("192.0.2.1", b"peerbo");
+        rig.until("the body is read", |_| rig.slots(|s| s.verified) == 1);
+        let tick_after_deadline = |passed: Duration| {
+            let deadline = Instant::now() - passed;
+            let mut state = rig.admission.state.lock().unwrap();
+            state.slots.values_mut().for_each(|slot| slot.deadline = deadline);
+            drop(state);
+            rig.readers.tick();
+        };
+        tick_after_deadline(Duration::ZERO);
+        assert_eq!(rig.slots(|s| s.stopped && !s.cut), 1);
+        // This reader blocks without a time limit.
+        tick_after_deadline(STOP_GRACE);
+        assert_eq!(rig.finished(), (*b"peer", false));
+        assert_eq!(rig.admission.counts().timed_out, 1);
+        rig.stop();
+    }
+
     #[test]
     fn a_stopped_request_gets_its_reply_while_the_peer_still_writes() {
         let rig = Rig::new(|_| ());
@@ -1058,6 +1198,131 @@ mod tests {
         assert_eq!(rig.finished(), (*b"long", true));
         assert_eq!(rig.admission.counts().timed_out, 1);
         rig.stop();
+    }
+
+    #[test]
+    fn every_connection_of_an_expired_burst_gets_the_reply() {
+        let rig = Rig::new(|limits| (limits.waiting, limits.per_address) = (512, 512));
+        let work = [1, 2, 3, 4].map(|n| rig.connect(&format!("192.0.2.{n}"), b"work"));
+        rig.until("every reader is busy", |_| rig.slots(|s| s.phase == Phase::Dispatching) == 4);
+        // More than may be closing at the same time, and all from one address.
+        let mut burst: Vec<_> =
+            (0..MAX_CLOSING + 72).map(|_| rig.connect("192.0.2.9", b"peerbody")).collect();
+        {
+            let mut state = rig.admission.state.lock().unwrap();
+            state.waiting.iter_mut().for_each(|waiter| waiter.deadline = Instant::now());
+        }
+        rig.readers.tick();
+        assert_eq!(rig.admission.counts().timed_out, burst.len() as u64);
+        for peer in &mut burst {
+            assert_eq!(reply(peer), "busy");
+        }
+        drop(work);
+        rig.stop();
+    }
+
+    #[test]
+    fn a_connection_is_turned_away_when_too_little_time_is_left_to_read_it() {
+        let rig = Rig::new(|limits| limits.min_left = limits.budget / 2);
+        let start = Instant::now();
+        let mut busy = Vec::new();
+        for verified in 1..=4 {
+            busy.push(rig.connect("192.0.2.1", b"peerbo"));
+            rig.until("a reader is busy", |_| rig.slots(|s| s.verified) == verified);
+        }
+        // Whoever gets a reader still has the whole time.
+        assert_eq!(rig.slots(|s| s.deadline >= start + rig.readers.limits.budget), 4);
+
+        let mut late = rig.connect("192.0.2.2", b"peerbody");
+        let mut waiting = rig.connect("192.0.2.3", b"peerbody");
+        rig.admission.state.lock().unwrap().waiting[0].deadline -= Duration::from_secs(35);
+        busy[0].write_all(b"dy").unwrap();
+        assert_eq!(reply(&mut busy[0]), "done");
+        assert_eq!(reply(&mut waiting), "done");
+        rig.readers.tick();
+        assert_eq!(reply(&mut late), "busy");
+        assert_eq!(rig.admission.counts().timed_out, 1);
+        for peer in &mut busy[1..] {
+            peer.write_all(b"dy").unwrap();
+            assert_eq!(reply(peer), "done");
+        }
+        rig.stop();
+    }
+
+    #[test]
+    fn slow_senders_of_denied_requests_do_not_take_the_reply_from_others() {
+        let rig = Rig::new(|limits| limits.per_address = 512);
+        let mut slow = Vec::new();
+        for n in 0..MAX_CLOSING + 72 {
+            // Three addresses, so that all places are taken.
+            let mut peer = rig.connect(&format!("192.0.2.{}", n % 3), b"deny");
+            let mut denied = [0u8; 6];
+            peer.read_exact(&mut denied).unwrap();
+            assert_eq!(&denied, b"denied");
+            slow.push(peer);
+        }
+        let send_a_byte = |slow: &mut Vec<TcpStream>| {
+            slow.retain_mut(|peer| peer.write_all(b"x").is_ok());
+            assert!(!slow.is_empty());
+        };
+        // Larger than the socket buffers, so the sender still writes when it is answered.
+        let body = vec![0; 32 * 1024 * 1024];
+        send_a_byte(&mut slow);
+        let mut denied = rig.connect("198.51.100.1", b"deny");
+        denied.write_all(&body).unwrap();
+        assert_eq!(reply(&mut denied), "denied");
+
+        let work = [1, 2, 3, 4].map(|n| rig.connect(&format!("203.0.113.{n}"), b"work"));
+        rig.until("every reader is busy", |_| rig.slots(|s| s.phase == Phase::Dispatching) == 4);
+        send_a_byte(&mut slow);
+        // The one from an address of the slow senders is answered as well.
+        for address in ["198.51.100.1", "192.0.2.1"] {
+            let mut refused = rig.connect(address, b"peerbody");
+            rig.admission.state.lock().unwrap().waiting[0].deadline = Instant::now();
+            rig.readers.tick();
+            refused.write_all(&body).unwrap();
+            assert_eq!(reply(&mut refused), "busy", "{address}");
+        }
+        drop(work);
+        rig.stop();
+    }
+
+    #[test]
+    fn a_new_closing_connection_replaces_the_oldest_one_of_the_busiest_address() {
+        // No thread serves these, so nothing leaves on its own.
+        let closers = Closers::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peers = Vec::new();
+        let mut add = |address: &str| {
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let port = peer.local_addr().unwrap().port();
+            peers.push(peer);
+            closers.add(Closing::start(socket, address.parse().unwrap(), b"busy", false).unwrap());
+            port
+        };
+        let open = |address: &str| -> Vec<u16> {
+            let origin: IpAddr = address.parse().unwrap();
+            let state = closers.state.lock().unwrap();
+            let own = state.open.iter().filter(|c| c.origin == origin);
+            own.map(|c| c.socket.peer_addr().unwrap().port()).collect()
+        };
+        let busiest: Vec<_> =
+            (0..MAX_CLOSING_PER_ADDRESS + 3).map(|_| add("192.0.2.1")).collect();
+        assert_eq!(open("192.0.2.1"), busiest[3..]);
+
+        let first = add("192.0.2.2");
+        let others = MAX_CLOSING - MAX_CLOSING_PER_ADDRESS - 1;
+        let others: Vec<_> = (0..others).map(|_| add("192.0.2.3")).collect();
+        assert_eq!(open("192.0.2.1"), busiest[3..]);
+        let last = add("192.0.2.4");
+        assert_eq!(open("192.0.2.1"), busiest[4..]);
+        assert_eq!((open("192.0.2.2"), open("192.0.2.4")), (vec![first], vec![last]));
+        assert_eq!(open("192.0.2.3"), others);
+
+        closers.stop();
+        add("192.0.2.5");
+        assert!(closers.state.lock().unwrap().open.is_empty());
     }
 
     #[test]

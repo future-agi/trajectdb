@@ -709,6 +709,8 @@ impl NetworkedRaftNode {
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,
             budget: cfg.admission_budget,
+            // Every sender repeats a control-plane request that got no reply.
+            min_left: Duration::ZERO,
             // A control-plane peer gives up after 500 ms without a reply.
             min_age: Duration::from_millis(500),
             ready: if cfg.tls_server.is_some() {

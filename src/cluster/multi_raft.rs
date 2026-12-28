@@ -29229,6 +29229,8 @@ impl MultiRaftClusterNode {
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,
             budget: cfg.admission_budget,
+            // 500 ms of the default budget.
+            min_left: cfg.admission_budget / 10,
             min_age: Duration::from_secs(1),
             ready: if tls.is_some() {
                 admission::tls_hello_complete
