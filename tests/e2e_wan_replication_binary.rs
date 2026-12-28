@@ -4934,3 +4934,289 @@ fn test_wan_same_whole_span_written_in_both_regions_reports_inbound_spans_lost_o
     drop(us_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wan_ingest_spans_and_stateless_s3_local_part_survives_older_peer_records_after_restart() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    // Part A: Local files using plain `ingest_spans` (no `?dedup_span_id=1`) + flush + VACUUM + restart.
+    {
+        let dir = make_temp_dir("wan_ingest_spans_part_restart");
+        let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+        let TwoRegions {
+            us_db,
+            us_mesh,
+            eu_db,
+            eu_mesh,
+        } = two_region_meshes(&dir, us_db);
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        let tid_del = "4bf92f3577b34da6a3ce929d0e0e4746";
+        let tid_upd = "4bf92f3577b34da6a3ce929d0e0e4747";
+        let sid = "00f067aa0ba902b7";
+
+        let draft_del = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_del}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+        ));
+        let draft_upd = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+        ));
+        us_db.ingest_spans(vec![draft_del, draft_upd]).unwrap();
+        us_mesh.sync_peer(&eu).expect("sync initial rows A -> B");
+        eu_db.flush().unwrap();
+
+        // Region A queues an older delete (trace 1) and an older update "second" (trace 2).
+        let older_del = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_del}","span_id":"{sid}","attributes":{{"tenant_id":"global-saas"}},"_version":2,"is_deleted":true}}"#
+        ));
+        let older_upd = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","output":"second","attributes":{{"tenant_id":"global-saas"}},"_version":2}}"#
+        ));
+        us_db
+            .ingest_spans_dedup_as_role(vec![older_del, older_upd], None)
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Region B applies newer partial updates via plain `ingest_spans` (join-on-read path).
+        let newer_ver: i64 = 1_900_000_000_000_000_000;
+        let local_final_del = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_del}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+        ));
+        let local_final_upd = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_upd}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+        ));
+        eu_db
+            .ingest_spans(vec![local_final_del, local_final_upd])
+            .unwrap();
+        eu_mesh.sync_peer(&us).expect("sync newer local parts B -> A");
+
+        // Flush and VACUUM Region B so the peer row and local part compact into one row, then restart B.
+        eu_db.flush().unwrap();
+        eu_db.vacuum().unwrap();
+
+        let eu_reg = Arc::clone(eu_mesh.stream().registry());
+        eu_db.detach_wan_mesh();
+        drop(eu_mesh);
+        let eu_mesh_restarted = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&eu_db),
+                eu_reg,
+                WanStreamConfig::new(eu.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        eu_db
+            .attach_wan_mesh(Arc::clone(&eu_mesh_restarted))
+            .unwrap();
+        us_mesh
+            .add_peer(
+                eu.clone(),
+                eu_mesh_restarted.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+
+        us_mesh
+            .sync_peer(&eu)
+            .expect("sync queued step-2 records A -> restarted B");
+
+        for (label, tid) in [("delete-case", tid_del), ("update-case", tid_upd)] {
+            let rows = eu_db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "{label} (eu-west-1): expected 1 row, got {rows:?}");
+            assert_eq!(rows[0][0].as_str(), Some("chat"), "{label} (eu-west-1): name");
+            assert_eq!(rows[0][1].as_str(), Some("final"), "{label} (eu-west-1): output_text");
+        }
+        assert_hydrated_spans_equal(
+            &us_db,
+            &eu_db,
+            &TraceId::parse_flexible(tid_upd).unwrap(),
+            "ingest_spans update-case",
+        );
+
+        us_db.detach_wan_mesh();
+        eu_db.detach_wan_mesh();
+        drop(eu_mesh_restarted);
+        drop(us_mesh);
+        drop(eu_db);
+        drop(us_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Stateless S3 Region B receiving local parts via both `ingest_spans` and `ingest_spans_lww`,
+    // reopening on a fresh stateless pod over the same object store, and rejecting older peer deletes/updates.
+    {
+        let dir = make_temp_dir("wan_stateless_s3_part_restart");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let make_reg = || {
+            let r = Arc::new(GeoResidencyRegistry::new());
+            r.upsert_policy(
+                GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()])
+                    .unwrap(),
+            )
+            .unwrap();
+            r
+        };
+
+        let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+        let s3_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let eu_prefix = "wan-e2e-stateless-s3";
+        let eu_db = Arc::new(
+            TrajectDb::open_stateless_s3(
+                Arc::clone(&s3_store),
+                StatelessS3Config::new(eu_prefix, dir.join("eu_writer_1"))
+                    .with_manifest_poll_ttl_ms(0),
+                None,
+            )
+            .unwrap(),
+        );
+
+        let us_mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&us_db),
+                make_reg(),
+                WanStreamConfig::new(us.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let eu_mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&eu_db),
+                make_reg(),
+                WanStreamConfig::new(eu.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        us_mesh
+            .add_peer(
+                eu.clone(),
+                eu_mesh.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        eu_mesh
+            .add_peer(
+                us.clone(),
+                us_mesh.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        us_db.attach_wan_mesh(Arc::clone(&us_mesh)).unwrap();
+        eu_db.attach_wan_mesh(Arc::clone(&eu_mesh)).unwrap();
+
+        let tid_ingest = "4bf92f3577b34da6a3ce929d0e0e4756";
+        let tid_lww = "4bf92f3577b34da6a3ce929d0e0e4757";
+        let sid = "00f067aa0ba902b7";
+
+        let d1 = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_ingest}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+        ));
+        let d2 = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_lww}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"global-saas"}}}}"#
+        ));
+        us_db.ingest_spans(vec![d1, d2]).unwrap();
+        us_mesh.sync_peer(&eu).expect("sync initial rows A -> stateless B");
+
+        let older_del1 = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_ingest}","span_id":"{sid}","attributes":{{"tenant_id":"global-saas"}},"_version":2,"is_deleted":true}}"#
+        ));
+        let older_del2 = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_lww}","span_id":"{sid}","attributes":{{"tenant_id":"global-saas"}},"_version":2,"is_deleted":true}}"#
+        ));
+        us_db
+            .ingest_spans_dedup_as_role(vec![older_del1, older_del2], None)
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(5));
+
+        let newer_ver: i64 = 1_900_000_000_000_000_000;
+        let final_ingest = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_ingest}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+        ));
+        let final_lww = parse_span_json(&format!(
+            r#"{{"trace_id":"{tid_lww}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"global-saas"}},"_version":{newer_ver}}}"#
+        ));
+        eu_db.ingest_spans(vec![final_ingest]).unwrap();
+        eu_db.ingest_spans_lww(vec![final_lww]).unwrap();
+        eu_db.flush().unwrap();
+
+        // Simulate full stateless pod replacement over the same S3 store.
+        eu_db.detach_wan_mesh();
+        drop(eu_mesh);
+        drop(eu_db);
+        let eu_db_restarted = Arc::new(
+            TrajectDb::open_stateless_s3(
+                Arc::clone(&s3_store),
+                StatelessS3Config::new(eu_prefix, dir.join("eu_writer_2"))
+                    .with_manifest_poll_ttl_ms(0),
+                None,
+            )
+            .unwrap(),
+        );
+        let eu_mesh_restarted = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&eu_db_restarted),
+                make_reg(),
+                WanStreamConfig::new(eu.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        eu_db_restarted
+            .attach_wan_mesh(Arc::clone(&eu_mesh_restarted))
+            .unwrap();
+        us_mesh
+            .add_peer(
+                eu.clone(),
+                eu_mesh_restarted.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+
+        us_mesh
+            .sync_peer(&eu)
+            .expect("sync older deletes A -> restarted stateless B");
+
+        for (label, tid) in [("stateless-ingest", tid_ingest), ("stateless-lww", tid_lww)] {
+            let rows = eu_db_restarted
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {rows:?}");
+            assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: name");
+            assert_eq!(rows[0][1].as_str(), Some("final"), "{label}: output_text");
+        }
+
+        us_db.detach_wan_mesh();
+        eu_db_restarted.detach_wan_mesh();
+        drop(eu_mesh_restarted);
+        drop(us_mesh);
+        drop(eu_db_restarted);
+        drop(us_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
