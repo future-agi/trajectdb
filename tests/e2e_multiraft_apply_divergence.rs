@@ -1878,10 +1878,10 @@ fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
                 propose_status, expected_status,
                 "level {target_level} [{label}]: /raft/group/0/propose status mismatch (propose={propose_body}, single={single_body})"
             );
-            if expected_status == 403 {
+            if expected_status == 400 || expected_status == 403 {
                 assert_eq!(
                     propose_body, single_body,
-                    "level {target_level} [{label}]: /raft/group/0/propose 403 body diverged from single-server handler"
+                    "level {target_level} [{label}]: /raft/group/0/propose {expected_status} body diverged from single-server handler"
                 );
             } else if expected_status == 404 {
                 let p_json = trajectdb::codec::json::parse(&propose_body).unwrap_or_else(|e| {
@@ -2106,8 +2106,9 @@ fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
     assert_next_span_replicates("after_trigger_a");
 
     // --- Trigger A2: invalid branch/policy/rollup inputs carrying "permission denied" ---
-    // `db_err_to_http_resp` classifies InvalidArgument containing "permission denied" as HTTP 403,
-    // so the leader must refuse these before the log with exact single-server status+body parity.
+    // Client validation errors echoing "permission denied" return HTTP 400 with exact
+    // single-server status+body parity and are refused before the log so v1.13.2 followers never
+    // receive them.
     type PermDeniedNameCase<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u8], &'a str);
     let perm_denied_name_cases: Vec<PermDeniedNameCase<'_>> = vec![
         (
@@ -2178,7 +2179,7 @@ fn run_branch_rollup_priority_leader_precheck_at_level(target_level: u32) {
     for (label, method, path, query, body, key) in perm_denied_name_cases {
         assert_propose_matches_single_server(
             label,
-            403,
+            400,
             method,
             path,
             query,

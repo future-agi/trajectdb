@@ -11804,7 +11804,7 @@ impl FederatedGeoReadRouter {
                     });
                 }
                 Ok(Err(DbError::InvalidArgument(msg)))
-                    if msg.to_ascii_lowercase().contains("permission denied") =>
+                    if crate::error::is_rights_refusal_text(&msg) =>
                 {
                     // TrajectDB's SQL RBAC checker returns InvalidArgument("permission denied ...");
                     // promote to fail-closed PermissionDenied so partial-failure mode NEVER swallows RBAC!

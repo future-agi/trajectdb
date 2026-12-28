@@ -18859,7 +18859,8 @@ fn execute_statement_inner_body(
             let _ = db.mv_catalog().flush();
             if !compact_errors.is_empty() {
                 return Err(DbError::InvalidArgument(format!(
-                    "VACUUM failed to compact custom table(s): {}",
+                    "{}{}",
+                    crate::error::VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX,
                     compact_errors.join("; ")
                 )));
             }
@@ -19361,7 +19362,8 @@ fn execute_statement_inner_body(
                         if !compact_errors.is_empty() {
                             let _ = db.mv_catalog().flush();
                             return Err(DbError::InvalidArgument(format!(
-                                "SYSTEM COMPACT failed to compact custom table(s): {}",
+                                "{}{}",
+                                crate::error::SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX,
                                 compact_errors.join("; ")
                             )));
                         }
@@ -26057,7 +26059,7 @@ fn run_analytics_select(
     qctx: &QueryExecutionContext,
 ) -> Result<QueryResult> {
     execute_select(db, sel, start, active_role, session_id, qctx).map_err(|e| match e {
-        DbError::InvalidArgument(msg) if msg.to_ascii_lowercase().contains("permission denied") => {
+        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(&msg) => {
             DbError::PermissionDenied(msg)
         }
         other => other,

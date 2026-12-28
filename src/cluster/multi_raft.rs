@@ -8700,7 +8700,7 @@ impl AppliedEntryError {
                 low.contains("not found")
                     || low.contains("does not exist")
                     || low.contains("unknown table")
-                    || low.contains("permission denied")
+                    || crate::error::is_rights_refusal_text(m)
             }
             _ => false,
         }
@@ -165105,8 +165105,9 @@ mod shared_refusal_tests {
             cluster.assert_no_stop_no_copy();
         }
 
-        // 3. Flight trigger policy with hybrid_pq_signature version "permission denied" -> refused,
-        // shared with followers at level 3 so nobody stops and the next span reaches all 3 servers.
+        // 3. Flight trigger policy with hybrid_pq_signature version "permission denied" ->
+        // deterministic HTTP 400 (not 403), recorded locally without entering own_refused so
+        // nobody stops and the next span reaches all 3 servers.
         {
             let before = cluster.node(li).shard_status(0).unwrap().commit_index;
             let body = br#"{"policy_id":"bad_sig_ver_pol","version":1,"hybrid_pq_signature":{"version":"permission denied"},"rules":[{"rule_id":"r1","condition":{"type":"metric_threshold","metric":"brake_g","op":">=","value":0.8}}]}"#;
@@ -165119,8 +165120,8 @@ mod shared_refusal_tests {
             );
             assert_eq!(
                 rec.http_status,
-                Some(403),
-                "flight trigger policy with invalid hybrid_pq_signature version must be refused"
+                Some(400),
+                "flight trigger policy with invalid hybrid_pq_signature version must return 400"
             );
             assert!(
                 rec.index > before,
@@ -165130,13 +165131,13 @@ mod shared_refusal_tests {
             cluster.wait_all_applied(rec.index, Duration::from_secs(10));
             cluster.assert_no_stop_no_copy();
             assert!(
-                leader_grp
+                !leader_grp
                     .runtime
                     .lock()
                     .unwrap()
                     .own_refused
                     .contains_key(&rec.index),
-                "refused flight trigger policy must be published to leader own_refused"
+                "deterministic HTTP 400 flight trigger policy must not enter leader own_refused"
             );
             cluster.propose_span_and_verify("after_bad_sig_ver_flight_policy", 2003);
             cluster.assert_no_stop_no_copy();

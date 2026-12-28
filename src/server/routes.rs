@@ -6372,9 +6372,7 @@ fn handle_otlp_traces(
 pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     use crate::error::DbError;
     match &e {
-        DbError::InvalidArgument(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
-        {
+        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(msg) => {
             HttpResponse::error_json(403, &e.to_string())
         }
         DbError::InvalidArgument(_)
@@ -7666,9 +7664,12 @@ fn body_may_name_branch(body: &[u8]) -> bool {
 /// [`otlp_ingest_err_to_http_resp`]:
 /// - `PermissionDenied` becomes `PermissionDenied(err.to_string())` so `/propose` preserves the
 ///   `"Permission denied: ..."` prefix emitted by the handler.
-/// - `InvalidArgument` whose lower-case message contains `"permission denied"` also becomes
-///   `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403 classification
-///   (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - `InvalidArgument` whose message satisfies [`crate::error::is_rights_refusal_text`] also
+///   becomes `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403
+///   classification (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - Any other `InvalidArgument` whose message contains `"permission denied"`
+///   (case-insensitively) becomes `InvalidArgument(err.to_string())`, keeping the entry out of the
+///   Raft log ahead of v1.13.2 followers while preserving single-server 400 status and body parity.
 /// - Any other `InvalidArgument` returns `Ok(pass_through)` so normal handler validation answers
 ///   400.
 /// - `NotFound` and all other errors are returned unchanged.
@@ -7681,8 +7682,13 @@ fn map_precheck_db_err(
             Err(crate::error::DbError::PermissionDenied(err.to_string()))
         }
         crate::error::DbError::InvalidArgument(msg) => {
-            if msg.to_ascii_lowercase().contains("permission denied") {
+            if crate::error::is_rights_refusal_text(msg) {
                 Err(crate::error::DbError::PermissionDenied(err.to_string()))
+            } else if msg.to_ascii_lowercase().contains("permission denied") {
+                // Keep requests whose validation error echoes "permission denied" out of the
+                // replicated log so v1.13.2 followers do not classify them as HTTP 403 without an
+                // error class and stop applying.
+                Err(crate::error::DbError::InvalidArgument(err.to_string()))
             } else {
                 Ok(pass_through)
             }
@@ -10159,7 +10165,7 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
             (500, "node_local")
         }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(msg) =>
         {
             (403, "permission_denied")
         }
@@ -11594,8 +11600,8 @@ fn clickhouse_write_db_error(
 }
 
 /// `map_db_error_to_clickhouse_http` response for a failed write leg.
-/// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
-///   client error body that echoes caller text.
+/// - A 400 or non-rights 403 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply
+///   never scans a client error body that echoes caller text.
 /// - A 5xx carries a class only for node-local variants and fixed capacity limits
 ///   (`limit_reached`). A 5xx for any other variant (for example a `Json` error) stays unclassed,
 ///   so apply still halts on it.
@@ -11612,7 +11618,7 @@ fn clickhouse_mapped_db_error(
     let classed = if status >= 500 {
         is_node_local_error_class(cls) || cls == "limit_reached"
     } else {
-        status == 400 && cls != "permission_denied"
+        matches!(status, 400 | 403) && cls != "permission_denied"
     };
     if classed {
         resp.with_header("X-TrajectDB-Error-Class", cls)
@@ -11680,6 +11686,9 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
             (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
         }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg) => {
+            if crate::error::is_rights_refusal_text(msg) {
+                return (403, CH_ERR_ACCESS_DENIED);
+            }
             let low = msg.to_ascii_lowercase();
             if low.contains("unknown database")
                 || (low.contains("database") && low.contains("not found"))
@@ -11692,11 +11701,6 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 (404, CH_ERR_UNKNOWN_TABLE)
             } else if low.contains("syntax") || low.contains("unexpected token") {
                 (400, CH_ERR_SYNTAX_ERROR)
-            } else if low.contains("denied")
-                || low.contains("forbidden")
-                || low.contains("permission")
-            {
-                (403, CH_ERR_ACCESS_DENIED)
             } else if low.contains("different array size")
                 || low.contains("sizes_of_arrays_dont_match")
             {
@@ -19765,7 +19769,7 @@ fn autocomplete_column_values_via_sql(
 ) -> crate::error::Result<Vec<String>> {
     let map_perm_err = |e: crate::error::DbError| match e {
         crate::error::DbError::InvalidArgument(msg) | crate::error::DbError::QueryExec(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(&msg) =>
         {
             crate::error::DbError::PermissionDenied(msg)
         }
@@ -23141,7 +23145,7 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     );
     let status = match &e {
         crate::error::DbError::InvalidArgument(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(msg) =>
         {
             403
         }
@@ -31162,9 +31166,9 @@ fn parse_threshold_op_str(s: &str) -> crate::error::Result<crate::edge_flight_re
         "<=" | "le" | "lte" => Ok(ThresholdOp::Le),
         "=" | "==" | "eq" => Ok(ThresholdOp::Eq),
         "!=" | "<>" | "ne" | "neq" => Ok(ThresholdOp::Ne),
-        _ => Err(crate::error::DbError::InvalidArgument(
-            "unsupported trigger threshold operator".into(),
-        )),
+        other => Err(crate::error::DbError::InvalidArgument(format!(
+            "unsupported trigger threshold operator '{other}'"
+        ))),
     }
 }
 
@@ -31276,9 +31280,9 @@ fn parse_trigger_condition_json(
             }
             Ok(TriggerCondition::CompoundOr(children))
         }
-        _ => Err(crate::error::DbError::InvalidArgument(
-            "unsupported trigger condition type".into(),
-        )),
+        other => Err(crate::error::DbError::InvalidArgument(format!(
+            "unsupported trigger condition type '{other}'"
+        ))),
     }
 }
 
