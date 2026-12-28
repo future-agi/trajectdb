@@ -233,3 +233,5 @@ mod e2e_radix_pass2_cancellation_and_deadline;
 mod e2e_sql_edge_cases;
 #[path = "e2e_sql_cbo_and_score_hardening.rs"]
 mod e2e_sql_cbo_and_score_hardening;
+#[path = "e2e_sql_result_and_memory_corrections.rs"]
+mod e2e_sql_result_and_memory_corrections;

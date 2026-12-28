@@ -9196,6 +9196,16 @@ impl ActiveQueryCheck {
     }
 }
 
+/// `true` while this thread, or a pool worker running for it, applies a Multi-Raft log entry of
+/// apply level 1, 2 or 3. Every replica must get the same result from such an entry, whatever
+/// build it runs, so a corrected SQL result that reaches stored data keeps its earlier form
+/// there and takes effect from level 4 on. `false` for direct statements and for migrations on
+/// a single server.
+#[inline]
+pub(crate) fn log_entry_keeps_earlier_sql() -> bool {
+    !crate::cluster::apply_level::apply_semantics_at_least_forwarded(4)
+}
+
 #[inline]
 fn is_in_replicated_apply() -> bool {
     crate::engine::in_replicated_apply()
@@ -149338,16 +149348,23 @@ fn compute_window_columns(
                     (Vec::new(), 0, 0, true)
                 };
             let range_key_scan = has_numeric_range_offset && !nn_sorted;
+            let wrapping_rows_offset = log_entry_keeps_earlier_sql();
 
             let compute_frame_range = |pos: usize| -> Option<(usize, usize)> {
                 match eff_frame.units {
                     WindowFrameUnits::Rows => {
+                        // An offset past the end of the partition reaches its last row (or its
+                        // first one), so the addition saturates instead of wrapping around.
+                        let offset = |k: u64| i64::try_from(k).unwrap_or(i64::MAX);
                         let bound_idx = |b: WindowFrameBound| -> i64 {
                             match b {
                                 WindowFrameBound::UnboundedPreceding => 0,
-                                WindowFrameBound::Preceding(k) => pos as i64 - (k as i64),
+                                WindowFrameBound::Preceding(k) => (pos as i64).saturating_sub(offset(k)),
                                 WindowFrameBound::CurrentRow => pos as i64,
-                                WindowFrameBound::Following(k) => pos as i64 + (k as i64),
+                                WindowFrameBound::Following(k) if wrapping_rows_offset => {
+                                    (pos as i64).wrapping_add(k as i64)
+                                }
+                                WindowFrameBound::Following(k) => (pos as i64).saturating_add(offset(k)),
                                 WindowFrameBound::UnboundedFollowing => (n - 1) as i64,
                             }
                         };
