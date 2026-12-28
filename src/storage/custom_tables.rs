@@ -13249,6 +13249,63 @@ impl CustomColDef {
         }
     }
 
+    /// Value that a bulk load stores in every row when its input leaves this column out: the
+    /// `DEFAULT` when one is declared, `NULL` for a nullable, `MATERIALIZED` or `ALIAS` column,
+    /// and the type's default value otherwise. Same order as [`coerce_custom_rows_for_schema`]
+    /// applies to a row of a plain `INSERT`.
+    fn omitted_insert_value(&self) -> JsonValue {
+        if self.default_expr.is_some() || self.default_value.is_some() {
+            self.materialize_default()
+        } else if self.col_type.is_nullable()
+            || self.materialized_expr.is_some()
+            || self.alias_expr.is_some()
+        {
+            JsonValue::Null
+        } else {
+            self.col_type.type_default_value()
+        }
+    }
+
+    /// Refuse a bulk load of `row_count` rows that leaves this column out when the column's
+    /// default is an array or object that, stored for every row, exceeds the size limit of one
+    /// segment column (for example a wide `Vector` over many rows).
+    fn check_omitted_insert_size(&self, row_count: usize) -> Result<()> {
+        let value = self.omitted_insert_value();
+        // One encoding byte, then a record of the same size for each row.
+        let per_row = |record: usize| record.saturating_mul(row_count).saturating_add(1);
+        let bytes = match &value {
+            JsonValue::Array(_) => {
+                let one_row =
+                    encode_json_column_with_profile(&[&value], CompressionProfile::Fast, false);
+                per_row(one_row.len() - 1)
+            }
+            JsonValue::Object(_) => {
+                let text = per_row(value.to_canonical_string().len().saturating_add(4));
+                // Objects are stored as text per row only when `encode_map_shredded_column` does
+                // not take them. It keeps equal rows of a tile once, so one tile gives the size.
+                let tile = if text > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES
+                    && row_count <= crate::codec::bp128::MAX_BP128_ROWS
+                {
+                    let rows = vec![&value; row_count.min(CT_TILE_ROWS)];
+                    encode_map_shredded_column(&rows, CompressionProfile::Fast, true)
+                } else {
+                    None
+                };
+                tile.map_or(text, |t| t.len().saturating_mul(row_count.div_ceil(CT_TILE_ROWS)))
+            }
+            _ => return Ok(()),
+        };
+        if bytes > MAX_CTSEG_BLOCK_UNCOMPRESSED_BYTES {
+            return Err(DbError::InvalidArgument(format!(
+                "bulk load of {row_count} rows leaves out column '{}', whose default value needs \
+                 {bytes} bytes and exceeds the 256 MiB limit of one segment column; supply the \
+                 column or split the input into smaller loads",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
@@ -20729,6 +20786,13 @@ impl CustomTableStore {
                 }
                 mapped.push(ci);
             }
+            // Refuse a left-out column whose default does not fit into one segment column before
+            // buffered rows are flushed or a segment id is reserved.
+            for (col, &supplied) in state.schema.columns.iter().zip(&seen) {
+                if !supplied {
+                    col.check_omitted_insert_size(row_count)?;
+                }
+            }
 
             // Flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so no `.ctseg` is ever registered with `next_write_seq` above an unflushed WAL/memtable
@@ -20764,6 +20828,8 @@ impl CustomTableStore {
             inp.normalize_null_bm(row_count);
             slot_inputs[ci] = Some(inp);
         }
+        // Array and object defaults of left-out columns: stored as JSON values, not as text.
+        let mut container_defaults: Vec<Option<JsonValue>> = vec![None; n_cols];
         let col_inputs: Vec<BulkColumnInput> = slot_inputs
             .into_iter()
             .enumerate()
@@ -20771,7 +20837,12 @@ impl CustomTableStore {
                 Some(inp) => inp,
                 None => {
                     let col = &schema.columns[ci];
-                    let def = col.materialize_default();
+                    let mut def = col.omitted_insert_value();
+                    if matches!(def, JsonValue::Array(_) | JsonValue::Object(_)) {
+                        // The typed input is only a placeholder here. It is the same for every
+                        // row, so it does not affect the sort below.
+                        container_defaults[ci] = Some(std::mem::replace(&mut def, JsonValue::Null));
+                    }
                     BulkColumnInput::from_default(&def, &col.col_type, row_count)
                 }
             })
@@ -21098,6 +21169,7 @@ impl CustomTableStore {
         let pgm_cands_ref = pgm_candidates.as_slice();
         let schema_ref = &schema;
         let inputs_ref = col_inputs.as_slice();
+        let container_defaults_ref = container_defaults.as_slice();
         let perm_ref = perm.as_slice();
         let kr_ref = kr.as_ref();
 
@@ -21114,6 +21186,15 @@ impl CustomTableStore {
             let preserve_tiled_aead = !matches!(policy, BlockEncPolicy::Plaintext);
             let (raw, raw_zm, raw_zm_mode, non_null_count, col_pgm, col_int_stat, col_int_bloom) =
                 match &inputs_ref[c_idx] {
+                _ if container_defaults_ref[c_idx].is_some() => {
+                    let vals: Vec<&JsonValue> =
+                        std::iter::repeat_n(container_defaults_ref[c_idx].as_ref(), row_count)
+                            .flatten()
+                            .collect();
+                    let (zm, non_null, zm_mode) = compute_zone_map(&vals, &col.col_type);
+                    let r = encode_repeated_json_column(&vals, profile, preserve_tiled_aead);
+                    (r, zm, zm_mode, non_null, None, None, None)
+                }
                 BulkColumnInput::Int64 { values, null_bm } => {
                     let has_nulls = null_bm.is_some();
                     let mut min_v = i64::MAX;
@@ -47460,6 +47541,27 @@ fn encode_json_column_with_profile(
                 buf.extend_from_slice(b);
             }
         }
+    }
+    buf
+}
+
+/// [`encode_json_column_with_profile`] for a column that holds the same value in every row, with
+/// the same bytes as result. An array is converted to text once, into a buffer of the exact size.
+fn encode_repeated_json_column(
+    values: &[&JsonValue],
+    profile: CompressionProfile,
+    preserve_tiled_aead: bool,
+) -> Vec<u8> {
+    if !matches!(values.first(), Some(JsonValue::Array(_))) {
+        return encode_json_column_with_profile(values, profile, preserve_tiled_aead);
+    }
+    // One encoding byte, then the record of the row.
+    let one_row = encode_json_column_with_profile(&values[..1], profile, preserve_tiled_aead);
+    let (encoding, record) = one_row.split_at(1);
+    let mut buf = Vec::with_capacity(1 + record.len() * values.len());
+    buf.extend_from_slice(encoding);
+    for _ in values {
+        buf.extend_from_slice(record);
     }
     buf
 }
@@ -137606,6 +137708,152 @@ mod tests {
         drop(guard);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bulk load that leaves out a wide `Vector` over too many rows is refused before anything
+    /// is flushed or reserved; the same load with few rows stores the type's default value.
+    #[test]
+    fn bulk_ingest_refuses_oversized_omitted_vector_default() {
+        let dir = temp_test_dir("bulk_omitted_vector");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let vector_col = || CustomColDef::new("e", CustomColType::Vector(1536));
+        for (name, first, order_by) in [
+            ("v", CustomColDef::new("id", CustomColType::Int64), vec!["id".to_string()]),
+            ("w", CustomColDef::new("data", CustomColType::Json), vec![]),
+        ] {
+            let schema = CustomTableSchema::new(
+                name,
+                vec![first, vector_col()],
+                CustomTableEngine::MergeTree,
+                order_by,
+            );
+            store.create_table(schema, false).unwrap();
+        }
+        // One buffered row per table: a refused load must leave it in the memtable.
+        store
+            .insert_rows("v", vec![CustomRow::from([("id".into(), JsonValue::Int(-1))])])
+            .unwrap();
+        store
+            .insert_rows(
+                "w",
+                vec![CustomRow::from([("data".into(), JsonValue::Object(BTreeMap::new()))])],
+            )
+            .unwrap();
+        // (next segment id, next write sequence, segments, memtable rows, pending segments)
+        let write_state = |table: &str| {
+            let st = store.tables.get(table).unwrap();
+            (
+                st.next_seg_id,
+                st.next_seq,
+                st.segments.len(),
+                st.memtable.len(),
+                st.pending_staged_start_seqs.len(),
+            )
+        };
+        let ids = |n: usize| {
+            vec![(
+                "id".to_string(),
+                BulkColumnInput::Int64 { values: (0..n as i64).collect(), null_bm: None },
+            )]
+        };
+        let line: &[u8] = b"{}";
+
+        // The text of 1,536 zeros is 6,145 bytes, so 100,000 rows need more than 600 MB.
+        let before = (write_state("v"), write_state("w"));
+        let refused = [
+            store.ingest_columnar_segment("v", 100_000, ids(100_000)),
+            store.ingest_ndjson_json_column_no_wal("w", "data", &vec![line; 100_000]),
+        ];
+        for res in refused {
+            match res {
+                Err(DbError::InvalidArgument(msg)) => {
+                    assert!(msg.contains("column 'e'"), "{msg}");
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+        assert_eq!((write_state("v"), write_state("w")), before);
+
+        store.ingest_columnar_segment("v", 10, ids(10)).unwrap();
+        store
+            .ingest_ndjson_json_column_no_wal("w", "data", &[line; 10])
+            .unwrap();
+        let zeros = JsonValue::Array(vec![JsonValue::Float(0.0); 1536]);
+        for table in ["v", "w"] {
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 11, "{table}");
+            assert!(rows.iter().all(|r| r.get("e") == Some(&zeros)), "{table}");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The size check for a left-out column counts what a segment stores: one text record per row
+    /// for an array, and one copy per tile for an object that the per-tile encoding takes.
+    #[test]
+    fn omitted_container_default_size_follows_the_stored_encoding() {
+        let assert_refused = |col: &CustomColDef, rows: usize| {
+            match col.check_omitted_insert_size(rows) {
+                Err(DbError::InvalidArgument(msg)) => {
+                    assert!(msg.contains(&format!("column '{}'", col.name)), "{msg}");
+                }
+                other => panic!("{rows} rows: expected InvalidArgument, got {other:?}"),
+            }
+        };
+        // `[1,2]` takes 4 + 5 bytes per row: 29,826,161 rows need 268,435,450 of the 268,435,456
+        // bytes, and one row more needs 268,435,459.
+        let array = CustomColDef::new("a", CustomColType::Array(Box::new(CustomColType::Int64)))
+            .with_default(JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]));
+        array.check_omitted_insert_size(29_826_161).unwrap();
+        assert_refused(&array, 29_826_162);
+
+        // As text, one million of these maps would take over 300 MB.
+        let map = |value: String| {
+            CustomColDef::new(
+                "m",
+                CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::String)),
+            )
+            .with_default(JsonValue::Object(BTreeMap::from([(
+                "k".to_string(),
+                JsonValue::String(value),
+            )])))
+        };
+        map("x".repeat(300)).check_omitted_insert_size(1_000_000).unwrap();
+        // The per-tile encoding takes at most 33,554,432 rows. Above that `{"k":"v"}` is stored as
+        // 4 + 9 bytes per row, 520 MB for 40 million rows.
+        assert_refused(&map("v".to_string()), 40_000_000);
+    }
+
+    /// The encoder for a column of equal rows gives the same bytes as the general encoder.
+    #[test]
+    fn repeated_json_column_has_the_bytes_of_the_general_encoder() {
+        for value in [
+            JsonValue::Array(vec![JsonValue::Float(0.0); 8]),
+            JsonValue::Array(vec![JsonValue::Float(f64::INFINITY), JsonValue::Int(1)]),
+            JsonValue::Array(Vec::new()),
+            JsonValue::Object(BTreeMap::from([("k".to_string(), JsonValue::Int(1))])),
+            JsonValue::Int(7),
+        ] {
+            for rows in [1, 3, 1_000] {
+                let values = vec![&value; rows];
+                let repeated =
+                    encode_repeated_json_column(&values, CompressionProfile::Balanced, false);
+                let general =
+                    encode_json_column_with_profile(&values, CompressionProfile::Balanced, false);
+                assert_eq!(repeated, general, "{rows} rows of {value:?}");
+            }
+        }
+    }
+
+    /// A bulk load does not evaluate `MATERIALIZED` and `ALIAS` columns: it stores `NULL` there,
+    /// not the type's default value.
+    #[test]
+    fn omitted_materialized_and_alias_columns_stay_null_in_bulk_loads() {
+        let col = || CustomColDef::new("c", CustomColType::Int64);
+        assert_eq!(col().omitted_insert_value(), JsonValue::Int(0));
+        for generated in [col().with_materialized_expr("id + 1"), col().with_alias_expr("id + 1")] {
+            assert_eq!(generated.omitted_insert_value(), JsonValue::Null);
+        }
     }
 
     #[test]

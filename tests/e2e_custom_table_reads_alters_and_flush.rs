@@ -1398,3 +1398,218 @@ fn single_voter_shard_insert_is_acked_when_auto_flush_fails() {
     );
     node.stop();
 }
+
+/// Run `sql` with the rows in the memtable, flush `table`, run it again, and compare both results
+/// with `expected`.
+fn assert_same_before_and_after_flush(
+    db: &TrajectDb,
+    table: &str,
+    sql: &str,
+    expected: &[Vec<JsonValue>],
+) {
+    let before = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    assert_eq!(before, expected, "before the flush: {sql}");
+    db.custom_tables().flush_table(table).expect("flush table");
+    let after = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    assert_eq!(after, expected, "after the flush: {sql}");
+}
+
+/// A columnar bulk load stores the same values in the columns it leaves out as a plain `INSERT`:
+/// the declared `DEFAULT`, `NULL` for a `Nullable` column, and the type's default value otherwise.
+#[test]
+fn bulk_ingest_omitted_columns_match_insert_type_defaults() {
+    use std::collections::BTreeMap;
+    use trajectdb::storage::custom_tables::BulkColumnInput;
+
+    let dir = TestDir::new("bulk_omitted");
+    let db = dir.open();
+    db.query(
+        "CREATE TABLE t (id Int64, name String, n UInt64, d Date, u UUID, b Bool, f Float64, \
+         arr Array(Int64), m Map(String, Int64), opt Nullable(String), dn Int64 DEFAULT 7, \
+         ad Array(Int64) DEFAULT [1, 2], md Map(String, Int64) DEFAULT map('k', 1)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create t");
+    db.custom_tables()
+        .ingest_columnar_segment(
+            "t",
+            1,
+            vec![("id".into(), BulkColumnInput::Int64 { values: vec![1], null_bm: None })],
+        )
+        .expect("bulk load of id only");
+    db.query("INSERT INTO t (id) VALUES (2)").expect("insert of id only");
+    let stats = db.custom_tables().table_disk_stats("t").expect("stats");
+    assert_eq!((stats.disk_rows, stats.memtable_rows), (1, 1), "one row from each write path");
+
+    let expected: Vec<Vec<JsonValue>> = [1, 2]
+        .into_iter()
+        .map(|id| {
+            vec![
+                JsonValue::Int(id),
+                JsonValue::String(String::new()),
+                JsonValue::Int(0),
+                JsonValue::String("1970-01-01".into()),
+                JsonValue::String("00000000-0000-0000-0000-000000000000".into()),
+                JsonValue::Bool(false),
+                JsonValue::Float(0.0),
+                JsonValue::Array(Vec::new()),
+                JsonValue::Object(BTreeMap::new()),
+                JsonValue::Null,
+                JsonValue::Int(7),
+                JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+                JsonValue::Object(BTreeMap::from([("k".to_string(), JsonValue::Int(1))])),
+            ]
+        })
+        .collect();
+    let check = |phase: &str| {
+        let rows = |sql: &str| db.query(sql).unwrap_or_else(|e| panic!("{phase}: {sql}: {e}")).rows;
+        assert_eq!(
+            rows("SELECT id, name, n, d, u, b, f, arr, m, opt, dn, ad, md FROM t ORDER BY id"),
+            expected,
+            "{phase}"
+        );
+        assert_eq!(
+            rows("SELECT count(name), sum(n) FROM t"),
+            vec![vec![JsonValue::Int(2), JsonValue::Int(0)]],
+            "{phase}"
+        );
+        assert_eq!(
+            rows("SELECT count() FROM t WHERE name = ''"),
+            vec![vec![JsonValue::Int(2)]],
+            "{phase}"
+        );
+    };
+    check("before OPTIMIZE");
+    db.query("OPTIMIZE TABLE t FINAL").expect("optimize t");
+    let stats = db.custom_tables().table_disk_stats("t").expect("stats");
+    assert_eq!((stats.disk_rows, stats.memtable_rows), (2, 0), "both rows are in segments");
+    check("after OPTIMIZE");
+    let parts = db.custom_tables().check_table("t").expect("check table t");
+    assert!(!parts.is_empty() && parts.iter().all(|p| p.passed), "{parts:?}");
+}
+
+/// The NDJSON bulk loader fills the columns next to its JSON column like a plain `INSERT`.
+#[test]
+fn ndjson_ingest_omitted_columns_match_insert_type_defaults() {
+    let dir = TestDir::new("ndjson_omitted");
+    let db = dir.open();
+    db.query(
+        "CREATE TABLE j (data JSON, name String, n UInt64, d Date, arr Array(Int64), \
+         opt Nullable(String), dn Int64 DEFAULT 7) ENGINE = MergeTree",
+    )
+    .expect("create j");
+    let line: &[u8] = br#"{"a":1}"#;
+    db.ingest_ndjson_json_column_no_wal("j", "data", &[line])
+        .expect("NDJSON load of one line");
+    db.query(r#"INSERT INTO j (data) VALUES ('{"a":2}')"#).expect("insert of data only");
+    let stats = db.custom_tables().table_disk_stats("j").expect("stats");
+    assert_eq!((stats.disk_rows, stats.memtable_rows), (1, 1), "one row from each write path");
+
+    let filled = vec![
+        JsonValue::String(String::new()),
+        JsonValue::Int(0),
+        JsonValue::String("1970-01-01".into()),
+        JsonValue::Array(Vec::new()),
+        JsonValue::Null,
+        JsonValue::Int(7),
+    ];
+    assert_same_before_and_after_flush(
+        &db,
+        "j",
+        "SELECT name, n, d, arr, opt, dn FROM j",
+        &[filled.clone(), filled],
+    );
+    assert_same_before_and_after_flush(
+        &db,
+        "j",
+        "SELECT count(name), count(n) FROM j WHERE name = ''",
+        &[vec![JsonValue::Int(2), JsonValue::Int(2)]],
+    );
+}
+
+/// `COPY ... FORMAT PARQUET` fills columns that the file does not have with the type's default
+/// value, whether it writes segments directly or goes through the row pipeline.
+#[cfg(feature = "full")]
+#[test]
+fn copy_parquet_omitted_non_nullable_columns_get_type_defaults() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    let dir = TestDir::new("copy_omitted");
+    let copy_dir = dir.path().join("imports");
+    fs::create_dir_all(&copy_dir).expect("create import directory");
+    let file = copy_dir.join("ids.parquet");
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+    )
+    .expect("record batch");
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(&file).expect("create Parquet file"),
+        schema,
+        None,
+    )
+    .expect("Parquet writer");
+    writer.write(&batch).expect("write Parquet rows");
+    writer.close().expect("close Parquet file");
+
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.copy_allowed_dir = Some(copy_dir);
+    let db = TrajectDb::open(cfg).expect("open database");
+    for table in ["t", "t2"] {
+        db.query(&format!(
+            "CREATE TABLE {table} (id Int64, name String, n UInt64, d Date) \
+             ENGINE = MergeTree ORDER BY id"
+        ))
+        .expect("create table");
+    }
+    // A table with an incremental materialized view is loaded through the row pipeline.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_t2 ENGINE = AggregatingMergeTree ORDER BY id \
+         AS SELECT id, count() AS c FROM t2 GROUP BY id",
+    )
+    .expect("create view on t2");
+
+    // (table, segments, memtable rows) right after the COPY show which path stored the rows.
+    for (table, segments, memtable_rows) in [("t", 1, 0), ("t2", 0, 3)] {
+        db.query(&format!("COPY {table} FROM '{}' FORMAT PARQUET", file.display()))
+            .unwrap_or_else(|e| panic!("COPY {table}: {e}"));
+        let stats = db.custom_tables().table_disk_stats(table).expect("stats");
+        assert_eq!(
+            (stats.segment_count, stats.memtable_rows),
+            (segments, memtable_rows),
+            "{table}"
+        );
+
+        let rows = |sql: String| db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+        assert_eq!(
+            rows(format!(
+                "SELECT countIf(name IS NULL), countIf(n IS NULL), countIf(d IS NULL), \
+                 count(name), sum(n) FROM {table}"
+            )),
+            vec![[0, 0, 0, 3, 0].map(JsonValue::Int).to_vec()],
+            "{table}"
+        );
+        assert_eq!(
+            rows(format!("SELECT count() FROM {table} WHERE name = ''")),
+            vec![vec![JsonValue::Int(3)]],
+            "{table}"
+        );
+        assert_eq!(
+            rows(format!("SELECT id, name, n, d FROM {table} ORDER BY id")),
+            (1..=3)
+                .map(|id| vec![
+                    JsonValue::Int(id),
+                    JsonValue::String(String::new()),
+                    JsonValue::Int(0),
+                    JsonValue::String("1970-01-01".into()),
+                ])
+                .collect::<Vec<_>>(),
+            "{table}"
+        );
+    }
+}

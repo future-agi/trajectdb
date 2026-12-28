@@ -2191,6 +2191,13 @@ impl CustomTableStore {
                     state.schema.name
                 )));
             }
+            // Refuse a left-out column whose default does not fit into one segment column before
+            // buffered rows are flushed or a segment id is reserved.
+            for (col_idx, col) in state.schema.columns.iter().enumerate() {
+                if col_idx != ci {
+                    col.check_omitted_insert_size(row_count)?;
+                }
+            }
 
             // sibling fix: flush any buffered memtable rows BEFORE reserving `(seg_id, start_seq, end_seq)`
             // so reopen recovery never advances `flushed_through_seq` past unflushed WAL rows!
@@ -2429,7 +2436,7 @@ impl CustomTableStore {
             if ci == target_ci {
                 continue;
             }
-            let def = col.materialize_default();
+            let def = col.omitted_insert_value();
             let vals: Vec<&JsonValue> = vec![&def; row_count];
             let (raw_zm, non_null, raw_zm_mode) = compute_zone_map(&vals, &col.col_type);
             let zone_map = sanitize_zone_map_for_encryption(raw_zm, col, has_master_key);
@@ -2440,7 +2447,7 @@ impl CustomTableStore {
             };
             let policy = write_policy_for_col(&schema, col.col_id, kr.as_ref())?;
             let preserve_tiled_aead = !matches!(policy, BlockEncPolicy::Plaintext);
-            let raw = encode_json_column_with_profile(&vals, profile, preserve_tiled_aead);
+            let raw = encode_repeated_json_column(&vals, profile, preserve_tiled_aead);
             let comp = compress_and_encrypt_ctseg_block(
                 &raw,
                 &schema.name,
