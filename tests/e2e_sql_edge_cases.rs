@@ -467,3 +467,25 @@ fn unaliased_scalar_subquery_name_does_not_follow_the_data() {
         );
     });
 }
+
+#[test]
+fn system_compact_refuses_an_unknown_table() {
+    with_db(|db| {
+        run(db, "CREATE TABLE ct (id Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO ct VALUES (1)");
+        run(db, "CREATE TABLE rel (id INTEGER, b TEXT)");
+        run(db, "CREATE VIEW v AS SELECT id FROM ct");
+        let not_found = |sql: &str| match db.query(sql) {
+            Err(DbError::NotFound(msg)) => assert!(msg.contains("no_such_table"), "{sql}: {msg}"),
+            other => panic!("{sql}: expected NotFound, got {other:?}"),
+        };
+        not_found("SYSTEM COMPACT no_such_table");
+        not_found("SYSTEM COMPACT default.no_such_table");
+        not_found("OPTIMIZE TABLE no_such_table");
+        for name in ["ct", "default.ct", "spans", "default.spans", "scores", "traces", "rel", "v"] {
+            run(db, &format!("SYSTEM COMPACT {name}"));
+        }
+        run(db, "SYSTEM COMPACT");
+        assert_eq!(replicated(db, "SYSTEM COMPACT no_such_table").rows[0][0], string("SYSTEM COMPACT"));
+    });
+}

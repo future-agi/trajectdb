@@ -1337,6 +1337,21 @@ fn user_relation_exists_for_bare_pg_locked(
     false
 }
 
+/// `true` when `name` is a built-in table, a relational table or a view. Their rows live in the
+/// span and score stores of the database, so compacting one of them compacts those stores.
+fn relation_uses_shared_stores(db: &TrajectDb, name: &str) -> Result<bool> {
+    let low = name.trim().to_ascii_lowercase();
+    let bare = low.strip_prefix("default.").unwrap_or(&low);
+    if crate::engine::is_builtin_table_name(bare) || bare == "tracer_observation_span_v2" {
+        return Ok(true);
+    }
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    Ok(user_relation_exists_for_bare_pg_locked(db, &guard, bare))
+}
+
 fn is_pg_catalog_cast_type(target_type: &str) -> bool {
     let t = target_type.trim();
     let base = t
@@ -19429,6 +19444,14 @@ fn execute_statement_inner_body(
                             compacted = rep.rows_after as i64;
                             custom_report = Some(custom_table_compaction_report_json(&rep));
                         } else {
+                            // Replicated apply keeps compacting for any name, so an entry has one
+                            // outcome on every build.
+                            if !keeps_replicated_rules()
+                                && !relation_uses_shared_stores(db, &tbl)?
+                            {
+                                db.custom_tables().ensure_not_unavailable(&tbl, "SYSTEM COMPACT")?;
+                                return Err(DbError::NotFound(format!("table '{tbl}' not found")));
+                            }
                             let (segs, _) = db.compact()?;
                             compacted = segs as i64;
                         }
