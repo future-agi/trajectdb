@@ -79,6 +79,10 @@ fn text(s: &str) -> JsonValue {
     JsonValue::String(s.into())
 }
 
+fn arr(items: Vec<JsonValue>) -> JsonValue {
+    JsonValue::Array(items)
+}
+
 fn span(n: u64) -> Span {
     Span {
         trace_id: TraceId::new_random(),
@@ -601,6 +605,104 @@ fn sums_of_integer_span_columns_do_not_wrap() {
     for sql in [queries[0].0, queries[2].0] {
         assert_eq!(cell(&db, sql).as_f64(), Some(kept), "{sql}");
     }
+}
+
+#[test]
+fn array_flatten_flattens_every_level_and_keeps_tuples() {
+    let (_dir, db) = open("flatten");
+    let ints = |v: &[i64]| arr(v.iter().map(|i| JsonValue::Int(*i)).collect());
+    let literal = "SELECT arrayFlatten([[[1]],[[2,3]]])";
+    assert_eq!(cell(&db, literal), ints(&[1, 2, 3]));
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[[[1]],[[2]]],[[[3,4]]]])"), ints(&[1, 2, 3, 4]));
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[1],[2,3]])"), ints(&[1, 2, 3]));
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[],[[1],[]]])"), ints(&[1]));
+    // Tuples are not arrays and stay whole.
+    let pairs = arr(vec![ints(&[1, 2]), ints(&[3, 4])]);
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[(1,2)],[(3,4)]])"), pairs);
+    assert_eq!(cell(&db, "SELECT arrayFlatten([(1,2),(3,4)])"), pairs);
+    run(
+        &db,
+        "CREATE TABLE n (id Int64, a Array(Array(Array(Int64))), t Array(Array(Tuple(Int64,Int64)))) ENGINE=MergeTree ORDER BY id",
+    );
+    run(&db, "INSERT INTO n VALUES (1, [[[1]],[[2,3]]], [[(1,2)],[(3,4)]])");
+    assert_eq!(
+        rows(&db, "SELECT arrayFlatten(a), arrayFlatten(t) FROM n")[0],
+        vec![ints(&[1, 2, 3]), pairs.clone()]
+    );
+    // An aggregate, an outer column and a lambda parameter are evaluated before the function
+    // sees them. Their tuples survive as well.
+    run(&db, "CREATE TABLE p (id Int64, t Array(Tuple(Int64,Int64)), n Array(Array(Array(Int64)))) ENGINE=MergeTree ORDER BY id");
+    run(&db, "INSERT INTO p VALUES (1, [(1,2),(3,4)], [[[1]]])");
+    assert_eq!(cell(&db, "SELECT arrayFlatten(groupArray(t)) FROM p"), pairs);
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[(1,2)],[(3,4)]]) AS f FROM p GROUP BY id"), pairs);
+    assert_eq!(
+        cell(&db, "SELECT arrayMap(n -> arrayFlatten(n), [[[(1,2)],[(3,4)]]]) FROM p"),
+        arr(vec![pairs.clone()])
+    );
+    assert_eq!(
+        cell(&db, "SELECT (SELECT arrayFlatten(n.t) FROM p WHERE p.id = n.id) FROM n"),
+        pairs
+    );
+    // A nested call, an element and a derived table keep the type.
+    let nested = "[[[(1,2)]],[[(3,4)]]]";
+    run(&db, "CREATE TABLE g (id Int64, t Array(Array(Array(Tuple(Int64,Int64)))), b Array(Array(Array(Array(Int64))))) ENGINE=MergeTree ORDER BY id");
+    run(&db, &format!("INSERT INTO g VALUES (1, {nested}, [[[[1]],[[2,3]]]])"));
+    for sql in [
+        format!("SELECT arrayFlatten(arrayFlatten({nested}))"),
+        "SELECT arrayFlatten(arrayFlatten(t)) FROM g".into(),
+        "SELECT arrayFlatten(x) FROM (SELECT arrayFlatten(t) AS x FROM g)".into(),
+        "WITH q AS (SELECT arrayFlatten(t) AS x FROM g) SELECT arrayFlatten(x) FROM q".into(),
+        "SELECT arrayFlatten(x) FROM (SELECT arrayFlatten(groupArray(t)) AS x FROM g)".into(),
+    ] {
+        assert_eq!(cell(&db, &sql), pairs, "{sql}");
+    }
+    assert_eq!(cell(&db, "SELECT arrayFlatten(b[1]) FROM g"), ints(&[1, 2, 3]));
+    // `ARRAY JOIN t` puts one element in the place of the column.
+    let halves = [arr(vec![ints(&[1, 2])]), arr(vec![ints(&[3, 4])])];
+    for sql in [
+        "SELECT arrayFlatten(t) FROM g ARRAY JOIN t",
+        "SELECT arrayFlatten(x) FROM g ARRAY JOIN t AS x",
+        "SELECT arrayFlatten(t) FROM (SELECT t FROM g ARRAY JOIN t)",
+    ] {
+        let got: Vec<JsonValue> = rows(&db, sql).into_iter().map(|r| r[0].clone()).collect();
+        assert_eq!(got, halves, "{sql}");
+    }
+    for sql in [
+        "SELECT arrayFlatten(t) FROM n ARRAY JOIN t",
+        "SELECT arrayFlatten(t) FROM (SELECT t FROM n ARRAY JOIN t)",
+    ] {
+        let got: Vec<JsonValue> = rows(&db, sql).into_iter().map(|r| r[0].clone()).collect();
+        assert_eq!(got, halves, "{sql}");
+    }
+    assert_eq!(cell(&db, "SELECT arrayFlatten(b) FROM (SELECT b FROM g ARRAY JOIN b)"), ints(&[1, 2, 3]));
+    // Numbers in a column named like a time are sorted as numbers.
+    run(&db, "CREATE TABLE f (id Int64, timestamp Array(Float64)) ENGINE=MergeTree ORDER BY id");
+    run(&db, "INSERT INTO f VALUES (1, [1.9]), (2, [1.2])");
+    for sql in [
+        "SELECT id FROM f ARRAY JOIN timestamp ORDER BY timestamp, id",
+        "SELECT id FROM (SELECT id, timestamp FROM f ARRAY JOIN timestamp) ORDER BY timestamp, id",
+    ] {
+        assert_eq!(rows(&db, sql), vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(1)]], "{sql}");
+    }
+    // Such an element is no array of the column's type any more: a key it lacks reads as in a
+    // plain map. Tuples made of arrays, and nullable ones, stay whole as well.
+    run(&db, "CREATE TABLE h (id Int64, m Array(Array(Map(String,String))), t Array(Array(Array(Tuple(Array(Int64),Array(Int64))))), u Array(Array(Array(Nullable(Tuple(Int64,Int64)))))) ENGINE=MergeTree ORDER BY id");
+    run(&db, &format!("INSERT INTO h VALUES (1, [[map('a','1')]], [[[([1],[2])]]], {nested})"));
+    let mapped = "SELECT x['a'], x['b'] FROM (SELECT arrayFlatten(m) AS x FROM h) ARRAY JOIN x";
+    assert_eq!(rows(&db, mapped), vec![vec![text("1"), text("")]]);
+    let of_arrays = arr(vec![arr(vec![ints(&[1]), ints(&[2])])]);
+    for sql in [
+        "SELECT arrayFlatten(t) FROM h ARRAY JOIN t",
+        "SELECT arrayFlatten(t) FROM (SELECT t FROM h ARRAY JOIN t)",
+    ] {
+        assert_eq!(cell(&db, sql), of_arrays, "{sql}");
+    }
+    assert_eq!(cell(&db, "SELECT arrayFlatten(arrayFlatten(u)) FROM h"), pairs);
+    // The nesting cannot be given by the caller.
+    assert_eq!(cell(&db, "SELECT arrayFlatten([(1,2),(3,4)], 2, false)"), pairs);
+    assert_eq!(cell(&db, "SELECT arrayFlatten([[1]], 9223372036854775807, false)"), ints(&[1]));
+    let _entry = ApplyLevelScope::enter(3);
+    assert_eq!(cell(&db, literal), arr(vec![ints(&[1]), ints(&[2, 3])]));
 }
 
 fn post(

@@ -23892,6 +23892,9 @@ fn estimate_corr_rows_bytes(rows: &[Vec<JsonValue>]) -> usize {
 
 #[derive(Default, Clone)]
 struct EvalContextExtras {
+    /// Element type of the columns `ARRAY JOIN` put into the rows, by lowercase name. `None` when
+    /// the type of the joined array is not known.
+    array_join_types: HashMap<String, Option<String>>,
     numeric_in_keys: HashMap<String, Arc<NumericInKeys>>,
     /// DML evaluates the original `InSubquery` expression instead of running
     /// the SELECT-only literal-list substitution pass. Build numeric indexes
@@ -35905,6 +35908,21 @@ fn infer_select_subscript_types(
                 &mut source_types,
             );
         }
+        if !log_entry_keeps_earlier_sql() {
+            for aj in &stmt.array_joins {
+                let mut row_ctx = EvalContext::default();
+                row_ctx.bind_subscript_types_map(&source_types, None);
+                mark_builtin_subscript_source(&mut row_ctx, stmt);
+                let element_type = resolve_subscript_expr_type(&aj.expr, &row_ctx).and_then(|t| {
+                    match unwrap_custom_col_type(&t) {
+                        CustomColType::Array(element) => Some(element.as_ref().clone()),
+                        _ => None,
+                    }
+                });
+                let name = aj.alias.clone().unwrap_or_else(|| default_expr_name(&aj.expr));
+                bind_array_join_type(&mut source_types, &name.to_ascii_lowercase(), element_type);
+            }
+        }
         let mut tmp_ctx = EvalContext::default();
         tmp_ctx.bind_subscript_types_map(&source_types, None);
         mark_builtin_subscript_source(&mut tmp_ctx, stmt);
@@ -37888,6 +37906,23 @@ fn bind_outer_row_in_expr(
                         out.push(bind_rec(extra, changed));
                     }
                     out
+                }
+                "ARRAYFLATTEN" if args.len() == 1 => {
+                    let mut arg_ch = false;
+                    let bound = bind_rec(&args[0], &mut arg_ch);
+                    if arg_ch {
+                        // The value of an outer column carries no type: flatten one level.
+                        *changed = true;
+                        return Expr::Function {
+                            name: ARRAY_FLATTEN_LEVELS.into(),
+                            args: vec![
+                                bound,
+                                Expr::Literal(Literal::Int(2)),
+                                Expr::Literal(Literal::Bool(false)),
+                            ],
+                        };
+                    }
+                    vec![bound]
                 }
                 _ => args.iter().map(|a| bind_rec(a, changed)).collect(),
             };
@@ -66130,6 +66165,20 @@ fn execute_select_leaf_inner(
         }
         source_rows = expanded;
         scan_scratch = expansion;
+        let element =
+            infer_expr_ch_type_for_name(&aj.expr, &|col: &str| declared_ch_type_name(col, &ctx))
+                .and_then(|t| array_element_type_name(&t).map(str::to_string));
+        let target_low = target_col.to_ascii_lowercase();
+        let extras = ctx.extras.get_or_insert_with(Default::default);
+        if !log_entry_keeps_earlier_sql()
+            && let Some(types) = extras.subscript_column_types.as_mut()
+        {
+            let element_type = element
+                .as_deref()
+                .and_then(|t| CustomColType::parse_ch_type(t).ok());
+            bind_array_join_type(Arc::make_mut(types), &target_low, element_type);
+        }
+        extras.array_join_types.insert(target_low, element);
     }
 
     // ClickHouse-style deterministic `SAMPLE <fraction>`
@@ -66549,6 +66598,169 @@ fn array_join_input_share(rows: &[RowMap], charged: usize) -> impl Fn(usize) -> 
             .fold(0usize, usize::saturating_add)
     };
     move |bytes| (bytes as u128 * charged as u128).checked_div(total as u128).unwrap_or(0) as usize
+}
+
+/// ClickHouse type of a column as `toTypeName` reports it.
+fn column_ch_type_name(col_raw: &str, ctx: &EvalContext) -> Option<String> {
+    if let Some(types) = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.subscript_column_types.as_deref())
+    {
+        let low = col_raw.to_ascii_lowercase();
+        if let Some(ct) = types
+            .get(&low)
+            .or_else(|| types.get(low.rsplit('.').next()?))
+        {
+            return Some(ct.to_ch_type_str());
+        }
+    }
+    let bare = col_raw.rsplit('.').next().unwrap_or(col_raw).to_ascii_lowercase();
+    let legacy: Option<String> = match bare.as_str() {
+        "start_ns" | "end_ns" | "duration_ns" | "input_tokens" | "output_tokens"
+        | "cache_read_tokens" | "cache_write_tokens" | "reasoning_tokens"
+        | "total_tokens" | "context_depth" | "step_index" => Some("Int64".into()),
+        "duration_ms" | "cost_usd" => Some("Float64".into()),
+        "trace_id" | "span_id" | "parent_span_id" | "name" | "operation_name"
+        | "kind" | "provider" | "model" | "status" | "status_message"
+        | "finish_reason" | "user_id" | "session_id" | "conversation_id"
+        | "agent_name" | "agent_version" | "tool_name" | "mcp_method"
+        | "mcp_resource_uri" | "input_text" | "output_text" | "tool_args"
+        | "tool_result" | "experiment_id" | "dataset_item_id" | "generation_id" => {
+            Some("String".into())
+        }
+        "tags" => Some("Array(String)".into()),
+        "attributes" => Some("Map(String, Nullable(String))".into()),
+        _ => None,
+    };
+    // A replicated entry applies with the names earlier versions returned.
+    if crate::storage::custom_tables::ct_int_expr_legacy() {
+        return legacy;
+    }
+    // Span columns report the type Native TCP and HTTP declare for them
+    // (`known_builtin_column_type`), e.g. `UInt64` for `total_tokens` and
+    // `DateTime64(9)` for `start_time`. Names that map has no entry for
+    // (`input_text`) keep the listed type.
+    if legacy.is_some() || matches!(bare.as_str(), "start_time" | "end_time") {
+        known_builtin_column_type(Some("spans"), &bare).or(legacy)
+    } else {
+        None
+    }
+}
+
+thread_local! {
+    static LAMBDA_BODIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Evaluate the body of a lambda. Its parameters are bound in `bound` only, so while it runs a
+/// column name says nothing about the declared type of the value.
+fn eval_lambda_body(body: &Expr, bound: &RowMap, ctx: &EvalContext) -> JsonValue {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            LAMBDA_BODIES.with(|c| c.set(c.get() - 1));
+        }
+    }
+    LAMBDA_BODIES.with(|c| c.set(c.get() + 1));
+    let _leave = Leave;
+    eval_expr(body, bound, ctx)
+}
+
+/// `arrayFlatten` with the nesting of its argument given as `(value, array levels, tuples)`, for
+/// callers that replace the argument by its value and lose the type on the way.
+const ARRAY_FLATTEN_LEVELS: &str = "__ARRAYFLATTEN_LEVELS__";
+
+/// Declared ClickHouse type of the value a column name stands for in the rows, if it is known.
+fn declared_ch_type_name(col: &str, ctx: &EvalContext) -> Option<String> {
+    let low = col.to_ascii_lowercase();
+    let extras = ctx.extras.as_deref();
+    if let Some(element) = extras.and_then(|e| e.array_join_types.get(&low)) {
+        return element.clone();
+    }
+    // The type of a bare name belongs to one table, a qualified name may mean another one.
+    let known = !col.contains('.')
+        || extras
+            .and_then(|e| e.subscript_column_types.as_deref())
+            .is_some_and(|types| types.contains_key(&low));
+    known.then(|| column_ch_type_name(col, ctx)).flatten()
+}
+
+/// `ARRAY JOIN t` puts one element of the array in the place of `t`, so the name gets the type of
+/// the element. A date or time is left without a type, as its values are compared as stored.
+fn bind_array_join_type(
+    types: &mut HashMap<String, CustomColType>,
+    name: &str,
+    element: Option<CustomColType>,
+) {
+    match element {
+        Some(ty) if !custom_col_type_is_temporal(&ty) => {
+            types.insert(name.to_string(), ty);
+        }
+        _ => {
+            types.remove(name);
+        }
+    }
+}
+
+/// `T` of a type name `Array(T)`.
+fn array_element_type_name(type_name: &str) -> Option<&str> {
+    type_name.strip_prefix("Array(")?.strip_suffix(')')
+}
+
+/// What the static type of an array says about its nesting: the number of `Array(...)` levels and
+/// the type of the innermost elements. `Array(Array(Int64))` gives `(2, "Int64")`. `None` when
+/// the type is not known without running the query.
+fn static_array_type(expr: &Expr, ctx: &EvalContext) -> Option<(usize, String)> {
+    if LAMBDA_BODIES.with(std::cell::Cell::get) > 0 {
+        let (mut cols, mut wildcard) = (Vec::new(), false);
+        expr_collect_col_refs(expr, &mut cols, &mut wildcard);
+        if wildcard || !cols.is_empty() {
+            return None;
+        }
+    }
+    // The type inference behind `toTypeName` has no entry for these two.
+    if let Expr::Function { name, args } = expr {
+        match (name.as_str(), args.as_slice()) {
+            ("ARRAYFLATTEN", [a]) => {
+                return static_array_type(a, ctx).map(|(_, element)| (1, element));
+            }
+            ("ARRAYELEMENT", [a, _]) => {
+                return static_array_type(a, ctx)
+                    .filter(|(levels, _)| *levels > 1)
+                    .map(|(levels, element)| (levels - 1, element));
+            }
+            _ => {}
+        }
+    }
+    let type_name = infer_expr_ch_type_for_name(expr, &|col: &str| declared_ch_type_name(col, ctx))?;
+    let mut element = type_name.as_str();
+    let mut levels = 0;
+    while let Some(inner) = array_element_type_name(element) {
+        levels += 1;
+        element = inner;
+    }
+    let untyped = ["Dynamic", "JSON", "Object", "Variant", "Nested"]
+        .iter()
+        .any(|t| element.starts_with(t));
+    (levels > 0 && !untyped).then(|| (levels, element.to_string()))
+}
+
+/// [`static_array_type`] with the elements reduced to whether they are tuples, which are stored
+/// as arrays: `Array(Tuple(Int64, String))` gives `(1, true)`.
+fn static_array_nesting(expr: &Expr, ctx: &EvalContext) -> Option<(usize, bool)> {
+    static_array_type(expr, ctx).map(|(levels, element)| {
+        (levels, unwrap_ch_type_wrappers(&element).0.starts_with("Tuple("))
+    })
+}
+
+/// Whether what lies `levels` arrays deep is stored as an array, as a tuple is. It is not when a
+/// column holds something else than its declared type says.
+fn holds_tuples_at(items: &[JsonValue], levels: usize) -> bool {
+    items.iter().all(|el| match el {
+        JsonValue::Array(inner) => levels <= 1 || holds_tuples_at(inner, levels - 1),
+        JsonValue::Null => true,
+        _ => false,
+    })
 }
 
 /// `empty(v)`: `NULL`, `''`, `[]` and `{}`. `notEmpty(v)` is its negation.
@@ -72064,6 +72276,14 @@ fn resolve_subscript_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomC
                 _ => None,
             }
         }
+        // The result has one array level left. With its type known, an `arrayFlatten` over a
+        // derived table keeps the tuples as well.
+        Expr::Function { name, args }
+            if name == "ARRAYFLATTEN" && args.len() == 1 && !log_entry_keeps_earlier_sql() =>
+        {
+            let (_, element) = static_array_type(&args[0], ctx)?;
+            CustomColType::parse_ch_type(&format!("Array({element})")).ok()
+        }
         Expr::Function { name, args } if name == "ARRAYELEMENT" && args.len() == 2 => {
             let parent = resolve_subscript_expr_type(&args[0], ctx)?;
             match unwrap_custom_col_type(&parent) {
@@ -73032,52 +73252,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
             }
             "TOTYPENAME" => {
-                let col_type_lookup = |col_raw: &str| -> Option<String> {
-                    if let Some(types) = ctx
-                        .extras
-                        .as_deref()
-                        .and_then(|e| e.subscript_column_types.as_deref())
-                    {
-                        let low = col_raw.to_ascii_lowercase();
-                        if let Some(ct) = types
-                            .get(&low)
-                            .or_else(|| types.get(low.rsplit('.').next()?))
-                        {
-                            return Some(ct.to_ch_type_str());
-                        }
-                    }
-                    let bare = col_raw.rsplit('.').next().unwrap_or(col_raw).to_ascii_lowercase();
-                    let legacy: Option<String> = match bare.as_str() {
-                        "start_ns" | "end_ns" | "duration_ns" | "input_tokens" | "output_tokens"
-                        | "cache_read_tokens" | "cache_write_tokens" | "reasoning_tokens"
-                        | "total_tokens" | "context_depth" | "step_index" => Some("Int64".into()),
-                        "duration_ms" | "cost_usd" => Some("Float64".into()),
-                        "trace_id" | "span_id" | "parent_span_id" | "name" | "operation_name"
-                        | "kind" | "provider" | "model" | "status" | "status_message"
-                        | "finish_reason" | "user_id" | "session_id" | "conversation_id"
-                        | "agent_name" | "agent_version" | "tool_name" | "mcp_method"
-                        | "mcp_resource_uri" | "input_text" | "output_text" | "tool_args"
-                        | "tool_result" | "experiment_id" | "dataset_item_id" | "generation_id" => {
-                            Some("String".into())
-                        }
-                        "tags" => Some("Array(String)".into()),
-                        "attributes" => Some("Map(String, Nullable(String))".into()),
-                        _ => None,
-                    };
-                    // A replicated entry applies with the names earlier versions returned.
-                    if crate::storage::custom_tables::ct_int_expr_legacy() {
-                        return legacy;
-                    }
-                    // Span columns report the type Native TCP and HTTP declare for them
-                    // (`known_builtin_column_type`), e.g. `UInt64` for `total_tokens` and
-                    // `DateTime64(9)` for `start_time`. Names that map has no entry for
-                    // (`input_text`) keep the listed type.
-                    if legacy.is_some() || matches!(bare.as_str(), "start_time" | "end_time") {
-                        known_builtin_column_type(Some("spans"), &bare).or(legacy)
-                    } else {
-                        None
-                    }
-                };
+                let col_type_lookup = |col_raw: &str| column_ch_type_name(col_raw, ctx);
                 if let Some(arg) = args.first() {
                     if let Expr::Literal(Literal::Int(i)) = arg {
                         let ty = if (0..=255).contains(i) {
@@ -75996,14 +76171,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 JsonValue::Array(out)
             }
-            "ARRAYFLATTEN" => {
-                // Flatten one level of nested arrays so `Array(Array(Tuple(...)))` (used by FutureAGI
-                // `agent_graph.py`) yields `Array(Tuple(...))` without destroying inner tuple elements!
+            "ARRAYFLATTEN" | ARRAY_FLATTEN_LEVELS => {
+                // A tuple is stored as an array, so the value alone does not show where the nested
+                // arrays end. The static type of the argument does: `Array(Array(Tuple(...)))`
+                // yields `Array(Tuple(...))`, and `Array(Array(Array(Int64)))` yields
+                // `Array(Int64)`. Without a type, one level is flattened.
                 let Some(a) = args.first() else {
                     return JsonValue::Array(Vec::new());
                 };
                 let mark = eval_thread_charged();
-                let outer = json_to_array_elements(&eval_expr(a, row, ctx));
+                let mut outer = json_to_array_elements(&eval_expr(a, row, ctx));
                 let _release = EvalMemReleaseGuard::new(
                     ctx,
                     eval_thread_charged().saturating_sub(mark),
@@ -76011,12 +76188,48 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if ctx.has_eval_error() {
                     return JsonValue::Array(Vec::new());
                 }
+                let nesting = if log_entry_keeps_earlier_sql()
+                    || !outer.iter().any(|el| matches!(el, JsonValue::Array(_)))
+                {
+                    None
+                } else if name == ARRAY_FLATTEN_LEVELS
+                    && let [_, Expr::Literal(Literal::Int(levels)), Expr::Literal(Literal::Bool(tuples))] =
+                        args.as_slice()
+                {
+                    Some((usize::try_from(*levels).unwrap_or(0), *tuples))
+                } else {
+                    static_array_nesting(a, ctx)
+                }
+                .and_then(|(levels, tuples)| {
+                    if !tuples || holds_tuples_at(&outer, levels) {
+                        Some((levels, tuples))
+                    } else {
+                        (levels > 1 && holds_tuples_at(&outer, levels - 1))
+                            .then(|| (levels - 1, true))
+                    }
+                });
+                let split_elements = nesting != Some((1, true));
+                for _ in 2..nesting.map_or(2, |(levels, _)| levels) {
+                    if !ctx.check_limits() {
+                        return JsonValue::Array(Vec::new());
+                    }
+                    if !outer.iter().any(|el| matches!(el, JsonValue::Array(_))) {
+                        break;
+                    }
+                    outer = outer
+                        .into_iter()
+                        .flat_map(|el| match el {
+                            JsonValue::Array(inner) => inner,
+                            other => vec![other],
+                        })
+                        .collect();
+                }
                 let mut out = Vec::new();
                 let mut checked = 0usize;
                 let mut pending_bytes = 0usize;
                 for el in outer {
                     match el {
-                        JsonValue::Array(inner) => {
+                        JsonValue::Array(inner) if split_elements => {
                             for item in inner {
                                 pending_bytes =
                                     pending_bytes.saturating_add(json_value_mem_bytes(&item));
@@ -78499,7 +78712,7 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
             bound.insert(vp.clone(), v.clone());
         }
         let iter_mark = eval_thread_charged();
-        let pred = eval_expr(body, &bound, ctx);
+        let pred = eval_lambda_body(body, &bound, ctx);
         ctx.release_eval_memory(eval_thread_charged().saturating_sub(iter_mark));
         if ctx.has_eval_error() {
             return JsonValue::Object(BTreeMap::new());
@@ -78734,7 +78947,7 @@ fn eval_array_higher_order(
                 eval_thread_charged().saturating_sub(iter_args_mark),
             );
             let iter_mark = eval_thread_charged();
-            let next_acc = eval_expr(body, &bound, ctx);
+            let next_acc = eval_lambda_body(body, &bound, ctx);
             let mut next_charged = eval_thread_charged().saturating_sub(iter_mark);
             if let Some(acc_param) = params.first()
                 && let Some(old_acc) = bound.remove(acc_param)
@@ -78806,7 +79019,7 @@ fn eval_array_higher_order(
             for (p, arr) in params.iter().zip(&arrays) {
                 bound.insert(p.clone(), arr[i].clone());
             }
-            eval_expr(body, &bound, ctx)
+            eval_lambda_body(body, &bound, ctx)
         } else {
             arrays[0][i].clone()
         }
@@ -93088,8 +93301,18 @@ fn eval_agg_expr(
                         lit_args.push(json_to_literal_expr(av));
                     }
                 }
+                let mut synth_name = name.clone();
+                if up_name == "ARRAYFLATTEN"
+                    && let Some(arg) = args.first()
+                {
+                    let (levels, tuples) = static_array_nesting(arg, ctx).unwrap_or((2, false));
+                    synth_name = ARRAY_FLATTEN_LEVELS.into();
+                    lit_args.truncate(1);
+                    lit_args.push(Expr::Literal(Literal::Int(levels as i64)));
+                    lit_args.push(Expr::Literal(Literal::Bool(tuples)));
+                }
                 let synth = Expr::Function {
-                    name: name.clone(),
+                    name: synth_name,
                     args: lit_args,
                 };
                 if synth_temporal.is_empty() && synth_nums.is_empty() {

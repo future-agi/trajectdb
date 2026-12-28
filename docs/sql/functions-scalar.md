@@ -453,7 +453,7 @@ Higher-order array functions accept ClickHouse lambda expressions with either a 
 | **`arrayConcat`** | — | `arrayConcat(a1, a2, ...)` | `Array` | Concatenates multiple arrays into one array. |
 | **`arrayDistinct`** | — | `arrayDistinct(arr)` | `Array` | Removes duplicate elements while preserving first-seen order. |
 | **`arrayCompact`** | — | `arrayCompact(arr)` | `Array` | Collapses consecutive duplicate elements. |
-| **`arrayFlatten`** | — | `arrayFlatten(arr)` | `Array` | Flattens nested arrays recursively into a single 1D array. |
+| **`arrayFlatten`** | — | `arrayFlatten(arr)` | `Array` | Flattens nested arrays recursively into a single 1D array. Tuples stay whole. When the type of `arr` is not known before the query runs, for example inside a lambda, or when a coordinator joins tables across shards, one level is flattened. |
 | **`arraySlice`** | — | `arraySlice(arr, offset [, len])` | `Array` | Extracts a sub-array starting at 1-based `offset` (negative offsets count from end) for `len` elements. |
 | **`arrayPushBack`** | — | `arrayPushBack(arr, val)` | `Array` | Appends `val` to the end of `arr`. |
 | **`arrayPushFront`** | — | `arrayPushFront(arr, val)` | `Array` | Prepends `val` to the start of `arr`. |
