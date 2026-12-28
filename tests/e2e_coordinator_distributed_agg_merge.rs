@@ -4308,4 +4308,3 @@ fn coordinator_simple_merge_alias_of_total_matches_single_node() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
