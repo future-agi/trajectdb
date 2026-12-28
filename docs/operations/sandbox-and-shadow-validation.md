@@ -59,6 +59,8 @@ flowchart TB
 
 `deploy/sandbox/run_full_sandbox_validation.py` spins up a 100% isolated temporary sandbox using your compiled `trajectdb` binary, executes all **7 production readiness gates (Gates A–G) live**, writes structured JSON and Markdown reports, terminates all child process groups (`start_new_session=True` + signal-safe `os.killpg` on `SIGINT`/`SIGTERM`) and temporary directories cleanly on exit, redacts API keys from SQL error strings, and returns exit code `0` **only if every gate passes**.
 
+The servers that the harness starts get a clean environment. TrajectDB settings, object-store addresses and cloud credentials that are exported in the calling shell are not passed on to them; each gate sets what it needs. The same holds for the two nodes of `shadow_cutover_verifier.py --self-test`.
+
 ### Prerequisites & Execution
 
 <!-- illustrative -->
