@@ -599,3 +599,47 @@ fn aggregate_payload_budget_tracks_live_groups_and_limit_winners() {
         assert!(matches!(run(sql, true).0, Err(DbError::QueryCancelled(_))));
     }
 }
+
+#[test]
+fn vectorized_join_governs_live_duplicate_key_probes() {
+    use std::time::{Duration, Instant};
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::DbError;
+
+    let dir = DirGuard(temp_dir("join_limits"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.max_query_ms = Some(10_000);
+    let db = TrajectDb::open(cfg).unwrap();
+    for (table, value) in [("lhs", "v"), ("rhs", "w")] {
+        db.query(&format!("CREATE TABLE {table} (k Int64, {value} Int64) ENGINE = MergeTree ORDER BY k")).unwrap();
+        let rows = (0..65536).map(|i| {
+            [(String::from("k"), JsonValue::Int(1)), (value.to_string(), JsonValue::Int(i))].into()
+        }).collect();
+        db.custom_tables().insert_rows_bulk_no_wal(table, rows).unwrap();
+        db.custom_tables().flush_table(table).unwrap();
+    }
+    let sql = "SELECT a.v, count(), sum(b.w) FROM lhs a INNER JOIN rhs b ON a.k=b.k GROUP BY a.v";
+    let qc = QueryExecutionContext::new(Some(500), 16 << 20, None);
+    let start = Instant::now();
+    let result = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qc);
+    assert!(matches!(result, Err(DbError::ResourceExhausted(_) | DbError::Timeout(_))), "{:?}", result.as_ref().map(|r| r.rows.len()));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| db.query(sql));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) && !worker.is_finished() {
+            let active = db.query("SHOW PROCESSLIST").unwrap();
+            if let Some(id) = active.rows.iter().find_map(|row| {
+                if row.get(2)?.as_str()?.contains("FROM lhs a") { row.first()?.as_str() } else { None }
+            }) {
+                db.query(&format!("KILL QUERY '{id}'")).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(matches!(worker.join().unwrap(), Err(DbError::QueryCancelled(_))));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    });
+}
