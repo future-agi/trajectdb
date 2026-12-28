@@ -269,7 +269,8 @@ type SpanRank = (
     usize,
 );
 
-/// Per-scope query memory guard for multi-part span assembly; disabled inside replicated entries
+/// Per-scope query memory guard: what it reserved is given back when it is dropped, also on an
+/// error. Multi-part span assembly disables it inside replicated entries
 /// (`skip_eval_budget_active()`) so replicas with different flush or merge boundaries never
 /// diverge on memory limits.
 struct PartListBudget<'a> {
@@ -365,6 +366,233 @@ pub(super) fn plan(stmt: &SelectStmt) -> Option<HybridOrderSpec> {
     Some(spec)
 }
 
+/// `true` for a statement that runs directly on this server: not in a Multi-Raft entry, not on a
+/// pool worker that runs a part of one, and not through the replicated-apply entry point. Only
+/// direct reads use the column prefilter and an index that covers a part of the files. An entry
+/// keeps its earlier read at every apply level.
+fn is_direct_read() -> bool {
+    crate::cluster::apply_level::forwarded_apply_level().is_none()
+        && !crate::cluster::apply_level::skip_eval_budget_active()
+}
+
+/// A filtered direct read scores the covered rows that pass the prefilter exactly, without the
+/// index, when there are at most this many of them (or 16 per wanted row, if that is more).
+const EXACT_SURVIVORS: usize = 256;
+/// The most span IDs a filtered direct read hands to the index. With more survivors the covered
+/// files are scored exactly.
+const MAX_ALLOWED_IDS: usize = 65_536;
+/// Budget charge per span ID in the set handed to the index.
+const ALLOWED_ID_BYTES: usize = 64;
+/// The most candidates one index search returns.
+const MAX_INDEX_CANDIDATES: usize = crate::query::cbo::DEFAULT_HYBRID_MAX_OVERFETCH;
+/// Rows of one file read per call after the prefilter. Each call reads the row group directory
+/// once and unpacks each row group it touches once.
+const PREFILTER_READ_ROWS: usize = 8 * 1024;
+
+/// The attached index and the files of the snapshot it covers, for a direct read.
+struct CoveringIndex {
+    ivf: Arc<IvfVectorIndex>,
+    /// `files[i]`: the index holds every vector of its width in `segments[i]`.
+    files: Vec<bool>,
+}
+
+impl CoveringIndex {
+    /// The `count` spans nearest to `qvec`, out of `allowed` if given.
+    fn nearest(
+        &self,
+        qvec: &[f32],
+        (count, nprobe): (usize, usize),
+        allowed: Option<&HashSet<Id>>,
+        qctx: &QueryExecutionContext,
+    ) -> Result<HashSet<Id>> {
+        let (hits, _) = self
+            .ivf
+            .search_with_prefilter_stats_budgeted(qvec, count, nprobe, None, allowed, 4, Some(qctx))?;
+        Ok(hits.into_iter().map(|h| (h.trace_id, h.span_id)).collect())
+    }
+
+    /// Candidate count and probed clusters of the two searches one read may make: 8 candidates
+    /// per wanted row from a quarter of the clusters, then 4 times as much.
+    fn searches(&self, k: usize) -> [(usize, usize); 2] {
+        let nlist = self.ivf.summary().nlist;
+        let len = self.ivf.len() as usize;
+        let first = k.saturating_mul(8).clamp(64, MAX_INDEX_CANDIDATES);
+        let second = first.saturating_mul(4).min(MAX_INDEX_CANDIDATES);
+        [
+            (first.min(len), nlist.div_ceil(4).max(8)),
+            (second.min(len), nlist),
+        ]
+    }
+}
+
+/// Column check compiled from the parts of `WHERE` and the policies that a stored column answers.
+/// It rules out only rows that fail the full check. The caller still checks every row it reads.
+struct Prefilter {
+    pred: VecPred,
+    attrs: Vec<String>,
+    mask: crate::storage::columnar_seg::ColMask,
+}
+
+impl Prefilter {
+    fn new(
+        stmt: &SelectStmt,
+        policies: &[RlsPolicy],
+        extensions: &[BuiltinColumnExtension],
+        ctx: &EvalContext,
+    ) -> Option<Self> {
+        let mut terms = Vec::new();
+        if let Some(w) = &stmt.where_clause {
+            let alias = stmt.from_alias.as_deref();
+            for term in split_and_conjuncts_vec(&where_with_defaults(w, ctx)) {
+                let mut cols = Vec::new();
+                collect_col_refs_deep_expr(&term, &mut cols);
+                if cols.iter().all(|c| prefilter_reads_col(c, alias)) {
+                    terms.push(term);
+                }
+            }
+        }
+        for policy in policies {
+            if prefilter_reads_policy(policy, extensions) {
+                terms.push(Expr::Binary {
+                    left: Box::new(Expr::Column(policy.filter_column.clone())),
+                    op: BinOp::Eq,
+                    right: Box::new(Expr::Literal(Literal::Str(policy.filter_value.clone()))),
+                });
+            }
+        }
+        let mut attrs = Vec::new();
+        let pred = extract_pushable_vec_pred_excluding(
+            combine_predicates(BinOp::And, terms).as_ref(),
+            &mut attrs,
+            Some(ctx),
+            &prefilter_unsafe_span_ext_cols(extensions),
+        )?;
+        let mut mask = crate::storage::columnar_seg::ColMask::default();
+        collect_vec_pred_col_mask(&pred, &mut mask);
+        Some(Self { pred, attrs, mask })
+    }
+
+    /// The live rows of `seg` that may pass, in order. `None` when the columns of this file
+    /// cannot rule out any row.
+    fn rows(&self, seg: &ColumnarSegment) -> Result<Option<Vec<u32>>> {
+        eval_seg_prefilter_rows(seg, Some(&self.pred), &self.attrs, self.mask, None)
+    }
+}
+
+/// Whether the prefilter reads the `WHERE` column `col` as the row check does. The prefilter
+/// looks only at the last part of a dotted name, so it would compare the field `name` inside a
+/// tool result (`tool_result.name`) with the name of the span. Only a plain column, also behind
+/// the table name or alias, and an entry of an attribute map are safe.
+fn prefilter_reads_col(col: &str, alias: Option<&str>) -> bool {
+    let low = col.to_ascii_lowercase();
+    if !low.contains('.') {
+        return true;
+    }
+    let alias = alias.map(str::to_ascii_lowercase);
+    if alias
+        .as_deref()
+        .is_some_and(|a| is_attr_map_col(a) || is_core_payload_col_name(a))
+    {
+        // `FROM spans AS attributes`: the first part can be the alias or the column.
+        return false;
+    }
+    let after = |table: &str| low.strip_prefix(table).and_then(|r| r.strip_prefix('.'));
+    let bare = alias
+        .as_deref()
+        .and_then(after)
+        .or_else(|| after("spans"))
+        .unwrap_or(&low);
+    match bare.split_once('.') {
+        None => true,
+        Some((map, _)) => is_attr_map_col(map),
+    }
+}
+
+/// Whether comparing the stored column with the policy's value keeps every row the policy lets
+/// through. The policy check compares the exact text of the value in the row, and looks a column
+/// that is not a span column up in the attributes in any letter case.
+fn prefilter_reads_policy(policy: &RlsPolicy, extensions: &[BuiltinColumnExtension]) -> bool {
+    let col = policy.filter_column.as_str();
+    let value = policy.filter_value.as_str();
+    if value.eq_ignore_ascii_case("NULL")
+        || extensions.iter().any(|ext| ext.name.eq_ignore_ascii_case(col))
+    {
+        return false;
+    }
+    match col {
+        "user_id" | "model" | "provider" | "agent_name" | "tool_name" | "experiment_id"
+        | "generation_id" => true,
+        "project_id" | "org_id" | "workspace_id" | "environment" | "prompt_name"
+        | "prompt_version" | "trace_name" => {
+            parse_comparison_number(value).is_none() && !is_json_composite_literal(value)
+        }
+        _ => false,
+    }
+}
+
+/// Rows of covered files that the prefilter let through, by file.
+struct Survivors<'a> {
+    rows: HashMap<usize, Vec<u32>>,
+    mem: PartListBudget<'a>,
+}
+
+/// The spans of the covered files that a direct read asks the index about.
+enum IndexScope {
+    /// Every live row of the covered files may pass.
+    EveryRow,
+    /// Only these can pass.
+    Spans(HashSet<Id>),
+}
+
+impl IndexScope {
+    fn allowed(&self) -> Option<&HashSet<Id>> {
+        match self {
+            Self::EveryRow => None,
+            Self::Spans(ids) => Some(ids),
+        }
+    }
+}
+
+/// The part of a snapshot one [`Snapshot::scan`] reads.
+#[derive(Clone, Copy, Default)]
+enum Files<'a> {
+    /// Every file and the memtable.
+    #[default]
+    All,
+    /// The marked files.
+    Covered(&'a [bool]),
+    /// The files that are not marked, and the memtable.
+    Uncovered(&'a [bool]),
+}
+
+impl Files<'_> {
+    fn has_segment(self, seg_num: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Covered(files) => files[seg_num],
+            Self::Uncovered(files) => !files[seg_num],
+        }
+    }
+
+    fn has_memtable(self) -> bool {
+        !matches!(self, Self::Covered(_))
+    }
+}
+
+/// What one [`Snapshot::scan`] reads and what it leaves out.
+#[derive(Clone, Copy, Default)]
+struct Scan<'a> {
+    files: Files<'a>,
+    hints: Option<&'a PushdownHints>,
+    /// Read only these spans. The index that named them covers every file of the scan.
+    candidates: Option<&'a HashSet<Id>>,
+    /// Leave out file rows this rules out.
+    prefilter: Option<&'a Prefilter>,
+    /// Answers of `prefilter` that are known already, by file.
+    survivors: Option<&'a HashMap<usize, Vec<u32>>>,
+    skip_singles: bool,
+}
+
 pub(super) struct Snapshot {
     segments: Vec<Arc<ColumnarSegment>>,
     mem: Vec<Arc<Span>>,
@@ -373,7 +601,13 @@ pub(super) struct Snapshot {
     lww_tombstones: crate::engine::LwwTombstoneSnapshot,
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
+    /// The attached index for a replicated entry below the level that reads the rows. It covers
+    /// every file, and the memtable is empty.
     ivf: Option<Arc<IvfVectorIndex>>,
+    /// The attached index for a direct read. It covers at least one file.
+    index: Option<CoveringIndex>,
+    /// [`is_direct_read`] when the snapshot was taken.
+    direct: bool,
     write_order: bool,
     /// Newest-first physical positions for each live multi-part span assembled during `query`.
     parts: Vec<Vec<Position>>,
@@ -969,9 +1203,26 @@ impl Snapshot {
         } else {
             None
         };
+        let direct = is_direct_read();
+        let index = if direct && !lww && spec.kind == HybridQueryKind::VectorOnly {
+            guard.indexes.read().ok().and_then(|idx| {
+                let ivf = idx.ivf_vector.as_ref()?;
+                let files: Vec<bool> = segments
+                    .iter()
+                    .map(|s| idx.ivf_covered_segments.contains(&s.zonemap.segment_id))
+                    .collect();
+                files.contains(&true).then(|| CoveringIndex {
+                    ivf: Arc::clone(ivf),
+                    files,
+                })
+            })
+        } else {
+            None
+        };
         let skip_local_index = crate::cluster::apply_level::forwarded_apply_level()
             .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS);
-        let ivf = if !skip_local_index
+        let ivf = if !direct
+            && !skip_local_index
             && !lww
             && mem.is_empty()
             && spec.kind == HybridQueryKind::VectorOnly
@@ -1010,6 +1261,8 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
+            index,
+            direct,
             write_order: guard.columnar.write_order(),
             parts: Vec::new(),
             part_batches: Vec::new(),
@@ -1117,16 +1370,41 @@ impl Snapshot {
         Ok(batches)
     }
 
-    /// The segment iterator skips deleted spans. Track physical positions for
-    /// point reads and use the segment ID (not iteration order) for LWW.
+    /// Read every file and the memtable, without the column prefilter.
     fn visit(
         &self,
         hints: Option<&PushdownHints>,
-        candidates: Option<&HashSet<Id>>,
         skip_singles: bool,
+        qctx: &QueryExecutionContext,
+        f: impl FnMut(Position, Span) -> Result<()>,
+    ) -> Result<usize> {
+        self.scan(
+            Scan {
+                hints,
+                skip_singles,
+                ..Scan::default()
+            },
+            qctx,
+            f,
+        )
+    }
+
+    /// The segment iterator skips deleted spans. Track physical positions for
+    /// point reads and use the segment ID (not iteration order) for LWW.
+    fn scan(
+        &self,
+        scan: Scan<'_>,
         qctx: &QueryExecutionContext,
         mut f: impl FnMut(Position, Span) -> Result<()>,
     ) -> Result<usize> {
+        let Scan {
+            files,
+            hints,
+            candidates,
+            prefilter,
+            survivors,
+            skip_singles,
+        } = scan;
         let mut scanned = 0;
         let has_parts = !self.parts.is_empty();
         let mut touched_segs = if has_parts {
@@ -1136,6 +1414,9 @@ impl Snapshot {
         };
         if !skip_singles {
             for (seg_num, seg) in self.segments.iter().enumerate() {
+                if !files.has_segment(seg_num) {
+                    continue;
+                }
                 qctx.check()?;
                 // trust a legacy segment's zone map only after its whole-file CRC.
                 seg.verify_legacy_crc_before_prune()?;
@@ -1150,8 +1431,8 @@ impl Snapshot {
                     // Fully covered IVF search: verify only matching identities.
                     // Keep the row buffer bounded even if many rows share a trace.
                     use crate::storage::columnar_seg::ColMask;
-                    let bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
-                    qctx.reserve_memory(bytes)?;
+                    let mut id_mem = PartListBudget::new(qctx, true);
+                    id_mem.reserve((seg.zonemap.row_count as usize).saturating_mul(24))?;
                     let cols =
                         seg.read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
                     let traces = cols
@@ -1184,7 +1465,41 @@ impl Snapshot {
                             f((seg_num, row as usize), sp)?;
                         }
                     }
-                    qctx.release_memory(bytes);
+                    continue;
+                }
+                let checked;
+                let rows = if let Some(known) = survivors.and_then(|s| s.get(&seg_num)) {
+                    Some(known)
+                } else if let Some(prefilter) = prefilter {
+                    checked = prefilter.rows(seg)?;
+                    checked.as_ref()
+                } else {
+                    None
+                };
+                if let Some(rows) = rows {
+                    let per_read = if seg.has_row_groups() {
+                        PREFILTER_READ_ROWS
+                    } else {
+                        rows.len().max(1)
+                    };
+                    for part in rows.chunks(per_read) {
+                        qctx.check()?;
+                        let part: Vec<usize> = part.iter().map(|&r| r as usize).collect();
+                        let mut read = 0usize;
+                        let mut outcome = Ok(());
+                        seg.visit_live_span_rows(&part, |row, sp| {
+                            read += 1;
+                            if outcome.is_ok() {
+                                outcome = f((seg_num, row), sp);
+                            }
+                        })?;
+                        outcome?;
+                        if read != part.len() {
+                            return Err(DbError::Corruption(
+                                "prefiltered span row count mismatch".into(),
+                            ));
+                        }
+                    }
                     continue;
                 }
                 let mut row = 0;
@@ -1200,9 +1515,11 @@ impl Snapshot {
                     Ok(true)
                 })?;
             }
-            for (i, sp) in self.mem.iter().enumerate() {
-                qctx.check()?;
-                f((self.segments.len(), i), (**sp).clone())?;
+            if files.has_memtable() {
+                for (i, sp) in self.mem.iter().enumerate() {
+                    qctx.check()?;
+                    f((self.segments.len(), i), (**sp).clone())?;
+                }
             }
         }
         if has_parts {
@@ -1307,6 +1624,106 @@ impl Snapshot {
         })
     }
 
+    /// The spans of the covered files that a direct read of the top `k` asks the index about, or
+    /// `None` to score these files exactly. The rows `prefilter` let through are kept in
+    /// `survivors` for the exact read. `mem` pays for the returned set.
+    #[allow(clippy::too_many_arguments)]
+    fn index_scope(
+        &self,
+        index: &CoveringIndex,
+        metric: VectorDistanceOp,
+        dim: usize,
+        k: usize,
+        filtered: bool,
+        hints: &PushdownHints,
+        prefilter: Option<&Prefilter>,
+        survivors: &mut Survivors<'_>,
+        mem: &mut PartListBudget<'_>,
+    ) -> Result<Option<IndexScope>> {
+        use crate::storage::columnar_seg::ColMask;
+        use crate::storage::vector::DistanceMetric;
+        let desired = match metric {
+            VectorDistanceOp::Cosine => DistanceMetric::Cosine,
+            VectorDistanceOp::L2 => DistanceMetric::L2,
+            VectorDistanceOp::Dot => DistanceMetric::Dot,
+        };
+        if index.ivf.dim() != dim
+            || index.ivf.is_empty()
+            || index.ivf.summary().metric != desired
+            || k > MAX_INDEX_CANDIDATES
+        {
+            return Ok(None);
+        }
+        // The covered files that can hold a row that passes, and whether `survivors` lists its rows.
+        let mut read: Vec<(usize, bool)> = Vec::new();
+        let mut total = 0usize;
+        let mut every_row = true;
+        for (seg_num, seg) in self.segments.iter().enumerate() {
+            if !index.files[seg_num] {
+                continue;
+            }
+            mem.qctx.check()?;
+            // Trust a legacy segment's zone map only after its whole-file CRC.
+            seg.verify_legacy_crc_before_prune()?;
+            let live = seg.live_row_count() as usize;
+            if !segment_may_match(&seg.zonemap, hints, true) {
+                every_row &= live == 0;
+                continue;
+            }
+            let rows = match prefilter {
+                Some(p) => p.rows(seg)?,
+                None => None,
+            };
+            let passed = rows.as_ref().map_or(live, Vec::len);
+            total = total.saturating_add(passed);
+            if filtered && total > MAX_ALLOWED_IDS {
+                return Ok(None);
+            }
+            every_row &= passed == live;
+            read.push((seg_num, rows.is_some()));
+            if let Some(rows) = rows {
+                if survivors.mem.reserve(rows.len().saturating_mul(4)).is_err() {
+                    return Ok(None);
+                }
+                survivors.rows.insert(seg_num, rows);
+            }
+        }
+        if total < k || (filtered && total <= k.saturating_mul(16).max(EXACT_SURVIVORS)) {
+            return Ok(None);
+        }
+        if every_row {
+            return Ok(Some(IndexScope::EveryRow));
+        }
+        if mem.reserve(total.saturating_mul(ALLOWED_ID_BYTES)).is_err() {
+            return Ok(None);
+        }
+        let mut allowed = HashSet::with_capacity(total);
+        for (seg_num, listed) in read {
+            mem.qctx.check()?;
+            let seg = &self.segments[seg_num];
+            let id_bytes = (seg.zonemap.row_count as usize).saturating_mul(24);
+            if mem.reserve(id_bytes).is_err() {
+                return Ok(None);
+            }
+            let cols = seg.read_projected_columns(ColMask(ColMask::TRACE_ID | ColMask::SPAN_ID))?;
+            let (Some(traces), Some(spans)) = (cols.trace_ids.as_deref(), cols.span_ids.as_deref())
+            else {
+                return Err(DbError::Corruption("missing span id columns".into()));
+            };
+            let id = |row: usize| Some((*traces.get(row)?, *spans.get(row)?));
+            if listed {
+                let rows = survivors.rows.get(&seg_num).into_iter().flatten();
+                allowed.extend(rows.filter_map(|&row| id(row as usize)));
+            } else {
+                let rows = (0..traces.len()).filter(|&row| !seg.is_row_deleted(row));
+                allowed.extend(rows.filter_map(id));
+            }
+            mem.release(id_bytes);
+        }
+        Ok(Some(IndexScope::Spans(allowed)))
+    }
+
+    /// Candidates for a replicated entry that still reads the attached index.
     fn indexed_candidates(
         &self,
         metric: VectorDistanceOp,
@@ -1408,7 +1825,7 @@ impl Snapshot {
         if self.lww {
             let mut raw_parts: HashMap<SpanLwwKey, (usize, Vec<(SpanRank, Position)>)> =
                 HashMap::new();
-            self.visit(None, None, false, qctx, |pos, sp| {
+            self.visit(None, false, qctx, |pos, sp| {
                 let key = sp.lww_key();
                 let rank = self.rank(pos, &sp);
                 let partial = join_parts && !rank.1 && sp.has_incomplete_partial_mask();
@@ -1587,7 +2004,7 @@ impl Snapshot {
         // Corpus statistics are computed before the WHERE restriction, but
         // only over spans visible under the caller's policies.
         if let (Some(p), Some(acc)) = (&parsed, &mut stats) {
-            self.visit(None, None, skip_singles, qctx, |pos, mut sp| {
+            self.visit(None, skip_singles, qctx, |pos, mut sp| {
                 if !live(pos, &sp) {
                     return Ok(());
                 }
@@ -1636,11 +2053,24 @@ impl Snapshot {
         let check_vector_widths =
             !crate::cluster::apply_level::legacy_vector_width_mismatch_active();
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
+        // Not with several stored versions of a span: there the exact read stays as it is.
+        let prefilter = (self.direct && !self.lww && need_row)
+            .then(|| Prefilter::new(stmt, policies, extensions, ctx))
+            .flatten();
         let visible_matched_width = std::cell::Cell::new(0usize);
         let visible_mismatched_rows = std::cell::Cell::new(0usize);
         let visible_mismatched_widths =
             std::cell::RefCell::new(std::collections::BTreeSet::<usize>::new());
         let record_width_stats = std::cell::Cell::new(check_vector_widths);
+        // A direct read computes the distance only for a row that passes the policies and `WHERE`.
+        // An entry computes it first: below the level that checks widths, a row without a distance
+        // is skipped before `WHERE` can fail on it.
+        let distance_last = self.direct && check_vector_widths;
+        let distance = |sp: &Span| {
+            sp.embedding
+                .as_deref()
+                .and_then(|e| exact_vector_distance(e, qvec, metric))
+        };
         // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
         // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
         let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
@@ -1652,10 +2082,7 @@ impl Snapshot {
                 .as_deref()
                 .filter(|e| !e.is_empty())
                 .map(<[f32]>::len);
-            let dist = sp
-                .embedding
-                .as_deref()
-                .and_then(|e| exact_vector_distance(e, qvec, metric));
+            let mut dist = if distance_last { None } else { distance(&*sp) };
             if parsed.is_none()
                 && dist.is_none()
                 && !nulls_first
@@ -1668,23 +2095,27 @@ impl Snapshot {
             } else {
                 0
             };
-            qctx.reserve_memory(bytes)?;
+            let mut row_mem = PartListBudget::new(qctx, true);
+            row_mem.reserve(bytes)?;
             let pass = if need_row {
                 let row = filtered_row(&mut *sp);
                 let row_bytes = estimate_rowmap_bytes(&row);
-                qctx.reserve_memory(row_bytes)?;
+                row_mem.reserve(row_bytes)?;
                 let pass = row_satisfies_rls(&row, policies)
                     && stmt
                         .where_clause
                         .as_ref()
                         .is_none_or(|w| eval_bool(w, &row, ctx));
-                qctx.release_memory(row_bytes);
+                row_mem.release(row_bytes);
                 pass
             } else {
                 true
             };
             if let Some(error) = ctx.take_eval_error() {
                 return Err(error);
+            }
+            if distance_last && pass {
+                dist = distance(&*sp);
             }
             if pass
                 && record_width_stats.get()
@@ -1699,7 +2130,6 @@ impl Snapshot {
                 }
             }
             if parsed.is_none() && dist.is_none() && !nulls_first {
-                qctx.release_memory(bytes);
                 return Ok(None);
             }
             let mut score = None;
@@ -1710,8 +2140,13 @@ impl Snapshot {
                 }
                 doc.prefix_dfs.clear();
             }
-            qctx.release_memory(bytes);
             Ok(pass.then_some((score, dist.map(f64::from))))
+        };
+        let filtered_scan = Scan {
+            hints: Some(&hints),
+            prefilter: prefilter.as_ref(),
+            skip_singles,
+            ..Scan::default()
         };
         let mut windowed = None;
         // `RRF` first keeps only a window of each leg ([`RrfWindows`]) and falls back to fusing
@@ -1731,7 +2166,7 @@ impl Snapshot {
             && let Some(mut fusion) =
                 RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
         {
-            let first = self.visit(Some(&hints), None, skip_singles, qctx, |pos, mut sp| {
+            let first = self.scan(filtered_scan, qctx, |pos, mut sp| {
                 let id = (sp.trace_id, sp.span_id);
                 if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                     fusion.observe(id, pos, score, dist, qctx)?;
@@ -1753,7 +2188,7 @@ impl Snapshot {
             if fusion.needs_count() {
                 record_width_stats.set(false);
                 fusion.start_count(qctx)?;
-                self.visit(Some(&hints), None, skip_singles, qctx, |pos, mut sp| {
+                self.scan(filtered_scan, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if let Some((score, dist)) = eval_row(pos, &mut sp)? {
                         fusion.count(id, score, dist, qctx)?;
@@ -1786,6 +2221,97 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
+            // A direct read asks the index about the files it covers. The answer counts only when
+            // `k` rows the index named pass every check: then a covered row it did not name is
+            // farther away than all of them, as far as the index ranks right. Rows of the
+            // memtable and of other files do not count. They are always read, below.
+            let mut rest = filtered_scan;
+            let mut covered_scanned = 0usize;
+            let mut scope_mem = PartListBudget::new(qctx, true);
+            let mut survivors = Survivors {
+                rows: HashMap::new(),
+                mem: PartListBudget::new(qctx, true),
+            };
+            if let Some(index) = &self.index
+                && !nulls_first
+                && stmt.order_by.len() == 1
+                // The second search and the exact read check `WHERE` again.
+                && !stmt
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(expr_contains_volatile_function)
+                && let Some(scope) = self.index_scope(
+                    index,
+                    metric,
+                    qvec.len(),
+                    k,
+                    need_row,
+                    &hints,
+                    prefilter.as_ref(),
+                    &mut survivors,
+                    &mut scope_mem,
+                )?
+            {
+                // Such a read did not ask the index before and needed less memory.
+                let was_exact =
+                    need_row || !self.mem.is_empty() || index.files.contains(&false);
+                for search in index.searches(k) {
+                    let mut hits_mem = PartListBudget::new(qctx, true);
+                    let mut named = 0usize;
+                    let attempt = hits_mem
+                        .reserve(search.0.saturating_mul(128))
+                        .and_then(|()| index.nearest(qvec, search, scope.allowed(), qctx))
+                        .and_then(|ids| {
+                            if ids.len() < k {
+                                return Ok(0);
+                            }
+                            let covered = Scan {
+                                files: Files::Covered(&index.files),
+                                hints: Some(&hints),
+                                candidates: Some(&ids),
+                                ..Scan::default()
+                            };
+                            self.scan(covered, qctx, |pos, mut sp| {
+                                let id = (sp.trace_id, sp.span_id);
+                                if let Some((_, Some(value))) = eval_row(pos, &mut sp)? {
+                                    named += 1;
+                                    let hit = Hit {
+                                        value,
+                                        id,
+                                        pos,
+                                        span_first: false,
+                                        raw_span_id: None,
+                                    };
+                                    retain(&mut vectors, hit, cap, qctx, &mut vectors_charged)?;
+                                }
+                                Ok(())
+                            })
+                        });
+                    let ask_again = match attempt {
+                        Ok(scanned) if named >= k => {
+                            covered_scanned = scanned;
+                            index_answered = true;
+                            qctx.exec_stats.note_vector_index_answer();
+                            rest.files = Files::Uncovered(&index.files);
+                            break;
+                        }
+                        Ok(_) => true,
+                        Err(DbError::ResourceExhausted(_)) if was_exact => false,
+                        Err(error) => return Err(error),
+                    };
+                    qctx.release_memory(vectors_charged);
+                    vectors_charged = 0;
+                    vectors.clear();
+                    visible_matched_width.set(0);
+                    visible_mismatched_rows.set(0);
+                    visible_mismatched_widths.borrow_mut().clear();
+                    if !ask_again {
+                        break;
+                    }
+                }
+            }
+            drop(scope_mem);
+            rest.survivors = Some(&survivors.rows);
             let mut restrict = if !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
@@ -1796,7 +2322,11 @@ impl Snapshot {
                 None
             };
             let scanned = loop {
-                let scanned = self.visit(Some(&hints), restrict.as_ref(), skip_singles, qctx, |pos, mut sp| {
+                let restricted = Scan {
+                    candidates: restrict.as_ref(),
+                    ..rest
+                };
+                let scanned = self.scan(restricted, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if restrict.as_ref().is_some_and(|ids| !ids.contains(&id)) {
                         return Ok(());
@@ -1860,6 +2390,8 @@ impl Snapshot {
                 visible_mismatched_widths.borrow_mut().clear();
                 restrict = None;
             };
+            let scanned = scanned + covered_scanned;
+            drop(survivors);
             let mut ranked = Vec::new();
             if parsed.is_some() {
                 let fuse_bytes = (vectors.len() + lexical.len()).saturating_mul(192);
@@ -3085,6 +3617,140 @@ mod rrf_window_tests {
         drop(db_b);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// A replicated entry reads every row, at every level, when the index covers only a part of
+    /// the rows or the statement has a WHERE clause. Only a direct read asks the index then.
+    #[test]
+    fn entry_levels_1_2_3_keep_current_vector_path() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vec_entry_path_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let span = |i: usize| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("sp_{i:03}"),
+            start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + (i as u64) * 1_000,
+            embedding: Some(vec![1.0, (i as f32) * 0.02, 0.0, 0.0]),
+            ..Span::default()
+        };
+        // The index holds a far vector for the nearest span, so a read that asks the index
+        // misses `sp_000`.
+        let mut items = Vec::new();
+        for i in 0..300usize {
+            let sp = span(i);
+            items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: if i == 0 {
+                    vec![-1.0, 0.0, 0.0, 0.0]
+                } else {
+                    sp.embedding.clone().unwrap()
+                },
+                tenant_id: String::new(),
+            });
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let read = |filter: &str| {
+            format!("SELECT name FROM spans {filter} ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 2")
+        };
+        let direct = |filter: &str| {
+            let qctx = QueryExecutionContext::default();
+            let stmt = crate::query::parser::parse_query(&read(filter)).unwrap();
+            let res = crate::query::executor::execute_statement_with_ctx(
+                &db,
+                stmt,
+                None,
+                "__default__",
+                &qctx,
+            )
+            .unwrap();
+            let names: Vec<String> = res
+                .rows
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            (names, qctx.exec_stats.vector_index_answers())
+        };
+        let mut raft_index = 100u64;
+        let mut left_by_entry = |filter: &str, level: u32| {
+            raft_index += 1;
+            let table = format!("t{raft_index}");
+            db.query(&format!(
+                "CREATE TABLE {table} (name String) ENGINE = MergeTree ORDER BY name"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {table} (name) VALUES ('sp_000'), ('sp_001'), ('sp_002')"
+            ))
+            .unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, raft_index, || {
+                let _level = ApplyLevelScope::enter(level);
+                let sql = format!("DELETE FROM {table} WHERE name IN ({})", read(filter));
+                db.query_as_role_replicated_apply(&sql, None).unwrap();
+            });
+            let left = db
+                .query(&format!("SELECT name FROM {table} ORDER BY name"))
+                .unwrap();
+            let left: Vec<String> = left
+                .rows
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            left
+        };
+
+        let filter = "WHERE name != 'nope'";
+        let missed = (vec!["sp_001".to_string(), "sp_002".to_string()], 1);
+        assert_eq!(direct(filter), missed);
+        for level in 1..=3u32 {
+            assert_eq!(left_by_entry(filter, level), ["sp_002"], "WHERE, level {level}");
+        }
+        // Every file is covered, the memtable is empty and there is no WHERE: below level 3 the
+        // entry asks the index, as before.
+        for (level, left) in [(1u32, "sp_000"), (2, "sp_000"), (3, "sp_002")] {
+            assert_eq!(left_by_entry("", level), [left], "level {level}");
+        }
+
+        // A newer span in the memtable, then in a file of its own.
+        db.ingest_span(span(900)).unwrap();
+        for place in ["memtable", "own file"] {
+            for filter in ["", filter] {
+                assert_eq!(direct(filter), missed, "{place} {filter}");
+                for level in 1..=3u32 {
+                    assert_eq!(
+                        left_by_entry(filter, level),
+                        ["sp_002"],
+                        "{place} {filter}, level {level}"
+                    );
+                }
+            }
+            db.flush().unwrap();
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
