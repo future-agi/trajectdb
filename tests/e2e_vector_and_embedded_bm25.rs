@@ -1863,9 +1863,12 @@ fn branch_vector_and_rrf_use_the_selected_snapshot() {
     let db = TrajectDb::open(cfg).unwrap();
     db.query("CREATE BRANCH alt").unwrap();
     let tenant = db.list_branches(None).into_iter().find(|b| b.name == "alt").unwrap().tenant_id;
+    // The overlay replaces the same logical span, leaving a single visible row.
+    let trace_id = TraceId::new_random();
+    let span_id = SpanId::new_random();
     let span = |name: &str| Span {
-        trace_id: TraceId::new_random(),
-        span_id: SpanId::new_random(),
+        trace_id,
+        span_id,
         name: name.to_string(),
         output_text: "needle".into(),
         embedding: Some(vec![1., 0., 0., 0.]),
@@ -1900,8 +1903,8 @@ fn branch_vector_and_rrf_use_the_selected_snapshot() {
         let plain = query("");
         let explicit = query("BRANCH 'alt'");
         assert_eq!(db.query(&plain).unwrap().rows[0][0].as_str(), Some("main_row"));
-        let expected = db.query("SELECT name FROM spans BRANCH 'alt' WHERE name = 'branch_row'").unwrap().rows;
-        assert_eq!(expected.len(), 1);
+        let expected = db.query("SELECT name FROM spans BRANCH 'alt'").unwrap().rows;
+        assert_eq!(expected, vec![vec![JsonValue::String("branch_row".into())]]);
         assert_eq!(db.query(&explicit).unwrap().rows, expected);
         assert_eq!(db.query_as_role_on_branch(&plain, Some("alt"), None).unwrap().rows, expected);
         for result in [
