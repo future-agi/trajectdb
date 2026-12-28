@@ -23225,8 +23225,15 @@ impl CustomTableStore {
             .map(|idx| state.schema.columns[idx].name.clone())
             .unwrap_or_else(|| order_col.to_string());
 
-        // Fallback cleanly for uncompacted LWW tables or undeclared extra order columns.
-        if need_lww || order_col_idx.is_none() {
+        let wide_temporal_read = !legacy_ct_temporal_apply()
+            && crate::query::executor::is_direct_read_context()
+            && order_tkind.can_exceed_i64_ns();
+        let temporal_needs_wide = wide_temporal_read
+            && order_col_idx.is_some_and(|idx| !temporal_order_proven_i64_ns(state, idx, order_tkind));
+
+        // Fallback cleanly for uncompacted LWW tables, undeclared extra order columns, or
+        // temporal columns whose values are not proven within signed 64-bit nanoseconds.
+        if need_lww || order_col_idx.is_none() || temporal_needs_wide {
             drop(guard);
             let mut ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
                 let mut v = nc.to_vec();
@@ -23259,7 +23266,10 @@ impl CustomTableStore {
                     .get(&order_canonical_name)
                     .unwrap_or(&JsonValue::Null);
                 key_batch = key_batch.saturating_add(48 + estimate_json_val_bytes_depth(v, 0));
-                keyed.push((TopKKey::from_json(v, order_tkind, order_wide), idx));
+                keyed.push((
+                    TopKKey::from_json_read(v, order_tkind, order_wide, wide_temporal_read),
+                    idx,
+                ));
             }
             if key_batch > 0 {
                 key_mem.reserve(key_batch)?;
@@ -25753,8 +25763,19 @@ impl CustomTableStore {
             ord_col_indices.push(idx);
         }
 
-        // Clean fallback for uncompacted LWW tables or undeclared extra order columns.
-        if need_lww || ord_col_indices.iter().any(Option::is_none) {
+        let wide_temporal_read = !legacy_ct_temporal_apply()
+            && crate::query::executor::is_direct_read_context();
+        let temporal_needs_wide = wide_temporal_read
+            && ord_col_indices
+                .iter()
+                .zip(ord_temporal_kinds.iter())
+                .any(|(idx_opt, &tkind)| {
+                    idx_opt.is_some_and(|idx| !temporal_order_proven_i64_ns(state, idx, tkind))
+                });
+
+        // Clean fallback for uncompacted LWW tables, undeclared extra order columns, or
+        // temporal order columns whose values are not proven within signed 64-bit nanoseconds.
+        if need_lww || ord_col_indices.iter().any(Option::is_none) || temporal_needs_wide {
             drop(guard);
             let ext_needed: Option<Vec<String>> = needed_cols.map(|nc| {
                 let mut v = nc.to_vec();
@@ -25791,7 +25812,12 @@ impl CustomTableStore {
                     .map(|((cname, &tkind), &wide)| {
                         let v = r.get(cname).unwrap_or(&JsonValue::Null);
                         row_bytes = row_bytes.saturating_add(estimate_json_val_bytes_depth(v, 0));
-                        TopKKey::from_json(v, tkind, wide)
+                        TopKKey::from_json_read(
+                            v,
+                            tkind,
+                            wide,
+                            wide_temporal_read && tkind.can_exceed_i64_ns(),
+                        )
                     })
                     .collect();
                 key_batch = key_batch.saturating_add(row_bytes);
@@ -63570,10 +63596,141 @@ impl CtTemporalKind {
         crate::query::executor::parse_iso_str_to_unix_ns_signed(t)
     }
 
+    /// Returns `true` when this declared temporal type can store valid instants outside
+    /// signed 64-bit Unix nanoseconds (before 1677-09-21 or after 2262-04-11).
+    #[inline]
+    pub(crate) fn can_exceed_i64_ns(self) -> bool {
+        !matches!(self, Self::None | Self::DateTimePrec(7..=9))
+    }
+
+    /// Checked signed `i128` nanosecond conversion for direct-read sorting and extrema.
+    #[inline]
+    pub(crate) fn i64_to_ns_i128(self, v: i64) -> Option<i128> {
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if v.unsigned_abs() < 10_000_000 {
+                    i128::from(v).checked_mul(86_400_000_000_000)
+                } else {
+                    Some(i128::from(scale_epoch_4band_signed(v)))
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(i128::from(v)),
+            Self::DateTimePrec(p) => {
+                let factor = 10_i128.pow(9 - u32::from(p));
+                i128::from(v).checked_mul(factor)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn u64_to_ns_i128(self, u: u64) -> Option<i128> {
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if u < 10_000_000 {
+                    i128::from(u).checked_mul(86_400_000_000_000)
+                } else {
+                    epoch_u64_to_ns(u).map(i128::from)
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(i128::from(u)),
+            Self::DateTimePrec(p) => {
+                let factor = 10_i128.pow(9 - u32::from(p));
+                i128::from(u).checked_mul(factor)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn f64_to_ns_i128(self, f: f64) -> Option<i128> {
+        if !f.is_finite() {
+            return None;
+        }
+        match self {
+            Self::None => None,
+            Self::DateDays => {
+                if f.abs() < 10_000_000.0 {
+                    let scaled = f * 86_400_000_000_000.0;
+                    if scaled.is_finite() {
+                        Some(scaled.trunc() as i128)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.f64_to_ns_signed(f).map(i128::from)
+                }
+            }
+            Self::DateTimePrec(7..=9) => Some(f.trunc() as i128),
+            Self::DateTimePrec(p) => {
+                let factor = 10_f64.powi(9 - i32::from(p));
+                let scaled = f * factor;
+                if scaled.is_finite() {
+                    Some(scaled.trunc() as i128)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn str_to_ns_i128(self, s: &str) -> Option<i128> {
+        if !self.is_temporal() {
+            return None;
+        }
+        let t = s.trim();
+        if !t.is_empty()
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.starts_with('-')
+                    && t.len() > 1
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())))
+        {
+            if let Ok(i) = t.parse::<i64>() {
+                return self.i64_to_ns_i128(i);
+            }
+            if let Ok(u) = t.parse::<u64>() {
+                return self.u64_to_ns_i128(u);
+            }
+            if let Ok(wide) = t.parse::<i128>() {
+                return Some(wide);
+            }
+        }
+        crate::query::executor::parse_iso_str_to_unix_ns_i128(t)
+    }
+
+    #[inline]
+    pub(crate) fn json_to_ns_i128(self, v: &JsonValue) -> Option<i128> {
+        if !self.is_temporal() {
+            return None;
+        }
+        match v {
+            JsonValue::Int(i) => self.i64_to_ns_i128(*i),
+            JsonValue::UInt(u) => self.u64_to_ns_i128(*u),
+            JsonValue::Float(f) => self.f64_to_ns_i128(*f),
+            JsonValue::String(s) => self.str_to_ns_i128(s),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn cmp_str_bytes(self, a: &[u8], b: &[u8]) -> Ordering {
         if legacy_ct_temporal_apply() || !self.is_temporal() {
             return a.cmp(b);
+        }
+        if crate::query::executor::is_direct_read_context() {
+            let na = std::str::from_utf8(a)
+                .ok()
+                .and_then(|s| self.str_to_ns_i128(s));
+            let nb = std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| self.str_to_ns_i128(s));
+            return match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => a.cmp(b),
+            };
         }
         // Strict total order on `(Option<i64>, &[u8])`: unparseable strings (`None`) sort before
         // parsed signed-ns instants (`Some(ns)`), and equal instants tie-break by raw bytes.
@@ -78148,10 +78305,21 @@ impl CtGlobalAcc {
                     if tk.is_temporal() {
                         let replace = match *iva {
                             None => true,
-                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => (bn, ib) < (an, cur),
-                                _ => ib < cur,
-                            },
+                            Some(cur) => {
+                                let pair = if !legacy_ct_temporal_apply()
+                                    && crate::query::executor::is_direct_read_context()
+                                {
+                                    tk.i64_to_ns_i128(ib).zip(tk.i64_to_ns_i128(cur))
+                                } else {
+                                    tk.i64_to_ns_signed(ib)
+                                        .map(i128::from)
+                                        .zip(tk.i64_to_ns_signed(cur).map(i128::from))
+                                };
+                                match pair {
+                                    Some((bn, an)) => (bn, ib) < (an, cur),
+                                    None => ib < cur,
+                                }
+                            }
                         };
                         if replace {
                             *iva = Some(ib);
@@ -78216,10 +78384,21 @@ impl CtGlobalAcc {
                     if tk.is_temporal() {
                         let replace = match *iva {
                             None => true,
-                            Some(cur) => match (tk.i64_to_ns_signed(ib), tk.i64_to_ns_signed(cur)) {
-                                (Some(bn), Some(an)) => (bn, ib) > (an, cur),
-                                _ => ib > cur,
-                            },
+                            Some(cur) => {
+                                let pair = if !legacy_ct_temporal_apply()
+                                    && crate::query::executor::is_direct_read_context()
+                                {
+                                    tk.i64_to_ns_i128(ib).zip(tk.i64_to_ns_i128(cur))
+                                } else {
+                                    tk.i64_to_ns_signed(ib)
+                                        .map(i128::from)
+                                        .zip(tk.i64_to_ns_signed(cur).map(i128::from))
+                                };
+                                match pair {
+                                    Some((bn, an)) => (bn, ib) > (an, cur),
+                                    None => ib > cur,
+                                }
+                            }
                         };
                         if replace {
                             *iva = Some(ib);
@@ -78306,10 +78485,19 @@ impl CtGlobalAcc {
                 } else if temporal_kind.is_temporal()
                     && let (Some(iv), Some(s)) = (int_val, str_val)
                 {
-                    match (
-                        temporal_kind.i64_to_ns_signed(*iv),
-                        temporal_kind.str_to_ns_signed(s),
-                    ) {
+                    let wide_read = !legacy_ct_temporal_apply()
+                        && crate::query::executor::is_direct_read_context();
+                    let in_opt = if wide_read {
+                        temporal_kind.i64_to_ns_i128(*iv)
+                    } else {
+                        temporal_kind.i64_to_ns_signed(*iv).map(i128::from)
+                    };
+                    let sn_opt = if wide_read {
+                        temporal_kind.str_to_ns_i128(s)
+                    } else {
+                        temporal_kind.str_to_ns_signed(s).map(i128::from)
+                    };
+                    match (in_opt, sn_opt) {
                         (Some(_), None) => JsonValue::String(s.clone()),
                         (Some(in_ns), Some(sn_ns))
                             if sn_ns < in_ns
@@ -78342,10 +78530,19 @@ impl CtGlobalAcc {
                 } else if temporal_kind.is_temporal()
                     && let (Some(iv), Some(s)) = (int_val, str_val)
                 {
-                    match (
-                        temporal_kind.i64_to_ns_signed(*iv),
-                        temporal_kind.str_to_ns_signed(s),
-                    ) {
+                    let wide_read = !legacy_ct_temporal_apply()
+                        && crate::query::executor::is_direct_read_context();
+                    let in_opt = if wide_read {
+                        temporal_kind.i64_to_ns_i128(*iv)
+                    } else {
+                        temporal_kind.i64_to_ns_signed(*iv).map(i128::from)
+                    };
+                    let sn_opt = if wide_read {
+                        temporal_kind.str_to_ns_i128(s)
+                    } else {
+                        temporal_kind.str_to_ns_signed(s).map(i128::from)
+                    };
+                    match (in_opt, sn_opt) {
                         (Some(in_ns), Some(sn_ns))
                             if sn_ns > in_ns
                                 || (sn_ns == in_ns && s.as_str() > iv.to_string().as_str()) =>
@@ -87012,10 +87209,11 @@ fn execute_segment_vectorized_agg(
                             )
                     }
                     CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
-                        matches!(
-                            ent.and_then(|e| e.zone_map.as_ref()),
-                            Some(ZoneMapRange::Float { min, max }) if !min.is_nan() && !max.is_nan()
-                        )
+                        !temporal_kind.is_temporal()
+                            && matches!(
+                                ent.and_then(|e| e.zone_map.as_ref()),
+                                Some(ZoneMapRange::Float { min, max }) if !min.is_nan() && !max.is_nan()
+                            )
                     }
                     CtBlockView::PlainStr { .. }
                     | CtBlockView::ChunkedStr(_)
@@ -125523,6 +125721,9 @@ enum TopKKey {
     /// bounds). Primary `Ord` compares only instants (falling back to raw when both are `None`);
     /// equal-instant ties are broken in Pass 2 via `cmp_topk_key_temporal_tiebreak`.
     Temporal(Option<i64>, Option<TemporalRawTie>),
+    /// Direct-read wide temporal sort key covering dates outside signed 64-bit nanoseconds
+    /// (e.g. `DateTime64(3)` years up to `9999-12-31` and pre-1677 `Date32`).
+    TemporalWide(Option<i128>, Option<TemporalRawTie>),
     Str(String),
 }
 
@@ -125536,7 +125737,7 @@ impl TopKKey {
             | TopKKey::Int128(_)
             | TopKKey::UInt128(_)
             | TopKKey::Num(_) => 2,
-            TopKKey::TsNs(_) | TopKKey::Temporal(_, _) => 3,
+            TopKKey::TsNs(_) | TopKKey::Temporal(_, _) | TopKKey::TemporalWide(_, _) => 3,
             TopKKey::Str(_) => 4,
         }
     }
@@ -125671,6 +125872,24 @@ impl TopKKey {
             }
             other => TopKKey::Str(other.to_canonical_string()),
         }
+    }
+
+    fn from_json_read(
+        val: &JsonValue,
+        tkind: CtTemporalKind,
+        wide: CtWideIntKind,
+        wide_temporal: bool,
+    ) -> Self {
+        if wide_temporal && !legacy_ct_temporal_apply() && tkind.is_temporal() {
+            return match val {
+                JsonValue::Null => TopKKey::Null,
+                other => TopKKey::TemporalWide(
+                    tkind.json_to_ns_i128(other),
+                    Some(TemporalRawTie::from_json(other)),
+                ),
+            };
+        }
+        Self::from_json(val, tkind, wide)
     }
 
     fn from_json(val: &JsonValue, tkind: CtTemporalKind, wide: CtWideIntKind) -> Self {
@@ -125914,6 +126133,15 @@ impl Ord for TopKKey {
                     _ => Ordering::Equal,
                 },
             },
+            (TopKKey::TemporalWide(na, ra), TopKKey::TemporalWide(nb, rb)) => match (na, nb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => match (ra, rb) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ => Ordering::Equal,
+                },
+            },
             (TopKKey::Str(a), TopKKey::Str(b)) => a.cmp(b),
             _ => self.tag_rank().cmp(&other.tag_rank()),
         }
@@ -125923,12 +126151,34 @@ impl Ord for TopKKey {
 #[inline]
 fn cmp_topk_key_temporal_tiebreak(a: &TopKKey, b: &TopKKey, desc: bool) -> Ordering {
     match (a, b) {
-        (TopKKey::Temporal(_, Some(ra)), TopKKey::Temporal(_, Some(rb))) => {
+        (TopKKey::Temporal(_, Some(ra)), TopKKey::Temporal(_, Some(rb)))
+        | (TopKKey::TemporalWide(_, Some(ra)), TopKKey::TemporalWide(_, Some(rb))) => {
             let ord = ra.cmp(rb);
             if desc { ord.reverse() } else { ord }
         }
         _ => Ordering::Equal,
     }
+}
+
+/// Returns `true` only when every stored value of `col_idx` is proven to stay within signed
+/// 64-bit Unix nanoseconds so the `i64`-threshold storage Top-K engine is order-exact.
+fn temporal_order_proven_i64_ns(
+    state: &TableState,
+    col_idx: usize,
+    tkind: CtTemporalKind,
+) -> bool {
+    if !tkind.can_exceed_i64_ns() {
+        return true;
+    }
+    if !state.memtable.is_empty() {
+        return false;
+    }
+    let col_id = state.schema.columns[col_idx].col_id;
+    state.segments.iter().all(|seg| {
+        seg.cols_by_id
+            .get(&col_id)
+            .is_none_or(|e| e.non_null_count == 0 || e.temporal_zm_mode == TemporalZmMode::CanonicalNs)
+    })
 }
 
 impl PartialOrd for TopKKey {

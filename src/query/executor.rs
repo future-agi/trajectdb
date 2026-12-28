@@ -68881,6 +68881,9 @@ fn temporal_value_to_unix_ns_i128_for_col(v: &JsonValue, ct: &CustomColType) -> 
     if !kind.is_temporal() {
         return value_to_unix_ns(v).map(i128::from);
     }
+    if is_direct_read_context() && !legacy_dml_temporal_apply() {
+        return kind.json_to_ns_i128(v);
+    }
     match v {
         JsonValue::Int(i) => kind
             .i64_to_ns_u64_exact(*i)
@@ -68919,13 +68922,21 @@ fn temporal_operand_to_unix_ns(
     sibling_ty: Option<&CustomColType>,
     own_raw_ns: bool,
 ) -> Option<i128> {
+    let wide_read = is_direct_read_context() && !legacy_dml_temporal_apply();
     if own_raw_ns {
         return match val {
             JsonValue::Int(i) => Some(i128::from(*i)),
+            JsonValue::UInt(u) => Some(i128::from(*u)),
             JsonValue::Float(f) if f.is_finite() => Some(*f as i128),
             JsonValue::String(s) => parse_overflow_unix_ns_str(s)
                 .map(i128::from)
-                .or_else(|| parse_iso_str_to_unix_ns_signed(s).map(i128::from)),
+                .or_else(|| {
+                    if wide_read {
+                        parse_iso_str_to_unix_ns_i128(s)
+                    } else {
+                        parse_iso_str_to_unix_ns_signed(s).map(i128::from)
+                    }
+                }),
             _ => None,
         };
     }
@@ -68954,9 +68965,13 @@ fn temporal_operand_to_unix_ns(
                     ),
                 };
             }
-            parse_iso_str_to_unix_ns_signed(t).map(i128::from)
+            if wide_read {
+                parse_iso_str_to_unix_ns_i128(t)
+            } else {
+                parse_iso_str_to_unix_ns_signed(t).map(i128::from)
+            }
         }
-        JsonValue::Int(_) | JsonValue::Float(_) => match sibling_ty {
+        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => match sibling_ty {
             Some(ct) => temporal_value_to_unix_ns_i128_for_col(val, ct),
             None => value_to_unix_ns(val).map(i128::from),
         },
@@ -69277,12 +69292,18 @@ fn compare_sql_pred_exprs_in_row_with_meta<'a>(
         } else if let (JsonValue::String(sa), JsonValue::String(sb)) = (lv, rv)
             && looks_like_iso_datetime(sa)
             && looks_like_iso_datetime(sb)
-            && let (Some(na), Some(nb)) = (
-                parse_iso_str_to_unix_ns_signed(sa),
-                parse_iso_str_to_unix_ns_signed(sb),
-            )
         {
-            return Some(SqlPredCmp::Ordered(na.cmp(&nb)));
+            let wide_read = is_direct_read_context() && !legacy_dml_temporal_apply();
+            let pair = if wide_read {
+                parse_iso_str_to_unix_ns_i128(sa).zip(parse_iso_str_to_unix_ns_i128(sb))
+            } else {
+                parse_iso_str_to_unix_ns_signed(sa)
+                    .map(i128::from)
+                    .zip(parse_iso_str_to_unix_ns_signed(sb).map(i128::from))
+            };
+            if let Some((na, nb)) = pair {
+                return Some(SqlPredCmp::Ordered(na.cmp(&nb)));
+            }
         }
     }
     let name_ts = if ctx.is_legacy_temporal_eval() {
@@ -80627,6 +80648,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// Parse an ISO-8601 / RFC 3339 / ClickHouse date or datetime string into checked signed
+/// `i128` Unix epoch nanoseconds (supporting dates beyond 2262-04-11 and before 1677-09-21,
+/// timezone offsets, fractional seconds, and leap seconds).
+pub(crate) fn parse_iso_str_to_unix_ns_i128(raw: &str) -> Option<i128> {
+    parse_iso_str_to_unix_ns_i128_inner(raw, false)
+}
+
 /// Parse an ISO-8601 / RFC 3339 / ClickHouse date or datetime string into signed Unix epoch
 /// nanoseconds (supporting pre-1970 dates, `Z`, `±HH:MM`, `±HHMM`, `±HH`, and basic ISO).
 pub(crate) fn parse_iso_str_to_unix_ns_signed(raw: &str) -> Option<i64> {
@@ -80641,6 +80669,14 @@ pub(crate) fn parse_iso_str_to_unix_ns_signed_v2(raw: &str) -> Option<i64> {
 }
 
 fn parse_iso_str_to_unix_ns_signed_inner(raw: &str, legacy: bool) -> Option<i64> {
+    if legacy || crate::cluster::apply_level::legacy_strict_datetime64_range_active() {
+        return parse_iso_str_to_unix_ns_i128_inner(raw, legacy)
+            .map(|ns| ns.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
+    }
+    parse_iso_str_to_unix_ns_i128_inner(raw, false).and_then(|ns| i64::try_from(ns).ok())
+}
+
+fn parse_iso_str_to_unix_ns_i128_inner(raw: &str, legacy: bool) -> Option<i128> {
     let t = raw.trim();
     if t.len() < 10 || !t.is_ascii() {
         return None;
@@ -80763,27 +80799,14 @@ fn parse_iso_str_to_unix_ns_signed_inner(raw: &str, legacy: bool) -> Option<i64>
         }
     }
     let days = days_from_civil(y, mo, d);
-    if legacy || crate::cluster::apply_level::legacy_strict_datetime64_range_active() {
-        let total_secs = days
-            .saturating_mul(86_400)
-            .saturating_add(h * 3600 + mi * 60 + sec)
-            .saturating_sub(tz_offset_sec);
-        return Some(
-            total_secs
-                .saturating_mul(1_000_000_000)
-                .saturating_add(frac_ns)
-                .saturating_add(extra_leap_ns),
-        );
-    }
     let total_secs = (days as i128)
         .checked_mul(86_400)?
         .checked_add((h * 3600 + mi * 60 + sec) as i128)?
         .checked_sub(tz_offset_sec as i128)?;
-    let total_ns = total_secs
+    total_secs
         .checked_mul(1_000_000_000)?
         .checked_add(frac_ns as i128)?
-        .checked_add(extra_leap_ns as i128)?;
-    i64::try_from(total_ns).ok()
+        .checked_add(extra_leap_ns as i128)
 }
 
 /// Parse an integer nanosecond timestamp or ISO-8601 string (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z]`) to epoch nanos.
