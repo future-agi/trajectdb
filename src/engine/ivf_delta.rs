@@ -31,6 +31,46 @@ use crate::storage::vector::{HnswIndex, VectorHit};
 /// Most IDs kept. Updates past it stay out of IVF results until the next `.tivf` build.
 pub(super) const MAX_IVF_DELTA_IDS: usize = 50_000;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_IVF_DELTA_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Active IVF delta cap (`MAX_IVF_DELTA_IDS` in production; overridable on the current test thread
+/// via [`IvfDeltaCapTestGuard`]).
+#[inline]
+pub(super) fn max_ivf_delta_ids() -> usize {
+    #[cfg(test)]
+    {
+        let ov = TEST_MAX_IVF_DELTA_IDS.with(|c| c.get());
+        if ov > 0 {
+            return ov;
+        }
+    }
+    MAX_IVF_DELTA_IDS
+}
+
+#[cfg(test)]
+pub(crate) struct IvfDeltaCapTestGuard {
+    prev: usize,
+}
+
+#[cfg(test)]
+impl IvfDeltaCapTestGuard {
+    pub(crate) fn set(limit: usize) -> Self {
+        assert!(limit > 0, "IVF delta test cap must be > 0");
+        let prev = TEST_MAX_IVF_DELTA_IDS.with(|c| c.replace(limit));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for IvfDeltaCapTestGuard {
+    fn drop(&mut self) {
+        TEST_MAX_IVF_DELTA_IDS.with(|c| c.set(self.prev));
+    }
+}
+
 /// Span attribute keys checked when pre-filtering IVF delta entries by `tenant_id`.
 pub(super) const TENANT_ATTR_KEYS: [&str; 5] = [
     "project_id",

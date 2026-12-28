@@ -9955,3 +9955,1470 @@ fn test_multiraft_iceberg_commit_and_refs_unwritable_folder_refused_before_log()
     run_at_level(2);
     run_at_level(3);
 }
+
+#[test]
+fn test_multiraft_coordinator_sql_insert_spans_request_branch() {
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorApiKeyPolicy, CoordinatorConfig,
+    };
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::security::RoleDef;
+    use trajectdb::server::http::spawn_server;
+
+    const ADMIN_KEY: &str = "key_mr_sql_branch_admin_1234";
+    const COORD_ONLY_KEY: &str = "key_mr_sql_branch_coord_only_5678";
+    const SHARD_ROLE_KEY: &str = "key_mr_sql_branch_shard_role_9012";
+    const LAMBDA_EXPR: &str = "arrayStringConcat(arrayMap(x -> upper(x), ['a','b']), '-')";
+
+    let raw_http = |addr: &str,
+                    method: &str,
+                    path: &str,
+                    body: &[u8],
+                    extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let post_query = |addr: &str,
+                      path: &str,
+                      sql: &str,
+                      body_branch: Option<&str>,
+                      headers: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(sql.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http(addr, "POST", path, payload.as_bytes(), headers)
+    };
+
+    let log_state = |nodes: &[Arc<MultiRaftClusterNode>]| -> Vec<(usize, u64, u64)> {
+        nodes
+            .iter()
+            .map(|n| {
+                let st = n.shard_status(0).unwrap();
+                (st.log_len, st.commit_index, st.last_applied)
+            })
+            .collect()
+    };
+
+    let wait_settled = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        let max_commit = nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap();
+        wait_all_replicas_applied(nodes, max_commit, Duration::from_secs(8));
+    };
+
+    for target_level in [1u32, 2u32, 3u32] {
+        let dir = make_temp_dir(&format!("mr_coord_sql_insert_branch_l{target_level}"));
+
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 260;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+        }
+
+        let mut dbs = Vec::new();
+        let mut servers = Vec::new();
+        let mut http_eps = Vec::new();
+        let mut mr_reps = Vec::new();
+        for node in &nodes {
+            let nid = node.node_id();
+            let peers = peer_map_for(&nodes, nid);
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_n{nid}_s0"))))
+                    .expect("open db"),
+            );
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let http_url = format!("http://{}", srv.addr);
+            http_eps.push(http_url.clone());
+            mr_reps.push(ShardReplicaEndpoint::new(
+                nid,
+                0,
+                http_url,
+                node.addr().to_string(),
+            ));
+            let mut scfg = ShardRaftConfig::new(
+                0,
+                nid,
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{nid}/shard_0")),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(target_level);
+            node.add_shard_with_config(scfg).expect("add shard 0");
+            dbs.push(db);
+            servers.push(srv);
+        }
+
+        let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(8));
+        let mut replica_map = HashMap::new();
+        replica_map.insert(0u32, mr_reps);
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            replica_map,
+            None,
+            "localhost",
+        ));
+        let _ = router.discover_leader(0);
+
+        let settle_dl = Instant::now() + Duration::from_secs(12);
+        loop {
+            let statuses: Vec<ShardGroupStatus> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).expect("status"))
+                .collect();
+            let lc = statuses
+                .iter()
+                .find(|s| s.role == RaftRole::Leader)
+                .map(|s| s.commit_index);
+            if let Some(lc) = lc
+                && lc > 0
+                && statuses
+                    .iter()
+                    .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_dl,
+                "level {target_level}: shard did not settle: {statuses:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, http_eps);
+
+        let assert_on_exp_all = |expected_names: &[&str], phase: &str| {
+            wait_settled(&nodes);
+            for (idx, db) in dbs.iter().enumerate() {
+                assert_eq!(
+                    query_count(db, "spans"),
+                    0,
+                    "L{target_level} {phase}: server {idx} spans must have 0 rows"
+                );
+                let br_spans = db.list_branch_spans("exp", "default", None).unwrap();
+                assert_eq!(
+                    br_spans.len(),
+                    expected_names.len(),
+                    "L{target_level} {phase}: server {idx} exp span count mismatch: {br_spans:?}"
+                );
+                for name in expected_names {
+                    assert!(
+                        br_spans.iter().any(|s| s.name == *name),
+                        "L{target_level} {phase}: server {idx} missing span '{name}' on exp"
+                    );
+                }
+            }
+        };
+
+        let mut expected_exp_names: Vec<String> = Vec::new();
+        let mut span_seq = 1u64;
+        let mut next_insert_sql = |name: &str| -> String {
+            let tid = TraceId::new_random().to_hex();
+            let sid = format!("{:016x}", span_seq);
+            span_seq += 1;
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid}', '{sid}', '{name}', 'ok_{name}')"
+            )
+        };
+
+        // Phase 1: Coordinator without keys (shards without keys).
+        {
+            let coord = spawn_coordinator_with_config(
+                ring.clone(),
+                CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+            )
+            .expect("spawn no-key coordinator");
+            let caddr = coord.addr.to_string();
+
+            let (st, b) = raw_http(&caddr, "POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+            assert!(
+                (200..300).contains(&st),
+                "L{target_level}: create exp failed ({st}): {b}"
+            );
+            wait_settled(&nodes);
+
+            // Body, ?branch=, and header without keys -> on exp on all 3 servers.
+            for (name, path, body_br, extra) in [
+                ("nokey_body", "/api/v1/query", Some("exp"), None),
+                ("nokey_query", "/api/v1/query?branch=exp", None, None),
+                (
+                    "nokey_hdr",
+                    "/api/v1/query",
+                    None,
+                    Some(("X-TrajectDB-Branch", "exp")),
+                ),
+            ] {
+                let hdrs: Vec<(&str, &str)> = extra.into_iter().collect();
+                let sql = next_insert_sql(name);
+                let (st, b) = post_query(&caddr, path, &sql, body_br, &hdrs);
+                assert_eq!(st, 200, "L{target_level} {name}: {b}");
+                expected_exp_names.push(name.into());
+            }
+            let refs: Vec<&str> = expected_exp_names.iter().map(String::as_str).collect();
+            assert_on_exp_all(&refs, "nokey");
+
+            // Refusals: typo (404) and lambda with body branch (400) store nothing and append no log entry.
+            for (label, path, body_br, hdrs, expected_status, sql) in [
+                (
+                    "typo_body",
+                    "/api/v1/query",
+                    Some("typo"),
+                    vec![],
+                    404u16,
+                    next_insert_sql("typo_b"),
+                ),
+                (
+                    "typo_query",
+                    "/api/v1/query?branch=typo",
+                    None,
+                    vec![],
+                    404u16,
+                    next_insert_sql("typo_q"),
+                ),
+                (
+                    "typo_hdr",
+                    "/api/v1/query",
+                    None,
+                    vec![("X-TrajectDB-Branch", "typo")],
+                    404u16,
+                    next_insert_sql("typo_h"),
+                ),
+                (
+                    "lambda_body_branch",
+                    "/api/v1/query",
+                    Some("exp"),
+                    vec![],
+                    400u16,
+                    format!(
+                        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '000000000000f101', 'lambda_b', {LAMBDA_EXPR})",
+                        TraceId::new_random().to_hex(),
+                    ),
+                ),
+                (
+                    "lambda_query_branch",
+                    "/api/v1/query?branch=exp",
+                    None,
+                    vec![],
+                    400u16,
+                    format!(
+                        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '000000000000f102', 'lambda_q', {LAMBDA_EXPR})",
+                        TraceId::new_random().to_hex(),
+                    ),
+                ),
+            ] {
+                wait_settled(&nodes);
+                let before = log_state(&nodes);
+                let (st, b) = post_query(&caddr, path, &sql, body_br, &hdrs);
+                assert_eq!(
+                    st, expected_status,
+                    "L{target_level} {label}: expected {expected_status}, got {st}: {b}"
+                );
+                if expected_status == 400 {
+                    assert!(
+                        b.contains("use constant values")
+                            && b.contains("POST /api/v1/branches/<name>/spans"),
+                        "L{target_level} {label}: unexpected 400 message: {b}"
+                    );
+                }
+                assert_eq!(
+                    log_state(&nodes),
+                    before,
+                    "L{target_level} {label}: refused request must not append a Raft log entry"
+                );
+                assert_on_exp_all(&refs, label);
+            }
+
+            // Lambda in INSERT INTO scores with body branch: unchanged (200, writes score).
+            let score_tid = TraceId::new_random().to_hex();
+            let score_sql = format!(
+                "INSERT INTO scores (trace_id, span_id, name, value, label, comment) VALUES ('{score_tid}', '00000000000000e1', 'lambda_score', 0.9, 'ok', {LAMBDA_EXPR})"
+            );
+            let (st, b) = post_query(&caddr, "/api/v1/query", &score_sql, Some("exp"), &[]);
+            assert_eq!(
+                st, 200,
+                "L{target_level}: lambda INSERT INTO scores with body branch must stay 200: {b}"
+            );
+            wait_settled(&nodes);
+            for (idx, db) in dbs.iter().enumerate() {
+                let res = db
+                    .query("SELECT comment FROM scores WHERE name = 'lambda_score'")
+                    .unwrap();
+                assert_eq!(
+                    res.rows.len(),
+                    1,
+                    "L{target_level}: server {idx} missing lambda score"
+                );
+                assert_eq!(
+                    res.rows[0][0].as_str(),
+                    Some("A-B"),
+                    "L{target_level}: server {idx} unexpected score comment"
+                );
+            }
+            assert_on_exp_all(&refs, "after_scores_lambda");
+        }
+
+        // Phase 2: Coordinator with an admin key and a coordinator-only role key (shards have no RBAC).
+        {
+            let policies = vec![
+                CoordinatorApiKeyPolicy::new("coord_admin", ADMIN_KEY, true, true, BTreeMap::new()),
+                CoordinatorApiKeyPolicy::new(
+                    "coord_only_writer",
+                    COORD_ONLY_KEY,
+                    false,
+                    true,
+                    BTreeMap::new(),
+                ),
+            ];
+            let coord = spawn_coordinator_with_config(
+                ring.clone(),
+                CoordinatorConfig::new("127.0.0.1:0")
+                    .with_multi_raft_router(router.clone())
+                    .with_api_key_policies(policies),
+            )
+            .expect("spawn admin+coord-only coordinator");
+            let caddr = coord.addr.to_string();
+
+            let admin_hdr = format!("Bearer {ADMIN_KEY}");
+            for (name, path, body_br, extra) in [
+                ("admin_body", "/api/v1/query", Some("exp"), None),
+                ("admin_query", "/api/v1/query?branch=exp", None, None),
+                (
+                    "admin_hdr",
+                    "/api/v1/query",
+                    None,
+                    Some(("X-TrajectDB-Branch", "exp")),
+                ),
+            ] {
+                let mut hdrs = vec![("Authorization", admin_hdr.as_str())];
+                if let Some(h) = extra {
+                    hdrs.push(h);
+                }
+                let sql = next_insert_sql(name);
+                let (st, b) = post_query(&caddr, path, &sql, body_br, &hdrs);
+                assert_eq!(st, 200, "L{target_level} {name}: {b}");
+                expected_exp_names.push(name.into());
+            }
+            let refs: Vec<&str> = expected_exp_names.iter().map(String::as_str).collect();
+            assert_on_exp_all(&refs, "admin_key");
+
+            // Coordinator-only role key -> 403, nothing stored, no new log entry.
+            let coord_only_hdr = format!("Bearer {COORD_ONLY_KEY}");
+            for (label, path, body_br, extra) in [
+                ("coord_only_body", "/api/v1/query", Some("exp"), None),
+                ("coord_only_query", "/api/v1/query?branch=exp", None, None),
+                (
+                    "coord_only_hdr",
+                    "/api/v1/query",
+                    None,
+                    Some(("X-TrajectDB-Branch", "exp")),
+                ),
+            ] {
+                wait_settled(&nodes);
+                let before = log_state(&nodes);
+                let mut hdrs = vec![("Authorization", coord_only_hdr.as_str())];
+                if let Some(h) = extra {
+                    hdrs.push(h);
+                }
+                let sql = next_insert_sql(label);
+                let (st, b) = post_query(&caddr, path, &sql, body_br, &hdrs);
+                assert_eq!(
+                    st, 403,
+                    "L{target_level} {label}: expected 403, got {st}: {b}"
+                );
+                assert_eq!(
+                    log_state(&nodes),
+                    before,
+                    "L{target_level} {label}: 403 refusal must not append a Raft log entry"
+                );
+                assert_on_exp_all(&refs, label);
+            }
+        }
+
+        // Phase 3: Role key known to both shards and coordinator -> on exp on all 3 servers.
+        {
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
+            for db in &dbs {
+                db.create_role(RoleDef {
+                    role_name: "shard_writer".into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: Some(SHARD_ROLE_KEY.into()),
+                    created_ns: now_ns,
+                })
+                .expect("create shard_writer role");
+            }
+            let policies = vec![CoordinatorApiKeyPolicy::new(
+                "shard_writer",
+                SHARD_ROLE_KEY,
+                false,
+                true,
+                BTreeMap::new(),
+            )];
+            let coord = spawn_coordinator_with_config(
+                ring.clone(),
+                CoordinatorConfig::new("127.0.0.1:0")
+                    .with_multi_raft_router(router.clone())
+                    .with_api_key_policies(policies),
+            )
+            .expect("spawn shard-role coordinator");
+            let caddr = coord.addr.to_string();
+
+            let role_hdr = format!("Bearer {SHARD_ROLE_KEY}");
+            for (name, path, body_br, extra) in [
+                ("role_body", "/api/v1/query", Some("exp"), None),
+                ("role_query", "/api/v1/query?branch=exp", None, None),
+                (
+                    "role_hdr",
+                    "/api/v1/query",
+                    None,
+                    Some(("X-TrajectDB-Branch", "exp")),
+                ),
+            ] {
+                let mut hdrs = vec![("Authorization", role_hdr.as_str())];
+                if let Some(h) = extra {
+                    hdrs.push(h);
+                }
+                let sql = next_insert_sql(name);
+                let (st, b) = post_query(&caddr, path, &sql, body_br, &hdrs);
+                assert_eq!(st, 200, "L{target_level} {name}: {b}");
+                expected_exp_names.push(name.into());
+            }
+            let refs: Vec<&str> = expected_exp_names.iter().map(String::as_str).collect();
+            assert_on_exp_all(&refs, "shard_role_key");
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(router);
+        drop(servers);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn multiraft_coordinator_sql_insert_spans_with_dict_get_routes_to_request_branch() {
+    use std::fs;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("mr_coord_dict_insert_branch");
+
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    // Two Multi-Raft shards (0 and 1), 3 replicas each, so `try_route_dict_builtin_sql_insert`
+    // takes the multi-shard dictGet evaluation + routing path.
+    let mut shard_dbs: Vec<Vec<Arc<TrajectDb>>> = Vec::new();
+    let mut servers = Vec::new();
+    let mut replica_map = HashMap::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for shard_id in 0..2u32 {
+        let mut dbs = Vec::new();
+        let mut http_eps = Vec::new();
+        let mut mr_reps = Vec::new();
+        for node in &nodes {
+            let nid = node.node_id();
+            let peers = peer_map_for(&nodes, nid);
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_n{nid}_s{shard_id}"))))
+                    .expect("open db"),
+            );
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let http_url = format!("http://{}", srv.addr);
+            http_eps.push(http_url.clone());
+            mr_reps.push(ShardReplicaEndpoint::new(
+                nid,
+                shard_id,
+                http_url,
+                node.addr().to_string(),
+            ));
+            let mut scfg = ShardRaftConfig::new(
+                shard_id,
+                nid,
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{nid}/shard_{shard_id}")),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            node.add_shard_with_config(scfg).expect("add shard");
+            dbs.push(db);
+            servers.push(srv);
+        }
+        ring.add_shard(shard_id, http_eps);
+        replica_map.insert(shard_id, mr_reps);
+        shard_dbs.push(dbs);
+    }
+
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        replica_map,
+        None,
+        "localhost",
+    ));
+    for shard_id in 0..2u32 {
+        let _ = wait_for_shard_leader(&nodes, shard_id, Duration::from_secs(8));
+        let _ = router.discover_leader(shard_id);
+    }
+
+    let wait_settled = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        for shard_id in 0..2u32 {
+            let max_commit = nodes
+                .iter()
+                .map(|n| n.shard_status(shard_id).expect("status").commit_index)
+                .max()
+                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < dl {
+                if nodes
+                    .iter()
+                    .all(|n| n.shard_status(shard_id).is_ok_and(|s| s.last_applied >= max_commit))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for n in nodes {
+                let st = n.shard_status(shard_id).expect("status");
+                assert!(
+                    st.last_applied >= max_commit,
+                    "shard {shard_id} node {} lagged: last_applied={} < {max_commit}",
+                    n.node_id(),
+                    st.last_applied
+                );
+            }
+        }
+    };
+    let replica_main_count = |rep_idx: usize| -> u64 {
+        shard_dbs
+            .iter()
+            .map(|dbs| query_count(&dbs[rep_idx], "spans"))
+            .sum()
+    };
+    let replica_exp_spans = |rep_idx: usize| -> Vec<trajectdb::model::span::Span> {
+        let mut out = Vec::new();
+        for dbs in &shard_dbs {
+            let meta = dbs[rep_idx].branches.get_branch("exp", "default").unwrap();
+            out.extend(meta.overlay_spans.values().cloned());
+        }
+        out
+    };
+
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+    )
+    .expect("spawn coordinator");
+    let caddr = coord.addr.to_string();
+
+    let raw_http = |method: &str, path: &str, body: &[u8], extra_headers: &[(&str, &str)]| {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(&caddr).expect("tcp connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut hdrs = String::new();
+        for (k, v) in extra_headers {
+            hdrs.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {caddr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{hdrs}Connection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body_str)
+    };
+    let post_query = |path: &str, sql: &str, body_branch: Option<&str>, hdrs: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(sql.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http("POST", path, payload.as_bytes(), hdrs)
+    };
+
+    let (st, b) = post_query(
+        "/api/v1/query",
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+        None,
+        &[],
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels failed: {b}");
+    let (st, b) = raw_http(
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        br#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+        &[],
+    );
+    assert!((200..300).contains(&st), "upsert labels failed ({st}): {b}");
+    let (st, b) = raw_http("POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+    assert!((200..300).contains(&st), "create branch exp failed ({st}): {b}");
+    wait_settled(&nodes);
+
+    // 1. Branch in JSON body `"branch": "exp"`.
+    let tid1 = TraceId::new_random().to_hex();
+    let sql1 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid1}', '0000000000000e01', 'mr_dict_body', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql1, Some("exp"), &[]);
+    assert_eq!(st, 200, "mr dict body branch failed: {b}");
+    wait_settled(&nodes);
+    for idx in 0..3 {
+        assert_eq!(replica_main_count(idx), 0, "replica {idx}: main must stay empty");
+        let br = replica_exp_spans(idx);
+        assert!(
+            br.iter().any(|s| s.name == "mr_dict_body" && s.output_text == "good"),
+            "replica {idx}: mr_dict_body missing on exp: {br:?}"
+        );
+    }
+
+    // 2. Branch in query string `?branch=exp`.
+    let tid2 = TraceId::new_random().to_hex();
+    let sql2 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid2}', '0000000000000e02', 'mr_dict_query', dictGet('labels', 'value', 'b'))"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql2, None, &[]);
+    assert_eq!(st, 200, "mr dict ?branch=exp failed: {b}");
+    wait_settled(&nodes);
+    for idx in 0..3 {
+        assert_eq!(replica_main_count(idx), 0, "replica {idx}: main must stay empty");
+        let br = replica_exp_spans(idx);
+        assert_eq!(br.len(), 2, "replica {idx}: expected 2 exp spans: {br:?}");
+        assert!(
+            br.iter().any(|s| s.name == "mr_dict_query" && s.output_text == "beta"),
+            "replica {idx}: mr_dict_query missing on exp: {br:?}"
+        );
+    }
+
+    // 3. `?branch=main` with header `X-TrajectDB-Branch: exp` -> lands on main, exp untouched.
+    let tid3 = TraceId::new_random().to_hex();
+    let sql3 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid3}', '0000000000000e03', 'mr_dict_main', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query?branch=main",
+        &sql3,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "mr dict ?branch=main with header exp failed: {b}");
+    wait_settled(&nodes);
+    for idx in 0..3 {
+        assert_eq!(replica_main_count(idx), 1, "replica {idx}: expected 1 span on main");
+        let texts: Vec<String> = shard_dbs
+            .iter()
+            .flat_map(|dbs| {
+                dbs[idx]
+                    .query("SELECT output_text FROM spans WHERE name = 'mr_dict_main'")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r[0].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(texts, vec!["good".to_string()], "replica {idx}");
+        assert_eq!(replica_exp_spans(idx).len(), 2, "replica {idx}: exp must stay untouched");
+    }
+
+    // 4. Non-existent branch -> error, nothing stored.
+    for (label, path, body_br) in [
+        ("missing_body", "/api/v1/query", Some("no_such_branch")),
+        ("missing_query", "/api/v1/query?branch=no_such_branch", None),
+    ] {
+        let tid = TraceId::new_random().to_hex();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid}', '0000000000000e99', '{label}', dictGet('labels', 'value', 'a'))"
+        );
+        let (st, b) = post_query(path, &sql, body_br, &[]);
+        assert!(
+            (st == 400 || st == 404) && b.contains("no_such_branch"),
+            "{label}: expected 400/404 naming unknown branch, got {st}: {b}"
+        );
+        wait_settled(&nodes);
+        for idx in 0..3 {
+            assert_eq!(replica_main_count(idx), 1, "replica {idx} {label}: main changed");
+            assert_eq!(
+                replica_exp_spans(idx).len(),
+                2,
+                "replica {idx} {label}: exp changed"
+            );
+        }
+    }
+
+    coord.stop();
+    for n in &nodes {
+        n.stop();
+    }
+    for s in servers {
+        s.stop();
+    }
+    drop(shard_dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Three real Multi-Raft servers on a shard group at apply level 3: pushing spans without a start
+/// time (missing time, `"end_ns":0`, `"latency_ms":50`, and a follow-up `_version:1,"end_ns":0`
+/// update) through `POST /api/v1/edge/sync` stores identical `start_ns` and `end_ns` on every
+/// replica.
+#[test]
+fn test_three_server_edge_sync_span_without_time_stores_equal_times() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("edge_span_entry_time_three_servers");
+
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let push1 = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b7","name":"plan"}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b8","name":"plan_end_zero","end_ns":0}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b9","name":"plan_latency","latency_ms":50}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902ba","name":"plan_then_v1_end_zero"}}]}}"#
+    );
+    let r1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/edge/sync".into(),
+            String::new(),
+            push1.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose edge sync push without start time");
+    assert_eq!(r1.http_status, Some(200), "edge sync push 1 HTTP status");
+
+    // Follow-up entry for the fourth span with `_version: 1, "end_ns": 0` in a separate log entry.
+    std::thread::sleep(Duration::from_millis(5));
+    let push2 = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902ba","_version":1,"end_ns":0}}]}}"#
+    );
+    let r2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/edge/sync".into(),
+            String::new(),
+            push2.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose edge sync follow-up v1 end_ns:0 push");
+    assert_eq!(r2.http_status, Some(200), "edge sync push 2 HTTP status");
+
+    wait_all_replicas_applied(&nodes, r1.index.max(r2.index), Duration::from_secs(10));
+
+    let mut plain_start = 0u64;
+    let mut updated_start = 0u64;
+    for (span_id, expected_duration_ns) in [
+        ("00f067aa0ba902b7", 0u64),
+        ("00f067aa0ba902b8", 0u64),
+        ("00f067aa0ba902b9", 50_000_000u64),
+        ("00f067aa0ba902ba", 0u64),
+    ] {
+        let sql = format!(
+            "SELECT start_ns, end_ns FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+        );
+        let mut replica_times: Vec<(u64, u64)> = Vec::with_capacity(dbs.len());
+        for (i, db) in dbs.iter().enumerate() {
+            let rows = db.query(&sql).expect("query span times").rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "replica {i} span {span_id}: expected 1 row, got {}",
+                rows.len()
+            );
+            let start_ns = rows[0][0].as_u64().expect("start_ns u64");
+            let end_ns = rows[0][1].as_u64().expect("end_ns u64");
+            assert!(start_ns > 0, "replica {i} span {span_id}: start_ns must be > 0");
+            assert_eq!(
+                end_ns,
+                start_ns + expected_duration_ns,
+                "replica {i} span {span_id}: unexpected duration"
+            );
+            replica_times.push((start_ns, end_ns));
+        }
+        assert_eq!(
+            replica_times[0], replica_times[1],
+            "span {span_id}: replica 0 and replica 1 times differ: {replica_times:?}"
+        );
+        assert_eq!(
+            replica_times[0], replica_times[2],
+            "span {span_id}: replica 0 and replica 2 times differ: {replica_times:?}"
+        );
+        if span_id == "00f067aa0ba902b7" {
+            plain_start = replica_times[0].0;
+        } else if span_id == "00f067aa0ba902ba" {
+            updated_start = replica_times[0].0;
+        }
+    }
+    assert!(
+        updated_start > plain_start,
+        "follow-up v1 end_ns:0 entry must adopt the later entry time: updated={updated_start} plain={plain_start}"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three real Multi-Raft servers:
+/// 1. Pushing a memory without `memory_id`, `valid_from_ns`, or `recorded_ns` through
+///    `POST /api/v1/edge/sync` stamps all three once on the leader so all three replicas store
+///    the exact same `memory_id`, `valid_from_ns`, and `recorded_ns`.
+/// 2. Superseding that memory via `POST /api/v1/memories` closes the old memory on all three
+///    servers; after stopping the leader, recall on every surviving replica returns only
+///    `"likes coffee"` active.
+/// 3. Repeating the same push twice without an `Idempotency-Key` stores two distinct memories
+///    (identical across all three replicas), while repeating it twice with one `Idempotency-Key`
+///    stores a single memory (identical across all three replicas).
+#[test]
+fn test_multiraft_edge_sync_memory_without_id_converges_and_supersedes_across_three_servers() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("edge_mem_without_id_three_servers");
+
+    let propose_edge = |body: &[u8], headers: BTreeMap<String, String>| {
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/edge/sync".into(),
+                String::new(),
+                body,
+                headers,
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("propose /api/v1/edge/sync");
+        assert_eq!(receipt.http_status, Some(200), "edge sync status: {receipt:?}");
+        wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(5));
+        receipt
+    };
+
+    let fetch_user_memories = |db: &TrajectDb, user_id: &str| -> Vec<(String, u64, u64, String)> {
+        let sql = format!(
+            "SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories              WHERE user_id = '{user_id}' ORDER BY memory_id"
+        );
+        let rows = db.query(&sql).expect("query memories").rows;
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().expect("memory_id str").to_string(),
+                    r[1].as_u64().expect("valid_from_ns u64"),
+                    r[2].as_u64().expect("recorded_ns u64"),
+                    r[3].as_str().expect("content str").to_string(),
+                )
+            })
+            .collect()
+    };
+
+    // Step 1: push a memory without ID or timestamps to the leader.
+    let tea_push = br#"{"mode":"push","memories":[{"user_id":"u1","content":"likes tea"}]}"#;
+    propose_edge(tea_push, BTreeMap::new());
+
+    let per_replica_step1: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u1"))
+        .collect();
+    for (i, rows) in per_replica_step1.iter().enumerate() {
+        assert_eq!(rows.len(), 1, "replica {i} must have exactly 1 memory for u1");
+        assert!(
+            rows[0].0.starts_with("mem_"),
+            "replica {i} expected generated mem_ ID, got {:?}",
+            rows[0].0
+        );
+        assert!(rows[0].1 > 0 && rows[0].2 > 0, "replica {i} timestamps must be > 0");
+        assert_eq!(rows[0].3, "likes tea");
+    }
+    assert_eq!(
+        per_replica_step1[0], per_replica_step1[1],
+        "replica 0 and replica 1 must agree on memory_id and timestamps"
+    );
+    assert_eq!(
+        per_replica_step1[0], per_replica_step1[2],
+        "replica 0 and replica 2 must agree on memory_id and timestamps"
+    );
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.shard_status(0).unwrap().role == RaftRole::Leader)
+        .expect("active leader");
+    let tea_id = per_replica_step1[leader_idx][0].0.clone();
+    let tea_valid_from = per_replica_step1[leader_idx][0].1;
+
+    // Step 1 twice without Idempotency-Key -> two distinct memories, equal on every replica.
+    let dup_push = br#"{"mode":"push","memories":[{"user_id":"u_dup","content":"likes tea"}]}"#;
+    propose_edge(dup_push, BTreeMap::new());
+    propose_edge(dup_push, BTreeMap::new());
+    let dup_rows: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u_dup"))
+        .collect();
+    assert_eq!(dup_rows[0].len(), 2, "two unkeyed pushes must produce 2 memories");
+    assert_ne!(dup_rows[0][0].0, dup_rows[0][1].0, "unkeyed pushes must have distinct IDs");
+    assert_eq!(dup_rows[0], dup_rows[1]);
+    assert_eq!(dup_rows[0], dup_rows[2]);
+
+    // Step 1 twice with one Idempotency-Key -> one memory, equal on every replica.
+    let idem_push = br#"{"mode":"push","memories":[{"user_id":"u_idem","content":"likes tea"}]}"#;
+    let mut idem_hdrs = BTreeMap::new();
+    idem_hdrs.insert("idempotency-key".to_string(), "edge-mem-no-id-idem-1".to_string());
+    let r1 = propose_edge(idem_push, idem_hdrs.clone());
+    assert!(!r1.idempotency_replayed);
+    let r2 = propose_edge(idem_push, idem_hdrs);
+    assert!(r2.idempotency_replayed, "second keyed push must replay leader receipt");
+    let idem_rows: Vec<Vec<(String, u64, u64, String)>> = dbs
+        .iter()
+        .map(|db| fetch_user_memories(db, "u_idem"))
+        .collect();
+    assert_eq!(idem_rows[0].len(), 1, "two pushes with one Idempotency-Key must store 1 memory");
+    assert_eq!(idem_rows[0], idem_rows[1]);
+    assert_eq!(idem_rows[0], idem_rows[2]);
+
+    // Step 3: supersede the tea memory via POST /api/v1/memories using the leader's ID.
+    let coffee_body = format!(
+        r#"{{"memory_id":"mem_likes_coffee","user_id":"u1","content":"likes coffee","valid_from_ns":{},"recorded_ns":{},"supersedes":"{tea_id}"}}"#,
+        tea_valid_from.saturating_add(1_000_000),
+        tea_valid_from.saturating_add(1_000_000),
+    );
+    let coffee_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/memories".into(),
+            String::new(),
+            coffee_body.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose /api/v1/memories supersede");
+    assert_eq!(
+        coffee_receipt.http_status,
+        Some(201),
+        "supersede memory status: {coffee_receipt:?}"
+    );
+    wait_all_replicas_applied(&nodes, coffee_receipt.index, Duration::from_secs(5));
+
+    // Step 4: stop the leader and verify recall on every surviving replica returns only
+    // "likes coffee" active (and never resurrects "likes tea").
+    nodes[leader_idx].stop();
+    for (i, db) in dbs.iter().enumerate() {
+        let active = db
+            .recall_memories("likes", Some("u1"), None, 10)
+            .expect("recall u1");
+        let active_contents: Vec<&str> = active.iter().map(|(_, m)| m.content.as_str()).collect();
+        assert_eq!(
+            active_contents,
+            vec!["likes coffee"],
+            "replica {i} (leader_idx={leader_idx}) must leave only 'likes coffee' active, got {active_contents:?}"
+        );
+    }
+
+    for (i, n) in nodes.iter().enumerate() {
+        if i != leader_idx {
+            n.stop();
+        }
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three real Multi-Raft servers behind a coordinator: sending an `/api/v1/edge/sync` push with
+/// an `Idempotency-Key`, a multi-chunk blob recipe, and a memory referencing `content_blob`
+/// without `memory_id`/`valid_from_ns`/`recorded_ns`/`content` twice produces exactly one memory
+/// with the resolved blob content and identical `memory_id`, `valid_from_ns`, and `recorded_ns`
+/// on every replica.
+#[test]
+fn test_multiraft_coordinator_edge_sync_keyed_blob_memory_without_id_idempotent() {
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("coord_edge_mem_blob_idem");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}/shard_0", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "shard 0 did not settle at apply level {APPLY_LEVEL_MAX}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let replicas: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .zip(servers.iter())
+        .map(|(n, srv)| {
+            ShardReplicaEndpoint::new(
+                n.node_id(),
+                0,
+                format!("http://{}", srv.addr),
+                n.addr().to_string(),
+            )
+        })
+        .collect();
+    let http_addrs: Vec<String> = servers.iter().map(|s| format!("http://{}", s.addr)).collect();
+    let mut rep_map = HashMap::new();
+    rep_map.insert(0u32, replicas);
+    let router = Arc::new(ShardLeaderRouter::with_replicas(rep_map, None, "localhost"));
+    let _ = router.discover_leader(0);
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, http_addrs);
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone());
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+
+    let part1 = b"edge memory part one; ";
+    let part2 = b"edge memory part two";
+    let mut full_bytes = Vec::with_capacity(part1.len() + part2.len());
+    full_bytes.extend_from_slice(part1);
+    full_bytes.extend_from_slice(part2);
+    let h1 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part1)).to_hex();
+    let h2 = trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(part2)).to_hex();
+    let blob_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(&full_bytes)).to_hex();
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h1}","data_b64":"{}"}},{{"hash":"{h2}","data_b64":"{}"}}],"blobs":[{{"hash":"{blob_hex}","chunk_hashes":["{h1}","{h2}"]}}],"memories":[{{"user_id":"u_coord_blob","content_blob":"{blob_hex}"}}]}}"#,
+        base64_encode(part1),
+        base64_encode(part2),
+    );
+    let hdrs = [("Idempotency-Key", "coord-edge-blob-mem-no-id-key-1")];
+
+    let (st1, resp1) = coord_http_request(
+        &coord.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        &hdrs,
+        push_body.as_bytes(),
+    );
+    assert_eq!(st1, 200, "first coordinator push failed: {resp1}");
+
+    let (st2, resp2) = coord_http_request(
+        &coord.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        &hdrs,
+        push_body.as_bytes(),
+    );
+    assert_eq!(st2, 200, "second coordinator push failed: {resp2}");
+
+    let max_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, max_commit, Duration::from_secs(5));
+
+    let mut per_replica: Vec<Vec<(String, u64, u64, String)>> = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        let rows = db
+            .query(
+                "SELECT memory_id, valid_from_ns, recorded_ns, content FROM memories                  WHERE user_id = 'u_coord_blob' ORDER BY memory_id",
+            )
+            .expect("query u_coord_blob memories")
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "replica {i}: retried keyed push with blob + ID-less memory must store exactly 1 memory"
+        );
+        let mid = rows[0][0].as_str().expect("memory_id").to_string();
+        let vf = rows[0][1].as_u64().expect("valid_from_ns");
+        let rec = rows[0][2].as_u64().expect("recorded_ns");
+        let content = rows[0][3].as_str().expect("content").to_string();
+        assert!(mid.starts_with("mem_"), "replica {i}: unexpected memory_id {mid:?}");
+        assert!(vf > 0 && rec > 0, "replica {i}: timestamps must be > 0");
+        assert_eq!(content, "edge memory part one; edge memory part two");
+        per_replica.push(vec![(mid, vf, rec, content)]);
+    }
+    assert_eq!(per_replica[0], per_replica[1], "replica 0 and 1 must match");
+    assert_eq!(per_replica[0], per_replica[2], "replica 0 and 2 must match");
+
+    drop(coord);
+    drop(servers);
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_main() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http = |addr: &str,
+                    method: &str,
+                    path: &str,
+                    body: &[u8],
+                    extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = make_temp_dir("mr_coord_sql_insert_ch_mcp_empty_branch");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut http_eps = Vec::new();
+    let mut mr_reps = Vec::new();
+    for node in &nodes {
+        let nid = node.node_id();
+        let peers = peer_map_for(&nodes, nid);
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{nid}_s0")))).expect("open db"),
+        );
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+        let http_url = format!("http://{}", srv.addr);
+        http_eps.push(http_url.clone());
+        mr_reps.push(ShardReplicaEndpoint::new(
+            nid,
+            0,
+            http_url,
+            node.addr().to_string(),
+        ));
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            nid,
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{nid}/shard_0")),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let _leader = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, http_eps);
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        HashMap::from([(0u32, mr_reps)]),
+        None,
+        "localhost",
+    ));
+    ccfg.multi_raft_router = Some(router.clone());
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+    let caddr = coord.addr.to_string();
+
+    // Create branch `exp` on the cluster.
+    let (st, body) = raw_http(
+        &caddr,
+        "POST",
+        "/api/v1/branches",
+        br#"{"name":"exp"}"#,
+        &[],
+    );
+    assert!(
+        (200..300).contains(&st),
+        "create branch exp failed: {st} {body}"
+    );
+
+    let now_ns: u64 = 1_760_000_000_000_000_000;
+    let hdr_exp = &[("X-TrajectDB-Branch", "exp")];
+    let hdr_exp_text = &[
+        ("X-TrajectDB-Branch", "exp"),
+        ("Content-Type", "text/plain; charset=utf-8"),
+    ];
+
+    // 1. POST / with VALUES + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let sql_vals = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '0000000000000001', 'ch_vals', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/", sql_vals.as_bytes(), hdr_exp_text);
+    assert_eq!(st, 200, "POST / VALUES failed: {st} {body}");
+
+    // 2. POST / with FORMAT JSONEachRow + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let ch_ndjson = format!(
+        "INSERT INTO spans FORMAT JSONEachRow\n{{\"trace_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"span_id\":\"0000000000000002\",\"name\":\"ch_json\",\"start_ns\":{now_ns},\"end_ns\":{}}}\n",
+        now_ns + 1_000
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/", ch_ndjson.as_bytes(), hdr_exp_text);
+    assert_eq!(st, 200, "POST / JSONEachRow failed: {st} {body}");
+
+    // 3. POST /mcp trajectdb_query_sql + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let mcp_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('cccccccccccccccccccccccccccccccc', '0000000000000003', 'mcp_vals', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{}"}}}}}}"#,
+        mcp_sql
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/mcp", mcp_body.as_bytes(), hdr_exp);
+    assert_eq!(st, 200, "POST /mcp failed: {st} {body}");
+    assert!(
+        !body.contains("\"isError\":true"),
+        "POST /mcp returned tool error: {body}"
+    );
+
+    // 4. POST /api/v1/query?branch= (empty) + X-TrajectDB-Branch: exp -> empty query param wins over header and lands on main.
+    let q_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('dddddddddddddddddddddddddddddddd', '0000000000000004', 'empty_q_branch', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let q_body = format!(r#"{{"query":"{}"}}"#, q_sql);
+    let (st, body) = raw_http(
+        &caddr,
+        "POST",
+        "/api/v1/query?branch=",
+        q_body.as_bytes(),
+        hdr_exp,
+    );
+    assert_eq!(st, 200, "POST /api/v1/query?branch= failed: {st} {body}");
+
+    let max_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, max_commit, Duration::from_secs(10));
+
+    let expected = vec![
+        "ch_json".to_string(),
+        "ch_vals".to_string(),
+        "empty_q_branch".to_string(),
+        "mcp_vals".to_string(),
+    ];
+    for (idx, db) in dbs.iter().enumerate() {
+        let main_rows: Vec<String> = db
+            .query("SELECT name FROM spans ORDER BY name")
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|r| r[0].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            main_rows, expected,
+            "replica {idx}: all 4 rows must land on main"
+        );
+        assert!(
+            !db.branches.has_any_overlays(),
+            "replica {idx}: branch exp must have no overlay rows"
+        );
+    }
+
+    drop(coord);
+    drop(servers);
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}

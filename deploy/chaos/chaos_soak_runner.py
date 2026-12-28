@@ -184,7 +184,7 @@ class ExternalWriteOracle:
         )
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS observed_spans ("
-            "span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL)"
+            "span_id TEXT NOT NULL, trace_id TEXT NOT NULL, PRIMARY KEY (span_id, trace_id))"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_acked_trace ON acked_spans(trace_id)"
@@ -228,8 +228,12 @@ class ExternalWriteOracle:
 
             lost_spans = cur.execute(
                 "SELECT COUNT(*) FROM acked_spans a "
-                "LEFT JOIN observed_spans o ON a.span_id = o.span_id "
+                "LEFT JOIN observed_spans o ON a.span_id = o.span_id AND a.trace_id = o.trace_id "
                 "WHERE o.span_id IS NULL"
+            ).fetchone()[0]
+            wrong_trace_spans = cur.execute(
+                "SELECT COUNT(DISTINCT a.span_id) FROM acked_spans a "
+                "JOIN observed_spans o ON a.span_id = o.span_id AND a.trace_id != o.trace_id"
             ).fetchone()[0]
             lost_traces = cur.execute(
                 "SELECT COUNT(DISTINCT a.trace_id) FROM acked_spans a "
@@ -239,7 +243,7 @@ class ExternalWriteOracle:
                 r[0]
                 for r in cur.execute(
                     "SELECT a.span_id FROM acked_spans a "
-                    "LEFT JOIN observed_spans o ON a.span_id = o.span_id "
+                    "LEFT JOIN observed_spans o ON a.span_id = o.span_id AND a.trace_id = o.trace_id "
                     "WHERE o.span_id IS NULL LIMIT 20"
                 ).fetchall()
             ]
@@ -249,6 +253,7 @@ class ExternalWriteOracle:
                 "observed_spans": int(total_observed_spans),
                 "observed_traces": int(total_observed_traces),
                 "lost_acknowledged_spans": int(lost_spans),
+                "wrong_trace_spans": int(wrong_trace_spans),
                 "lost_acknowledged_traces": int(lost_traces),
                 "sample_lost_span_ids": sample_lost_span_ids,
             }
@@ -438,6 +443,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=5.0,
         help="Max allowed peak/baseline RSS ratio above 256 MiB headroom (default: 5.0)",
     )
+    ap.add_argument(
+        "--rss-warmup-secs",
+        type=float,
+        default=15.0,
+        help="Warm-up window in seconds before capturing the post-warmup RSS baseline (default: 15.0, capped at 25%% of duration)",
+    )
     ap.add_argument("--keep-work-dir", action="store_true", help="Do not delete temporary work dir on exit")
     return ap.parse_args(argv)
 
@@ -500,6 +511,13 @@ def main(argv: list[str] | None = None) -> int:
         "compactions_transient_errors": 0,
         "chaos_events": [],
         "rss_samples": [],
+        "rss_samples_total": 0,
+        "rss_cold_start_mb": None,
+        "rss_baseline_mb": None,
+        "rss_peak_mb": 0.0,
+        "rss_post_warmup_peak_mb": 0.0,
+        "rss_post_warmup_count": 0,
+        "rss_last_mb": 0.0,
         "seq_batch": 0,
     }
     stop_evt = threading.Event()
@@ -557,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
             w_err = state["transient_write_errors"]
             kills = len(state["chaos_events"])
             comps = state["compactions_ok"]
-            last_rss = state["rss_samples"][-1]["total_rss_mb"] if state["rss_samples"] else 0.0
+            last_rss = state["rss_last_mb"]
         elapsed = round(time.monotonic() - t_start, 2)
         return (
             "# TYPE trajectdb_chaos_soak_elapsed_seconds gauge\n"
@@ -578,7 +596,10 @@ def main(argv: list[str] | None = None) -> int:
             f"trajectdb_chaos_soak_cluster_rss_mb {last_rss}\n"
         )
 
-    def handle_sigterm(_signum, _frame):
+    interrupted_signal: list[int | None] = [None]
+
+    def handle_sigterm(signum, _frame):
+        interrupted_signal[0] = signum
         stop_evt.set()
 
     signal.signal(signal.SIGTERM, handle_sigterm)
@@ -804,6 +825,8 @@ def main(argv: list[str] | None = None) -> int:
         t_chaos.start()
         workers.append(t_chaos)
 
+        rss_warmup_secs = max(0.0, float(args.rss_warmup_secs))
+        warmup_cutoff_secs = min(rss_warmup_secs, duration_secs * 0.25)
         sample_interval = min(5.0, max(1.0, duration_secs / 6.0))
         next_sample = sample_interval
         while not stop_evt.is_set():
@@ -831,8 +854,22 @@ def main(argv: list[str] | None = None) -> int:
                     "shard_rss_mb": per_shard_rss,
                 }
                 with stats_lock:
-                    if len(state["rss_samples"]) < 10_000:
-                        state["rss_samples"].append(sample)
+                    state["rss_samples_total"] += 1
+                    if tot_rss > 0:
+                        state["rss_last_mb"] = tot_rss
+                        if state["rss_cold_start_mb"] is None:
+                            state["rss_cold_start_mb"] = tot_rss
+                        if tot_rss > state["rss_peak_mb"]:
+                            state["rss_peak_mb"] = tot_rss
+                        if elapsed >= warmup_cutoff_secs:
+                            state["rss_post_warmup_count"] += 1
+                            if state["rss_baseline_mb"] is None:
+                                state["rss_baseline_mb"] = tot_rss
+                            if tot_rss > state["rss_post_warmup_peak_mb"]:
+                                state["rss_post_warmup_peak_mb"] = tot_rss
+                    if len(state["rss_samples"]) >= 10_000:
+                        state["rss_samples"] = state["rss_samples"][::2]
+                    state["rss_samples"].append(sample)
                     q_ok = state["queries_ok"]
                     kills = len(state["chaos_events"])
                     comps = state["compactions_ok"]
@@ -842,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"| cluster_rss={tot_rss:6.1f} MiB"
                 )
             time.sleep(0.2)
+
+        load_elapsed_secs = time.monotonic() - t_start
 
         # Clean stop of load & chaos threads
         stop_evt.set()
@@ -893,34 +932,48 @@ def main(argv: list[str] | None = None) -> int:
             comps_ok = state["compactions_ok"]
             chaos_events = list(state["chaos_events"])
 
-        rss_vals = [s["total_rss_mb"] for s in rss_samples if s["total_rss_mb"] > 0]
-        warmup_cutoff_secs = min(15.0, duration_secs * 0.25)
-        post_warmup_vals = [
-            s["total_rss_mb"]
-            for s in rss_samples
-            if s["elapsed_secs"] >= warmup_cutoff_secs and s["total_rss_mb"] > 0
-        ]
-        cold_start_rss_mb = rss_vals[0] if rss_vals else 0.0
-        baseline_rss_mb = post_warmup_vals[0] if post_warmup_vals else cold_start_rss_mb
-        peak_rss_mb = max(rss_vals) if rss_vals else 0.0
-        post_warmup_peak_rss_mb = max(post_warmup_vals) if post_warmup_vals else peak_rss_mb
-        final_rss_mb = rss_vals[-1] if rss_vals else 0.0
+        with stats_lock:
+            rss_samples_total = state["rss_samples_total"]
+            cold_start_rss_mb = state["rss_cold_start_mb"] or 0.0
+            baseline_rss_mb = (
+                state["rss_baseline_mb"]
+                if state["rss_baseline_mb"] is not None
+                else cold_start_rss_mb
+            )
+            peak_rss_mb = state["rss_peak_mb"]
+            post_warmup_count = state["rss_post_warmup_count"]
+            post_warmup_peak_rss_mb = (
+                state["rss_post_warmup_peak_mb"] if post_warmup_count > 0 else peak_rss_mb
+            )
+            final_rss_mb = state["rss_last_mb"]
+
         rss_ceiling_mb = min(
             args.max_rss_mb,
             max(baseline_rss_mb * args.max_rss_growth_factor, baseline_rss_mb + 256.0),
         )
         rss_bounded = (peak_rss_mb <= args.max_rss_mb) and (
-            not post_warmup_vals or post_warmup_peak_rss_mb <= rss_ceiling_mb
+            post_warmup_count == 0 or post_warmup_peak_rss_mb <= rss_ceiling_mb
         )
+
+        was_interrupted = interrupted_signal[0] is not None and load_elapsed_secs < duration_secs
 
         # Evaluate strict durability assertions
         failures: list[str] = []
+        if was_interrupted:
+            failures.append(
+                f"soak interrupted by signal {interrupted_signal[0]} after {load_elapsed_secs:.1f}s "
+                f"(configured duration {duration_secs:.1f}s)"
+            )
         if durability["acked_spans"] == 0:
             failures.append("zero spans were acknowledged during soak")
         if durability["lost_acknowledged_spans"] != 0:
             failures.append(
                 f"DATA LOSS: {durability['lost_acknowledged_spans']} acknowledged spans missing "
                 f"(sample: {durability['sample_lost_span_ids'][:5]})"
+            )
+        if durability.get("wrong_trace_spans", 0) != 0:
+            failures.append(
+                f"TRACE MISMATCH: {durability['wrong_trace_spans']} acknowledged spans observed under wrong trace_id"
             )
         if durability["lost_acknowledged_traces"] != 0:
             failures.append(
@@ -935,8 +988,11 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         passed = len(failures) == 0
+        report_status = "PASS" if passed else ("INTERRUPTED" if was_interrupted and len(failures) == 1 else "FAIL")
         report = {
-            "status": "PASS" if passed else "FAIL",
+            "status": report_status,
+            "interrupted": was_interrupted,
+            "interrupted_signal": interrupted_signal[0],
             "version": "trajectdb-v0.7-chaos-soak",
             "started_utc": started_iso,
             "finished_utc": utc_now_iso(),
@@ -948,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
                 "compact_interval_secs": compact_interval,
                 "writers": args.writers,
                 "readers": args.readers,
+                "rss_warmup_secs": rss_warmup_secs,
                 "object_store": obj_store_uri,
             },
             "durability": durability,
@@ -981,6 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
                 "final_rss_mb": final_rss_mb,
                 "rss_ceiling_mb": round(rss_ceiling_mb, 2),
                 "samples_recorded": len(rss_samples),
+                "samples_total": rss_samples_total,
             },
             "failures": failures,
         }

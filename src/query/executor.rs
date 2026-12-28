@@ -1191,7 +1191,7 @@ fn is_virtual_catalog_table_lower(low: &str) -> bool {
     false
 }
 
-fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
+pub(crate) fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
     matches!(
         low,
         "pg_class"
@@ -7796,6 +7796,229 @@ fn deferred_policy_value_with_case_folding(
     })
 }
 
+/// Per-query payload hydration plan for `LIMIT n BY` expressions on `spans` at apply level 3.
+/// Text / core payload columns always trigger span hydration, while attribute references hydrate
+/// only spans where the referenced attribute (or a dot/bracket prefix of it) is stored apart.
+#[derive(Default)]
+struct LimitByHydrationPlan {
+    always: bool,
+    whole_attrs: bool,
+    attr_keys: Vec<String>,
+}
+
+impl LimitByHydrationPlan {
+    fn for_select(stmt: &SelectStmt, extensions: &[BuiltinColumnExtension]) -> Self {
+        let mut plan = Self::default();
+        if crate::cluster::apply_level::legacy_derived_json_no_merge_active() {
+            return plan;
+        }
+        if let Some((_, ref by_exprs)) = stmt.limit_by {
+            for expr in by_exprs {
+                plan.collect_expr(expr, extensions);
+                if plan.always {
+                    break;
+                }
+            }
+        }
+        plan
+    }
+
+    fn push_attr_key(&mut self, key: String) {
+        if !key.is_empty() && !self.attr_keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            self.attr_keys.push(key);
+        }
+    }
+
+    fn collect_col(&mut self, col: &str, extensions: &[BuiltinColumnExtension]) {
+        if col.ends_with(".*") {
+            self.always = true;
+            return;
+        }
+        if let Some(akey) = extract_dotted_attr_col(col) {
+            self.push_attr_key(akey);
+            return;
+        }
+        let low = col.to_ascii_lowercase();
+        let bare = low.rsplit('.').next().unwrap_or(&low);
+        if matches!(
+            bare,
+            "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+        ) {
+            self.whole_attrs = true;
+            return;
+        }
+        if is_core_payload_col_name(bare) {
+            self.always = true;
+            return;
+        }
+        if is_internable_promoted_span_attr(bare) {
+            self.push_attr_key(bare.to_string());
+            return;
+        }
+        if let Some(ext) = extensions.iter().find(|e| e.name.eq_ignore_ascii_case(bare)) {
+            self.push_attr_key(ext.attr_key.clone());
+            return;
+        }
+        for seg in low.split('.') {
+            if matches!(
+                seg,
+                "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+            ) {
+                self.whole_attrs = true;
+                return;
+            }
+            if is_core_payload_col_name(seg) {
+                self.always = true;
+                return;
+            }
+            if is_internable_promoted_span_attr(seg) {
+                self.push_attr_key(seg.to_string());
+                return;
+            }
+        }
+    }
+
+    fn collect_expr(&mut self, expr: &Expr, extensions: &[BuiltinColumnExtension]) {
+        if self.always {
+            return;
+        }
+        match expr {
+            Expr::Column(c) => self.collect_col(c, extensions),
+            Expr::JsonExtract { column, path, .. } => {
+                let col_bare = column.rsplit('.').next().unwrap_or(column);
+                if is_attr_map_col(col_bare) {
+                    let clean = path.trim().trim_start_matches("$.").trim_start_matches('.');
+                    if clean.is_empty() {
+                        self.whole_attrs = true;
+                    } else {
+                        self.push_attr_key(clean.to_string());
+                    }
+                } else {
+                    self.always = true;
+                }
+            }
+            Expr::Function { name, args } => {
+                if name == "__WILDCARD_EXCEPT__" {
+                    self.always = true;
+                    return;
+                }
+                if name == "INDEXHINT" {
+                    return;
+                }
+                if expr_needs_payload_hydration_inner(
+                    &Expr::Function {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    },
+                    false,
+                ) {
+                    self.always = true;
+                    return;
+                }
+                for a in args {
+                    self.collect_expr(a, extensions);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                self.collect_expr(left, extensions);
+                self.collect_expr(right, extensions);
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. }
+            | Expr::Lambda { body: e, .. }
+            | Expr::CountDistinct(e) => self.collect_expr(e, extensions),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.collect_expr(expr, extensions);
+                self.collect_expr(low, extensions);
+                self.collect_expr(high, extensions);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    self.collect_expr(op, extensions);
+                }
+                for (c, v) in branches {
+                    self.collect_expr(c, extensions);
+                    self.collect_expr(v, extensions);
+                }
+                if let Some(el) = else_expr {
+                    self.collect_expr(el, extensions);
+                }
+            }
+            Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+                self.collect_expr(expr, extensions);
+            }
+            Expr::Window {
+                args,
+                partition_by,
+                partition_by_exprs,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    self.collect_expr(a, extensions);
+                }
+                for c in partition_by {
+                    self.collect_col(c, extensions);
+                }
+                for pe in partition_by_exprs {
+                    self.collect_expr(pe, extensions);
+                }
+                for ob in order_by {
+                    if let Some(ref oe) = ob.expr {
+                        self.collect_expr(oe, extensions);
+                    }
+                    self.collect_col(&ob.column, extensions);
+                }
+            }
+            Expr::Literal(_)
+            | Expr::Ordinal(_)
+            | Expr::Matches(_)
+            | Expr::SimilarTo { .. }
+            | Expr::Trajectory(_)
+            | Expr::QualifiedTrajectory(_)
+            | Expr::InSubquery { .. }
+            | Expr::NotInSubquery { .. }
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_) => {}
+        }
+    }
+
+    fn needs_span_hydration(&self, sp: &Span) -> bool {
+        if self.always {
+            return true;
+        }
+        if self.whole_attrs && sp.attributes.values().any(is_cdc_attr_placeholder) {
+            return true;
+        }
+        if self.attr_keys.is_empty() {
+            return false;
+        }
+        let attr_deferred = |name: &str| {
+            let cell = sp.attributes.get(name).or_else(|| {
+                sp.attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            });
+            cell.is_some_and(is_cdc_attr_placeholder)
+        };
+        self.attr_keys.iter().any(|akey| {
+            attr_deferred(akey)
+                || akey
+                    .match_indices(['.', '['])
+                    .any(|(idx, _)| idx > 0 && attr_deferred(&akey[..idx]))
+        })
+    }
+}
+
 const LIVE_VIEW_PREFIX: &str = "/*__VIEW__*/";
 pub(crate) const CH_DIALECT_VIEW_PREFIX: &str = "/*__CH__*/";
 const MAX_LIVE_VIEW_DEPTH: usize = 8;
@@ -12741,6 +12964,7 @@ fn execute_statement_inner_body(
                             cleared_at_epoch: 0,
                             cleared_raft_steps: BTreeMap::new(),
                             deterministic_uuid: false,
+                            pinned_from_volatile_default: false,
                         };
                         db.alter_builtin_add_column(builtin_tbl, ext, true, active_role)?;
                         registered += 1;
@@ -13699,6 +13923,7 @@ fn execute_statement_inner_body(
                                 cleared_at_epoch: 0,
                                 cleared_raft_steps: BTreeMap::new(),
                                 deterministic_uuid: false,
+                                pinned_from_volatile_default: false,
                             };
                             db.alter_builtin_add_column(
                                 builtin_tbl,
@@ -22594,6 +22819,17 @@ struct EvalContextExtras {
     corr_in_tables: Vec<Arc<CorrInTable>>,
     /// Bounded per-query memoization cache for non-decorrelated correlated subquery fallbacks.
     corr_fallback_cache: Option<CorrFallbackCache>,
+    /// Computed `GROUP BY` keys (with their `GROUP BY` position) that reference a column sharing
+    /// an exact output name, paired with the grouping context so in-memory `eval_agg_expr`
+    /// resolves matching group keys from the group's input row before projected output aliases.
+    agg_group_key_lookup: Option<AggGroupKeyLookup>,
+}
+
+#[derive(Clone)]
+struct AggGroupKeyLookup {
+    keys: Arc<Vec<(usize, Expr)>>,
+    active_prefix_len: usize,
+    grouping_ctx: Arc<EvalContext>,
 }
 
 fn is_temporal_col_type(ty: &CustomColType) -> bool {
@@ -23307,9 +23543,93 @@ impl ComparisonSources {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AttrMapCmpCacheKey {
+    Binary {
+        left_ptr: usize,
+        right_ptr: usize,
+        op: u8,
+    },
+    InList {
+        lhs_ptr: usize,
+        list_ptr: usize,
+        list_len: usize,
+        negated: bool,
+    },
+    Between {
+        target_ptr: usize,
+        low_ptr: usize,
+        high_ptr: usize,
+        negated: bool,
+    },
+}
+
+#[derive(Clone)]
+enum AttrMapCmpOperands {
+    Binary {
+        col: String,
+        other: Expr,
+        flipped: bool,
+    },
+    InList {
+        col: String,
+        list: Vec<Literal>,
+    },
+    Between {
+        col: String,
+        low: Expr,
+        high: Expr,
+    },
+}
+
+#[derive(Clone)]
+struct AttrMapCmpCacheEntry {
+    operands: AttrMapCmpOperands,
+    pair: Option<Arc<(VecPred, VecPred)>>,
+}
+
+type AttrMapCmpCache =
+    Arc<std::sync::Mutex<HashMap<AttrMapCmpCacheKey, AttrMapCmpCacheEntry>>>;
+
+#[cfg(test)]
+thread_local! {
+    static ATTR_MAP_CMP_COMPILE_COUNTER: std::cell::RefCell<
+        Option<Arc<std::sync::atomic::AtomicUsize>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(test), derive(Default))]
 struct AttrMapEvalState {
     delete_preds: Vec<VecPred>,
+    /// `None` = use caller's WHERE on the row; `Some(None)` = all conjuncts decided by
+    /// `delete_preds` (no row evaluation needed); `Some(Some(expr))` = evaluate residual WHERE.
+    delete_row_expr: Option<Option<Expr>>,
+    /// Active `GROUP BY` expressions populated by `execute_aggregation`.
+    group_keys: Vec<Expr>,
+    /// Whether an attr-map name absent from `attributes` may fall back to an added column with
+    /// the map's name. Always `true` for span `DELETE`; `true` for `SELECT` only outside a
+    /// cluster log entry (`forwarded_apply_level().is_none()`).
+    allow_added_col_fallback: bool,
+    /// Cached `(pred, opposite_pred)` pairs for single-row attr-map comparisons.
+    cmp_cache: AttrMapCmpCache,
+    #[cfg(test)]
+    compile_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+#[cfg(test)]
+impl Default for AttrMapEvalState {
+    fn default() -> Self {
+        Self {
+            delete_preds: Vec::new(),
+            delete_row_expr: None,
+            group_keys: Vec::new(),
+            allow_added_col_fallback: false,
+            cmp_cache: AttrMapCmpCache::default(),
+            #[cfg(test)]
+            compile_counter: ATTR_MAP_CMP_COMPILE_COUNTER.with(|slot| slot.borrow().clone()),
+        }
+    }
 }
 
 struct SpanDeleteMetaProbeState {
@@ -23341,6 +23661,16 @@ impl SpanDeleteMetaMaps {
         }
         &self.copies[mask]
     }
+}
+
+struct SpanDeleteAttrsStringFallback {
+    /// Added `spans` columns whose `name` or `attr_key` is `attrs_string` (case-insensitive),
+    /// ordered with `name` matches first.
+    exts: Vec<BuiltinColumnExtension>,
+    /// Dedicated probe context keeping `attr_maps`, `span_delete_extensions`,
+    /// `span_delete_meta_maps`, and prepared subqueries with fresh error slots, alongside the
+    /// local read-only/keyring block state refreshed from the write lock already held.
+    probe_state: std::sync::Mutex<SpanDeleteMetaProbeState>,
 }
 
 #[inline]
@@ -23392,6 +23722,22 @@ pub(crate) struct EvalContext {
     /// `resource_attrs`, and `attributes_extra` during span `DELETE` at apply level 3+
     /// (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None` by default.
     span_delete_meta_maps: Option<Arc<SpanDeleteMetaMaps>>,
+    /// Second-pass check for spans stored with values only under an added `attrs_string` column's
+    /// `attr_key` during span `DELETE` at apply level 3+ (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None`
+    /// by default.
+    span_delete_attrs_string_fallback: Option<Arc<SpanDeleteAttrsStringFallback>>,
+    /// At apply level 3+ (`LEVEL_DOTTED_ATTR_ROW_PATH`), allow span `DELETE` whole-row lookups
+    /// of `attributes.<key>` (with or without `spans.` qualifier) to fall back to
+    /// `span_attr_value(&sp.attributes, key)` when `resolve_dot_path_in_row` finds nothing
+    /// (for dotted attribute keys holding nested objects such as `{"llm.usage":{"total":5}}`).
+    span_delete_dotted_attrs_fallback: bool,
+    /// Eligible `spans` added-column `DEFAULT` values used for `SELECT` filter rewrites
+    /// at apply level 3+ (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
+    added_defaults: Option<Arc<AddedDefaults>>,
+    /// `true` when the active Multi-Raft apply step is already covered by a persisted built-in
+    /// `ALTER TABLE` step (`db.builtin_alter_raft_step_covered()`), carried on `EvalContext` so
+    /// helpers without `&TrajectDb` (e.g. `vector_topk`) share the exact same gate.
+    pub(super) span_alter_step_covered: bool,
 }
 
 impl Default for EvalContext {
@@ -23424,6 +23770,10 @@ impl Default for EvalContext {
             attr_maps: None,
             span_delete_extensions: None,
             span_delete_meta_maps: None,
+            span_delete_attrs_string_fallback: None,
+            span_delete_dotted_attrs_fallback: false,
+            added_defaults: None,
+            span_alter_step_covered: false,
         }
     }
 }
@@ -23584,6 +23934,11 @@ impl EvalContext {
         self.span_delete_meta_maps.is_some()
     }
 
+    #[inline]
+    pub(crate) fn has_span_delete_attrs_string_fallback(&self) -> bool {
+        self.span_delete_attrs_string_fallback.is_some()
+    }
+
     pub(crate) fn refresh_span_delete_local_block_state(
         &self,
         state: crate::engine::SpanDeleteLocalBlockState,
@@ -23591,13 +23946,18 @@ impl EvalContext {
         if let Some(meta) = self.span_delete_meta_maps.as_deref()
             && let Ok(mut guard) = meta.probe_state.lock()
         {
+            guard.local_block_state = state.clone();
+        }
+        if let Some(fb) = self.span_delete_attrs_string_fallback.as_deref()
+            && let Ok(mut guard) = fb.probe_state.lock()
+        {
             guard.local_block_state = state;
         }
     }
 
     /// Build an isolated probe context for span `DELETE` metadata-map copies: keeps prepared
-    /// subqueries and `span_delete_extensions` while allocating fresh error slots so per-span
-    /// copy errors never leak to subsequent spans.
+    /// subqueries, `attr_maps`, and `span_delete_extensions` while allocating fresh error slots
+    /// so per-span copy errors never leak to subsequent spans.
     fn for_span_delete_meta_probe(&self) -> Self {
         let mut probe = self.clone();
         probe.permission_error = Arc::new(std::sync::OnceLock::new());
@@ -23606,9 +23966,39 @@ impl EvalContext {
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
         }
-        probe.attr_maps = None;
         probe.span_delete_meta_maps = None;
+        probe.span_delete_attrs_string_fallback = None;
         probe
+    }
+
+    /// Build an isolated probe context for the pre-upgrade `attrs_string` span `DELETE` second
+    /// check: keeps prepared subqueries, `attr_maps`, `span_delete_extensions`, and
+    /// `span_delete_meta_maps` while allocating fresh error slots so per-span errors never leak
+    /// to subsequent spans.
+    fn for_span_delete_attrs_string_probe(&self) -> Self {
+        let mut probe = self.clone();
+        probe.permission_error = Arc::new(std::sync::OnceLock::new());
+        probe.eval_error = Arc::new(std::sync::Mutex::new(None));
+        probe.eval_failed = Arc::new(AtomicBool::new(false));
+        if let Some(ref mut extras) = probe.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        probe.span_delete_attrs_string_fallback = None;
+        probe
+    }
+
+    #[inline]
+    fn has_any_added_defaults(&self) -> bool {
+        self.added_defaults
+            .as_deref()
+            .is_some_and(|d| !d.is_empty())
+    }
+
+    #[inline]
+    fn has_added_default(&self, col_low: &str) -> bool {
+        self.added_defaults
+            .as_deref()
+            .is_some_and(|d| d.get(col_low).is_some())
     }
 
     /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots,
@@ -23643,6 +24033,10 @@ impl EvalContext {
             attr_maps: self.attr_maps.clone(),
             span_delete_extensions: self.span_delete_extensions.clone(),
             span_delete_meta_maps: None,
+            span_delete_attrs_string_fallback: None,
+            span_delete_dotted_attrs_fallback: false,
+            added_defaults: self.added_defaults.clone(),
+            span_alter_step_covered: self.span_alter_step_covered,
         };
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
@@ -23670,6 +24064,25 @@ impl EvalContext {
         {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
         }
+    }
+
+    /// Clone this context with fresh error slots (`eval_error`, `eval_failed`, `permission_error`,
+    /// `scalar_subquery_error`) while preserving precomputed subqueries, dictionaries, and search
+    /// hit maps so evaluating a shadowed row under a delete mark cannot poison later rows.
+    pub(crate) fn with_fresh_error_slots(&self) -> Self {
+        let mut copy = self.clone();
+        copy.permission_error = Arc::new(std::sync::OnceLock::new());
+        copy.eval_error = Arc::new(std::sync::Mutex::new(None));
+        copy.eval_failed = Arc::new(AtomicBool::new(false));
+        if let Some(ref mut extras) = copy.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        copy
+    }
+
+    /// Clear isolated error slots after evaluating a shadowed row under a delete mark.
+    pub(crate) fn clear_fresh_error_slots(&mut self) {
+        self.clear_prefilter_probe_errors();
     }
 
     #[inline]
@@ -28211,6 +28624,7 @@ fn load_query_builtin_extensions(
         let Some(ref dexpr) = ext.default_expr else {
             continue;
         };
+        let was_volatile = crate::storage::custom_tables::is_volatile_default_expr(dexpr);
         if dexpr.trim().eq_ignore_ascii_case("generateuuidv4()") {
             ext.deterministic_uuid = true;
             ext.default_expr = None;
@@ -28220,6 +28634,9 @@ fn load_query_builtin_extensions(
                 entry_time_ns,
             ));
             ext.default_expr = None;
+        }
+        if was_volatile {
+            ext.pinned_from_volatile_default = true;
         }
     }
     exts
@@ -30303,6 +30720,1411 @@ fn non_native_span_extension_cols(exts: &[BuiltinColumnExtension]) -> HashSet<St
         }
     }
     ext_names
+}
+
+/// Eligible `spans` added-column `DEFAULT` values used by [`where_with_defaults`] on `SELECT`
+/// filters (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
+///
+/// Holds only promoted span attribute names ([`is_promoted_span_attr`]) plus `is_deleted` that:
+/// - are not renamed (`attr_key` matches `name`, case-insensitively) and not cleared;
+/// - have a non-volatile `DEFAULT` whose coerced value is not `NULL`;
+/// - are not named by an active row-level security policy;
+/// - are active for the current apply level (`apply_semantics_at_least_forwarded` is true and
+///   `builtin_alter_raft_step_covered()` is false).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AddedDefaults {
+    cols: HashMap<String, JsonValue>,
+}
+
+impl AddedDefaults {
+    fn build(
+        db: &TrajectDb,
+        exts: &[BuiltinColumnExtension],
+        policies: &[RlsPolicy],
+    ) -> Option<Arc<Self>> {
+        if exts.is_empty() {
+            return None;
+        }
+        if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+        ) || db.builtin_alter_raft_step_covered()
+        {
+            return None;
+        }
+        let mut policy_cols: HashSet<String> = HashSet::new();
+        for p in policies {
+            let trimmed = p.filter_column.trim();
+            let stripped = trimmed
+                .strip_prefix("attributes->")
+                .or_else(|| trimmed.strip_prefix("attributes."))
+                .unwrap_or(trimmed)
+                .trim_matches('\'')
+                .trim_matches('"');
+            let bare = stripped
+                .rsplit('.')
+                .next()
+                .unwrap_or(stripped)
+                .to_ascii_lowercase();
+            policy_cols.insert(bare);
+        }
+        let mut cols = HashMap::new();
+        for ext in exts {
+            let low = ext.name.to_ascii_lowercase();
+            if !(is_promoted_span_attr(&low) || low == "is_deleted") {
+                continue;
+            }
+            if ext.is_cleared() || !ext.attr_key.eq_ignore_ascii_case(&ext.name) {
+                continue;
+            }
+            if policy_cols.contains(&low) {
+                continue;
+            }
+            let default_val = if let Some(ref dexpr) = ext.default_expr {
+                if crate::storage::custom_tables::is_volatile_default_expr(dexpr) {
+                    continue;
+                }
+                let v = crate::storage::custom_tables::eval_default_expr(dexpr);
+                ext.col_type.coerce_value(&v)
+            } else if ext.pinned_from_volatile_default {
+                continue;
+            } else if let Some(ref dval) = ext.default_value {
+                ext.col_type.coerce_value(dval)
+            } else {
+                continue;
+            };
+            if matches!(default_val, JsonValue::Null) {
+                continue;
+            }
+            cols.insert(low, default_val);
+        }
+        if cols.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Self { cols }))
+        }
+    }
+
+    #[inline]
+    fn get(&self, col_low: &str) -> Option<&JsonValue> {
+        self.cols.get(col_low)
+    }
+
+    #[inline]
+    fn get_key_value(&self, col_low: &str) -> Option<(&str, &JsonValue)> {
+        self.cols
+            .get_key_value(col_low)
+            .map(|(k, v)| (k.as_str(), v))
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cols.is_empty()
+    }
+}
+
+fn stmt_reads_col_name(stmt: &SelectStmt, col_low: &str) -> bool {
+    let mut names = HashSet::with_capacity(1);
+    names.insert(col_low.to_string());
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p
+            && expr_references_any_col_in(expr, &names)
+        {
+            return true;
+        }
+    }
+    if stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(|w| expr_references_any_col_in(w, &names))
+    {
+        return true;
+    }
+    if stmt.group_by.iter().any(|g| {
+        extract_dotted_attr_col(g).is_none()
+            && g.rsplit('.').next().unwrap_or(g).eq_ignore_ascii_case(col_low)
+    }) || stmt
+        .group_by_exprs
+        .iter()
+        .any(|e| expr_references_any_col_in(e, &names))
+    {
+        return true;
+    }
+    if stmt
+        .having
+        .as_ref()
+        .is_some_and(|h| expr_references_any_col_in(h, &names))
+    {
+        return true;
+    }
+    for ob in &stmt.order_by {
+        if (extract_dotted_attr_col(&ob.column).is_none()
+            && ob
+                .column
+                .rsplit('.')
+                .next()
+                .unwrap_or(&ob.column)
+                .eq_ignore_ascii_case(col_low))
+            || ob
+                .expr
+                .as_ref()
+                .is_some_and(|e| expr_references_any_col_in(e, &names))
+        {
+            return true;
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by
+        && by_exprs
+            .iter()
+            .any(|e| expr_references_any_col_in(e, &names))
+    {
+        return true;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddedDefaultCols<'a> {
+    None,
+    Single(&'a str),
+    Other,
+}
+
+impl<'a> AddedDefaultCols<'a> {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Other, _) | (_, Self::Other) => Self::Other,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Single(a), Self::Single(b)) if a == b => Self::Single(a),
+            (Self::Single(_), Self::Single(_)) => Self::Other,
+        }
+    }
+}
+
+fn added_default_col_name<'a>(col: &str, defaults: &'a AddedDefaults) -> Option<&'a str> {
+    if col.ends_with(".*") || extract_dotted_attr_col(col).is_some() {
+        return None;
+    }
+    let bare = col.rsplit('.').next().unwrap_or(col).to_ascii_lowercase();
+    defaults.get_key_value(&bare).map(|(k, _)| k)
+}
+
+fn added_default_col_of<'a>(expr: &Expr, defaults: &'a AddedDefaults) -> AddedDefaultCols<'a> {
+    match expr {
+        Expr::Literal(_) => AddedDefaultCols::None,
+        Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Window { .. }
+        | Expr::Lambda { .. }
+        | Expr::JsonExtract { .. } => AddedDefaultCols::Other,
+        Expr::Column(c) => match added_default_col_name(c, defaults) {
+            Some(k) => AddedDefaultCols::Single(k),
+            None => AddedDefaultCols::Other,
+        },
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if matches!(
+                up.as_str(),
+                "__WILDCARD_EXCEPT__"
+                    | "ANY_ATTR_CONTAINS"
+                    | "SEARCH_ALL_ATTRS"
+                    | "SEARCH_TEXT"
+                    | "TEXT_SEARCH"
+                    | "PHRASE_SEARCH"
+                    | "FUZZY_SEARCH"
+                    | "BM25_SCORE"
+                    | "BM25"
+                    | "RRF"
+                    | "RECIPROCAL_RANK_FUSION"
+                    | "RAND"
+                    | "RANDOM"
+                    | "GENERATEUUIDV4"
+                    | "UUID"
+                    | "NOW"
+                    | "NOW64"
+                    | "CURRENT_TIMESTAMP"
+                    | "CURRENT_DATE"
+            ) || up.starts_with("DICT")
+            {
+                return AddedDefaultCols::Other;
+            }
+            let mut acc = AddedDefaultCols::None;
+            for a in args {
+                acc = acc.merge(added_default_col_of(a, defaults));
+                if acc == AddedDefaultCols::Other {
+                    return AddedDefaultCols::Other;
+                }
+            }
+            acc
+        }
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => added_default_col_of(e, defaults),
+        Expr::Binary { left, right, .. } => {
+            let l = added_default_col_of(left, defaults);
+            if l == AddedDefaultCols::Other {
+                return AddedDefaultCols::Other;
+            }
+            l.merge(added_default_col_of(right, defaults))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            let a = added_default_col_of(expr, defaults);
+            if a == AddedDefaultCols::Other {
+                return AddedDefaultCols::Other;
+            }
+            let b = a.merge(added_default_col_of(low, defaults));
+            if b == AddedDefaultCols::Other {
+                return AddedDefaultCols::Other;
+            }
+            b.merge(added_default_col_of(high, defaults))
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut acc = match operand.as_deref() {
+                Some(op) => added_default_col_of(op, defaults),
+                None => AddedDefaultCols::None,
+            };
+            if acc == AddedDefaultCols::Other {
+                return AddedDefaultCols::Other;
+            }
+            for (c, t) in branches {
+                acc = acc.merge(added_default_col_of(c, defaults));
+                acc = acc.merge(added_default_col_of(t, defaults));
+                if acc == AddedDefaultCols::Other {
+                    return AddedDefaultCols::Other;
+                }
+            }
+            if let Some(e) = else_expr.as_deref() {
+                acc = acc.merge(added_default_col_of(e, defaults));
+            }
+            acc
+        }
+    }
+}
+
+fn expr_mentions_any_added_default(expr: &Expr, defaults: &AddedDefaults) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. } => false,
+        Expr::Column(c) => added_default_col_name(c, defaults).is_some(),
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_mentions_any_added_default(a, defaults)),
+        Expr::Lambda { params, body } => {
+            if !expr_mentions_any_added_default(body, defaults) {
+                return false;
+            }
+            // Only skip if every referenced default is shadowed by a lambda parameter.
+            let _ = params;
+            true
+        }
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_mentions_any_added_default(e, defaults),
+        Expr::Binary { left, right, .. } => {
+            expr_mentions_any_added_default(left, defaults)
+                || expr_mentions_any_added_default(right, defaults)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_mentions_any_added_default(expr, defaults)
+                || expr_mentions_any_added_default(low, defaults)
+                || expr_mentions_any_added_default(high, defaults)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|op| expr_mentions_any_added_default(op, defaults))
+                || branches.iter().any(|(c, t)| {
+                    expr_mentions_any_added_default(c, defaults)
+                        || expr_mentions_any_added_default(t, defaults)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_mentions_any_added_default(e, defaults))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_mentions_any_added_default(a, defaults))
+                || partition_by
+                    .iter()
+                    .any(|p| added_default_col_name(p, defaults).is_some())
+                || partition_by_exprs
+                    .iter()
+                    .any(|pe| expr_mentions_any_added_default(pe, defaults))
+                || order_by.iter().any(|o| {
+                    added_default_col_name(&o.column, defaults).is_some()
+                        || o.expr
+                            .as_ref()
+                            .is_some_and(|e| expr_mentions_any_added_default(e, defaults))
+                })
+        }
+    }
+}
+
+fn attr_json_extract_expr(col_low: &str) -> Expr {
+    Expr::JsonExtract {
+        column: "attributes".to_string(),
+        path: col_low.to_string(),
+        source_column: crate::query::ast::SubscriptSource::default(),
+    }
+}
+
+fn attr_is_null_expr(col_low: &str, negated: bool) -> Expr {
+    Expr::IsNull {
+        expr: Box::new(attr_json_extract_expr(col_low)),
+        negated,
+    }
+}
+
+fn json_val_to_default_expr(v: &JsonValue) -> Expr {
+    match v {
+        JsonValue::Null => Expr::Literal(Literal::Null),
+        JsonValue::Bool(b) => Expr::Literal(Literal::Bool(*b)),
+        JsonValue::Int(i) => Expr::Literal(Literal::Int(*i)),
+        JsonValue::UInt(u) => Expr::Literal(Literal::UInt(*u)),
+        JsonValue::Float(f) => Expr::Literal(Literal::Float(*f)),
+        JsonValue::String(s) => Expr::Literal(Literal::Str(s.clone())),
+        JsonValue::Array(items) => Expr::Function {
+            name: "ARRAY".to_string(),
+            args: items.iter().map(json_val_to_default_expr).collect(),
+        },
+        JsonValue::Object(_) => Expr::Literal(Literal::Str(v.to_string())),
+    }
+}
+
+fn replace_added_col_with_attr(expr: &Expr, col_low: &str) -> Expr {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. } => expr.clone(),
+        Expr::Column(c) => {
+            if !c.ends_with(".*")
+                && extract_dotted_attr_col(c).is_none()
+                && c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(col_low)
+            {
+                attr_json_extract_expr(col_low)
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| replace_added_col_with_attr(a, col_low))
+                .collect(),
+        },
+        Expr::Lambda { params, body } => {
+            if params.iter().any(|p| p.eq_ignore_ascii_case(col_low)) {
+                expr.clone()
+            } else {
+                Expr::Lambda {
+                    params: params.clone(),
+                    body: Box::new(replace_added_col_with_attr(body, col_low)),
+                }
+            }
+        }
+        Expr::CountDistinct(e) => {
+            Expr::CountDistinct(Box::new(replace_added_col_with_attr(e, col_low)))
+        }
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(replace_added_col_with_attr(e, col_low))),
+        Expr::Not(e) => Expr::Not(Box::new(replace_added_col_with_attr(e, col_low))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            negated: *negated,
+        },
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            subquery: subquery.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(replace_added_col_with_attr(left, col_low)),
+            op: *op,
+            right: Box::new(replace_added_col_with_attr(right, col_low)),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(replace_added_col_with_attr(e, col_low)),
+            low: Box::new(replace_added_col_with_attr(low, col_low)),
+            high: Box::new(replace_added_col_with_attr(high, col_low)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|op| Box::new(replace_added_col_with_attr(op, col_low))),
+            branches: branches
+                .iter()
+                .map(|(c, t)| {
+                    (
+                        replace_added_col_with_attr(c, col_low),
+                        replace_added_col_with_attr(t, col_low),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(replace_added_col_with_attr(e, col_low))),
+        },
+        Expr::Window {
+            func,
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            frame,
+        } => Expr::Window {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| replace_added_col_with_attr(a, col_low))
+                .collect(),
+            partition_by: partition_by.clone(),
+            partition_by_exprs: partition_by_exprs
+                .iter()
+                .map(|pe| replace_added_col_with_attr(pe, col_low))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|o| OrderByItem {
+                    column: o.column.clone(),
+                    desc: o.desc,
+                    expr: o
+                        .expr
+                        .as_ref()
+                        .map(|e| replace_added_col_with_attr(e, col_low)),
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
+        },
+    }
+}
+
+/// When `ctx` holds [`AddedDefaults`] and `expr` is the exact
+/// `COALESCE(attributes->'c', <default of c>)` produced by [`replace_added_defaults_value`]
+/// for a column `c` in it, return its first argument (`attributes->'c'`); otherwise return
+/// `expr` unchanged. Never unwraps any other `COALESCE`.
+fn unwrap_added_default_coalesce<'a>(expr: &'a Expr, ctx: &EvalContext) -> &'a Expr {
+    let Some(defaults) = ctx.added_defaults.as_deref() else {
+        return expr;
+    };
+    if let Expr::Function { name, args } = expr
+        && name == "COALESCE"
+        && let [first, second] = args.as_slice()
+        && let Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } = first
+        && column == "attributes"
+        && source_column.0.is_none()
+        && source_column.1 == crate::query::ast::SubscriptForm::Subscript
+        && let Some(def_val) = defaults.get(path)
+        && *second == json_val_to_default_expr(def_val)
+    {
+        return first;
+    }
+    expr
+}
+
+fn replace_added_defaults_value(
+    expr: &Expr,
+    ctx: &EvalContext,
+    defaults: &AddedDefaults,
+    shadowed: &[String],
+) -> Expr {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. } => expr.clone(),
+        Expr::Column(c) => {
+            if let Some(col_low) = added_default_col_name(c, defaults)
+                && !shadowed.iter().any(|s| s.eq_ignore_ascii_case(col_low))
+                && let Some(def_val) = defaults.get(col_low)
+            {
+                Expr::Function {
+                    name: "COALESCE".to_string(),
+                    args: vec![
+                        attr_json_extract_expr(col_low),
+                        json_val_to_default_expr(def_val),
+                    ],
+                }
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| replace_added_defaults_value(a, ctx, defaults, shadowed))
+                .collect(),
+        },
+        Expr::Lambda { params, body } => {
+            let mut next_shadowed = shadowed.to_vec();
+            next_shadowed.extend(params.iter().cloned());
+            Expr::Lambda {
+                params: params.clone(),
+                body: Box::new(replace_added_defaults_value(
+                    body,
+                    ctx,
+                    defaults,
+                    &next_shadowed,
+                )),
+            }
+        }
+        Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(replace_added_defaults_value(
+            e, ctx, defaults, shadowed,
+        ))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(replace_added_defaults_value(
+            e, ctx, defaults, shadowed,
+        ))),
+        Expr::Not(e) => Expr::Not(Box::new(replace_added_defaults_value(
+            e, ctx, defaults, shadowed,
+        ))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            negated: *negated,
+        },
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            subquery: subquery.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(replace_added_defaults_value(left, ctx, defaults, shadowed)),
+            op: *op,
+            right: Box::new(replace_added_defaults_value(right, ctx, defaults, shadowed)),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed)),
+            low: Box::new(replace_added_defaults_value(low, ctx, defaults, shadowed)),
+            high: Box::new(replace_added_defaults_value(high, ctx, defaults, shadowed)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let searched = operand.is_none();
+            Expr::Case {
+                operand: operand.as_deref().map(|op| {
+                    Box::new(replace_added_defaults_value(op, ctx, defaults, shadowed))
+                }),
+                branches: branches
+                    .iter()
+                    .map(|(c, t)| {
+                        let c_new = if searched && shadowed.is_empty() {
+                            where_with_defaults_inner(c, ctx, defaults, false)
+                        } else {
+                            replace_added_defaults_value(c, ctx, defaults, shadowed)
+                        };
+                        (
+                            c_new,
+                            replace_added_defaults_value(t, ctx, defaults, shadowed),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr
+                    .as_deref()
+                    .map(|e| Box::new(replace_added_defaults_value(e, ctx, defaults, shadowed))),
+            }
+        }
+        Expr::Window {
+            func,
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            frame,
+        } => Expr::Window {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| replace_added_defaults_value(a, ctx, defaults, shadowed))
+                .collect(),
+            partition_by: partition_by.clone(),
+            partition_by_exprs: partition_by_exprs
+                .iter()
+                .map(|pe| replace_added_defaults_value(pe, ctx, defaults, shadowed))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|o| OrderByItem {
+                    column: o.column.clone(),
+                    desc: o.desc,
+                    expr: o
+                        .expr
+                        .as_ref()
+                        .map(|e| replace_added_defaults_value(e, ctx, defaults, shadowed)),
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
+        },
+    }
+}
+
+fn try_fold_is_deleted_default_zero(expr: &Expr, defaults: &AddedDefaults) -> Option<Expr> {
+    let default_val = defaults.get("is_deleted")?;
+    if !matches!(
+        default_val,
+        JsonValue::Int(0) | JsonValue::UInt(0) | JsonValue::Bool(false)
+    ) {
+        return None;
+    }
+    let Expr::Binary {
+        left,
+        op: op @ (BinOp::Eq | BinOp::Neq),
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let (col_expr, lit) = match (
+        left.as_ref(),
+        unwrap_vec_pred_lit(right),
+        unwrap_vec_pred_lit(left),
+        right.as_ref(),
+    ) {
+        (lhs, Some(l), _, _) => (lhs, l),
+        (_, _, Some(l), rhs) => (rhs, l),
+        _ => return None,
+    };
+    let Expr::Column(c) = col_expr else {
+        return None;
+    };
+    if extract_dotted_attr_col(c).is_some() || canonical_vec_span_col(c) != "is_deleted" {
+        return None;
+    }
+    let target_del = match lit {
+        Literal::Int(0) | Literal::UInt(0) | Literal::Bool(false) => Some(false),
+        Literal::Int(1) | Literal::UInt(1) | Literal::Bool(true) => Some(true),
+        _ => None,
+    }?;
+    let holds = match op {
+        BinOp::Eq => !target_del,
+        BinOp::Neq => target_del,
+        _ => return None,
+    };
+    Some(Expr::Literal(Literal::Bool(holds)))
+}
+
+fn rewrite_single_added_default_part(
+    part: &Expr,
+    col_low: &str,
+    ctx: &EvalContext,
+    defaults: &AddedDefaults,
+    under_not: bool,
+) -> Expr {
+    let Some(default_val) = defaults.get(col_low) else {
+        return part.clone();
+    };
+    let part_attr = replace_added_col_with_attr(part, col_low);
+    let mut default_row = BTreeMap::new();
+    default_row.insert(format!("attributes->{col_low}"), default_val.clone());
+    let probe_ctx = ctx.for_prefilter_probe();
+    let def_res = eval_expr(&part_attr, &default_row, &probe_ctx);
+    if probe_ctx.has_prefilter_probe_error() {
+        return replace_added_defaults_value(part, ctx, defaults, &[]);
+    }
+    if expr_val_truthy(&part_attr, &def_res, &default_row, &probe_ctx) {
+        return Expr::Binary {
+            left: Box::new(attr_is_null_expr(col_low, false)),
+            op: BinOp::Or,
+            right: Box::new(part_attr),
+        };
+    }
+    let def_false = expr_val_non_null_falsy(&part_attr, &def_res, &default_row, &probe_ctx);
+    if under_not && def_false {
+        return Expr::Binary {
+            left: Box::new(attr_is_null_expr(col_low, true)),
+            op: BinOp::And,
+            right: Box::new(part_attr),
+        };
+    }
+    let null_row = BTreeMap::new();
+    let probe_ctx2 = ctx.for_prefilter_probe();
+    let null_res = eval_expr(&part_attr, &null_row, &probe_ctx2);
+    if probe_ctx2.has_prefilter_probe_error() {
+        return replace_added_defaults_value(part, ctx, defaults, &[]);
+    }
+    if expr_val_truthy(&part_attr, &null_res, &null_row, &probe_ctx2) {
+        if under_not {
+            return replace_added_defaults_value(part, ctx, defaults, &[]);
+        }
+        return Expr::Binary {
+            left: Box::new(attr_is_null_expr(col_low, true)),
+            op: BinOp::And,
+            right: Box::new(part_attr),
+        };
+    }
+    if under_not && expr_val_non_null_falsy(&part_attr, &null_res, &null_row, &probe_ctx2) {
+        return replace_added_defaults_value(part, ctx, defaults, &[]);
+    }
+    if col_low == "is_deleted" {
+        part_attr
+    } else {
+        part.clone()
+    }
+}
+
+fn where_with_defaults_inner(
+    expr: &Expr,
+    ctx: &EvalContext,
+    defaults: &AddedDefaults,
+    under_not: bool,
+) -> Expr {
+    if let Some(folded) = try_fold_is_deleted_default_zero(expr, defaults) {
+        return folded;
+    }
+    match expr {
+        Expr::Binary {
+            left,
+            op: op @ (BinOp::And | BinOp::Or),
+            right,
+        } => Expr::Binary {
+            left: Box::new(where_with_defaults_inner(left, ctx, defaults, under_not)),
+            op: *op,
+            right: Box::new(where_with_defaults_inner(right, ctx, defaults, under_not)),
+        },
+        Expr::Not(inner) => Expr::Not(Box::new(where_with_defaults_inner(
+            inner, ctx, defaults, true,
+        ))),
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. } => expr.clone(),
+        Expr::Column(_)
+        | Expr::Function { .. }
+        | Expr::Lambda { .. }
+        | Expr::CountDistinct(_)
+        | Expr::UnaryNeg(_)
+        | Expr::Cast { .. }
+        | Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Binary { .. }
+        | Expr::Between { .. }
+        | Expr::Case { .. }
+        | Expr::InList { .. }
+        | Expr::NotInList { .. }
+        | Expr::IsNull { .. } => match added_default_col_of(expr, defaults) {
+            AddedDefaultCols::None => expr.clone(),
+            AddedDefaultCols::Single(col_low) => {
+                rewrite_single_added_default_part(expr, col_low, ctx, defaults, under_not)
+            }
+            AddedDefaultCols::Other => {
+                if expr_mentions_any_added_default(expr, defaults) {
+                    replace_added_defaults_value(expr, ctx, defaults, &[])
+                } else {
+                    expr.clone()
+                }
+            }
+        },
+    }
+}
+
+/// Rewrite `expr` so `SELECT` filters over `spans` honor eligible added-column `DEFAULT` values
+/// stored in `ctx.added_defaults` without modifying column readers or `compile_vec_pred`.
+pub(super) fn where_with_defaults(expr: &Expr, ctx: &EvalContext) -> Expr {
+    let Some(defaults) = ctx.added_defaults.as_deref() else {
+        return expr.clone();
+    };
+    if defaults.is_empty() {
+        return expr.clone();
+    }
+    where_with_defaults_inner(expr, ctx, defaults, false)
+}
+
+#[inline]
+fn span_hint_col_bare(col: &str) -> Option<&str> {
+    if col.contains('.') {
+        if col.ends_with(".*") || extract_dotted_attr_col(col).is_some() {
+            return None;
+        }
+        col.rsplit('.').next()
+    } else {
+        Some(col)
+    }
+}
+
+#[inline]
+fn is_renamed_or_cleared_span_ext(ext: &BuiltinColumnExtension) -> bool {
+    ext.is_cleared() || !ext.attr_key.eq_ignore_ascii_case(&ext.name)
+}
+
+#[inline]
+fn is_log_entry_hint_blocker_ext(ext: &BuiltinColumnExtension) -> bool {
+    (ext.cleared_at_epoch == 0 && ext.cleared_before_ns.is_some())
+        || ext.pinned_from_volatile_default
+        || ext
+            .default_expr
+            .as_deref()
+            .is_some_and(crate::storage::custom_tables::is_volatile_default_expr)
+}
+
+/// Compute the reduced `WHERE` expression used to recompute `spans` [`PushdownHints`]
+/// (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
+///
+/// Returns `None` at once when no hint reduction applies:
+/// - `where_clause` names no added column that is renamed, cleared, or in `ctx.added_defaults`;
+/// - the apply-level or covered-step gate is inactive; or
+/// - inside a replicated log entry, `where_clause` names an added column cleared at level 1 or
+///   with a volatile `DEFAULT`.
+///
+/// Otherwise returns `Some(reduced_where)`, built from [`where_with_defaults`] with top-level
+/// `AND` conjuncts that read a renamed or cleared column stripped (`None` when every conjunct
+/// was stripped).
+pub(super) fn reduced_where_for_plan_hints(
+    where_clause: &Expr,
+    exts: &[BuiltinColumnExtension],
+    ctx: &EvalContext,
+    alter_step_covered: bool,
+) -> Option<Option<Expr>> {
+    let defaults = ctx.added_defaults.as_deref().filter(|d| !d.is_empty());
+    if exts.is_empty() && defaults.is_none() {
+        return None;
+    }
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+    ) || alter_step_covered
+    {
+        return None;
+    }
+
+    let in_log_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some();
+
+    let mut has_renamed_or_cleared = false;
+    let mut has_log_entry_blocker = false;
+    for ext in exts {
+        if is_renamed_or_cleared_span_ext(ext) {
+            has_renamed_or_cleared = true;
+        }
+        if in_log_entry && is_log_entry_hint_blocker_ext(ext) {
+            has_log_entry_blocker = true;
+        }
+    }
+    if !has_renamed_or_cleared && defaults.is_none() {
+        return None;
+    }
+
+    let mentions_target = std::cell::Cell::new(false);
+    let mentions_renamed_or_cleared = std::cell::Cell::new(false);
+    let mentions_log_entry_blocker = std::cell::Cell::new(false);
+    let check_raw = |raw: &str| -> bool {
+        let Some(bare) = span_hint_col_bare(raw) else {
+            return false;
+        };
+        if has_log_entry_blocker
+            && exts.iter().any(|ext| {
+                is_log_entry_hint_blocker_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+            })
+        {
+            mentions_log_entry_blocker.set(true);
+            return true;
+        }
+        if has_renamed_or_cleared
+            && exts.iter().any(|ext| {
+                is_renamed_or_cleared_span_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+            })
+        {
+            mentions_renamed_or_cleared.set(true);
+            mentions_target.set(true);
+        } else if let Some(defs) = defaults {
+            let bare_low = bare.to_ascii_lowercase();
+            if defs.get(&bare_low).is_some() {
+                mentions_target.set(true);
+            }
+        }
+        false
+    };
+    let _ = expr_any_col(
+        where_clause,
+        &mut |col| check_raw(col),
+        &mut |json_col| check_raw(json_col),
+    );
+    if mentions_log_entry_blocker.get() || !mentions_target.get() {
+        return None;
+    }
+
+    let rewritten = if defaults.is_some() {
+        where_with_defaults(where_clause, ctx)
+    } else {
+        where_clause.clone()
+    };
+    if !mentions_renamed_or_cleared.get() {
+        return Some(Some(rewritten));
+    }
+
+    let mut kept = Vec::new();
+    for conjunct in split_and_conjuncts_vec(&rewritten) {
+        let reads_rc = expr_any_col(
+            &conjunct,
+            &mut |col| {
+                span_hint_col_bare(col).is_some_and(|bare| {
+                    exts.iter().any(|ext| {
+                        is_renamed_or_cleared_span_ext(ext)
+                            && bare.eq_ignore_ascii_case(&ext.name)
+                    })
+                })
+            },
+            &mut |json_col| {
+                span_hint_col_bare(json_col).is_some_and(|bare| {
+                    exts.iter().any(|ext| {
+                        is_renamed_or_cleared_span_ext(ext)
+                            && bare.eq_ignore_ascii_case(&ext.name)
+                    })
+                })
+            },
+        );
+        if !reads_rc {
+            kept.push(conjunct);
+        }
+    }
+    Some(combine_predicates(BinOp::And, kept))
+}
+
+/// Recompute `spans` [`PushdownHints`] from the Step-3 rewritten `WHERE` without top-level
+/// conjuncts that read a renamed or cleared added column, preserving text, vector, trajectory,
+/// and hybrid-search hint fields and recounting matching segments. When the folded reduced `WHERE`
+/// is literal `FALSE`, keep the plan's existing hints (no row can match, so preserving prior
+/// file-pruning hints is safe and avoids scanning every segment for zero rows).
+fn reduce_plan_hints(
+    db: &TrajectDb,
+    plan: &mut crate::query::planner::QueryPlan,
+    where_clause: Option<&Expr>,
+    zonemaps: &[&crate::storage::columnar_seg::SegmentZoneMap],
+    exts: &[BuiltinColumnExtension],
+    ctx: &EvalContext,
+) {
+    let Some(w) = where_clause else {
+        return;
+    };
+    let Some(reduced_where) = reduced_where_for_plan_hints(
+        w,
+        exts,
+        ctx,
+        ctx.span_alter_step_covered || db.builtin_alter_raft_step_covered(),
+    ) else {
+        return;
+    };
+
+    let mut new_hints = PushdownHints::default();
+    if let Some(rw) = reduced_where {
+        let folded = crate::query::planner::fold_constant_expr(rw);
+        if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+            return;
+        }
+        crate::query::planner::extract_pushdown_hints(&folded, &mut new_hints);
+    }
+    new_hints.fulltext_queries = std::mem::take(&mut plan.hints.fulltext_queries);
+    new_hints.vector_queries = std::mem::take(&mut plan.hints.vector_queries);
+    new_hints.trajectory_patterns = std::mem::take(&mut plan.hints.trajectory_patterns);
+    new_hints.hybrid_order = plan.hints.hybrid_order.take();
+    new_hints.hybrid_plan = plan.hints.hybrid_plan.take();
+
+    let total = zonemaps.len();
+    let scanned = zonemaps
+        .iter()
+        .filter(|zm| segment_may_match(zm, &new_hints, true))
+        .count();
+    plan.uses_bloom_filter = new_hints.trace_id.is_some()
+        || !new_hints.trace_ids_in.is_empty()
+        || new_hints.user_id.is_some()
+        || new_hints.conversation_id.is_some()
+        || new_hints.project_id.is_some()
+        || !new_hints.project_ids.is_empty()
+        || !new_hints.or_groups.is_empty()
+        || new_hints.tool_name.is_some()
+        || new_hints.experiment_id.is_some()
+        || !new_hints.core_trigram_needles.is_empty()
+        || !new_hints.attr_eq_filters.is_empty()
+        || !new_hints.attr_trigram_needles.is_empty()
+        || !new_hints.payload_trigram_needles.is_empty()
+        || !new_hints.any_text_trigram_needles.is_empty()
+        || !new_hints.upper_core_trigram_needles.is_empty()
+        || !new_hints.upper_attr_trigram_needles.is_empty()
+        || !new_hints.upper_payload_trigram_needles.is_empty()
+        || !new_hints.upper_any_text_trigram_needles.is_empty();
+    plan.uses_zonemap = new_hints.model.is_some()
+        || new_hints.min_start_ns.is_some()
+        || new_hints.max_start_ns.is_some();
+    plan.hints = new_hints;
+    plan.segments_total = total;
+    plan.segments_scanned = scanned;
+    plan.segments_pruned = total.saturating_sub(scanned);
+}
+
+fn agg_if_cond_arg_index(name_upper: &str, argc: usize) -> Option<usize> {
+    match name_upper {
+        "COUNT_IF" | "COUNTIF" | "COUNTIFSTATE" | "COUNTSTATEIF" if argc >= 1 => Some(0),
+        "SUM_IF"
+        | "SUMIF"
+        | "SUMORNULLIF"
+        | "SUMIFORNULL"
+        | "SUMIFSTATE"
+        | "SUMSTATEIF"
+        | "SUM_DISTINCT_IF"
+        | "SUMKAHANIF"
+        | "AVG_IF"
+        | "AVGIF"
+        | "AVGORNULLIF"
+        | "AVGIFORNULL"
+        | "AVGIFSTATE"
+        | "AVGSTATEIF"
+        | "AVG_DISTINCT_IF"
+        | "MIN_IF"
+        | "MINIF"
+        | "MINORNULLIF"
+        | "MINIFORNULL"
+        | "MINIFSTATE"
+        | "MINSTATEIF"
+        | "MAX_IF"
+        | "MAXIF"
+        | "MAXORNULLIF"
+        | "MAXIFORNULL"
+        | "MAXIFSTATE"
+        | "MAXSTATEIF"
+        | "UNIQIF"
+        | "UNIQ_IF"
+        | "UNIQCOMBINEDIF"
+        | "UNIQCOMBINED64IF"
+        | "UNIQHLL12IF"
+        | "UNIQEXACTIF"
+        | "UNIQ_EXACT_IF"
+        | "UNIQIFSTATE"
+        | "UNIQSTATEIF"
+        | "UNIQEXACTIFSTATE"
+        | "UNIQEXACTSTATEIF"
+        | "ANYIF"
+        | "ANY_IF"
+        | "ANYLASTIF"
+        | "ANY_LAST_IF"
+        | "GROUPARRAYIF"
+        | "GROUP_ARRAY_IF"
+        | "GROUPUNIQARRAYIF"
+        | "GROUP_UNIQ_ARRAY_IF"
+        | "GROUPARRAYSORTEDIF"
+        | "GROUP_ARRAY_SORTED_IF"
+        | "GROUPUNIQARRAYARRAYIF"
+        | "GROUPARRAYARRAYIF"
+        | "TOP_K_IF"
+        | "TOPKIF"
+        | "TOPK_COUNTS"
+            if argc >= 2 =>
+        {
+            Some(1)
+        }
+        "ARG_MIN_IF"
+        | "ARGMINIF"
+        | "ARG_MAX_IF"
+        | "ARGMAXIF"
+        | "ARGMAXIFSTATE"
+        | "ARGMAXSTATEIF"
+        | "ARGMINIFSTATE"
+        | "ARGMINSTATEIF"
+        | "QUANTILEIF"
+        | "QUANTILEEXACTIF"
+        | "QUANTILETDIGESTIF"
+            if argc >= 3 =>
+        {
+            Some(2)
+        }
+        "QUANTILEEXACTWEIGHTEDIF" if argc >= 4 => Some(3),
+        "QUANTILESIF"
+        | "QUANTILESEXACTIF"
+        | "QUANTILESTDIGESTIF"
+        | "QUANTILESEXACTWEIGHTEDIF"
+        | "QUANTILEIFSTATE"
+        | "QUANTILESTATEIF"
+        | "QUANTILESSTATEIF"
+        | "QUANTILEEXACTSTATEIF"
+        | "QUANTILETDIGESTIFSTATE"
+        | "QUANTILETDIGESTSTATEIF"
+        | "QUANTILESTDIGESTIFSTATE"
+        | "QUANTILESTDIGESTSTATEIF"
+        | "COUNTMERGEIF"
+        | "SUMMERGEIF"
+            if argc >= 2 =>
+        {
+            Some(argc - 1)
+        }
+        "__MV_STATE_MERGE__" if argc >= 3 => Some(2),
+        _ => None,
+    }
+}
+
+fn rewrite_agg_if_conditions(expr: &Expr, ctx: &EvalContext) -> Expr {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => expr.clone(),
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let cond_idx = agg_if_cond_arg_index(&up, args.len());
+            let new_args = args
+                .iter()
+                .enumerate()
+                .map(|(idx, a)| {
+                    if cond_idx == Some(idx) {
+                        where_with_defaults(a, ctx)
+                    } else {
+                        rewrite_agg_if_conditions(a, ctx)
+                    }
+                })
+                .collect();
+            Expr::Function {
+                name: name.clone(),
+                args: new_args,
+            }
+        }
+        Expr::Lambda { params, body } => Expr::Lambda {
+            params: params.clone(),
+            body: Box::new(rewrite_agg_if_conditions(body, ctx)),
+        },
+        Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(rewrite_agg_if_conditions(e, ctx))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(rewrite_agg_if_conditions(e, ctx))),
+        Expr::Not(e) => Expr::Not(Box::new(rewrite_agg_if_conditions(e, ctx))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Expr::Cast {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr: e, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            negated: *negated,
+        },
+        Expr::InList { expr: e, list } => Expr::InList {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr: e, list } => Expr::NotInList {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            list: list.clone(),
+        },
+        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            subquery: subquery.clone(),
+        },
+        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            subquery: subquery.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_agg_if_conditions(left, ctx)),
+            op: *op,
+            right: Box::new(rewrite_agg_if_conditions(right, ctx)),
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rewrite_agg_if_conditions(e, ctx)),
+            low: Box::new(rewrite_agg_if_conditions(low, ctx)),
+            high: Box::new(rewrite_agg_if_conditions(high, ctx)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|op| Box::new(rewrite_agg_if_conditions(op, ctx))),
+            branches: branches
+                .iter()
+                .map(|(c, t)| {
+                    (
+                        rewrite_agg_if_conditions(c, ctx),
+                        rewrite_agg_if_conditions(t, ctx),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(rewrite_agg_if_conditions(e, ctx))),
+        },
+        Expr::Window {
+            func,
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            frame,
+        } => Expr::Window {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_agg_if_conditions(a, ctx))
+                .collect(),
+            partition_by: partition_by.clone(),
+            partition_by_exprs: partition_by_exprs
+                .iter()
+                .map(|pe| rewrite_agg_if_conditions(pe, ctx))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|o| OrderByItem {
+                    column: o.column.clone(),
+                    desc: o.desc,
+                    expr: o.expr.as_ref().map(|e| rewrite_agg_if_conditions(e, ctx)),
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
+        },
+    }
+}
+
+fn rewrite_fast_stmt_with_defaults(stmt: &SelectStmt, ctx: &EvalContext) -> SelectStmt {
+    let mut fast = stmt.clone();
+    if let Some(ref w) = stmt.where_clause {
+        fast.where_clause = Some(where_with_defaults(w, ctx));
+    }
+    for item in &mut fast.projections {
+        if let SelectItem::Expr { expr, alias } = item {
+            let new_expr = rewrite_agg_if_conditions(expr, ctx);
+            if new_expr != *expr {
+                if alias.is_none() {
+                    *alias = Some(default_expr_name(expr));
+                }
+                *expr = new_expr;
+            }
+        }
+    }
+    if let Some(ref h) = stmt.having {
+        fast.having = Some(rewrite_agg_if_conditions(h, ctx));
+    }
+    for ob in &mut fast.order_by {
+        if let Some(ref e) = ob.expr {
+            ob.expr = Some(rewrite_agg_if_conditions(e, ctx));
+        }
+    }
+    fast
 }
 
 /// Lower-cased names of the `spans` extension columns whose predicates the single-table span scan
@@ -33657,10 +35479,10 @@ fn name_starts_with_key_ci(name: &str, key: &str) -> bool {
         && name[..key.len()].eq_ignore_ascii_case(key)
 }
 
-fn attr_map_key_with(
+fn attr_map_key_parts_with(
     name: &str,
     mut starts_with_row_key: impl FnMut(&str) -> bool,
-) -> Option<&str> {
+) -> Option<(&str, &str)> {
     if !name.contains('.') {
         return None;
     }
@@ -33696,7 +35518,7 @@ fn attr_map_key_with(
             if prefix_ok {
                 let key = &name[dot_idx + 1..];
                 if !key.is_empty() && key != "*" {
-                    return Some(key);
+                    return Some((seg, key));
                 }
             }
             return None;
@@ -33706,12 +35528,136 @@ fn attr_map_key_with(
     None
 }
 
+fn attr_map_key_with(
+    name: &str,
+    starts_with_row_key: impl FnMut(&str) -> bool,
+) -> Option<&str> {
+    attr_map_key_parts_with(name, starts_with_row_key).map(|(_, key)| key)
+}
+
+fn is_valid_attr_map_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    if !prefix.contains('.') {
+        true
+    } else {
+        prefix.split('.').all(|p| !p.is_empty())
+            && prefix.rsplit('.').next().is_some_and(is_spans_table_alias)
+    }
+}
+
+fn is_ignored_attr_map_row_key(key: &str, row: &RowMap) -> bool {
+    if is_virtual_attr_map_name(key) {
+        return true;
+    }
+    let Some((prefix, last)) = key.rsplit_once('.') else {
+        return false;
+    };
+    if is_virtual_attr_map_name(last) {
+        return is_valid_attr_map_prefix(prefix);
+    }
+    if last.eq_ignore_ascii_case("attributes") && is_valid_attr_map_prefix(prefix) {
+        let qual_sid = format!("{prefix}.span_id");
+        return row.contains_key(&qual_sid)
+            || row.keys().any(|k| k.eq_ignore_ascii_case(&qual_sid));
+    }
+    false
+}
+
 /// Extract the attribute key for a virtual attribute map (`attrs_string.<key>`,
 /// `attrs_number.<key>`, `attrs_bool.<key>`) or table-qualified `<table>.attributes.<key>`.
 /// Text before the map name must be a single part or end in a spans table name (such as
-/// `default.spans.`), and `name` must never start with an existing key of `row`.
+/// `default.spans.`), and `name` must never start with an existing key of `row` (ignoring added
+/// `attrs_string`/`attrs_number`/`attrs_bool` row keys and qualified `<alias>.attributes` row
+/// keys on spans).
+fn attr_map_key_parts<'a>(name: &'a str, row: &RowMap) -> Option<(&'a str, &'a str)> {
+    attr_map_key_parts_with(name, |n| {
+        row.keys()
+            .any(|k| !is_ignored_attr_map_row_key(k, row) && name_starts_with_key_ci(n, k))
+    })
+}
+
 fn attr_map_key<'a>(name: &'a str, row: &RowMap) -> Option<&'a str> {
-    attr_map_key_with(name, |n| row.keys().any(|k| name_starts_with_key_ci(n, k)))
+    attr_map_key_parts(name, row).map(|(_, key)| key)
+}
+
+fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue> {
+    if let Some(JsonValue::Object(attrs)) = row.get("attributes")
+        && let Some(v) = span_attr_value(attrs, key)
+    {
+        return Some(v);
+    }
+    let flat_key = format!("attributes->{key}");
+    row.get(&flat_key)
+}
+
+fn lookup_added_attr_map_obj(obj: &BTreeMap<String, JsonValue>, key: &str) -> JsonValue {
+    if let Some(v) = span_attr_value(obj, key) {
+        return v.clone();
+    }
+    if crate::codec::json::path_may_index_array(key) {
+        for (idx, ch) in key.rmatch_indices(['.', '[']) {
+            let head = &key[..idx];
+            if head.is_empty() || (ch == "." && key[idx + 1..].is_empty()) {
+                continue;
+            }
+            if let Some(arr @ JsonValue::Array(_)) = span_attr_value(obj, head) {
+                return resolve_json_nested_path(arr, &key[idx..]).unwrap_or(JsonValue::Null);
+            }
+        }
+    }
+    JsonValue::Null
+}
+
+/// Extract `key` from a single added virtual attribute map cell (`attrs_string`, `attrs_number`,
+/// or `attrs_bool`) using scan semantics (`span_attr_value`), falling back to
+/// `resolve_json_nested_path` on the longest array-holding head when `path_may_index_array(key)`
+/// holds: reads `JsonValue::Object` directly and parses JSON-encoded object text (`String`
+/// columns), returning `JsonValue::Null` otherwise.
+fn lookup_added_attr_map_cell(cell: &JsonValue, key: &str) -> JsonValue {
+    match cell {
+        JsonValue::Object(obj) => lookup_added_attr_map_obj(obj, key),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{')
+                && t.ends_with('}')
+                && let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(t)
+            {
+                lookup_added_attr_map_obj(&obj, key)
+            } else {
+                JsonValue::Null
+            }
+        }
+        _ => JsonValue::Null,
+    }
+}
+
+/// Look up `key` from an added `attrs_string`, `attrs_number`, or `attrs_bool` column in `row`
+/// (matched case-insensitively without any table prefix) using scan semantics
+/// (`span_attr_value`). Returns `JsonValue::Null` for other map names or when absent.
+fn lookup_added_attr_map_value(row: &RowMap, map_name: &str, key: &str) -> JsonValue {
+    if !is_virtual_attr_map_name(map_name) {
+        return JsonValue::Null;
+    }
+    let cell = row.get(map_name).or_else(|| {
+        row.iter()
+            .find(|(k, _)| !k.contains('.') && k.eq_ignore_ascii_case(map_name))
+            .map(|(_, v)| v)
+    });
+    cell.map_or(JsonValue::Null, |v| lookup_added_attr_map_cell(v, key))
+}
+
+fn expr_reads_attr_map(expr: &Expr, row: Option<&RowMap>) -> bool {
+    let r = match row {
+        Some(r) => r,
+        None => span_default_row(),
+    };
+    expr_any_col(
+        expr,
+        &mut |c| attr_map_key(c, r).is_some(),
+        &mut |_| false,
+    )
 }
 
 fn spans_known_columns_from_row() -> &'static HashSet<String> {
@@ -39328,6 +41274,94 @@ fn is_spans_attributes_col(col: &str) -> bool {
     })
 }
 
+fn extract_span_attributes_dotted_key(col: &str) -> Option<&str> {
+    let (first, rest) = col.split_once('.')?;
+    if first.eq_ignore_ascii_case("attributes") {
+        return (!rest.is_empty() && rest != "*").then_some(rest);
+    }
+    if is_spans_table_alias(first) {
+        let (second, rest2) = rest.split_once('.')?;
+        if second.eq_ignore_ascii_case("attributes") {
+            return (!rest2.is_empty() && rest2 != "*").then_some(rest2);
+        }
+        return None;
+    }
+    if !first.is_empty() && !spans_known_columns_from_row().contains(&first.to_ascii_lowercase()) {
+        let (second, rest2) = rest.split_once('.')?;
+        if is_spans_table_alias(second) {
+            let (third, rest3) = rest2.split_once('.')?;
+            if third.eq_ignore_ascii_case("attributes") {
+                return (!rest3.is_empty() && rest3 != "*").then_some(rest3);
+            }
+        }
+    }
+    None
+}
+
+fn expr_names_array_indexed_attr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Column(c) => extract_span_attributes_dotted_key(c)
+            .is_some_and(crate::codec::json::path_may_index_array),
+        Expr::JsonExtract { column, path, .. } => {
+            is_spans_attributes_col(column) && crate::codec::json::path_may_index_array(path)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_names_array_indexed_attr),
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Not(body)
+        | Expr::IsNull { expr: body, .. }
+        | Expr::Cast { expr: body, .. } => expr_names_array_indexed_attr(body),
+        Expr::Binary { left, right, .. } => {
+            expr_names_array_indexed_attr(left) || expr_names_array_indexed_attr(right)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_names_array_indexed_attr(e)
+                || expr_names_array_indexed_attr(low)
+                || expr_names_array_indexed_attr(high)
+        }
+        Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_names_array_indexed_attr(e),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_names_array_indexed_attr)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_names_array_indexed_attr(w) || expr_names_array_indexed_attr(t))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_names_array_indexed_attr)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_names_array_indexed_attr)
+                || partition_by_exprs.iter().any(expr_names_array_indexed_attr)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_names_array_indexed_attr))
+        }
+    }
+}
+
 #[inline]
 fn is_span_meta_map_first_arg_fn(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
@@ -39348,17 +41382,28 @@ fn is_span_meta_map_first_arg_fn(name: &str) -> bool {
 ///
 /// Keys stay as written, nested paths (e.g. `tool_args.metadata.region`) stay untouched, and
 /// subqueries remain unchanged.
+#[cfg(test)]
 fn rewrite_span_meta_maps_in_expr(
     expr: &Expr,
     targets: &[&str; 3],
     seen: &mut [bool; 3],
 ) -> Expr {
-    rewrite_span_meta_maps_inner(expr, targets, [false; 3], seen)
+    rewrite_span_meta_maps_in_expr_with_exts(expr, targets, &[], seen)
+}
+
+fn rewrite_span_meta_maps_in_expr_with_exts(
+    expr: &Expr,
+    targets: &[&str; 3],
+    exts: &[BuiltinColumnExtension],
+    seen: &mut [bool; 3],
+) -> Expr {
+    rewrite_span_meta_maps_inner(expr, targets, exts, [false; 3], seen)
 }
 
 fn rewrite_span_meta_maps_inner(
     expr: &Expr,
     targets: &[&str; 3],
+    exts: &[BuiltinColumnExtension],
     shadowed: [bool; 3],
     seen: &mut [bool; 3],
 ) -> Expr {
@@ -39372,7 +41417,29 @@ fn rewrite_span_meta_maps_inner(
         | Expr::Trajectory(_)
         | Expr::QualifiedTrajectory(_) => expr.clone(),
         Expr::Column(c) => {
-            if let Some((idx, key)) = match_span_meta_map_dotted(c)
+            let is_exact_added_col = exts.iter().any(|e| {
+                if c.eq_ignore_ascii_case(&e.name) {
+                    return true;
+                }
+                if let Some((prefix, rest)) = c.split_once('.')
+                    && is_spans_table_alias(prefix)
+                    && rest.eq_ignore_ascii_case(&e.name)
+                {
+                    return true;
+                }
+                if let Some((first, rest)) = c.split_once('.')
+                    && !first.is_empty()
+                    && !spans_known_columns_from_row().contains(&first.to_ascii_lowercase())
+                    && let Some((second, rest2)) = rest.split_once('.')
+                    && is_spans_table_alias(second)
+                    && rest2.eq_ignore_ascii_case(&e.name)
+                {
+                    return true;
+                }
+                false
+            });
+            if !is_exact_added_col
+                && let Some((idx, key)) = match_span_meta_map_dotted(c)
                 && !shadowed[idx]
             {
                 seen[idx] = true;
@@ -39435,7 +41502,7 @@ fn rewrite_span_meta_maps_inner(
                     seen[idx] = true;
                     new_args.push(Expr::Column(targets[idx].to_string()));
                 } else {
-                    new_args.push(rewrite_span_meta_maps_inner(a, targets, shadowed, seen));
+                    new_args.push(rewrite_span_meta_maps_inner(a, targets, exts, shadowed, seen));
                 }
             }
             Expr::Function {
@@ -39453,24 +41520,22 @@ fn rewrite_span_meta_maps_inner(
             Expr::Lambda {
                 params: params.clone(),
                 body: Box::new(rewrite_span_meta_maps_inner(
-                    body,
-                    targets,
-                    next_shadowed,
+                    body, targets, exts, next_shadowed,
                     seen,
                 )),
             }
         }
         Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::Cast {
             expr: e,
             target_type,
         } => Expr::Cast {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             target_type: target_type.clone(),
         },
         Expr::Window {
@@ -39484,12 +41549,12 @@ fn rewrite_span_meta_maps_inner(
             func: func.clone(),
             args: args
                 .iter()
-                .map(|a| rewrite_span_meta_maps_inner(a, targets, shadowed, seen))
+                .map(|a| rewrite_span_meta_maps_inner(a, targets, exts, shadowed, seen))
                 .collect(),
             partition_by: partition_by.clone(),
             partition_by_exprs: partition_by_exprs
                 .iter()
-                .map(|p| rewrite_span_meta_maps_inner(p, targets, shadowed, seen))
+                .map(|p| rewrite_span_meta_maps_inner(p, targets, exts, shadowed, seen))
                 .collect(),
             order_by: order_by
                 .iter()
@@ -39499,24 +41564,24 @@ fn rewrite_span_meta_maps_inner(
                     expr: ob
                         .expr
                         .as_ref()
-                        .map(|e| rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+                        .map(|e| rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
                     nulls_first: ob.nulls_first,
                 })
                 .collect(),
             frame: frame.clone(),
         },
         Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             subquery: subquery.clone(),
         },
         Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             subquery: subquery.clone(),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(rewrite_span_meta_maps_inner(left, targets, shadowed, seen)),
+            left: Box::new(rewrite_span_meta_maps_inner(left, targets, exts, shadowed, seen)),
             op: *op,
-            right: Box::new(rewrite_span_meta_maps_inner(right, targets, shadowed, seen)),
+            right: Box::new(rewrite_span_meta_maps_inner(right, targets, exts, shadowed, seen)),
         },
         Expr::Between {
             expr: e,
@@ -39524,9 +41589,9 @@ fn rewrite_span_meta_maps_inner(
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
-            low: Box::new(rewrite_span_meta_maps_inner(low, targets, shadowed, seen)),
-            high: Box::new(rewrite_span_meta_maps_inner(high, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
+            low: Box::new(rewrite_span_meta_maps_inner(low, targets, exts, shadowed, seen)),
+            high: Box::new(rewrite_span_meta_maps_inner(high, targets, exts, shadowed, seen)),
             negated: *negated,
         },
         Expr::Case {
@@ -39536,33 +41601,33 @@ fn rewrite_span_meta_maps_inner(
         } => Expr::Case {
             operand: operand
                 .as_deref()
-                .map(|o| Box::new(rewrite_span_meta_maps_inner(o, targets, shadowed, seen))),
+                .map(|o| Box::new(rewrite_span_meta_maps_inner(o, targets, exts, shadowed, seen))),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
                     (
-                        rewrite_span_meta_maps_inner(c, targets, shadowed, seen),
-                        rewrite_span_meta_maps_inner(v, targets, shadowed, seen),
+                        rewrite_span_meta_maps_inner(c, targets, exts, shadowed, seen),
+                        rewrite_span_meta_maps_inner(v, targets, exts, shadowed, seen),
                     )
                 })
                 .collect(),
             else_expr: else_expr
                 .as_deref()
-                .map(|e| Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen))),
+                .map(|e| Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen))),
         },
         Expr::Not(e) => Expr::Not(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::InList { expr: e, list } => Expr::InList {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             list: list.clone(),
         },
         Expr::NotInList { expr: e, list } => Expr::NotInList {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             list: list.clone(),
         },
         Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             negated: *negated,
         },
     }
@@ -43225,7 +45290,7 @@ fn match_corr_scalar_cmp(expr: &Expr) -> Option<(Expr, BinOp, f64, &SelectStmt)>
 }
 
 #[inline]
-fn custom_col_type_is_temporal(ct: &CustomColType) -> bool {
+pub(crate) fn custom_col_type_is_temporal(ct: &CustomColType) -> bool {
     matches!(
         unwrap_custom_col_type(ct),
         CustomColType::Date
@@ -50056,6 +52121,16 @@ fn execute_select_leaf_inner(
     }
     // Pass C: Convert comma joins to INNER JOIN and auto-qualify uniquely owned columns!
     normalize_comma_joins_and_qualify(db, &mut stmt, ctes);
+    if matches!(stmt.from, TableRef::Spans)
+        && stmt.joins.is_empty()
+        && !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+    {
+        ctx.attr_maps = Some(Arc::new(AttrMapEvalState {
+            allow_added_col_fallback: crate::cluster::apply_level::forwarded_apply_level()
+                .is_none(),
+            ..AttrMapEvalState::default()
+        }));
+    }
 
     // Invention #5b: General `HAVING SUM(e) <op> scale * (SELECT SUM(e) FROM <same tables/WHERE>)`
     // Total-Sum-of-Groups Fusion (`relational — cuts 2 full joins into 1 single vectorized scan!).
@@ -50560,6 +52635,16 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let span_extensions = if matches!(stmt.from, TableRef::Spans) {
+        load_query_builtin_extensions(db, "spans", qctx)
+    } else {
+        Vec::new()
+    };
+    if !span_extensions.is_empty() {
+        ctx.span_alter_step_covered = db.builtin_alter_raft_step_covered();
+        ctx.added_defaults = AddedDefaults::build(db, &span_extensions, &rls_policies);
+    }
+
     if has_hybrid_order
         && specialized_covers_rrf
         && db.stateless_s3().is_none()
@@ -50573,13 +52658,12 @@ fn execute_select_leaf_inner(
         }
         let snapshot = vector_topk::Snapshot::capture(&guard, &spec, qctx)?;
         drop(guard);
-        let extensions = load_query_builtin_extensions(db, "spans", qctx);
         return snapshot.query(
             &stmt,
             &spec,
             &mut ctx,
             &rls_policies,
-            &extensions,
+            &span_extensions,
             qctx,
             start,
         );
@@ -50657,6 +52741,12 @@ fn execute_select_leaf_inner(
                 | "trace_name"
         )
     });
+    if ctx.has_added_default("is_deleted")
+        && !shredded_attr_keys.iter().any(|k| k == "is_deleted")
+        && stmt_reads_col_name(&stmt, "is_deleted")
+    {
+        shredded_attr_keys.push("is_deleted".to_string());
+    }
     // Array aggregates can consume typed spans a row group at a time. Leave
     // filtered and non-aggregate array reads on the full evaluator.
     let has_array_path = shredded_attr_keys.iter().any(|k| !is_shredded_path(k));
@@ -50672,9 +52762,12 @@ fn execute_select_leaf_inner(
             && has_array_path
             && !stream_array_agg)
             || guard.columnar.segments.iter().any(|seg| {
-                shredded_attr_keys
-                    .iter()
-                    .any(|ak| seg.attr_requires_fast_path_fallback(ak))
+                shredded_attr_keys.iter().any(|ak| {
+                    seg.attr_requires_fast_path_fallback(ak)
+                        || (ctx.attr_maps.is_some()
+                            && (ak.contains('.') || ak.starts_with('$'))
+                            && seg.incomplete_attr_index())
+                })
             })
             || shredded_attr_keys.iter().any(|ak| {
                 guard.memtable_has_cdc_attr_key(ak)
@@ -50682,15 +52775,14 @@ fn execute_select_leaf_inner(
                         .match_indices(['.', '['])
                         .any(|(i, _)| guard.memtable_has_cdc_attr_key(&ak[..i]))
             }));
-    let span_extensions = if matches!(stmt.from, TableRef::Spans) {
-        load_query_builtin_extensions(db, "spans", qctx)
-    } else {
-        Vec::new()
-    };
-    let span_order_keys = span_top_keys(&stmt, &span_extensions);
+    let allow_added_col_fallback = ctx
+        .attr_maps
+        .as_deref()
+        .is_some_and(|am| am.allow_added_col_fallback);
+    let span_order_keys = span_top_keys(&stmt, &span_extensions, allow_added_col_fallback);
     let has_span_path_top_key = span_order_keys
         .iter()
-        .any(|k| matches!(k, SpanTopKey::Path(_)));
+        .any(|k| matches!(k, SpanTopKey::Path(_) | SpanTopKey::Attr { .. }));
     // Extension columns that core-column prefilters (`VecPred`, `.tidx` FST plan) must not
     // answer for; their predicates stay in the per-row check on `span_to_row_with_exts`.
     let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(&span_extensions);
@@ -50777,11 +52869,19 @@ fn execute_select_leaf_inner(
         );
     }
     let (mut plan, trace_id_in_filter) = if stmt.joins.is_empty() {
-        let p = build_select_plan(
+        let mut p = build_select_plan(
             &stmt,
             &zms,
             use_span_fast_path,
             !shredded_attr_keys.is_empty(),
+        );
+        reduce_plan_hints(
+            db,
+            &mut p,
+            stmt.where_clause.as_ref(),
+            &zms,
+            &span_extensions,
+            &ctx,
         );
         let tid_f = extract_positive_trace_id_in_set(stmt.where_clause.as_ref(), &ctx);
         (p, tid_f)
@@ -50801,11 +52901,19 @@ fn execute_select_leaf_inner(
         } else {
             None
         };
-        let p = build_select_plan(
+        let mut p = build_select_plan(
             &left_plan_stmt,
             &zms,
             use_span_fast_path,
             !shredded_attr_keys.is_empty(),
+        );
+        reduce_plan_hints(
+            db,
+            &mut p,
+            left_plan_stmt.where_clause.as_ref(),
+            &zms,
+            &span_extensions,
+            &ctx,
         );
         let tid_f = extract_positive_trace_id_in_set(left_plan_stmt.where_clause.as_ref(), &ctx);
         (p, tid_f)
@@ -51037,6 +53145,10 @@ fn execute_select_leaf_inner(
     }
     // FAST LOCK-FREE COLUMNAR + SHREDDED-ATTRIBUTE PATH for `FROM spans`!
     if use_span_fast_path {
+        let fast_stmt_owned = ctx
+            .has_any_added_defaults()
+            .then(|| rewrite_fast_stmt_with_defaults(&stmt, &ctx));
+        let fast_stmt: &SelectStmt = fast_stmt_owned.as_ref().unwrap_or(&stmt);
         // Snapshot Arc segment handles + memtable under brief read lock, then DROP `guard` BEFORE I/O!
         let g = guard_opt.take().unwrap();
         let mv_total_segments = g.columnar.segments.len();
@@ -51190,7 +53302,7 @@ fn execute_select_leaf_inner(
             && db.mv_catalog().is_span_coverage_valid()
             && let Some(mv_res) = crate::query::mv_rewrite::try_transparent_mv_rewrite(
                 db,
-                &stmt,
+                fast_stmt,
                 mv_live_spans,
                 mv_total_segments,
                 caller_tenant_scope.as_deref(),
@@ -51233,7 +53345,7 @@ fn execute_select_leaf_inner(
         // so `raw_id_agg_direct`, `stmt_raw_id_vec_agg_eligible`, `raw_id_scan_eligible`, and non-raw-ID
         // paths all share ONE zero-duplicate FST pass!
         let fst_plan = if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
-            extract_fst_where_plan(stmt.where_clause.as_ref())
+            extract_fst_where_plan(fast_stmt.where_clause.as_ref())
         } else {
             FstPushdownPlan::default()
         };
@@ -51264,12 +53376,12 @@ fn execute_select_leaf_inner(
             && !is_lww_now
             && !fast_traj_fallback
             && needs_raw_id
-            && !stmt.distinct
-            && stmt.limit_by.is_none()
-            && stmt_raw_id_agg_eligible(&stmt);
+            && !fast_stmt.distinct
+            && fast_stmt.limit_by.is_none()
+            && stmt_raw_id_agg_eligible(fast_stmt);
         if raw_id_agg_direct
             && let Some(mut vec_res) = try_vectorized_span_aggregation(
-                &stmt,
+                fast_stmt,
                 &matching_segs,
                 &fst_cand_map,
                 &fst_verified_cache,
@@ -51307,11 +53419,11 @@ fn execute_select_leaf_inner(
                 },
             );
         if is_raw_id_now
-            && !stmt.distinct
-            && stmt.limit_by.is_none()
-            && stmt_raw_id_vec_agg_eligible(&stmt)
+            && !fast_stmt.distinct
+            && fast_stmt.limit_by.is_none()
+            && stmt_raw_id_vec_agg_eligible(fast_stmt)
             && let Some(mut vec_res) = try_vectorized_span_aggregation(
-                &stmt,
+                fast_stmt,
                 &matching_segs,
                 &fst_cand_map,
                 &fst_verified_cache,
@@ -51338,13 +53450,13 @@ fn execute_select_leaf_inner(
         }
         let raw_id_scan_eligible = is_raw_id_now
             && !has_span_path_top_key
-            && !stmt_has_non_projection_raw_id(&stmt)
-            && stmt.having.is_none()
-            && !stmt.distinct
-            && stmt.limit_by.is_none();
+            && !stmt_has_non_projection_raw_id(fast_stmt)
+            && fast_stmt.having.is_none()
+            && !fast_stmt.distinct
+            && fast_stmt.limit_by.is_none();
         if raw_id_scan_eligible
             && let Some(mut scan_res) = try_vectorized_span_scan(
-                &stmt,
+                fast_stmt,
                 &matching_segs,
                 &fst_cand_map,
                 &memtable_snap,
@@ -51391,7 +53503,17 @@ fn execute_select_leaf_inner(
             || stmt
                 .group_by_exprs
                 .iter()
-                .any(expr_needs_payload_hydration);
+                .any(expr_needs_payload_hydration)
+            || (!crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                && stmt.limit_by.as_ref().is_some_and(|(_, by_exprs)| {
+                    by_exprs.iter().any(|e| {
+                        expr_any_col(
+                            e,
+                            &mut |c| extract_dotted_attr_col(c).is_some(),
+                            &mut |_| true,
+                        )
+                    })
+                }));
         let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
         if is_lww_now
@@ -51440,10 +53562,10 @@ fn execute_select_leaf_inner(
         // HLL++ UNIQ, exact P25..P99/MEDIAN/QUANTILEEXACT, Hybrid DdSketch QUANTILE, Welford STDDEV/VAR,
         // COUNT_IF/SUM_IF, post-aggregate arithmetic, HAVING, TRAJECTORY, SIMILAR_TO, FST SEARCH_TEXT,
         // late-hydrated `any(input)`/`any(output)`, and multi-tenant RLS bitmasks directly via AVX2/NEON!
-        if !stmt.distinct
-            && stmt.limit_by.is_none()
+        if !fast_stmt.distinct
+            && fast_stmt.limit_by.is_none()
             && let Some(mut vec_res) = try_vectorized_span_aggregation(
-                &stmt,
+                fast_stmt,
                 &matching_segs,
                 &fst_cand_map,
                 &fst_verified_cache,
@@ -51486,11 +53608,11 @@ fn execute_select_leaf_inner(
         // 1. Sorts segments by ZoneMap min/max & prunes remaining segments once Top-K heap is unbeatable
         // 2. Evaluates WHERE in 64-row SIMD bitmasks (Dict-Once LIKE/Regex/IN + Umbra prefix fast-reject)
         // 3. Materializes ONLY winning <=K output rows without allocating per-row BTreeMaps!
-        if stmt.having.is_none()
-            && !stmt.distinct
-            && stmt.limit_by.is_none()
+        if fast_stmt.having.is_none()
+            && !fast_stmt.distinct
+            && fast_stmt.limit_by.is_none()
             && let Some(mut scan_res) = try_vectorized_span_scan(
-                &stmt,
+                fast_stmt,
                 &matching_segs,
                 &fst_cand_map,
                 &memtable_snap,
@@ -51569,7 +53691,7 @@ fn execute_select_leaf_inner(
                     seg,
                     &shredded_attr_keys,
                     fst_cand_map.get(&seg.zonemap.segment_id).map(|v| v.as_slice()),
-                    stmt.where_clause.as_ref(),
+                    fast_stmt.where_clause.as_ref(),
                     &ctx,
                     qctx,
                     pushdown_early_limit,
@@ -51582,7 +53704,7 @@ fn execute_select_leaf_inner(
                             && local.len() > k.saturating_mul(2)
                         {
                             let before = local.len();
-                            truncate_rowmaps_topk(&mut local, &stmt.order_by, k);
+                            truncate_rowmaps_topk(&mut local, &fast_stmt.order_by, k);
                             qctx.release_memory(before.saturating_sub(local.len()).saturating_mul(1024));
                         }
                     }
@@ -51596,7 +53718,7 @@ fn execute_select_leaf_inner(
                 && local.len() > k
             {
                 let before = local.len();
-                truncate_rowmaps_topk(&mut local, &stmt.order_by, k);
+                truncate_rowmaps_topk(&mut local, &fast_stmt.order_by, k);
                 qctx.release_memory(before.saturating_sub(local.len()).saturating_mul(1024));
             }
             vec![match err {
@@ -51609,8 +53731,8 @@ fn execute_select_leaf_inner(
                 &matching_segs,
                 &fst_cand_map,
                 &shredded_attr_keys,
-                stmt.where_clause.as_ref(),
-                &stmt.order_by,
+                fast_stmt.where_clause.as_ref(),
+                &fast_stmt.order_by,
                 &ctx,
                 qctx,
                 pushdown_early_limit,
@@ -51635,7 +53757,7 @@ fn execute_select_leaf_inner(
                         r.insert(format!("attributes->{k}"), val.clone());
                     }
                 }
-                if let Some(w) = &stmt.where_clause
+                if let Some(w) = &fast_stmt.where_clause
                     && !eval_bool(w, &r, &ctx)
                 {
                     continue;
@@ -51649,7 +53771,15 @@ fn execute_select_leaf_inner(
                 }
             }
         }
-        return finish_select(stmt, default_cols, source_rows, &ctx, &plan, start, Some(qctx));
+        return finish_select(
+            fast_stmt_owned.unwrap_or(stmt),
+            default_cols,
+            source_rows,
+            &ctx,
+            &plan,
+            start,
+            Some(qctx),
+        );
         }
         }
     }
@@ -51733,7 +53863,11 @@ fn execute_select_leaf_inner(
             && !stmt_uses_bm25
             && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval)
         {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+            let fst_where = stmt
+                .where_clause
+                .as_ref()
+                .map(|w| where_with_defaults(w, &ctx));
+            extract_fst_where_plan_excluding(fst_where.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
@@ -52221,8 +54355,12 @@ fn execute_select_leaf_inner(
         let (mut fst_cand_map, mut fst_part_map) = if legacy_traj_eval {
             let fst_plan =
                 if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
+                    let fst_where = stmt
+                        .where_clause
+                        .as_ref()
+                        .map(|w| where_with_defaults(w, &ctx));
                     extract_fst_where_plan_excluding(
-                        stmt.where_clause.as_ref(),
+                        fst_where.as_ref(),
                         &no_prefilter_ext_cols,
                     )
                 } else {
@@ -52326,7 +54464,11 @@ fn execute_select_leaf_inner(
                 && !stmt_uses_bm25
                 && traj_ready
             {
-                extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+                let fst_where = stmt
+                    .where_clause
+                    .as_ref()
+                    .map(|w| where_with_defaults(w, &ctx));
+                extract_fst_where_plan_excluding(fst_where.as_ref(), &no_prefilter_ext_cols)
             } else {
                 FstPushdownPlan::default()
             };
@@ -52561,7 +54703,7 @@ fn execute_select_leaf_inner(
             };
             let primary_order: Option<(PrimaryOrderCol, bool)> = if matches!(
                 span_order_keys.first(),
-                Some(SpanTopKey::Path(_))
+                Some(SpanTopKey::Path(_) | SpanTopKey::Attr { .. })
             ) {
                 None
             } else {
@@ -52927,12 +55069,13 @@ fn execute_select_leaf_inner(
                 && !fst_part_map.is_empty()
                 && streaming_text_pred.is_some();
 
+            let scan_where_defaults = scan_where.map(|w| where_with_defaults(w, &ctx));
             if use_pass0_first
                 && let Some(ref st_pred) = streaming_text_pred
             {
                 let mut p0_attrs: Vec<String> = Vec::new();
                 let p0_vec_pred = extract_pushable_vec_pred_excluding(
-                    scan_where,
+                    scan_where_defaults.as_ref(),
                     &mut p0_attrs,
                     Some(&ctx),
                     &no_prefilter_ext_cols,
@@ -52989,7 +55132,7 @@ fn execute_select_leaf_inner(
                 // via `Span::decode_bin` when only 0..K rows match!
                 let mut pre_filter_attrs: Vec<String> = Vec::new();
                 let pre_vec_pred = extract_pushable_vec_pred_excluding(
-                    scan_where,
+                    scan_where_defaults.as_ref(),
                     &mut pre_filter_attrs,
                     Some(&ctx),
                     &no_prefilter_ext_cols,
@@ -53011,8 +55154,9 @@ fn execute_select_leaf_inner(
                         if conjunct_reads_prefilter_unsafe_ext(c, &no_prefilter_ext_cols) {
                             return false;
                         }
+                        let c_defaults = where_with_defaults(c, &ctx);
                         let mut tmp_attrs = Vec::new();
-                        compile_vec_pred(c, &mut tmp_attrs, Some(&ctx)).is_some()
+                        compile_vec_pred(&c_defaults, &mut tmp_attrs, Some(&ctx)).is_some()
                     });
                 let all_where_covered_by_pre_vec = !need_hydrate_for_where
                     && (stmt.where_clause.is_none() || all_cheap_covered_by_pre_vec);
@@ -53786,8 +55930,9 @@ fn execute_select_leaf_inner(
             };
 
             let mut hyd_filter_attrs: Vec<String> = Vec::new();
+            let hyd_where_defaults = scan_where.map(|w| where_with_defaults(w, &ctx));
             let hyd_vec_pred = extract_pushable_vec_pred_excluding(
-                scan_where,
+                hyd_where_defaults.as_ref(),
                 &mut hyd_filter_attrs,
                 Some(&ctx),
                 &no_prefilter_ext_cols,
@@ -53911,9 +56056,12 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
-            let fb_vec_pred = if fb_where_owned.is_some() {
+            let fb_where_defaults = fb_where_owned
+                .as_ref()
+                .map(|w| where_with_defaults(w, &ctx));
+            let fb_vec_pred = if fb_where_defaults.is_some() {
                 extract_pushable_vec_pred_excluding(
-                    fb_where_owned.as_ref(),
+                    fb_where_defaults.as_ref(),
                     &mut fb_filter_attrs,
                     Some(&ctx),
                     &no_prefilter_ext_cols,
@@ -54508,6 +56656,8 @@ fn execute_select_leaf_inner(
                             ranking = None;
                         }
                     }
+                    let limit_by_hydration =
+                        LimitByHydrationPlan::for_select(&stmt, &span_extensions);
                     let mut rows = Vec::with_capacity(loaded_spans.len());
                     for mut sp in loaded_spans {
                         qctx.check()?;
@@ -54520,7 +56670,11 @@ fn execute_select_leaf_inner(
                             }
                         }
                         let mut hbytes = 0usize;
-                        if (need_hydrate_for_where || need_hydrate_for_output || defer_policy)
+                        let defer_limit_by = limit_by_hydration.needs_span_hydration(&sp);
+                        if (need_hydrate_for_where
+                            || need_hydrate_for_output
+                            || defer_policy
+                            || defer_limit_by)
                             && let Some(ref mh) = merkle_handle_opt
                         {
                             hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
@@ -58510,6 +60664,13 @@ fn execute_select_leaf_inner(
         || {
             let mut refs = Vec::new();
             collect_col_refs_deep_select(&stmt, &mut refs);
+            if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                && let Some((_, ref by_exprs)) = stmt.limit_by
+            {
+                for e in by_exprs {
+                    collect_col_refs_deep_expr(e, &mut refs);
+                }
+            }
             refs.iter().any(|c| c.contains('.'))
         };
     let effective_from_alias: Option<String> = stmt
@@ -60122,6 +62283,11 @@ impl<'a> QueryScratch<'a> {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn absorb(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_add(bytes);
     }
@@ -60713,6 +62879,9 @@ fn finish_select_with_scratch(
                 SelectItem::Wildcard => true,
                 SelectItem::Expr { expr, .. } => is_wildcard_expr(expr),
             });
+            let limit_by_join_aliases: Option<HashSet<String>> =
+                (exact_limit_by_qual && !has_agg && !stmt.joins.is_empty())
+                    .then(|| collect_stmt_table_aliases(&stmt));
             let mut kept = Vec::with_capacity(result_rows.len().min(4096));
             for (vals, pa, sa) in result_rows {
                 let key: Vec<TypedGroupKey> = by_exprs
@@ -60722,35 +62891,93 @@ fn finish_select_with_scratch(
                             && let Expr::Column(col) = e
                             && col.contains('.')
                         {
-                            let matches_select_item = stmt.projections.iter().any(|p| {
-                                matches!(p, SelectItem::Expr { expr, .. } if expr == e)
-                            });
-                            if matches_select_item {
-                                let ob = OrderByItem {
-                                    column: if limit_by_has_wildcard {
-                                        default_expr_name(e)
+                            if has_agg {
+                                let matches_select_item = stmt.projections.iter().any(|p| {
+                                    matches!(p, SelectItem::Expr { expr, .. } if expr == e)
+                                });
+                                if matches_select_item {
+                                    let ob = OrderByItem {
+                                        column: if limit_by_has_wildcard
+                                            && !crate::cluster::apply_level::order_by_wildcard_position_active()
+                                        {
+                                            default_expr_name(e)
+                                        } else {
+                                            String::new()
+                                        },
+                                        desc: false,
+                                        expr: Some(e.clone()),
+                                        nulls_first: None,
+                                    };
+                                    eval_order_key(
+                                        &ob,
+                                        None,
+                                        &vals,
+                                        &pa,
+                                        &sa,
+                                        &columns,
+                                        &stmt.projections,
+                                        ctx,
+                                    )
+                                } else if let Some(v) = sa.get(col) {
+                                    v.clone()
+                                } else if let Some((_, v)) =
+                                    sa.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                {
+                                    v.clone()
+                                } else if let Some(v) = resolve_dot_path_in_row(&sa, col) {
+                                    v
+                                } else {
+                                    let short = col.rsplit('.').next().unwrap_or(col);
+                                    if let Some(v) = pa
+                                        .get(short)
+                                        .or_else(|| sa.get(short))
+                                        .or_else(|| {
+                                            pa.iter()
+                                                .find(|(k, _)| k.eq_ignore_ascii_case(short))
+                                                .map(|(_, v)| v)
+                                        })
+                                        .or_else(|| {
+                                            sa.iter()
+                                                .find(|(k, _)| k.eq_ignore_ascii_case(short))
+                                                .map(|(_, v)| v)
+                                        })
+                                    {
+                                        v.clone()
                                     } else {
-                                        String::new()
-                                    },
-                                    desc: false,
-                                    expr: Some(e.clone()),
-                                    nulls_first: None,
-                                };
-                                eval_order_key(
-                                    &ob,
-                                    None,
-                                    &vals,
-                                    &pa,
-                                    &sa,
-                                    &columns,
-                                    &stmt.projections,
-                                    ctx,
-                                )
+                                        let ob = OrderByItem {
+                                            column: short.to_string(),
+                                            desc: false,
+                                            expr: Some(e.clone()),
+                                            nulls_first: None,
+                                        };
+                                        eval_order_key(
+                                            &ob,
+                                            None,
+                                            &vals,
+                                            &pa,
+                                            &sa,
+                                            &columns,
+                                            &stmt.projections,
+                                            ctx,
+                                        )
+                                    }
+                                }
                             } else {
                                 let short = col.rsplit('.').next().unwrap_or(col);
-                                let head_is_col = col.split_once('.').is_some_and(|(h, _)| {
-                                    sa.contains_key(h) || is_derived_attr_map_name(h)
-                                });
+                                let never_short = extract_dotted_attr_col(col).is_some()
+                                    || col.match_indices('.').any(|(dot_idx, _)| {
+                                        let pfx = &col[..dot_idx];
+                                        sa.contains_key(pfx)
+                                            || sa.keys().any(|k| k.eq_ignore_ascii_case(pfx))
+                                            || pa.contains_key(pfx)
+                                            || pa.keys().any(|k| k.eq_ignore_ascii_case(pfx))
+                                            || is_derived_attr_map_name(pfx)
+                                    })
+                                    || limit_by_join_aliases.as_ref().is_some_and(|aliases| {
+                                        col.split_once('.').is_some_and(|(h, _)| {
+                                            aliases.contains(&h.to_ascii_lowercase())
+                                        })
+                                    });
                                 if let Some(v) = sa.get(col) {
                                     v.clone()
                                 } else if let Some((_, v)) =
@@ -60760,22 +62987,42 @@ fn finish_select_with_scratch(
                                 } else if let Some(v) = resolve_dot_path_in_row(&sa, col) {
                                     v
                                 } else if !sa.contains_key("attributes")
-                                    && let Some((head, rest)) = col.split_once('.')
-                                    && head.eq_ignore_ascii_case("attributes")
-                                    && let Some(v) = sa.get(&format!("attributes->{rest}"))
+                                    && let Some(akey) = extract_dotted_attr_col(col)
+                                    && let Some(v) = sa.get(&format!("attributes->{akey}"))
                                 {
                                     v.clone()
-                                } else if !head_is_col
-                                    && let Some(v) = sa.get(short)
-                                {
+                                } else if never_short {
+                                    let mark = eval_thread_charged();
+                                    let v = eval_expr(e, &sa, ctx);
+                                    let charged = eval_thread_charged().saturating_sub(mark);
+                                    if charged > 0 {
+                                        ctx.release_eval_memory(charged);
+                                    }
+                                    if !matches!(v, JsonValue::Null) {
+                                        v
+                                    } else if let Some(pv) = pa.get(col) {
+                                        pv.clone()
+                                    } else if let Some((_, pv)) =
+                                        pa.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                    {
+                                        pv.clone()
+                                    } else if let Some(pv) = resolve_dot_path_in_row(&pa, col) {
+                                        pv
+                                    } else {
+                                        let mark2 = eval_thread_charged();
+                                        let pv = eval_expr(e, &pa, ctx);
+                                        let charged2 =
+                                            eval_thread_charged().saturating_sub(mark2);
+                                        if charged2 > 0 {
+                                            ctx.release_eval_memory(charged2);
+                                        }
+                                        pv
+                                    }
+                                } else if let Some(v) = sa.get(short) {
                                     v.clone()
                                 } else {
                                     let ob = OrderByItem {
-                                        column: if head_is_col {
-                                            String::new()
-                                        } else {
-                                            short.to_string()
-                                        },
+                                        column: short.to_string(),
                                         desc: false,
                                         expr: Some(e.clone()),
                                         nulls_first: None,
@@ -61465,8 +63712,7 @@ fn resolve_json_nested_path(base: &JsonValue, path: &str) -> Option<JsonValue> {
         _ => None,
     };
     let root = parsed_owned.as_ref().unwrap_or(base);
-    let trimmed = path.trim().strip_prefix('$').unwrap_or(path.trim());
-    let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    let trimmed = crate::codec::json::strip_json_path_root(path);
     if trimmed.is_empty() {
         return Some(root.clone());
     }
@@ -62086,14 +64332,162 @@ pub(crate) fn compare_bool_written_number(
     Some(crate::query::spill::cmp_json_total(&a, &b))
 }
 
+/// Returns `true` when a string literal can parse as an ISO date/datetime or integer epoch
+/// value in coordinator declared-type temporal comparisons.
 #[inline]
-fn compare_sql_pred_exprs_in_row(
+pub(crate) fn str_literal_could_be_temporal(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && (parse_iso_str_to_unix_ns_signed_v2(t).is_some()
+            || parse_overflow_unix_ns_str(t).is_some()
+            || t.parse::<i64>().is_ok())
+}
+
+/// Compare two JSON values on the coordinator read path using declared `Date`/`Date32` and
+/// `DateTime`/`DateTime64(0, 3, 6..=9)` column types. Replicated apply keeps using the
+/// existing level-gated comparison helpers.
+#[inline]
+pub(crate) fn compare_coordinator_temporal_values(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    lt_ty: Option<&CustomColType>,
+    rt_ty: Option<&CustomColType>,
+    lhs_already_ns: bool,
+    rhs_already_ns: bool,
+) -> Option<Ordering> {
+    use crate::storage::custom_tables::CtTemporalKind;
+    const UNTYPED_NS_FLOOR_I64: i64 = 10_000_000_000_000_000;
+    const UNTYPED_NS_FLOOR_U64: u64 = 10_000_000_000_000_000;
+
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let classify = |ty: Option<&CustomColType>| -> Option<CtTemporalKind> {
+        let ct = ty?;
+        match CtTemporalKind::from_col_type(ct) {
+            CtTemporalKind::None => None,
+            other => Some(other),
+        }
+    };
+    let is_supported = |k: CtTemporalKind| {
+        matches!(
+            k,
+            CtTemporalKind::DateDays | CtTemporalKind::DateTimePrec(0 | 3 | 6..=9)
+        )
+    };
+
+    let l_kind = classify(lt_ty);
+    let r_kind = classify(rt_ty);
+    if l_kind.is_none() && r_kind.is_none() {
+        return None;
+    }
+    if l_kind.is_some_and(|k| !is_supported(k)) || r_kind.is_some_and(|k| !is_supported(k)) {
+        return None;
+    }
+
+    let is_num = |v: &JsonValue| {
+        matches!(
+            v,
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
+        )
+    };
+    // Two numbers of one declared temporal type stay on the baseline comparison so values in a
+    // shared unit (e.g. `max(x) > min(x)` on `DateTime64(3)` across the 10^10 boundary) keep
+    // their raw tick order.
+    if is_num(lv) && is_num(rv) && !lhs_already_ns && !rhs_already_ns && l_kind == r_kind {
+        return None;
+    }
+    // A `DateTime` / `DateTime64` number against an untyped text stays on the baseline path.
+    let is_dt_num_vs_untyped_text = |num_v: &JsonValue,
+                                     num_k: Option<CtTemporalKind>,
+                                     num_ns: bool,
+                                     txt_v: &JsonValue,
+                                     txt_k: Option<CtTemporalKind>,
+                                     txt_ns: bool| {
+        is_num(num_v)
+            && !num_ns
+            && matches!(num_k, Some(CtTemporalKind::DateTimePrec(_)))
+            && matches!(txt_v, JsonValue::String(_))
+            && txt_k.is_none()
+            && !txt_ns
+    };
+    if is_dt_num_vs_untyped_text(lv, l_kind, lhs_already_ns, rv, r_kind, rhs_already_ns)
+        || is_dt_num_vs_untyped_text(rv, r_kind, rhs_already_ns, lv, l_kind, lhs_already_ns)
+    {
+        return None;
+    }
+
+    let to_ns = |val: &JsonValue,
+                 own_ty: Option<&CustomColType>,
+                 own_kind: Option<CtTemporalKind>,
+                 sibling_ty: Option<&CustomColType>,
+                 sibling_kind: Option<CtTemporalKind>,
+                 own_already_ns: bool|
+     -> Option<i128> {
+        if own_already_ns {
+            return match val {
+                JsonValue::Int(i) => Some(i128::from(*i)),
+                JsonValue::UInt(u) => Some(i128::from(*u)),
+                JsonValue::Float(f) if f.is_finite() => Some(*f as i128),
+                JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                    .map(i128::from)
+                    .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                _ => None,
+            };
+        }
+        match own_kind {
+            Some(CtTemporalKind::DateDays) => match val {
+                JsonValue::UInt(u) => CtTemporalKind::DateDays.u64_to_ns_u64(*u).map(i128::from),
+                _ => temporal_operand_to_unix_ns(val, own_ty, sibling_ty, false),
+            },
+            Some(CtTemporalKind::DateTimePrec(_)) => match val {
+                JsonValue::Int(_) | JsonValue::Float(_) => {
+                    epoch_json_to_order_i128_with_scale(val, false)
+                }
+                JsonValue::UInt(u) => crate::model::span::epoch_u64_to_ns(*u).map(i128::from),
+                JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                    .map(i128::from)
+                    .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                _ => None,
+            },
+            Some(CtTemporalKind::None) | None => {
+                if sibling_kind == Some(CtTemporalKind::DateDays) {
+                    match val {
+                        JsonValue::UInt(u) => {
+                            CtTemporalKind::DateDays.u64_to_ns_u64(*u).map(i128::from)
+                        }
+                        _ => temporal_operand_to_unix_ns(val, None, sibling_ty, false),
+                    }
+                } else {
+                    match val {
+                        JsonValue::Int(i) if *i >= UNTYPED_NS_FLOOR_I64 => Some(i128::from(*i)),
+                        JsonValue::UInt(u) if *u >= UNTYPED_NS_FLOOR_U64 => Some(i128::from(*u)),
+                        JsonValue::Float(f) if f.is_finite() && *f >= 1e16 => Some(*f as i128),
+                        JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                            .map(i128::from)
+                            .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                        _ => None,
+                    }
+                }
+            }
+        }
+    };
+
+    let l_ns = to_ns(lv, lt_ty, l_kind, rt_ty, r_kind, lhs_already_ns)?;
+    let r_ns = to_ns(rv, rt_ty, r_kind, lt_ty, l_kind, rhs_already_ns)?;
+    Some(l_ns.cmp(&r_ns))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compare_sql_pred_exprs_in_row_inner(
     lv: &JsonValue,
     rv: &JsonValue,
     left: &Expr,
     right: &Expr,
     is_equality: bool,
     row: Option<&RowMap>,
+    suppress_range_err: bool,
     ctx: &EvalContext,
 ) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -62156,7 +64550,44 @@ fn compare_sql_pred_exprs_in_row(
     let lhs_scale = ctx.comparison_sources.operand_scale(left);
     let rhs_scale = ctx.comparison_sources.operand_scale(right);
     let equality = is_equality.then_some((left, right));
-    compare_sql_pred(lv, rv, name_ts, lhs_scale, rhs_scale, equality, ctx)
+    compare_sql_pred_opts(
+        lv,
+        rv,
+        name_ts,
+        lhs_scale,
+        rhs_scale,
+        equality,
+        suppress_range_err,
+        ctx,
+    )
+}
+
+#[inline]
+fn compare_sql_pred_exprs_in_row(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_equality: bool,
+    row: Option<&RowMap>,
+    ctx: &EvalContext,
+) -> Option<SqlPredCmp> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let suppress_range_err = !is_equality
+        && ctx.attr_maps.is_some()
+        && (expr_reads_attr_map(left, row) || expr_reads_attr_map(right, row));
+    compare_sql_pred_exprs_in_row_inner(
+        lv,
+        rv,
+        left,
+        right,
+        is_equality,
+        row,
+        suppress_range_err,
+        ctx,
+    )
 }
 
 #[inline]
@@ -62648,6 +65079,21 @@ fn compare_sql_pred(
     equality: Option<(&Expr, &Expr)>,
     ctx: &EvalContext,
 ) -> Option<SqlPredCmp> {
+    compare_sql_pred_opts(lv, rv, name_ts_col, lhs_scale, rhs_scale, equality, false, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compare_sql_pred_opts(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    name_ts_col: bool,
+    lhs_scale: OperandScale,
+    rhs_scale: OperandScale,
+    equality: Option<(&Expr, &Expr)>,
+    suppress_range_err: bool,
+    ctx: &EvalContext,
+) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return None;
     }
@@ -62661,6 +65107,9 @@ fn compare_sql_pred(
         equality,
     );
     if ord.is_none() {
+        if suppress_range_err {
+            return None;
+        }
         let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
             crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
         );
@@ -63038,11 +65487,13 @@ fn sql_eq_3vl(
     {
         return Some(trace_id_json_eq(lv, rv));
     }
+    let lhs_attr = unwrap_added_default_coalesce(lhs_expr, ctx);
+    let rhs_attr = unwrap_added_default_coalesce(rhs_expr, ctx);
     let literal = match (lv, rv) {
-        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_expr).is_some() => {
+        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_attr).is_some() => {
             Some((s, b))
         }
-        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_expr).is_some() => {
+        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_attr).is_some() => {
             Some((s, b))
         }
         _ => None,
@@ -63449,31 +65900,41 @@ fn eval_between(
     low_expr: &Expr,
     high_expr: &Expr,
     negated: bool,
+    row: Option<&RowMap>,
     ctx: &EvalContext,
 ) -> JsonValue {
+    let expr_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(expr, row);
+    let low_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(low_expr, row);
+    let high_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(high_expr, row);
+    let keep_row = expr_attr || low_attr || high_attr;
+    let sup_lo = keep_row && (expr_attr || low_attr);
+    let sup_hi = keep_row && (expr_attr || high_attr);
+    let row = if keep_row { row } else { None };
     let (ge, le) = if ctx.is_legacy_temporal_eval() {
         let is_ts = legacy_expr_is_timestamp_col(expr);
         (
-            compare_sql_pred(
+            compare_sql_pred_opts(
                 value,
                 low,
                 is_ts,
                 OperandScale::Plain,
                 OperandScale::Plain,
                 None,
+                sup_lo,
                 ctx,
             )
             .map(|cmp| match cmp {
                 SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
                 SqlPredCmp::Unordered => false,
             }),
-            compare_sql_pred(
+            compare_sql_pred_opts(
                 value,
                 high,
                 is_ts,
                 OperandScale::Plain,
                 OperandScale::Plain,
                 None,
+                sup_hi,
                 ctx,
             )
             .map(|cmp| match cmp {
@@ -63483,11 +65944,17 @@ fn eval_between(
         )
     } else {
         (
-            compare_sql_pred_exprs(value, low, expr, low_expr, false, ctx).map(|cmp| match cmp {
+            compare_sql_pred_exprs_in_row_inner(
+                value, low, expr, low_expr, false, row, sup_lo, ctx,
+            )
+            .map(|cmp| match cmp {
                 SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
                 SqlPredCmp::Unordered => false,
             }),
-            compare_sql_pred_exprs(value, high, expr, high_expr, false, ctx).map(|cmp| match cmp {
+            compare_sql_pred_exprs_in_row_inner(
+                value, high, expr, high_expr, false, row, sup_hi, ctx,
+            )
+            .map(|cmp| match cmp {
                 SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
                 SqlPredCmp::Unordered => false,
             }),
@@ -63707,11 +66174,11 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             right,
         } => {
             let l = eval_expr(left, row, ctx);
-            if expr_val_non_null_falsy(left, &l, ctx) {
+            if expr_val_non_null_falsy(left, &l, row, ctx) {
                 return JsonValue::Bool(false);
             }
             let r = eval_expr(right, row, ctx);
-            if expr_val_non_null_falsy(right, &r, ctx) {
+            if expr_val_non_null_falsy(right, &r, row, ctx) {
                 JsonValue::Bool(false)
             } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                 JsonValue::Null
@@ -63725,11 +66192,11 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             right,
         } => {
             let l = eval_expr(left, row, ctx);
-            if expr_val_truthy(left, &l, ctx) {
+            if expr_val_truthy(left, &l, row, ctx) {
                 return JsonValue::Bool(true);
             }
             let r = eval_expr(right, row, ctx);
-            if expr_val_truthy(right, &r, ctx) {
+            if expr_val_truthy(right, &r, row, ctx) {
                 JsonValue::Bool(true)
             } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                 JsonValue::Null
@@ -63771,6 +66238,23 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if let Some(v) = row.get(c) {
                 return clone_row_value_checked(v, ctx);
             }
+            if let Some(attr_maps) = ctx.attr_maps.as_deref()
+                && let Some((map_name, akey)) = attr_map_key_parts(c, row)
+            {
+                if let Some(v) = lookup_attr_map_value(row, akey) {
+                    return clone_row_value_checked(v, ctx);
+                }
+                if is_virtual_attr_map_name(map_name) {
+                    return if attr_maps.allow_added_col_fallback {
+                        lookup_added_attr_map_value(row, map_name, akey)
+                    } else {
+                        JsonValue::Null
+                    };
+                }
+                if !attr_maps.allow_added_col_fallback {
+                    return JsonValue::Null;
+                }
+            }
             if !crate::cluster::apply_level::legacy_pg_array_cast_and_quantified_active()
                 && let Some(stripped) = c
                     .strip_prefix("pg_catalog.")
@@ -63787,6 +66271,13 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
             if let Some(v) = resolve_dot_path_in_row(row, c) {
                 return v;
+            }
+            if ctx.span_delete_dotted_attrs_fallback
+                && let Some(akey) = extract_span_attributes_dotted_key(c)
+                && let Some(JsonValue::Object(attrs)) = row.get("attributes")
+                && let Some(v) = span_attr_value(attrs, akey)
+            {
+                return clone_row_value_checked(v, ctx);
             }
             if let Some((_, v)) = row.iter().find(|(k, _)| k.eq_ignore_ascii_case(c)) {
                 return clone_row_value_checked(v, ctx);
@@ -63829,7 +66320,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::Not(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Null => JsonValue::Null,
-            v => JsonValue::Bool(!expr_val_truthy(inner, &v, ctx)),
+            v => JsonValue::Bool(!expr_val_truthy(inner, &v, row, ctx)),
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(eval_expr(expr, row, ctx), JsonValue::Null);
@@ -63840,7 +66331,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if list.is_empty() {
                 return JsonValue::Bool(negated);
             }
-            eval_literal_list(lhs, &eval_expr(lhs, row, ctx), list, negated, ctx)
+            let val = eval_expr(lhs, row, ctx);
+            if !matches!(val, JsonValue::Null)
+                && let Some(attr_maps) = ctx.attr_maps.as_deref()
+                && let Expr::Column(c) = lhs.as_ref()
+                && attr_map_key(c, row).is_some()
+                && let Some(res) = eval_attr_map_in_list(c, lhs, list, negated, &val, attr_maps, ctx)
+            {
+                return res;
+            }
+            eval_literal_list(lhs, &val, list, negated, ctx)
         }
         Expr::Matches(q) => {
             let matched = match_row_against_index(row, ctx.fulltext_hits.get(q), ctx.fulltext_traces.get(q));
@@ -63889,15 +66389,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                JsonValue::Bool(expr_val_truthy(left, &l, ctx) && expr_val_truthy(right, &r, ctx))
+                JsonValue::Bool(
+                    expr_val_truthy(left, &l, row, ctx) && expr_val_truthy(right, &r, row, ctx),
+                )
             }
             BinOp::Or => {
                 let l = eval_expr(left, row, ctx);
-                if expr_val_truthy(left, &l, ctx) {
+                if expr_val_truthy(left, &l, row, ctx) {
                     return JsonValue::Bool(true);
                 }
                 let r = eval_expr(right, row, ctx);
-                if expr_val_truthy(right, &r, ctx) {
+                if expr_val_truthy(right, &r, row, ctx) {
                     JsonValue::Bool(true)
                 } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                     JsonValue::Null
@@ -63989,6 +66491,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
+                if let Some(attr_maps) = ctx.attr_maps.as_deref()
+                    && let Some(res) =
+                        eval_attr_map_binary(left, *op, right, &lv, &rv, row, attr_maps, ctx)
+                {
+                    return res;
+                }
                 if matches!(op, BinOp::Eq | BinOp::Neq)
                     && !legacy_tuple_in_apply()
                     && (is_tuple_expr(left) || is_tuple_expr(right))
@@ -64009,9 +66517,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq });
                 }
                 if matches!(op, BinOp::Eq | BinOp::Neq) {
+                    let left_attr = unwrap_added_default_coalesce(left, ctx);
+                    let right_attr = unwrap_added_default_coalesce(right, ctx);
                     let literal = match (&lv, &rv) {
-                        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(left).is_some() => Some((s, b)),
-                        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(right).is_some() => Some((s, b)),
+                        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(left_attr).is_some() => Some((s, b)),
+                        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(right_attr).is_some() => Some((s, b)),
                         _ => None,
                     };
                     if let Some((s, b)) = literal {
@@ -64019,11 +66529,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Bool(s.eq_ignore_ascii_case(text) == matches!(op, BinOp::Eq));
                     }
                 }
-                if !matches!(op, BinOp::Eq | BinOp::Neq)
-                    && (outside_attribute_range(left, &lv, right, &ctx.comparison_sources)
-                        || outside_attribute_range(right, &rv, left, &ctx.comparison_sources))
-                {
-                    return JsonValue::Null;
+                if !matches!(op, BinOp::Eq | BinOp::Neq) {
+                    let left_attr = unwrap_added_default_coalesce(left, ctx);
+                    let right_attr = unwrap_added_default_coalesce(right, ctx);
+                    if outside_attribute_range(left_attr, &lv, right, &ctx.comparison_sources)
+                        || outside_attribute_range(right_attr, &rv, left, &ctx.comparison_sources)
+                    {
+                        return JsonValue::Null;
+                    }
                 }
                 let Some(cmp) = compare_sql_pred_exprs_in_row(
                     &lv,
@@ -64058,12 +66571,36 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             negated,
         } => {
             let v = eval_expr(expr, row, ctx);
-            if outside_attribute_range(expr, &v, low, &ctx.comparison_sources) || outside_attribute_range(expr, &v, high, &ctx.comparison_sources) {
+            if !matches!(v, JsonValue::Null)
+                && let Some(attr_maps) = ctx.attr_maps.as_deref()
+                && let Expr::Column(c) = expr.as_ref()
+                && attr_map_key(c, row).is_some()
+            {
+                let lo = eval_expr(low, row, ctx);
+                let hi = eval_expr(high, row, ctx);
+                if !matches!(lo, JsonValue::Null)
+                    && !matches!(hi, JsonValue::Null)
+                    && let Some(res) =
+                        eval_attr_map_between(c, expr, low, high, *negated, &v, attr_maps, ctx)
+                {
+                    return res;
+                }
+                if outside_attribute_range(expr, &v, low, &ctx.comparison_sources)
+                    || outside_attribute_range(expr, &v, high, &ctx.comparison_sources)
+                {
+                    return JsonValue::Null;
+                }
+                return eval_between(&v, &lo, &hi, expr, low, high, *negated, Some(row), ctx);
+            }
+            let expr_attr = unwrap_added_default_coalesce(expr, ctx);
+            if outside_attribute_range(expr_attr, &v, low, &ctx.comparison_sources)
+                || outside_attribute_range(expr_attr, &v, high, &ctx.comparison_sources)
+            {
                 return JsonValue::Null;
             }
             let lo = eval_expr(low, row, ctx);
             let hi = eval_expr(high, row, ctx);
-            eval_between(&v, &lo, &hi, expr, low, high, *negated, ctx)
+            eval_between(&v, &lo, &hi, expr, low, high, *negated, Some(row), ctx)
         }
         Expr::Case {
             operand,
@@ -64158,10 +66695,16 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         preserve_raw_ns = true;
                     }
                 }
+                let is_text = matches!(v, JsonValue::String(_));
                 match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
                     Ok(out) => out,
                     Err(err) => {
-                        ctx.record_eval_error(err);
+                        if !(is_text
+                            && ctx.attr_maps.is_some()
+                            && expr_reads_attr_map(expr, Some(row)))
+                        {
+                            ctx.record_eval_error(err);
+                        }
                         JsonValue::Null
                     }
                 }
@@ -73282,25 +75825,32 @@ pub(crate) fn numeric_int_str_is_nonzero(s: &str) -> bool {
 }
 
 #[inline]
-fn expr_val_truthy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
-    if let JsonValue::String(s) = v
-        && !crate::cluster::apply_level::legacy_uint64_truthiness_active()
-        && expr_is_wide_int_or_uint64(expr, ctx)
-    {
-        return numeric_int_str_is_nonzero(s);
+fn expr_val_truthy(expr: &Expr, v: &JsonValue, row: &RowMap, ctx: &EvalContext) -> bool {
+    if let JsonValue::String(s) = v {
+        if ctx.attr_maps.is_some()
+            && let Expr::Column(c) = expr
+            && attr_map_key(c, row).is_some()
+        {
+            return s.eq_ignore_ascii_case("true");
+        }
+        if !crate::cluster::apply_level::legacy_uint64_truthiness_active()
+            && expr_is_wide_int_or_uint64(expr, ctx)
+        {
+            return numeric_int_str_is_nonzero(s);
+        }
     }
     json_truthy(v)
 }
 
 #[inline]
-fn expr_val_non_null_falsy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
-    !matches!(v, JsonValue::Null) && !expr_val_truthy(expr, v, ctx)
+fn expr_val_non_null_falsy(expr: &Expr, v: &JsonValue, row: &RowMap, ctx: &EvalContext) -> bool {
+    !matches!(v, JsonValue::Null) && !expr_val_truthy(expr, v, row, ctx)
 }
 
 fn eval_bool(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> bool {
     let mark = eval_thread_charged();
     let val = eval_expr(expr, row, ctx);
-    let hit = expr_val_truthy(expr, &val, ctx);
+    let hit = expr_val_truthy(expr, &val, row, ctx);
     let charged = eval_thread_charged().saturating_sub(mark);
     if charged > 0 {
         ctx.release_eval_memory(charged);
@@ -78912,7 +81462,7 @@ fn to_group_key(v: &JsonValue) -> TypedGroupKey {
     }
 }
 
-fn lookup_group_col(row: &RowMap, col: &str) -> JsonValue {
+fn lookup_group_col(row: &RowMap, col: &str, ctx: &EvalContext) -> JsonValue {
     if let Some(v) = row.get(col) {
         return v.clone();
     }
@@ -78927,6 +81477,23 @@ fn lookup_group_col(row: &RowMap, col: &str) -> JsonValue {
             .and_then(|v| v.json_path(clean))
             .cloned()
             .unwrap_or(JsonValue::Null);
+    }
+    if let Some(attr_maps) = ctx.attr_maps.as_deref()
+        && let Some((map_name, akey)) = attr_map_key_parts(col, row)
+    {
+        if let Some(v) = lookup_attr_map_value(row, akey) {
+            return v.clone();
+        }
+        if is_virtual_attr_map_name(map_name) {
+            return if attr_maps.allow_added_col_fallback {
+                lookup_added_attr_map_value(row, map_name, akey)
+            } else {
+                JsonValue::Null
+            };
+        }
+        if !attr_maps.allow_added_col_fallback {
+            return JsonValue::Null;
+        }
     }
     if let Some(v) = resolve_dot_path_in_row(row, col) {
         return v;
@@ -78997,6 +81564,25 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
 
 type AggResult = (Vec<String>, Vec<(Vec<JsonValue>, RowMap, RowMap)>);
 
+fn with_agg_group_key_lookup<'a>(
+    base: &'a EvalContext,
+    lookup: Option<AggGroupKeyLookup>,
+) -> std::borrow::Cow<'a, EvalContext> {
+    let has_existing = base
+        .extras
+        .as_deref()
+        .is_some_and(|e| e.agg_group_key_lookup.is_some());
+    if lookup.is_none() && !has_existing {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut cloned = base.clone();
+    cloned
+        .extras
+        .get_or_insert_with(Default::default)
+        .agg_group_key_lookup = lookup;
+    std::borrow::Cow::Owned(cloned)
+}
+
 fn execute_aggregation(
     stmt: &SelectStmt,
     rows: &[RowMap],
@@ -79004,6 +81590,19 @@ fn execute_aggregation(
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<AggResult> {
     let resolved_gb = resolve_group_by_exprs(stmt);
+    let agg_ctx_owned;
+    let ctx = if !resolved_gb.is_empty()
+        && let Some(am) = ctx.attr_maps.as_deref()
+    {
+        let mut next_am = am.clone();
+        next_am.group_keys = resolved_gb.clone();
+        let mut cloned = ctx.clone();
+        cloned.attr_maps = Some(Arc::new(next_am));
+        agg_ctx_owned = cloned;
+        &agg_ctx_owned
+    } else {
+        ctx
+    };
     let has_window = stmt_has_window(stmt);
     // Out-of-core hash-partitioned spill-to-disk GROUP BY via `ExternalHashAggregator`:
     // Zero overhead when working set fits under the spill budget (single multiply+compare);
@@ -79283,9 +81882,87 @@ fn execute_aggregation(
         is_rollup_key_in_range(expr, None, range)
     };
 
+    let legacy_ordinals =
+        crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+    let colliding_group_keys: Option<Arc<Vec<(usize, Expr)>>> =
+        if legacy_ordinals || resolved_gb.is_empty() {
+            None
+        } else {
+            let output_names: HashSet<&str> = columns.iter().map(String::as_str).collect();
+            let mut keys = Vec::new();
+            let mut col_refs = Vec::new();
+            for (gi, ge) in resolved_gb.iter().enumerate() {
+                if matches!(ge, Expr::Column(_) | Expr::Literal(_)) || expr_contains_agg(ge) {
+                    continue;
+                }
+                col_refs.clear();
+                collect_col_refs_deep_expr(ge, &mut col_refs);
+                if col_refs.iter().any(|c| output_names.contains(c.as_str())) {
+                    keys.push((gi, ge.clone()));
+                }
+            }
+            if keys.is_empty() {
+                None
+            } else {
+                Some(Arc::new(keys))
+            }
+        };
+    let grouping_ctx_for_keys: Option<Arc<EvalContext>> = colliding_group_keys
+        .as_ref()
+        .map(|_| Arc::new(with_agg_group_key_lookup(ctx, None).into_owned()));
+    let make_group_key_lookup = |active_prefix_len: usize| -> Option<AggGroupKeyLookup> {
+        let keys = colliding_group_keys.as_ref()?;
+        let grouping_ctx = grouping_ctx_for_keys.as_ref()?;
+        if keys.iter().any(|(pos, _)| *pos < active_prefix_len) {
+            Some(AggGroupKeyLookup {
+                keys: Arc::clone(keys),
+                active_prefix_len,
+                grouping_ctx: Arc::clone(grouping_ctx),
+            })
+        } else {
+            None
+        }
+    };
+
+    let order_by_matches_group_key = |e: &Expr, ge: &Expr| -> bool {
+        match (e, ge) {
+            (Expr::Column(a), Expr::Column(b)) => a.eq_ignore_ascii_case(b),
+            _ => e == ge,
+        }
+    };
+    let output_names_lower: HashSet<String> = columns
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    // Exact match first; if nothing matches and no column in `e` equals an output name
+    // case-insensitively, fall back to case-insensitive `rollup_expr_eq_ci` and evaluate `e`
+    // directly on the group's first row so mixed-case group-key ordering matches disk spill
+    // without shadowing output aliases.
+    let order_by_group_key_match = |e: &Expr| -> Option<(usize, bool)> {
+        if let Some(gi) = resolved_gb
+            .iter()
+            .position(|ge| order_by_matches_group_key(e, ge))
+        {
+            return Some((gi, false));
+        }
+        let mut col_refs = Vec::new();
+        collect_col_refs_deep_expr(e, &mut col_refs);
+        if col_refs
+            .iter()
+            .any(|c| output_names_lower.contains(&c.to_ascii_lowercase()))
+        {
+            return None;
+        }
+        resolved_gb
+            .iter()
+            .position(|ge| rollup_expr_eq_ci(e, ge))
+            .map(|gi| (gi, true))
+    };
+
     let build_sort_env = |out: &RowMap,
                           group_rows: &[&RowMap],
-                          rollup_prefix_len: Option<usize>|
+                          rollup_prefix_len: Option<usize>,
+                          sort_eval_ctx: &EvalContext|
      -> Result<RowMap> {
         let mut sort_env = out.clone();
         let active_k = rollup_prefix_len.unwrap_or(resolved_gb.len());
@@ -79294,14 +81971,12 @@ fn execute_aggregation(
                 if gi < active_k {
                     sort_env
                         .entry(g.clone())
-                        .or_insert_with(|| eval_expr(ge, first, ctx));
+                        .or_insert_with(|| eval_expr(ge, first, sort_eval_ctx));
                 } else {
                     sort_env.entry(g.clone()).or_insert(JsonValue::Null);
                 }
             }
         }
-        let legacy_ordinals =
-            crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
         for (ob_idx, ob) in stmt.order_by.iter().enumerate() {
             let skip_ord_or_lit = match ob.expr.as_ref() {
                 Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
@@ -79326,16 +82001,22 @@ fn execute_aggregation(
             if is_internal_key || !sort_env.contains_key(&ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
                     // Match the spilled aggregation path: check group keys (`resolved_gb`) FIRST
-                    // so ordering by a rewritten group-key expression reads the group's base-row
-                    // value (or NULL when ROLLUP removed that key) instead of an outer projection
-                    // alias with the same name as a base column.
+                    // with exact equality (then case-insensitive `rollup_expr_eq_ci` when no column
+                    // in `oe` collides with an output name) so ordering by a computed group-key
+                    // expression reads the group's base-row value (or NULL when ROLLUP removed that
+                    // key) instead of an outer projection alias with the same name as a base column.
                     if !legacy_ordinals
-                        && let Some(gi) = resolved_gb.iter().position(|ge| rollup_expr_eq_ci(oe, ge))
+                        && let Some((gi, eval_order_expr)) = order_by_group_key_match(oe)
                     {
                         if gi < active_k {
+                            let target_expr = if eval_order_expr {
+                                oe
+                            } else {
+                                &resolved_gb[gi]
+                            };
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, ctx))
+                                .map(|first| eval_expr(target_expr, first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -79355,20 +82036,23 @@ fn execute_aggregation(
                         if rolled_up {
                             JsonValue::Null
                         } else {
-                            eval_agg_expr(oe, group_rows, out, ctx, qctx)?
+                            eval_agg_expr(oe, group_rows, out, sort_eval_ctx, qctx)?
                         }
                     }
                 } else {
                     let col_e = Expr::Column(ob.column.clone());
                     if !legacy_ordinals
-                        && let Some(gi) = resolved_gb
-                            .iter()
-                            .position(|ge| rollup_expr_eq_ci(&col_e, ge))
+                        && let Some((gi, eval_order_expr)) = order_by_group_key_match(&col_e)
                     {
                         if gi < active_k {
+                            let target_expr = if eval_order_expr {
+                                &col_e
+                            } else {
+                                &resolved_gb[gi]
+                            };
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, ctx))
+                                .map(|first| eval_expr(target_expr, first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -79380,7 +82064,7 @@ fn execute_aggregation(
                         if rolled_up {
                             JsonValue::Null
                         } else {
-                            eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
+                            eval_agg_expr(&col_e, group_rows, out, sort_eval_ctx, qctx)?
                         }
                     }
                 };
@@ -79390,7 +82074,7 @@ fn execute_aggregation(
         for we in &win_agg_subexprs {
             let wagg_key = format!("__wagg_{we:?}");
             if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(wagg_key) {
-                let v = eval_agg_expr(we, group_rows, out, ctx, qctx)?;
+                let v = eval_agg_expr(we, group_rows, out, sort_eval_ctx, qctx)?;
                 e.insert(v);
             }
         }
@@ -79427,6 +82111,13 @@ fn execute_aggregation(
         ctx
     };
 
+    let detail_lookup = make_group_key_lookup(resolved_gb.len());
+    let agg_eval_ctx = with_agg_group_key_lookup(ctx, detail_lookup.clone());
+    let having_eval_ctx = stmt
+        .having
+        .as_ref()
+        .map(|_| with_agg_group_key_lookup(having_ctx, detail_lookup));
+
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     for (gi, (_key, group_rows)) in groups.into_iter().enumerate() {
@@ -79454,7 +82145,7 @@ fn execute_aggregation(
                     let val = if has_window && expr_contains_window(expr) {
                         JsonValue::Null
                     } else {
-                        eval_agg_expr(expr, &group_rows, &out, ctx, qctx)?
+                        eval_agg_expr(expr, &group_rows, &out, &agg_eval_ctx, qctx)?
                     };
                     vals.push(val.clone());
                     if alias.is_some() {
@@ -79466,12 +82157,18 @@ fn execute_aggregation(
             }
         }
         if let Some(hav) = &stmt.having {
-            let hv = eval_agg_expr(hav, &group_rows, &out, having_ctx, qctx)?;
+            let hv = eval_agg_expr(
+                hav,
+                &group_rows,
+                &out,
+                having_eval_ctx.as_deref().unwrap_or(having_ctx),
+                qctx,
+            )?;
             if !json_truthy(&hv) {
                 continue;
             }
         }
-        let sort_env = build_sort_env(&out, &group_rows, None)?;
+        let sort_env = build_sort_env(&out, &group_rows, None, &agg_eval_ctx)?;
         out_rows.push((vals, out, sort_env));
     }
 
@@ -79479,6 +82176,23 @@ fn execute_aggregation(
     if stmt.with_rollup && !resolved_gb.is_empty() && !rows.is_empty() {
         let n_keys = resolved_gb.len();
         for k in (0..n_keys).rev() {
+            let rollup_attr_maps = ctx.attr_maps.as_deref().map(|am| {
+                let mut next_am = am.clone();
+                next_am.group_keys = resolved_gb[..k].to_vec();
+                Arc::new(next_am)
+            });
+            let rollup_lookup = make_group_key_lookup(k);
+            let mut rollup_agg_ctx = with_agg_group_key_lookup(ctx, rollup_lookup.clone());
+            if let Some(ref am) = rollup_attr_maps {
+                rollup_agg_ctx.to_mut().attr_maps = Some(Arc::clone(am));
+            }
+            let rollup_having_ctx = stmt.having.as_ref().map(|_| {
+                let mut hctx = with_agg_group_key_lookup(having_ctx, rollup_lookup);
+                if let Some(ref am) = rollup_attr_maps {
+                    hctx.to_mut().attr_maps = Some(Arc::clone(am));
+                }
+                hctx
+            });
             let mut prefix_groups: HashMap<Vec<TypedGroupKey>, Vec<&RowMap>> = HashMap::new();
             let mut prefix_order: Vec<Vec<TypedGroupKey>> = Vec::new();
             if k == 0 {
@@ -79487,12 +82201,12 @@ fn execute_aggregation(
                 prefix_groups.insert(Vec::new(), all_refs);
             } else {
                 for (ri, r) in rows.iter().enumerate() {
-                    agg_row_check(ri, ctx, qctx)?;
+                    agg_row_check(ri, &rollup_agg_ctx, qctx)?;
                     let pkey: Vec<TypedGroupKey> = resolved_gb[..k]
                         .iter()
-                        .map(|ge| to_group_key(&eval_expr_temp(ge, r, ctx)))
+                        .map(|ge| to_group_key(&eval_expr_temp(ge, r, &rollup_agg_ctx)))
                         .collect();
-                    agg_finish_eval_error(ctx)?;
+                    agg_finish_eval_error(&rollup_agg_ctx)?;
                     if !prefix_groups.contains_key(&pkey) {
                         prefix_order.push(pkey.clone());
                     }
@@ -79500,7 +82214,7 @@ fn execute_aggregation(
                 }
             }
             for (pi, pkey) in prefix_order.into_iter().enumerate() {
-                agg_row_check(pi, ctx, qctx)?;
+                agg_row_check(pi, &rollup_agg_ctx, qctx)?;
                 let Some(sub_rows) = prefix_groups.remove(&pkey) else {
                     continue;
                 };
@@ -79514,7 +82228,7 @@ fn execute_aggregation(
                                 let v = if gi < k
                                     && let Some(f) = first
                                 {
-                                    eval_expr(ge, f, ctx)
+                                    eval_expr(ge, f, &rollup_agg_ctx)
                                 } else {
                                     JsonValue::Null
                                 };
@@ -79537,7 +82251,7 @@ fn execute_aggregation(
                             let val = if is_rolled_up || (has_window && expr_contains_window(expr)) {
                                 JsonValue::Null
                             } else {
-                                eval_agg_expr(expr, &sub_rows, &sub_row, ctx, qctx)?
+                                eval_agg_expr(expr, &sub_rows, &sub_row, &rollup_agg_ctx, qctx)?
                             };
                             sub_vals.push(val.clone());
                             if alias.is_some() {
@@ -79548,15 +82262,40 @@ fn execute_aggregation(
                         }
                     }
                 }
-                let rollup_passes_having = match &stmt.having {
-                    Some(hav) => {
-                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, having_ctx, qctx)?;
+                let rollup_passes_having = match (&stmt.having, rollup_having_ctx.as_deref()) {
+                    (Some(hav), Some(rh_ctx)) => {
+                        let having_row_owned;
+                        let having_row: &RowMap = if rh_ctx.attr_maps.is_some()
+                            && let Some(first) = sub_rows.first()
+                        {
+                            let mut patched: Option<RowMap> = None;
+                            for ge in &resolved_gb[k..] {
+                                if let Expr::Column(c) = ge
+                                    && attr_map_key(c, first).is_some()
+                                    && !sub_row.contains_key(c)
+                                {
+                                    patched
+                                        .get_or_insert_with(|| sub_row.clone())
+                                        .entry(c.clone())
+                                        .or_insert(JsonValue::Null);
+                                }
+                            }
+                            if let Some(p) = patched {
+                                having_row_owned = p;
+                                &having_row_owned
+                            } else {
+                                &sub_row
+                            }
+                        } else {
+                            &sub_row
+                        };
+                        let hv = eval_agg_expr(hav, &sub_rows, having_row, rh_ctx, qctx)?;
                         json_truthy(&hv)
                     }
-                    None => true,
+                    _ => true,
                 };
                 if rollup_passes_having {
-                    let sort_env = build_sort_env(&sub_row, &sub_rows, Some(k))?;
+                    let sort_env = build_sort_env(&sub_row, &sub_rows, Some(k), &rollup_agg_ctx)?;
                     out_rows.push((sub_vals, sub_row, sort_env));
                 }
             }
@@ -80706,6 +83445,31 @@ fn eval_agg_expr(
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<JsonValue> {
+    if let Some(lookup) = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.agg_group_key_lookup.as_ref())
+        && let Some((_, key_expr)) = lookup
+            .keys
+            .iter()
+            .find(|(pos, key)| *pos < lookup.active_prefix_len && key == expr)
+    {
+        let val = group
+            .first()
+            .map(|first| eval_expr_temp(key_expr, first, &lookup.grouping_ctx))
+            .unwrap_or(JsonValue::Null);
+        agg_finish_eval_error(&lookup.grouping_ctx)?;
+        return Ok(val);
+    }
+    if !matches!(expr, Expr::Column(_))
+        && let Some(attr_maps) = ctx.attr_maps.as_deref()
+        && attr_maps.group_keys.iter().any(|ge| ge == expr)
+        && let Some(first) = group.first()
+    {
+        let v = eval_expr(expr, first, ctx);
+        agg_finish_eval_error(ctx)?;
+        return Ok(v);
+    }
     match expr {
         Expr::Binary { left, op, right } => {
             // A replicated or Multi-Raft log entry keeps the earlier evaluation, so a committed
@@ -80792,14 +83556,30 @@ fn eval_agg_expr(
                         return Ok(JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq }));
                     }
                     let is_eq = matches!(op, BinOp::Eq | BinOp::Neq);
-                    if !is_eq
-                        && (outside_attribute_range(left, &lv, right, &ctx.comparison_sources)
-                            || outside_attribute_range(right, &rv, left, &ctx.comparison_sources))
-                    {
-                        return Ok(JsonValue::Null);
+                    if !is_eq {
+                        let left_attr = unwrap_added_default_coalesce(left, ctx);
+                        let right_attr = unwrap_added_default_coalesce(right, ctx);
+                        if outside_attribute_range(left_attr, &lv, right, &ctx.comparison_sources)
+                            || outside_attribute_range(right_attr, &rv, left, &ctx.comparison_sources)
+                        {
+                            return Ok(JsonValue::Null);
+                        }
                     }
-                    let Some(cmp) = compare_sql_pred_exprs(&lv, &rv, left, right, is_eq, ctx)
-                    else {
+                    let first_row = group.first().copied();
+                    let suppress_range_err = !is_eq
+                        && ctx.attr_maps.is_some()
+                        && (expr_reads_attr_map(left, first_row)
+                            || expr_reads_attr_map(right, first_row));
+                    let Some(cmp) = compare_sql_pred_exprs_in_row_inner(
+                        &lv,
+                        &rv,
+                        left,
+                        right,
+                        is_eq,
+                        None,
+                        suppress_range_err,
+                        ctx,
+                    ) else {
                         return Ok(JsonValue::Null);
                     };
                     JsonValue::Bool(match cmp {
@@ -80866,10 +83646,16 @@ fn eval_agg_expr(
             let preserve_raw_ns = crate::cluster::apply_level::epoch_datetime_compare_active()
                 && is_datetime_cast_target(target_type)
                 && ctx.comparison_sources.already_unix_ns_expr(inner);
+            let is_text = matches!(v, JsonValue::String(_));
             match eval_cast_value_with_preserve(v, target_type, preserve_raw_ns) {
                 Ok(out) => Ok(out),
                 Err(err) => {
-                    ctx.record_eval_error(err);
+                    if !(is_text
+                        && ctx.attr_maps.is_some()
+                        && expr_reads_attr_map(inner, group.first().copied()))
+                    {
+                        ctx.record_eval_error(err);
+                    }
                     Ok(JsonValue::Null)
                 }
             }
@@ -80881,12 +83667,25 @@ fn eval_agg_expr(
             negated,
         } => {
             let v = eval_agg_expr(inner, group, projected, ctx, qctx)?;
-            if outside_attribute_range(inner, &v, low, &ctx.comparison_sources) || outside_attribute_range(inner, &v, high, &ctx.comparison_sources) {
+            let inner_attr = unwrap_added_default_coalesce(inner, ctx);
+            if outside_attribute_range(inner_attr, &v, low, &ctx.comparison_sources)
+                || outside_attribute_range(inner_attr, &v, high, &ctx.comparison_sources)
+            {
                 return Ok(JsonValue::Null);
             }
             let lo = eval_agg_expr(low, group, projected, ctx, qctx)?;
             let hi = eval_agg_expr(high, group, projected, ctx, qctx)?;
-            Ok(eval_between(&v, &lo, &hi, inner, low, high, *negated, ctx))
+            Ok(eval_between(
+                &v,
+                &lo,
+                &hi,
+                inner,
+                low,
+                high,
+                *negated,
+                group.first().copied(),
+                ctx,
+            ))
         }
         Expr::InList { expr: lhs, list } | Expr::NotInList { expr: lhs, list } => {
             let negated = matches!(expr, Expr::NotInList { .. });
@@ -80917,9 +83716,10 @@ fn eval_agg_expr(
             if let Some(r) = group.first()
                 && (r.contains_key(c)
                     || c.contains("->")
+                    || (ctx.attr_maps.is_some() && attr_map_key(c, r).is_some())
                     || r.keys().any(|k| k.eq_ignore_ascii_case(c)))
             {
-                return Ok(lookup_group_col(r, c));
+                return Ok(lookup_group_col(r, c, ctx));
             }
             if non_finite_sql_enabled()
                 && !ctx.has_column_in_scope(c)
@@ -80929,7 +83729,7 @@ fn eval_agg_expr(
             }
             Ok(group
                 .first()
-                .map(|r| lookup_group_col(r, c))
+                .map(|r| lookup_group_col(r, c, ctx))
                 .unwrap_or(JsonValue::Null))
         }
         Expr::CountDistinct(inner) => {
@@ -83972,6 +86772,23 @@ fn eval_order_key(
             ctx.release_eval_memory(charged2);
         }
         return v_proj;
+    }
+    if let Some(attr_maps) = ctx.attr_maps.as_deref()
+        && let Some((map_name, akey)) = attr_map_key_parts(&ob.column, source)
+    {
+        if let Some(v) = lookup_attr_map_value(source, akey) {
+            return v.clone();
+        }
+        if is_virtual_attr_map_name(map_name) {
+            return if attr_maps.allow_added_col_fallback {
+                lookup_added_attr_map_value(source, map_name, akey)
+            } else {
+                JsonValue::Null
+            };
+        }
+        if !attr_maps.allow_added_col_fallback {
+            return JsonValue::Null;
+        }
     }
     for (k, v) in source {
         if k.eq_ignore_ascii_case(&ob.column) {
@@ -88248,7 +91065,12 @@ fn try_custom_table_fast_agg(
                         {
                             return None;
                         }
-                        if !legacy_wide_topk && gk_col.is_some_and(col_is_wide_int) {
+                        let single_plain_group_col = group_keys.len() == 1
+                            && matches!(group_keys.first(), Some(CustomGroupKey::Column(_)));
+                        if !legacy_wide_topk
+                            && !single_plain_group_col
+                            && gk_col.is_some_and(col_is_wide_int)
+                        {
                             return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {
@@ -89911,6 +92733,10 @@ fn try_custom_table_bm25_topk(
         attr_maps: ctx.attr_maps.clone(),
         span_delete_extensions: ctx.span_delete_extensions.clone(),
         span_delete_meta_maps: ctx.span_delete_meta_maps.clone(),
+        span_delete_attrs_string_fallback: ctx.span_delete_attrs_string_fallback.clone(),
+        span_delete_dotted_attrs_fallback: ctx.span_delete_dotted_attrs_fallback,
+        added_defaults: ctx.added_defaults.clone(),
+        span_alter_step_covered: ctx.span_alter_step_covered,
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -110170,6 +112996,30 @@ fn span_attr_map_key<'a>(name: &'a str, exts: &[BuiltinColumnExtension]) -> Opti
     }
 }
 
+fn span_attr_map_key_parts<'a>(
+    name: &'a str,
+    exts: &[BuiltinColumnExtension],
+) -> Option<(&'a str, &'a str)> {
+    attr_map_key_parts_with(name, |n| {
+        span_default_row()
+            .keys()
+            .any(|k| name_starts_with_key_ci(n, k))
+            || exts.iter().any(|e| {
+                !is_virtual_attr_map_name(&e.name) && name_starts_with_key_ci(n, &e.name)
+            })
+    })
+}
+
+fn span_attr_map_uses_added_col(name: &str, exts: &[BuiltinColumnExtension]) -> bool {
+    if exts.is_empty() {
+        return false;
+    }
+    let Some((map_seg, _)) = span_attr_map_key_parts(name, exts) else {
+        return false;
+    };
+    is_virtual_attr_map_name(map_seg) && exts.iter().any(|e| e.name.eq_ignore_ascii_case(map_seg))
+}
+
 fn is_bare_attributes_dotted(col: &str) -> bool {
     let Some(prefix) = col.get(.."attributes.".len()) else {
         return false;
@@ -110283,11 +113133,226 @@ fn conjunct_names_defaulted_builtin_ext(expr: &Expr, exts: &[BuiltinColumnExtens
     })
 }
 
+const SPAN_ATTR_READ_COLS: [&str; 12] = [
+    "attributes",
+    "attrs_string",
+    "attributes_extra",
+    "attrs_number",
+    "attrs_bool",
+    "input",
+    "input_text",
+    "guardrail_policy",
+    "guardrail_triggered",
+    "ttft_ms",
+    "cache_hit",
+    "fallback_used",
+];
+
+fn col_reads_span_attributes_or_attrs_string(
+    col: &str,
+    exts: &[BuiltinColumnExtension],
+    shadowed: &[&str],
+) -> bool {
+    let is_shadowed = |name: &str| shadowed.iter().any(|p| p.eq_ignore_ascii_case(name));
+    let matches_target = |s: &str, check_shadow: bool| {
+        SPAN_ATTR_READ_COLS.iter().any(|target| {
+            name_starts_with_key_ci(s, target) && (!check_shadow || !is_shadowed(target))
+        })
+    };
+    if matches_target(col, true) {
+        return true;
+    }
+    if let Some((prefix, rest)) = col.split_once('.') {
+        if is_shadowed(prefix) {
+            return false;
+        }
+        if is_spans_table_alias(prefix) {
+            return matches_target(rest, false);
+        }
+        if !prefix.is_empty()
+            && !spans_known_columns_from_row().contains(&prefix.to_ascii_lowercase())
+            && let Some((second, rest2)) = rest.split_once('.')
+            && is_spans_table_alias(second)
+        {
+            return matches_target(rest2, false);
+        }
+    }
+    attr_map_key_parts_with(col, |n| {
+        span_default_row()
+            .keys()
+            .any(|k| name_starts_with_key_ci(n, k))
+            || exts.iter().any(|e| {
+                !is_virtual_attr_map_name(&e.name) && name_starts_with_key_ci(n, &e.name)
+            })
+    })
+    .is_some_and(|(seg, _)| {
+        seg.eq_ignore_ascii_case("attributes") || is_virtual_attr_map_name(seg)
+    })
+}
+
+fn select_stmt_reads_span_attributes_or_attrs_string(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    shadowed: &[&str],
+) -> bool {
+    stmt.projections.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(expr, exts, shadowed)
+        }
+        SelectItem::Wildcard => false,
+    }) || stmt.where_clause.as_ref().is_some_and(|w| {
+        expr_reads_span_attributes_or_attrs_string_inner(w, exts, shadowed)
+    }) || stmt.having.as_ref().is_some_and(|h| {
+        expr_reads_span_attributes_or_attrs_string_inner(h, exts, shadowed)
+    }) || stmt.group_by_exprs.iter().any(|g| {
+        expr_reads_span_attributes_or_attrs_string_inner(g, exts, shadowed)
+    }) || stmt.order_by.iter().any(|ob| {
+        col_reads_span_attributes_or_attrs_string(&ob.column, exts, shadowed)
+            || ob.expr.as_ref().is_some_and(|e| {
+                expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+            })
+    }) || stmt.joins.iter().any(|j| {
+        j.on.as_ref().is_some_and(|on| {
+            expr_reads_span_attributes_or_attrs_string_inner(on, exts, shadowed)
+        })
+    }) || stmt.set_ops.iter().any(|(_, s)| {
+        select_stmt_reads_span_attributes_or_attrs_string(s, exts, shadowed)
+    })
+}
+
+/// Returns `true` when `expr` reads `attributes`, `attrs_string`, `attributes_extra`,
+/// `attrs_number`, `attrs_bool`, or attribute-backed built-in span columns (`input`, `input_text`,
+/// `guardrail_policy`, `guardrail_triggered`, `ttft_ms`, `cache_hit`, `fallback_used`) in any form
+/// (bare column, dotted path, bracket subscript, arrow lookup, typed JSON path,
+/// `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, `JSONExtract*`, `ARRAYELEMENT`, or correlated
+/// subquery).
+fn expr_reads_span_attributes_or_attrs_string(
+    expr: &Expr,
+    exts: &[BuiltinColumnExtension],
+) -> bool {
+    expr_reads_span_attributes_or_attrs_string_inner(expr, exts, &[])
+}
+
+fn expr_reads_span_attributes_or_attrs_string_inner(
+    expr: &Expr,
+    exts: &[BuiltinColumnExtension],
+    shadowed: &[&str],
+) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Column(c) => col_reads_span_attributes_or_attrs_string(c, exts, shadowed),
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            let is_shadowed = |name: &str| shadowed.iter().any(|p| p.eq_ignore_ascii_case(name));
+            if let Some(written) = source_column.0.as_deref() {
+                if is_shadowed(written) {
+                    false
+                } else if is_spans_attributes_col(column) {
+                    !column
+                        .split_once('.')
+                        .is_some_and(|(head, _)| is_shadowed(head))
+                } else {
+                    col_reads_span_attributes_or_attrs_string(column, exts, shadowed)
+                }
+            } else {
+                col_reads_span_attributes_or_attrs_string(column, exts, shadowed)
+            }
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_reads_span_attributes_or_attrs_string_inner(a, exts, shadowed)),
+        Expr::Lambda { params, body } => {
+            let mut next_shadowed: Vec<&str> = Vec::with_capacity(shadowed.len() + params.len());
+            next_shadowed.extend_from_slice(shadowed);
+            for p in params {
+                next_shadowed.push(p.as_str());
+            }
+            expr_reads_span_attributes_or_attrs_string_inner(body, exts, &next_shadowed)
+        }
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::Not(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::IsNull { expr: e, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(left, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(right, exts, shadowed)
+        }
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            ..
+        } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(low, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(high, exts, shadowed)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(|o| {
+                expr_reads_span_attributes_or_attrs_string_inner(o, exts, shadowed)
+            }) || branches.iter().any(|(c, v)| {
+                expr_reads_span_attributes_or_attrs_string_inner(c, exts, shadowed)
+                    || expr_reads_span_attributes_or_attrs_string_inner(v, exts, shadowed)
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+            })
+        }
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                || select_stmt_reads_span_attributes_or_attrs_string(subquery, exts, shadowed)
+        }
+        Expr::Exists(subq) | Expr::ScalarSubquery(subq) => {
+            select_stmt_reads_span_attributes_or_attrs_string(subq, exts, shadowed)
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_reads_span_attributes_or_attrs_string_inner(a, exts, shadowed))
+                || partition_by
+                    .iter()
+                    .any(|c| col_reads_span_attributes_or_attrs_string(c, exts, shadowed))
+                || partition_by_exprs
+                    .iter()
+                    .any(|p| expr_reads_span_attributes_or_attrs_string_inner(p, exts, shadowed))
+                || order_by.iter().any(|ob| {
+                    col_reads_span_attributes_or_attrs_string(&ob.column, exts, shadowed)
+                        || ob.expr.as_ref().is_some_and(|e| {
+                            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                        })
+                })
+        }
+    }
+}
+
 /// Prepare a fresh evaluation context for span `DELETE` and `ALTER TABLE ... DELETE WHERE`.
-/// Operates on at most one copy of `ctx` across three ordered parts:
+/// Operates on at most one copy of `ctx` across four ordered parts:
 /// 1. Added `spans` columns (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`).
 /// 2. Dotted attribute map scan predicates (`LEVEL_DOTTED_ATTR_ROW_PATH`).
 /// 3. Rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (`LEVEL_DOTTED_ATTR_ROW_PATH`).
+/// 4. Second-pass check for pre-upgrade spans with an added `attrs_string` column
 ///    (`LEVEL_DOTTED_ATTR_ROW_PATH`).
 pub(crate) fn prepare_span_delete<'a>(
     db: &TrajectDb,
@@ -110299,11 +113364,15 @@ pub(crate) fn prepare_span_delete<'a>(
         if ctx.span_delete_extensions.is_some()
             || ctx.attr_maps.is_some()
             || ctx.span_delete_meta_maps.is_some()
+            || ctx.span_delete_attrs_string_fallback.is_some()
+            || ctx.span_delete_dotted_attrs_fallback
         {
             let mut cleared = ctx.clone();
             cleared.span_delete_extensions = None;
             cleared.attr_maps = None;
             cleared.span_delete_meta_maps = None;
+            cleared.span_delete_attrs_string_fallback = None;
+            cleared.span_delete_dotted_attrs_fallback = false;
             return Ok(std::borrow::Cow::Owned(cleared));
         }
         return Ok(std::borrow::Cow::Borrowed(ctx));
@@ -110321,7 +113390,23 @@ pub(crate) fn prepare_span_delete<'a>(
         let mut refs = Vec::new();
         collect_col_refs_deep_expr(wc, &mut refs);
         for ext in &span_exts {
-            if refs
+            if is_virtual_attr_map_name(&ext.name) {
+                let direct_ref = refs.iter().any(|r| r.eq_ignore_ascii_case(&ext.name));
+                let keyed_ref = refs.iter().any(|r| {
+                    span_attr_map_key_parts(r, &span_exts)
+                        .is_some_and(|(map_seg, _)| map_seg.eq_ignore_ascii_case(&ext.name))
+                        || (col_ref_matches_builtin_ext_name(r, &ext.name)
+                            && !r.eq_ignore_ascii_case(&ext.name))
+                });
+                if direct_ref || keyed_ref {
+                    let mut chosen = ext.clone();
+                    if keyed_ref && !direct_ref {
+                        chosen.default_value = None;
+                        chosen.default_expr = None;
+                    }
+                    selected_exts.push(chosen);
+                }
+            } else if refs
                 .iter()
                 .any(|r| col_ref_matches_builtin_ext_name(r, &ext.name))
             {
@@ -110353,13 +113438,15 @@ pub(crate) fn prepare_span_delete<'a>(
         let factored_where = factor_common_or_conjuncts(folded_where);
         let mut needed_attrs = Vec::new();
         let mut delete_preds = Vec::new();
+        let mut row_conjuncts: Vec<Expr> = Vec::new();
 
-        for mut conjunct in split_and_conjuncts_vec(&factored_where) {
+        for raw_conjunct in split_and_conjuncts_vec(&factored_where) {
             let conjunct_has_attr_map = expr_any_col(
-                &conjunct,
+                &raw_conjunct,
                 &mut |c| span_attr_map_key(c, &span_exts).is_some(),
                 &mut |_| false,
             );
+            let mut conjunct = raw_conjunct.clone();
             let mut changed = false;
             substitute_precomputed_subqueries_in_expr(&mut conjunct, ctx, &mut changed);
             let mut folded = if changed {
@@ -110367,45 +113454,62 @@ pub(crate) fn prepare_span_delete<'a>(
             } else {
                 conjunct
             };
+            let conjunct_uses_added_attr_map = expr_any_col(
+                &folded,
+                &mut |c| span_attr_map_uses_added_col(c, &span_exts),
+                &mut |_| false,
+            );
+            let mut compiled_only_attr_maps = false;
             if let Err(err) = coerce_numeric_predicates(&mut folded, &|col| {
                 numeric_builtin_column(&TableRef::Spans, col)
             }) {
                 if conjunct_has_attr_map {
                     return Err(err);
                 }
-                continue;
-            }
-            if conjunct_reads_prefilter_unsafe_ext(&folded, &unsafe_cols) {
-                continue;
-            }
-            // A conjunct naming an added column with a DEFAULT and no attribute-map name gets no
-            // scan predicate so row evaluation decides it with the DEFAULT; a conjunct with both
-            // keeps its scan predicate.
-            if !conjunct_has_attr_map && conjunct_names_defaulted_builtin_ext(&folded, &span_exts) {
-                continue;
-            }
-            let has_disallowed_dotted = expr_any_col(
-                &folded,
-                &mut |c| {
-                    c.contains('.')
-                        && span_attr_map_key(c, &span_exts).is_none()
-                        && !is_bare_attributes_dotted(c)
-                },
-                &mut |col| {
-                    col.contains('.')
-                        && span_attr_map_key(&format!("{col}.x"), &span_exts).is_none()
-                },
-            );
-            if has_disallowed_dotted {
-                continue;
-            }
-            if let Some(pred) = compile_vec_pred(&folded, &mut needed_attrs, Some(ctx)) {
+            } else if !conjunct_uses_added_attr_map
+                && !conjunct_reads_prefilter_unsafe_ext(&folded, &unsafe_cols)
+                && (conjunct_has_attr_map
+                    || (!conjunct_names_defaulted_builtin_ext(&folded, &span_exts)
+                        && !expr_names_array_indexed_attr(&folded)))
+                && !expr_any_col(
+                    &folded,
+                    &mut |c| {
+                        c.contains('.')
+                            && span_attr_map_key(c, &span_exts).is_none()
+                            && !is_bare_attributes_dotted(c)
+                    },
+                    &mut |col| {
+                        col.contains('.')
+                            && span_attr_map_key(&format!("{col}.x"), &span_exts).is_none()
+                    },
+                )
+                && let Some(pred) = compile_vec_pred(&folded, &mut needed_attrs, Some(ctx))
+            {
+                let only_attr_maps = conjunct_has_attr_map
+                    && !expr_any_col(
+                        &folded,
+                        &mut |c| span_attr_map_key(c, &span_exts).is_none(),
+                        &mut |_| true,
+                    )
+                    && !expr_has_non_attr_special_pred(&folded);
                 delete_preds.push(pred);
+                compiled_only_attr_maps = only_attr_maps;
+            }
+            if !compiled_only_attr_maps {
+                let mut row_conj = raw_conjunct;
+                substitute_subqueries_compared_with_attr_map(&mut row_conj, ctx, &span_exts);
+                row_conjuncts.push(row_conj);
             }
         }
 
+        let delete_row_expr = Some(combine_predicates(BinOp::And, row_conjuncts));
         let p = prepared.get_or_insert_with(|| ctx.clone());
-        p.attr_maps = Some(Arc::new(AttrMapEvalState { delete_preds }));
+        p.attr_maps = Some(Arc::new(AttrMapEvalState {
+            delete_preds,
+            delete_row_expr,
+            allow_added_col_fallback: true,
+            ..AttrMapEvalState::default()
+        }));
     } else if prepared
         .as_ref()
         .map_or(ctx.attr_maps.is_some(), |p| p.attr_maps.is_some())
@@ -110414,15 +113518,27 @@ pub(crate) fn prepare_span_delete<'a>(
         p.attr_maps = None;
     }
 
+    let want_dotted_attr_fallback = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
+    let cur_dotted_attr_fallback = prepared
+        .as_ref()
+        .map_or(ctx.span_delete_dotted_attrs_fallback, |p| {
+            p.span_delete_dotted_attrs_fallback
+        });
+    if cur_dotted_attr_fallback != want_dotted_attr_fallback {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_dotted_attrs_fallback = want_dotted_attr_fallback;
+    }
+
     // Part 3: `metadata` / `resource_attrs` / `attributes_extra` rewritten `WHERE` copies
     // (`LEVEL_DOTTED_ATTR_ROW_PATH`). Runs independently of Part 2 so queries without any
     // `attrs_*` attribute-map name still build their copies.
     let mut built_meta_maps = false;
     if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
         let mut seen = [false; 3];
-        let all_attrs_copy = rewrite_span_meta_maps_in_expr(
+        let all_attrs_copy = rewrite_span_meta_maps_in_expr_with_exts(
             wc,
             &["attributes", "attributes", "attributes"],
+            &span_exts,
             &mut seen,
         );
         if seen.iter().any(|&b| b) {
@@ -110475,9 +113591,10 @@ pub(crate) fn prepare_span_delete<'a>(
                     }
                 }
                 let mut unused_seen = [false; 3];
-                copies.push(rewrite_span_meta_maps_in_expr(
+                copies.push(rewrite_span_meta_maps_in_expr_with_exts(
                     wc,
                     &targets,
+                    &span_exts,
                     &mut unused_seen,
                 ));
             }
@@ -110505,6 +113622,51 @@ pub(crate) fn prepare_span_delete<'a>(
     {
         let p = prepared.get_or_insert_with(|| ctx.clone());
         p.span_delete_meta_maps = None;
+    }
+
+    // Part 4: pre-upgrade `attrs_string` added-column fallback (`LEVEL_DOTTED_ATTR_ROW_PATH`).
+    // Built after Parts 1–3 so its isolated probe context keeps `span_delete_extensions`,
+    // `attr_maps`, and `span_delete_meta_maps` while allocating fresh error slots.
+    let mut built_attrs_string_fallback = false;
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        let mut attrs_string_exts: Vec<BuiltinColumnExtension> = span_exts
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("attrs_string"))
+            .cloned()
+            .collect();
+        for ext in &span_exts {
+            if ext.attr_key.eq_ignore_ascii_case("attrs_string")
+                && !ext.name.eq_ignore_ascii_case("attrs_string")
+            {
+                attrs_string_exts.push(ext.clone());
+            }
+        }
+        if !attrs_string_exts.is_empty()
+            && expr_reads_span_attributes_or_attrs_string(wc, &span_exts)
+        {
+            let p = prepared.get_or_insert_with(|| ctx.clone());
+            let probe_ctx = p.for_span_delete_attrs_string_probe();
+            let local_block_state = db.span_delete_local_block_state_unlocked();
+            p.span_delete_attrs_string_fallback =
+                Some(Arc::new(SpanDeleteAttrsStringFallback {
+                    exts: attrs_string_exts,
+                    probe_state: std::sync::Mutex::new(SpanDeleteMetaProbeState {
+                        probe_ctx,
+                        local_block_state,
+                    }),
+                }));
+            built_attrs_string_fallback = true;
+        }
+    }
+    if !built_attrs_string_fallback
+        && prepared
+            .as_ref()
+            .map_or(ctx.span_delete_attrs_string_fallback.is_some(), |p| {
+                p.span_delete_attrs_string_fallback.is_some()
+            })
+    {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_attrs_string_fallback = None;
     }
 
     Ok(match prepared {
@@ -110692,12 +113854,317 @@ fn is_span_delete_search_skip_key(ctx: &EvalContext, row: &RowMap, key: &str) ->
     })
 }
 
+fn expr_has_non_attr_special_pred(expr: &Expr) -> bool {
+    match expr {
+        Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. } => true,
+        Expr::Binary { left, right, .. } => {
+            expr_has_non_attr_special_pred(left) || expr_has_non_attr_special_pred(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_non_attr_special_pred(expr)
+                || expr_has_non_attr_special_pred(low)
+                || expr_has_non_attr_special_pred(high)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => expr_has_non_attr_special_pred(e),
+        Expr::Function { args, .. } => args.iter().any(expr_has_non_attr_special_pred),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_has_non_attr_special_pred)
+                || branches.iter().any(|(c, v)| {
+                    expr_has_non_attr_special_pred(c) || expr_has_non_attr_special_pred(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_has_non_attr_special_pred)
+        }
+        _ => false,
+    }
+}
+
+fn expr_reads_span_attr_map(expr: &Expr, exts: &[BuiltinColumnExtension]) -> bool {
+    expr_any_col(
+        expr,
+        &mut |c| span_attr_map_key(c, exts).is_some(),
+        &mut |_| false,
+    )
+}
+
+fn substitute_subqueries_compared_with_attr_map(
+    expr: &mut Expr,
+    ctx: &EvalContext,
+    exts: &[BuiltinColumnExtension],
+) {
+    match expr {
+        Expr::Binary { left, op, right } => {
+            substitute_subqueries_compared_with_attr_map(left, ctx, exts);
+            substitute_subqueries_compared_with_attr_map(right, ctx, exts);
+            let is_cmp = matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::Like
+                    | BinOp::ILike
+                    | BinOp::NotLike
+                    | BinOp::NotILike
+                    | BinOp::Regex
+                    | BinOp::IRegex
+                    | BinOp::NotRegex
+                    | BinOp::NotIRegex
+            );
+            if is_cmp {
+                if expr_reads_span_attr_map(left, exts) {
+                    let mut changed = false;
+                    substitute_precomputed_subqueries_in_expr(right, ctx, &mut changed);
+                    if changed {
+                        let taken = std::mem::replace(right.as_mut(), Expr::Literal(Literal::Null));
+                        **right = crate::query::planner::fold_constant_expr(
+                            fold_const_vec_casts_and_dt(taken),
+                        );
+                    }
+                }
+                if expr_reads_span_attr_map(right, exts) {
+                    let mut changed = false;
+                    substitute_precomputed_subqueries_in_expr(left, ctx, &mut changed);
+                    if changed {
+                        let taken = std::mem::replace(left.as_mut(), Expr::Literal(Literal::Null));
+                        **left = crate::query::planner::fold_constant_expr(
+                            fold_const_vec_casts_and_dt(taken),
+                        );
+                    }
+                }
+            }
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            substitute_subqueries_compared_with_attr_map(target, ctx, exts);
+            substitute_subqueries_compared_with_attr_map(low, ctx, exts);
+            substitute_subqueries_compared_with_attr_map(high, ctx, exts);
+            if expr_reads_span_attr_map(target, exts) {
+                for bound in [low, high] {
+                    let mut changed = false;
+                    substitute_precomputed_subqueries_in_expr(bound, ctx, &mut changed);
+                    if changed {
+                        let taken = std::mem::replace(bound.as_mut(), Expr::Literal(Literal::Null));
+                        **bound = crate::query::planner::fold_constant_expr(
+                            fold_const_vec_casts_and_dt(taken),
+                        );
+                    }
+                }
+            }
+        }
+        Expr::InSubquery { expr: lhs, .. } | Expr::NotInSubquery { expr: lhs, .. } => {
+            substitute_subqueries_compared_with_attr_map(lhs, ctx, exts);
+            if expr_reads_span_attr_map(lhs, exts) {
+                let mut changed = false;
+                substitute_precomputed_subqueries_in_expr(expr, ctx, &mut changed);
+            }
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => {
+            substitute_subqueries_compared_with_attr_map(e, ctx, exts);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                substitute_subqueries_compared_with_attr_map(a, ctx, exts);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op_e) = operand {
+                substitute_subqueries_compared_with_attr_map(op_e, ctx, exts);
+            }
+            let op_is_attr = operand
+                .as_deref()
+                .is_some_and(|op_e| expr_reads_span_attr_map(op_e, exts));
+            for (c, v) in branches {
+                substitute_subqueries_compared_with_attr_map(c, ctx, exts);
+                if op_is_attr {
+                    let mut changed = false;
+                    substitute_precomputed_subqueries_in_expr(c, ctx, &mut changed);
+                }
+                substitute_subqueries_compared_with_attr_map(v, ctx, exts);
+            }
+            if let Some(e) = else_expr {
+                substitute_subqueries_compared_with_attr_map(e, ctx, exts);
+            }
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                substitute_subqueries_compared_with_attr_map(a, ctx, exts);
+            }
+            for p in partition_by_exprs {
+                substitute_subqueries_compared_with_attr_map(p, ctx, exts);
+            }
+            for ob in order_by {
+                if let Some(ref mut oe) = ob.expr {
+                    substitute_subqueries_compared_with_attr_map(oe, ctx, exts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn attrs_string_fallback_copy_span(
+    sp: &Span,
+    exts: &[BuiltinColumnExtension],
+) -> Option<Span> {
+    let write_epoch = sp.write_epoch();
+    let mut copy: Option<Span> = None;
+    for ext in exts {
+        // Skip for a span cleared by epoch (matching #436); keep for older clock-based clears.
+        if ext.cleared_at_epoch > 0 && write_epoch < ext.cleared_at_epoch {
+            continue;
+        }
+        let Some(raw) = sp.attributes.get(&ext.attr_key) else {
+            continue;
+        };
+        if matches!(raw, JsonValue::Null) {
+            continue;
+        }
+        let parsed_owned;
+        let obj = match raw {
+            JsonValue::Object(map) => map,
+            JsonValue::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+                    continue;
+                }
+                let Ok(JsonValue::Object(map)) = crate::codec::json::parse(trimmed) else {
+                    continue;
+                };
+                parsed_owned = map;
+                &parsed_owned
+            }
+            _ => continue,
+        };
+        for (k, v) in obj {
+            if matches!(v, JsonValue::Null) || is_hidden_span_attr(k) {
+                continue;
+            }
+            let target = copy.as_ref().unwrap_or(sp);
+            if target.attributes.contains_key(k) {
+                continue;
+            }
+            let val = match v {
+                JsonValue::String(st) => JsonValue::String(st.clone()),
+                other => JsonValue::String(other.to_canonical_string()),
+            };
+            copy.get_or_insert_with(|| sp.clone())
+                .attributes
+                .insert(k.clone(), val);
+        }
+    }
+    copy
+}
+
+fn eval_span_delete_attrs_string_second_check(
+    expr: &Expr,
+    sp: &Span,
+    ctx: &EvalContext,
+    fallback: &SpanDeleteAttrsStringFallback,
+) -> Result<bool> {
+    let Some(copy_sp) = attrs_string_fallback_copy_span(sp, &fallback.exts) else {
+        return Ok(true);
+    };
+    let orig_input_text = sp.input_text();
+    let keep_input_text = (!orig_input_text.is_empty()).then_some(orig_input_text.as_str());
+    let mut state = fallback
+        .probe_state
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let res = eval_where_on_span_with_ctx_inner(expr, &copy_sp, &state.probe_ctx, keep_input_text);
+    let leftover_err = state.probe_ctx.take_eval_error();
+    state.probe_ctx.clear_prefilter_probe_errors();
+    let (hit, err_opt) = match res {
+        Ok(hit) => (hit, leftover_err),
+        Err(err) => (false, Some(err)),
+    };
+    if let Some(err) = err_opt {
+        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+            drop(state);
+            return Err(regex_abort_error_from_ctx(ctx));
+        }
+        let keep = is_meta_copy_keep_span_error(&err, || state.local_block_state.is_blocked());
+        drop(state);
+        if keep {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    drop(state);
+    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+        return Err(regex_abort_error_from_ctx(ctx));
+    }
+    Ok(hit)
+}
+
 /// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
 pub(crate) fn eval_where_on_span_with_ctx_checked(
     expr: &Expr,
     sp: &Span,
     ctx: &EvalContext,
 ) -> Result<bool> {
+    let first_hit = eval_where_on_span_with_ctx_inner(expr, sp, ctx, None)?;
+    if !first_hit {
+        return Ok(false);
+    }
+    let Some(fallback) = ctx.span_delete_attrs_string_fallback.as_deref() else {
+        return Ok(true);
+    };
+    eval_span_delete_attrs_string_second_check(expr, sp, ctx, fallback)
+}
+
+fn eval_where_on_span_with_ctx_inner(
+    expr: &Expr,
+    sp: &Span,
+    ctx: &EvalContext,
+    preserved_input_text: Option<&str>,
+) -> Result<bool> {
+    let mut active_expr = expr;
     if let Some(attr_maps) = ctx.attr_maps.as_deref() {
         for pred in &attr_maps.delete_preds {
             let matched = eval_vec_pred_span_attr_map(pred, sp);
@@ -110708,12 +114175,22 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
                 return Ok(false);
             }
         }
+        if let Some(ref row_expr_opt) = attr_maps.delete_row_expr {
+            let Some(row_expr) = row_expr_opt else {
+                return Ok(true);
+            };
+            active_expr = row_expr;
+        }
     }
+    let expr = active_expr;
     let meta_copy = ctx
         .span_delete_meta_maps
         .as_deref()
         .map(|meta| (meta.copy_for_span(sp), meta));
     let mut row = span_to_row(sp);
+    if let Some(orig_input) = preserved_input_text {
+        row.insert("input_text".into(), JsonValue::String(orig_input.to_string()));
+    }
     let mut skipped_search_keys: Vec<String> = Vec::new();
     let mut branching: Vec<(&str, Vec<JsonValue>)> = Vec::new();
     if let Some(exts) = ctx.span_delete_extensions.as_deref()
@@ -111553,6 +115030,10 @@ fn attr_path_root(path: &str) -> &str {
 }
 
 fn extract_attr_key(expr: &Expr) -> Option<String> {
+    extract_attr_key_opts(expr, true)
+}
+
+fn extract_attr_key_opts(expr: &Expr, allow_array_paths: bool) -> Option<String> {
     match expr {
         Expr::JsonExtract { column, path, .. }
             if is_attr_map_col(column) && is_shredded_path(path) =>
@@ -111561,6 +115042,9 @@ fn extract_attr_key(expr: &Expr) -> Option<String> {
         }
         Expr::Column(c) => {
             if let Some(akey) = extract_dotted_attr_col(c) {
+                if !allow_array_paths && !is_shredded_path(&akey) {
+                    return None;
+                }
                 return Some(akey);
             }
             let bare = c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase();
@@ -111619,10 +115103,14 @@ fn compile_like_pred(
     negated: bool,
     escape: Option<char>,
     needed_attrs: &mut Vec<String>,
+    allow_array_paths: bool,
 ) -> Option<VecPred> {
     match lhs {
         Expr::Column(c) => {
             if let Some(akey) = extract_dotted_attr_col(c) {
+                if !allow_array_paths && !is_shredded_path(&akey) {
+                    return None;
+                }
                 if !needed_attrs.contains(&akey) {
                     needed_attrs.push(akey.clone());
                 }
@@ -111683,11 +115171,15 @@ fn compile_regex_pred(
     case_insensitive: bool,
     negated: bool,
     needed_attrs: &mut Vec<String>,
+    allow_array_paths: bool,
 ) -> Option<VecPred> {
     let re = Arc::new(crate::query::regex::LinearRegex::compile(pat, case_insensitive).ok()?);
     match lhs {
         Expr::Column(c) => {
             if let Some(akey) = extract_dotted_attr_col(c) {
+                if !allow_array_paths && !is_shredded_path(&akey) {
+                    return None;
+                }
                 if !needed_attrs.contains(&akey) {
                     needed_attrs.push(akey.clone());
                 }
@@ -112665,6 +116157,15 @@ fn compile_vec_pred(
     needed_attrs: &mut Vec<String>,
     ctx: Option<&EvalContext>,
 ) -> Option<VecPred> {
+    compile_vec_pred_opts(expr, needed_attrs, ctx, true)
+}
+
+fn compile_vec_pred_opts(
+    expr: &Expr,
+    needed_attrs: &mut Vec<String>,
+    ctx: Option<&EvalContext>,
+    allow_array_paths: bool,
+) -> Option<VecPred> {
     match expr {
         Expr::Literal(Literal::Bool(true)) => Some(VecPred::AlwaysTrue),
         Expr::Literal(Literal::Bool(false)) => {
@@ -112675,20 +116176,20 @@ fn compile_vec_pred(
             op: BinOp::And,
             right,
         } => Some(VecPred::And(
-            Box::new(compile_vec_pred(left, needed_attrs, ctx)?),
-            Box::new(compile_vec_pred(right, needed_attrs, ctx)?),
+            Box::new(compile_vec_pred_opts(left, needed_attrs, ctx, allow_array_paths)?),
+            Box::new(compile_vec_pred_opts(right, needed_attrs, ctx, allow_array_paths)?),
         )),
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
         } => Some(VecPred::Or(
-            Box::new(compile_vec_pred(left, needed_attrs, ctx)?),
-            Box::new(compile_vec_pred(right, needed_attrs, ctx)?),
+            Box::new(compile_vec_pred_opts(left, needed_attrs, ctx, allow_array_paths)?),
+            Box::new(compile_vec_pred_opts(right, needed_attrs, ctx, allow_array_paths)?),
         )),
         Expr::Not(inner) => {
             if let Expr::IsNull { expr: target, negated } = inner.as_ref()
-                && let Some(key) = extract_attr_key(target)
+                && let Some(key) = extract_attr_key_opts(target, allow_array_paths)
             {
                 if !needed_attrs.contains(&key) {
                     needed_attrs.push(key.clone());
@@ -112698,14 +116199,14 @@ fn compile_vec_pred(
                     is_not_null: !*negated,
                 });
             }
-            let p = compile_vec_pred(inner, needed_attrs, ctx)?;
+            let p = compile_vec_pred_opts(inner, needed_attrs, ctx, allow_array_paths)?;
             if vec_pred_nullable_attr(&p) {
                 return None;
             }
             Some(VecPred::Not(Box::new(p)))
         }
         Expr::IsNull { expr: target, negated } => {
-            if let Some(key) = extract_attr_key(target) {
+            if let Some(key) = extract_attr_key_opts(target, allow_array_paths) {
                 if !needed_attrs.contains(&key) {
                     needed_attrs.push(key.clone());
                 }
@@ -112772,7 +116273,7 @@ fn compile_vec_pred(
         } => {
             if *negated {
                 // `x NOT BETWEEN lo AND hi` == `x < lo OR x > hi` (preserves strict SQL 3VL for NULL attrs!)
-                let lt = compile_vec_pred(
+                let lt = compile_vec_pred_opts(
                     &Expr::Binary {
                         left: expr.clone(),
                         op: BinOp::Lt,
@@ -112780,8 +116281,9 @@ fn compile_vec_pred(
                     },
                     needed_attrs,
                     ctx,
+                    allow_array_paths,
                 )?;
-                let gt = compile_vec_pred(
+                let gt = compile_vec_pred_opts(
                     &Expr::Binary {
                         left: expr.clone(),
                         op: BinOp::Gt,
@@ -112789,10 +116291,11 @@ fn compile_vec_pred(
                     },
                     needed_attrs,
                     ctx,
+                    allow_array_paths,
                 )?;
                 Some(VecPred::Or(Box::new(lt), Box::new(gt)))
             } else {
-                let ge = compile_vec_pred(
+                let ge = compile_vec_pred_opts(
                     &Expr::Binary {
                         left: expr.clone(),
                         op: BinOp::Ge,
@@ -112800,8 +116303,9 @@ fn compile_vec_pred(
                     },
                     needed_attrs,
                     ctx,
+                    allow_array_paths,
                 )?;
-                let le = compile_vec_pred(
+                let le = compile_vec_pred_opts(
                     &Expr::Binary {
                         left: expr.clone(),
                         op: BinOp::Le,
@@ -112809,15 +116313,16 @@ fn compile_vec_pred(
                     },
                     needed_attrs,
                     ctx,
+                    allow_array_paths,
                 )?;
                 Some(VecPred::And(Box::new(ge), Box::new(le)))
             }
         }
         Expr::InList { expr, list } => {
-            compile_in_list_pred(expr, list, false, needed_attrs, ctx)
+            compile_in_list_pred_opts(expr, list, false, needed_attrs, ctx, allow_array_paths)
         }
         Expr::NotInList { expr, list } => {
-            compile_in_list_pred(expr, list, true, needed_attrs, ctx)
+            compile_in_list_pred_opts(expr, list, true, needed_attrs, ctx, allow_array_paths)
         }
         Expr::InSubquery { expr: lhs, subquery } => {
             compile_in_subquery_pred(lhs, subquery, false, needed_attrs, ctx)
@@ -112829,7 +116334,7 @@ fn compile_vec_pred(
             "INDEXHINT" => Some(VecPred::AlwaysTrue),
             "ISNULL" | "ISNOTNULL" => {
                 let target = args.first()?;
-                if let Some(key) = extract_attr_key(target) {
+                if let Some(key) = extract_attr_key_opts(target, allow_array_paths) {
                     if !needed_attrs.contains(&key) {
                         needed_attrs.push(key.clone());
                     }
@@ -112897,7 +116402,15 @@ fn compile_vec_pred(
                             name.as_str(),
                             "__NOT_LIKE_ESCAPE__" | "__NOT_ILIKE_ESCAPE__"
                         );
-                        compile_like_pred(lhs, pat.clone(), cs, neg, esc_char, needed_attrs)
+                        compile_like_pred(
+                            lhs,
+                            pat.clone(),
+                            cs,
+                            neg,
+                            esc_char,
+                            needed_attrs,
+                            allow_array_paths,
+                        )
                     } else {
                         None
                     }
@@ -112918,6 +116431,7 @@ fn compile_vec_pred(
                         false,
                         None,
                         needed_attrs,
+                        allow_array_paths,
                     )
                 } else {
                     None
@@ -112936,6 +116450,7 @@ fn compile_vec_pred(
                         false,
                         None,
                         needed_attrs,
+                        allow_array_paths,
                     )
                 } else {
                     None
@@ -112954,6 +116469,7 @@ fn compile_vec_pred(
                         false,
                         None,
                         needed_attrs,
+                        allow_array_paths,
                     )
                 } else {
                     None
@@ -112967,7 +116483,7 @@ fn compile_vec_pred(
                         args.get(2),
                         Some(Expr::Literal(Literal::Str(flags))) if flags.contains('i')
                     );
-                    compile_regex_pred(lhs, pat, ci, false, needed_attrs)
+                    compile_regex_pred(lhs, pat, ci, false, needed_attrs, allow_array_paths)
                 } else {
                     None
                 }
@@ -112985,7 +116501,15 @@ fn compile_vec_pred(
             let cs = matches!(op, BinOp::Like | BinOp::NotLike);
             let neg = matches!(op, BinOp::NotLike | BinOp::NotILike);
             let esc = ctx.and_then(|c| c.like_escape_char());
-            compile_like_pred(left, pat.clone(), cs, neg, esc, needed_attrs)
+            compile_like_pred(
+                left,
+                pat.clone(),
+                cs,
+                neg,
+                esc,
+                needed_attrs,
+                allow_array_paths,
+            )
         }
         Expr::Binary {
             left,
@@ -112997,7 +116521,7 @@ fn compile_vec_pred(
             };
             let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
             let neg = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
-            compile_regex_pred(left, pat, ci, neg, needed_attrs)
+            compile_regex_pred(left, pat, ci, neg, needed_attrs, allow_array_paths)
         }
         Expr::Binary { left, op, right } => {
             // Support ClickHouse `positionCaseInsensitive(col, 'needle') > 0` & `positionUTF8(col, 'needle') > 0`!
@@ -113017,6 +116541,7 @@ fn compile_vec_pred(
                         false,
                         None,
                         needed_attrs,
+                        allow_array_paths,
                     );
                 }
                 if name == "POSITIONUTF8" || name == "POSITION" {
@@ -113027,6 +116552,7 @@ fn compile_vec_pred(
                         false,
                         None,
                         needed_attrs,
+                        allow_array_paths,
                     );
                 }
             }
@@ -113055,6 +116581,9 @@ fn compile_vec_pred(
             match col_expr {
                 Expr::Column(c) if extract_dotted_attr_col(c).is_some() => {
                     let clean = extract_dotted_attr_col(c).unwrap();
+                    if !allow_array_paths && !is_shredded_path(&clean) {
+                        return None;
+                    }
                     let is_bool_map = c.to_ascii_lowercase().contains("attrs_bool.");
                     if let Literal::Str(s) = lit
                         && is_json_composite_literal(s)
@@ -113616,12 +117145,13 @@ fn eval_seg_prefilter_rows(
     Ok(Some(out))
 }
 
-fn compile_in_list_pred(
+fn compile_in_list_pred_opts(
     lhs: &Expr,
     list: &[Literal],
     negated: bool,
     needed_attrs: &mut Vec<String>,
     ctx: Option<&EvalContext>,
+    allow_array_paths: bool,
 ) -> Option<VecPred> {
     // Bail out to slow path whenever the list contains NULL so SQL 3VL NULL is preserved
     // for BOTH `IN` (especially under `Expr::Not`, e.g. `NOT (x IN ('OK', NULL))`) and `NOT IN`!
@@ -113640,6 +117170,9 @@ fn compile_in_list_pred(
                     return None;
                 }
                 let clean = extract_dotted_attr_col(c).unwrap();
+                if !allow_array_paths && !is_shredded_path(&clean) {
+                    return None;
+                }
                 if !needed_attrs.contains(&clean) {
                     needed_attrs.push(clean.clone());
                 }
@@ -113749,7 +117282,7 @@ fn compile_in_list_pred(
             op,
             right: Box::new(Expr::Literal(lit.clone())),
         };
-        let p = compile_vec_pred(&cmp_expr, needed_attrs, ctx)?;
+        let p = compile_vec_pred_opts(&cmp_expr, needed_attrs, ctx, allow_array_paths)?;
         acc = Some(match acc {
             Some(prev) => {
                 if negated {
@@ -114841,6 +118374,331 @@ fn eval_vec_pred_span_attr_map(pred: &VecPred, sp: &Span) -> bool {
     })
 }
 
+fn eval_vec_pred_span_for_ctx(pred: &VecPred, sp: &Span, ctx: &EvalContext) -> bool {
+    if ctx.attr_maps.is_some() {
+        eval_vec_pred_span_attr_map(pred, sp)
+    } else {
+        eval_vec_pred_span(pred, sp)
+    }
+}
+
+fn attr_pred_holds(pred: &VecPred, value: Option<&JsonValue>) -> bool {
+    match pred {
+        VecPred::AlwaysTrue => true,
+        VecPred::And(l, r) => attr_pred_holds(l, value) && attr_pred_holds(r, value),
+        VecPred::Or(l, r) => attr_pred_holds(l, value) || attr_pred_holds(r, value),
+        VecPred::Not(inner) => !attr_pred_holds(inner, value),
+        VecPred::AttrIsNull { is_not_null, .. } => {
+            let present = matches!(value, Some(v) if !matches!(v, JsonValue::Null));
+            if *is_not_null { present } else { !present }
+        }
+        VecPred::AttrBoolCmp { eq, val, .. } => match value {
+            Some(JsonValue::Bool(b)) => (*b == *val) == *eq,
+            Some(JsonValue::String(s)) => {
+                let target = if *val { "true" } else { "false" };
+                s.eq_ignore_ascii_case(target) == *eq
+            }
+            Some(JsonValue::Null) | None => false,
+            Some(_) => !*eq,
+        },
+        VecPred::AttrStrCmp {
+            eq, val, numeric, ..
+        } => match (value, numeric) {
+            (Some(JsonValue::String(s)), _) => (s == val) == *eq,
+            (
+                Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))),
+                AttrTextBound::Json { number, ts_ns },
+            ) => attr_num_matches_text_bound(v, number.as_ref(), *ts_ns) == *eq,
+            (Some(v), _) if !matches!(v, JsonValue::Null) => (format_cell(v) == *val) == *eq,
+            _ => false,
+        },
+        VecPred::AttrStrIn {
+            set,
+            numbers,
+            ts_ns,
+            negated,
+            ..
+        } => match value {
+            Some(JsonValue::String(s)) => set.contains(s) ^ *negated,
+            Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => {
+                attr_num_in_set(v, numbers, ts_ns) ^ *negated
+            }
+            Some(v) if !matches!(v, JsonValue::Null) => set.contains(&format_cell(v)) ^ *negated,
+            _ => false,
+        },
+        VecPred::AttrStrLike {
+            pattern,
+            case_sensitive,
+            negated,
+            escape,
+            ..
+        } => match value {
+            Some(v) if !matches!(v, JsonValue::Null) => {
+                let s = format_cell(v);
+                let h = if *case_sensitive {
+                    sql_like_cs_with_escape(&s, pattern, *escape)
+                } else {
+                    sql_like_with_escape(&s, pattern, *escape)
+                };
+                h ^ *negated
+            }
+            _ => false,
+        },
+        VecPred::AttrStrRegex { regex, negated, .. } => match value {
+            Some(v) if !matches!(v, JsonValue::Null) => regex.is_match(&format_cell(v)) ^ *negated,
+            _ => false,
+        },
+        VecPred::AttrNumCmp {
+            op, val, written, ..
+        } => match value {
+            Some(v) => attr_probe_matches(v, *op, *val, *written),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn opposite_cmp_binop(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Eq => Some(BinOp::Neq),
+        BinOp::Neq => Some(BinOp::Eq),
+        BinOp::Lt => Some(BinOp::Ge),
+        BinOp::Le => Some(BinOp::Gt),
+        BinOp::Gt => Some(BinOp::Le),
+        BinOp::Ge => Some(BinOp::Lt),
+        _ => None,
+    }
+}
+
+fn binop_cache_tag(op: BinOp) -> u8 {
+    match op {
+        BinOp::Eq => 1,
+        BinOp::Neq => 2,
+        BinOp::Lt => 3,
+        BinOp::Le => 4,
+        BinOp::Gt => 5,
+        BinOp::Ge => 6,
+        _ => 0,
+    }
+}
+
+fn eval_attr_map_cached_pair(
+    attr_maps: &AttrMapEvalState,
+    key: AttrMapCmpCacheKey,
+    val: &JsonValue,
+    operands_match: impl Fn(&AttrMapCmpOperands) -> bool,
+    make_operands: impl FnOnce() -> AttrMapCmpOperands,
+    compile_pair: impl FnOnce() -> Option<(VecPred, VecPred)>,
+) -> Option<JsonValue> {
+    let pair = {
+        let cached = attr_maps.cmp_cache.lock().ok().and_then(|g| {
+            g.get(&key)
+                .filter(|entry| operands_match(&entry.operands))
+                .map(|entry| entry.pair.clone())
+        });
+        if let Some(hit) = cached {
+            hit
+        } else {
+            #[cfg(test)]
+            if let Some(ref counter) = attr_maps.compile_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let compiled = compile_pair().map(Arc::new);
+            let operands = make_operands();
+            if let Ok(mut g) = attr_maps.cmp_cache.lock()
+                && (g.len() < 1024 || g.contains_key(&key))
+            {
+                g.insert(
+                    key,
+                    AttrMapCmpCacheEntry {
+                        operands,
+                        pair: compiled.clone(),
+                    },
+                );
+            }
+            compiled
+        }
+    }?;
+    let (pred, opp) = pair.as_ref();
+    if attr_pred_holds(pred, Some(val)) {
+        Some(JsonValue::Bool(true))
+    } else if attr_pred_holds(opp, Some(val)) {
+        Some(JsonValue::Bool(false))
+    } else {
+        Some(JsonValue::Null)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_attr_map_binary(
+    left: &Expr,
+    op: BinOp,
+    right: &Expr,
+    lv: &JsonValue,
+    rv: &JsonValue,
+    row: &RowMap,
+    attr_maps: &AttrMapEvalState,
+    ctx: &EvalContext,
+) -> Option<JsonValue> {
+    let opp_op = opposite_cmp_binop(op)?;
+    let (col_name, other_expr, attr_val, flipped) = match (left, right) {
+        (Expr::Column(c), other)
+            if attr_map_key(c, row).is_some() && unwrap_vec_pred_lit(other).is_some() =>
+        {
+            (c.as_str(), other, lv, false)
+        }
+        (other, Expr::Column(c))
+            if attr_map_key(c, row).is_some() && unwrap_vec_pred_lit(other).is_some() =>
+        {
+            (c.as_str(), other, rv, true)
+        }
+        _ => return None,
+    };
+    let cache_key = AttrMapCmpCacheKey::Binary {
+        left_ptr: std::ptr::from_ref(left) as usize,
+        right_ptr: std::ptr::from_ref(right) as usize,
+        op: binop_cache_tag(op),
+    };
+    eval_attr_map_cached_pair(
+        attr_maps,
+        cache_key,
+        attr_val,
+        |ops| {
+            matches!(
+                ops,
+                AttrMapCmpOperands::Binary {
+                    col,
+                    other,
+                    flipped: stored_flipped,
+                } if col == col_name && *stored_flipped == flipped && other == other_expr
+            )
+        },
+        || AttrMapCmpOperands::Binary {
+            col: col_name.to_string(),
+            other: other_expr.clone(),
+            flipped,
+        },
+        || {
+            let mut attrs = Vec::new();
+            let fwd_expr = Expr::Binary {
+                left: Box::new(left.clone()),
+                op,
+                right: Box::new(right.clone()),
+            };
+            let opp_expr = Expr::Binary {
+                left: Box::new(left.clone()),
+                op: opp_op,
+                right: Box::new(right.clone()),
+            };
+            let fwd = compile_vec_pred_opts(&fwd_expr, &mut attrs, Some(ctx), false)?;
+            let opp = compile_vec_pred_opts(&opp_expr, &mut attrs, Some(ctx), false)?;
+            Some((fwd, opp))
+        },
+    )
+}
+
+fn eval_attr_map_in_list(
+    col_name: &str,
+    lhs: &Expr,
+    list: &[Literal],
+    negated: bool,
+    val: &JsonValue,
+    attr_maps: &AttrMapEvalState,
+    ctx: &EvalContext,
+) -> Option<JsonValue> {
+    if list.iter().any(|l| matches!(l, Literal::Null)) {
+        return None;
+    }
+    let cache_key = AttrMapCmpCacheKey::InList {
+        lhs_ptr: std::ptr::from_ref(lhs) as usize,
+        list_ptr: list.as_ptr() as usize,
+        list_len: list.len(),
+        negated,
+    };
+    eval_attr_map_cached_pair(
+        attr_maps,
+        cache_key,
+        val,
+        |ops| {
+            matches!(
+                ops,
+                AttrMapCmpOperands::InList { col, list: stored }
+                    if col == col_name && stored.as_slice() == list
+            )
+        },
+        || AttrMapCmpOperands::InList {
+            col: col_name.to_string(),
+            list: list.to_vec(),
+        },
+        || {
+            let mut attrs = Vec::new();
+            let fwd = compile_in_list_pred_opts(lhs, list, negated, &mut attrs, Some(ctx), false)?;
+            let opp = compile_in_list_pred_opts(lhs, list, !negated, &mut attrs, Some(ctx), false)?;
+            Some((fwd, opp))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_attr_map_between(
+    col_name: &str,
+    target: &Expr,
+    low: &Expr,
+    high: &Expr,
+    negated: bool,
+    val: &JsonValue,
+    attr_maps: &AttrMapEvalState,
+    ctx: &EvalContext,
+) -> Option<JsonValue> {
+    if unwrap_vec_pred_lit(low).is_none() || unwrap_vec_pred_lit(high).is_none() {
+        return None;
+    }
+    let cache_key = AttrMapCmpCacheKey::Between {
+        target_ptr: std::ptr::from_ref(target) as usize,
+        low_ptr: std::ptr::from_ref(low) as usize,
+        high_ptr: std::ptr::from_ref(high) as usize,
+        negated,
+    };
+    eval_attr_map_cached_pair(
+        attr_maps,
+        cache_key,
+        val,
+        |ops| {
+            matches!(
+                ops,
+                AttrMapCmpOperands::Between {
+                    col,
+                    low: stored_low,
+                    high: stored_high,
+                } if col == col_name && stored_low == low && stored_high == high
+            )
+        },
+        || AttrMapCmpOperands::Between {
+            col: col_name.to_string(),
+            low: low.clone(),
+            high: high.clone(),
+        },
+        || {
+            let mut attrs = Vec::new();
+            let fwd_expr = Expr::Between {
+                expr: Box::new(target.clone()),
+                low: Box::new(low.clone()),
+                high: Box::new(high.clone()),
+                negated,
+            };
+            let opp_expr = Expr::Between {
+                expr: Box::new(target.clone()),
+                low: Box::new(low.clone()),
+                high: Box::new(high.clone()),
+                negated: !negated,
+            };
+            let fwd = compile_vec_pred_opts(&fwd_expr, &mut attrs, Some(ctx), false)?;
+            let opp = compile_vec_pred_opts(&opp_expr, &mut attrs, Some(ctx), false)?;
+            Some((fwd, opp))
+        },
+    )
+}
+
 fn eval_vec_pred_span_with_attr<'a, F>(pred: &VecPred, sp: &'a Span, resolve_attr: &F) -> bool
 where
     F: Fn(&str) -> Option<std::borrow::Cow<'a, JsonValue>>,
@@ -114958,82 +118816,13 @@ where
                 SimdCmpOp::Ge => num >= *val,
             }
         }
-        VecPred::AttrIsNull { key, is_not_null } => {
-            let present = matches!(
-                resolve_attr(key).as_deref(),
-                Some(v) if !matches!(v, JsonValue::Null)
-            );
-            if *is_not_null {
-                present
-            } else {
-                !present
-            }
-        }
-        VecPred::AttrBoolCmp { key, eq, val } => match resolve_attr(key).as_deref() {
-            Some(JsonValue::Bool(b)) => (*b == *val) == *eq,
-            Some(JsonValue::String(s)) => {
-                let target = if *val { "true" } else { "false" };
-                s.eq_ignore_ascii_case(target) == *eq
-            }
-            Some(JsonValue::Null) | None => false,
-            Some(_) => !*eq,
-        },
-        VecPred::AttrStrCmp { key, eq, val, numeric } => {
-            match (resolve_attr(key).as_deref(), numeric) {
-                (Some(JsonValue::String(s)), _) => (s == val) == *eq,
-                (
-                    Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))),
-                    AttrTextBound::Json { number, ts_ns },
-                ) => attr_num_matches_text_bound(v, number.as_ref(), *ts_ns) == *eq,
-                (Some(v), _) if !matches!(v, JsonValue::Null) => (format_cell(v) == *val) == *eq,
-                _ => false,
-            }
-        }
-        VecPred::AttrStrIn { key, set, numbers, ts_ns, negated } => {
-            match resolve_attr(key).as_deref() {
-                Some(JsonValue::String(s)) => set.contains(s) ^ *negated,
-                Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => {
-                    attr_num_in_set(v, numbers, ts_ns) ^ *negated
-                }
-                Some(v) if !matches!(v, JsonValue::Null) => set.contains(&format_cell(v)) ^ *negated,
-                _ => false,
-            }
-        }
-        VecPred::AttrStrLike {
-            key,
-            pattern,
-            case_sensitive,
-            negated,
-            escape,
-        } => match resolve_attr(key).as_deref() {
-            Some(v) if !matches!(v, JsonValue::Null) => {
-                let s = format_cell(v);
-                let h = if *case_sensitive {
-                    sql_like_cs_with_escape(&s, pattern, *escape)
-                } else {
-                    sql_like_with_escape(&s, pattern, *escape)
-                };
-                h ^ *negated
-            }
-            _ => false,
-        },
-        VecPred::AttrStrRegex {
-            key,
-            regex,
-            negated,
-        } => match resolve_attr(key).as_deref() {
-            Some(v) if !matches!(v, JsonValue::Null) => regex.is_match(&format_cell(v)) ^ *negated,
-            _ => false,
-        },
-        VecPred::AttrNumCmp {
-            key,
-            op,
-            val,
-            written,
-        } => match resolve_attr(key).as_deref() {
-            Some(value) => attr_probe_matches(value, *op, *val, *written),
-            None => false,
-        },
+        VecPred::AttrIsNull { key, .. }
+        | VecPred::AttrBoolCmp { key, .. }
+        | VecPred::AttrStrCmp { key, .. }
+        | VecPred::AttrStrIn { key, .. }
+        | VecPred::AttrStrLike { key, .. }
+        | VecPred::AttrStrRegex { key, .. }
+        | VecPred::AttrNumCmp { key, .. } => attr_pred_holds(pred, resolve_attr(key).as_deref()),
     }
 }
 
@@ -125353,6 +129142,9 @@ fn try_vectorized_span_aggregation(
         }
     };
     let get_span_attr = |sp: &Span, key: &str| -> Option<JsonValue> {
+        if ctx.attr_maps.is_some() {
+            return span_attr_value(&sp.attributes, key).cloned();
+        }
         if let Some(value) = sp.attributes.get(key) {
             return Some(value.clone());
         }
@@ -125449,7 +129241,7 @@ fn try_vectorized_span_aggregation(
     };
     let mut accumulate_span = |mem_idx: usize, sp: &Span| -> Result<()> {
         if let Some(ref pred) = compiled_pred
-            && !eval_vec_pred_span(pred, sp)
+            && !eval_vec_pred_span_for_ctx(pred, sp, ctx)
         {
             return Ok(());
         }
@@ -125584,7 +129376,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::Count(c), LeafAggSpec::CountIf(p)) => {
-                    if eval_vec_pred_span(p, sp) {
+                    if eval_vec_pred_span_for_ctx(p, sp, ctx) {
                         *c += 1;
                     }
                 }
@@ -125655,7 +129447,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::ExactSet(set), LeafAggSpec::UniqExactIf(vs, p)) => {
-                    if eval_vec_pred_span(p, sp) {
+                    if eval_vec_pred_span_for_ctx(p, sp, ctx) {
                         let key_opt = match vs {
                             ValSrc::CoreTraceId => Some(TypedGroupKey::Str(sp.trace_id.to_hex())),
                             ValSrc::CoreSpanId => Some(TypedGroupKey::Str(sp.span_id.to_hex())),
@@ -125697,7 +129489,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::Sum(s, any), LeafAggSpec::SumIf(ns, p, _)) => {
-                    if eval_vec_pred_span(p, sp)
+                    if eval_vec_pred_span_for_ctx(p, sp, ctx)
                         && let Some(v) = get_span_num_src_sum_avg(sp, ns)
                     {
                         *s += v;
@@ -125711,7 +129503,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::Avg(s, c), LeafAggSpec::AvgIf(ns, p)) => {
-                    if eval_vec_pred_span(p, sp)
+                    if eval_vec_pred_span_for_ctx(p, sp, ctx)
                         && let Some(v) = get_span_num_src_sum_avg(sp, ns)
                     {
                         *s += v;
@@ -127134,16 +130926,23 @@ fn try_vectorized_span_scan(
                 ScanOutCol::TotalTokens => JsonValue::Int(sp.total_tokens() as i64),
                 ScanOutCol::CostUsd => JsonValue::Float(sp.cost_usd),
                 ScanOutCol::StepIndex => JsonValue::Int(sp.step_index as i64),
-                ScanOutCol::Attr(k) => sp
-                    .attributes
-                    .get(k)
-                    .cloned()
-                    .or_else(|| {
-                        JsonValue::Object(sp.attributes.clone())
-                            .json_path(k)
+                ScanOutCol::Attr(k) => {
+                    if ctx.attr_maps.is_some() {
+                        span_attr_value(&sp.attributes, k)
                             .cloned()
-                    })
-                    .unwrap_or(JsonValue::Null),
+                            .unwrap_or(JsonValue::Null)
+                    } else {
+                        sp.attributes
+                            .get(k)
+                            .cloned()
+                            .or_else(|| {
+                                JsonValue::Object(sp.attributes.clone())
+                                    .json_path(k)
+                                    .cloned()
+                            })
+                            .unwrap_or(JsonValue::Null)
+                    }
+                }
             };
             row.push(v);
         }
@@ -127415,7 +131214,7 @@ fn try_vectorized_span_scan(
                 let idx = if reverse_scan { mlen - 1 - step } else { step };
                 let sp = &memtable[idx];
                 if let Some(ref p) = compiled_pred
-                    && !eval_vec_pred_span(p, sp)
+                    && !eval_vec_pred_span_for_ctx(p, sp, ctx)
                 {
                     continue;
                 }
@@ -127999,7 +131798,7 @@ fn try_vectorized_span_scan(
                 qctx.check()?;
             }
             if let Some(ref p) = compiled_pred
-                && !eval_vec_pred_span(p, sp)
+                && !eval_vec_pred_span_for_ctx(p, sp, ctx)
             {
                 continue;
             }
@@ -130190,6 +133989,10 @@ fn truncate_rowmaps_topk(rows: &mut Vec<RowMap>, order_by: &[OrderByItem], k: us
 enum SpanTopKey {
     Core,
     Path(String),
+    Attr {
+        key: String,
+        fallback_col: Option<String>,
+    },
 }
 
 struct CollectedSpanEntry {
@@ -130202,7 +134005,11 @@ struct CollectedSpanEntry {
 
 /// Classify each `ORDER BY` item on a plain `spans` `LIMIT` scan as either a raw `Core` column
 /// or a dotted `Path` into a span row key (e.g. `attributes.priority`, `status_message.cost`).
-fn span_top_keys(stmt: &SelectStmt, exts: &[BuiltinColumnExtension]) -> Vec<SpanTopKey> {
+fn span_top_keys(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    allow_added_col_fallback: bool,
+) -> Vec<SpanTopKey> {
     let n = stmt.order_by.len();
     if n == 0
         || crate::cluster::apply_level::legacy_span_path_top_n_active()
@@ -130332,6 +134139,24 @@ fn span_top_keys(stmt: &SelectStmt, exts: &[BuiltinColumnExtension]) -> Vec<Span
             let Some(raw_col) = resolved_col else {
                 return SpanTopKey::Core;
             };
+            if stmt.joins.is_empty()
+                && !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+                && let Some((map_name, akey)) = attr_map_key_parts(raw_col, &default_row)
+            {
+                let fallback_col = if allow_added_col_fallback && is_virtual_attr_map_name(map_name)
+                {
+                    default_row
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(map_name))
+                        .cloned()
+                } else {
+                    None
+                };
+                return SpanTopKey::Attr {
+                    key: akey.to_string(),
+                    fallback_col,
+                };
+            }
             let stripped = strip_from_qualifier(raw_col);
             if !stripped.contains('.') || default_row.contains_key(&stripped) {
                 return SpanTopKey::Core;
@@ -130373,8 +134198,7 @@ fn eval_span_top_key_path(
         };
         if head == "attributes" {
             if let JsonValue::Object(attr_map) = base {
-                let trimmed = tail.trim().strip_prefix('$').unwrap_or(tail.trim());
-                let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+                let trimmed = crate::codec::json::strip_json_path_root(tail);
                 if trimmed.is_empty() {
                     return Ok(JsonValue::Null);
                 }
@@ -130494,6 +134318,96 @@ fn eval_span_top_key_path(
     Ok(JsonValue::Null)
 }
 
+fn eval_span_top_key_attr(
+    row: &RowMap,
+    key: &str,
+    fallback_col: Option<&str>,
+    span_hydrated: bool,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<JsonValue> {
+    let fallback = || -> Result<JsonValue> {
+        let Some(col_name) = fallback_col else {
+            return Ok(JsonValue::Null);
+        };
+        if !span_hydrated
+            && let Some(base @ JsonValue::String(s)) = row.get(col_name)
+            && (s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX))
+        {
+            let mut v = base.clone();
+            let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+            if added > 0 {
+                qctx.reserve_memory(added)?;
+            }
+            let found = lookup_added_attr_map_cell(&v, key);
+            drop(v);
+            if added > 0 {
+                qctx.release_memory(added);
+            }
+            return Ok(found);
+        }
+        Ok(lookup_added_attr_map_value(row, col_name, key))
+    };
+    let Some(JsonValue::Object(attr_map)) = row.get("attributes") else {
+        let flat_key = format!("attributes->{key}");
+        if let Some(v) = row.get(&flat_key) {
+            return Ok(v.clone());
+        }
+        return fallback();
+    };
+    if span_hydrated {
+        if let Some(v) = span_attr_value(attr_map, key) {
+            return Ok(v.clone());
+        }
+        return fallback();
+    }
+    if let Some(raw_v) = attr_map.get(key) {
+        let mut v = raw_v.clone();
+        let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+        if added > 0 {
+            qctx.reserve_memory(added)?;
+            qctx.release_memory(added);
+        }
+        return Ok(v);
+    }
+    let array_path = crate::codec::json::path_may_index_array(key);
+    for (idx, ch) in key.rmatch_indices(['.', '[']) {
+        let head = &key[..idx];
+        if head.is_empty() {
+            continue;
+        }
+        let Some(raw_v) = attr_map.get(head) else {
+            continue;
+        };
+        let mut hydrated_val = raw_v.clone();
+        let added = crate::engine::hydrate_attr_value(&mut hydrated_val, merkle_handle)?;
+        if added > 0 {
+            qctx.reserve_memory(added)?;
+        }
+        let found = match (&hydrated_val, ch) {
+            (JsonValue::Object(map), ".") => {
+                let rest = &key[idx + 1..];
+                if !rest.is_empty() {
+                    span_attr_value(map, rest).cloned()
+                } else {
+                    None
+                }
+            }
+            (arr @ JsonValue::Array(_), _) if array_path => arr.json_path(&key[idx..]).cloned(),
+            _ => None,
+        };
+        drop(hydrated_val);
+        if added > 0 {
+            qctx.release_memory(added);
+        }
+        if let Some(val) = found {
+            return Ok(val);
+        }
+    }
+    fallback()
+}
+
 fn eval_span_top_keys_for_entry(
     row: &RowMap,
     sp: &Span,
@@ -130511,6 +134425,14 @@ fn eval_span_top_keys_for_entry(
             SpanTopKey::Path(path) => {
                 eval_span_top_key_path(row, sp, path, span_hydrated, merkle_handle, qctx)?
             }
+            SpanTopKey::Attr { key, fallback_col } => eval_span_top_key_attr(
+                row,
+                key,
+                fallback_col.as_deref(),
+                span_hydrated,
+                merkle_handle,
+                qctx,
+            )?,
         };
         key_bytes = key_bytes.saturating_add(crate::query::spill::estimate_json_bytes(&v));
         vals.push(v);
@@ -130637,6 +134559,11 @@ fn col_needs_payload_hydration(c: &str, legacy: bool) -> bool {
         return true;
     }
     if legacy {
+        if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+            && let Some(key) = attr_map_key(c, span_default_row())
+        {
+            return !crate::model::span::inline_identity_attr(&key.to_ascii_lowercase());
+        }
         return false;
     }
     if extract_dotted_attr_col(c)
@@ -131570,8 +135497,10 @@ fn try_fast_span_self_join_agg(
             }
         }
     }
-    let child_where = combine_predicates(BinOp::And, child_where_parts);
-    let parent_where = combine_predicates(BinOp::And, parent_where_parts);
+    let child_where = combine_predicates(BinOp::And, child_where_parts)
+        .map(|w| where_with_defaults(&w, ctx));
+    let parent_where = combine_predicates(BinOp::And, parent_where_parts)
+        .map(|w| where_with_defaults(&w, ctx));
 
     let mut child_filter_attrs: Vec<String> = Vec::new();
     let child_pred = match &child_where {
@@ -133235,7 +137164,8 @@ fn try_scan_spans_left_for_join(
         return Ok(None);
     }
 
-    let left_where = extract_alias_only_where(stmt.where_clause.as_ref(), left_alias);
+    let left_where = extract_alias_only_where(stmt.where_clause.as_ref(), left_alias)
+        .map(|w| where_with_defaults(&w, ctx));
     let mut filter_attrs: Vec<String> = Vec::new();
     // Gap B: use `extract_pushable_vec_pred` so unpushable conjuncts like
     // `c.parent_span_id IS NOT NULL AND c.parent_span_id != ''` NEVER bail out the SIMD
@@ -133486,10 +137416,20 @@ fn try_scan_spans_left_for_join(
                             proj.str_col(other)
                                 .map_or_else(String::new, |sc| sc.get(i).into_owned()),
                         ),
-                        other => shredded
-                            .get(other)
-                            .and_then(|col| col.get_row(i as u32))
-                            .unwrap_or(JsonValue::Null),
+                        other => {
+                            let raw = shredded
+                                .get(other)
+                                .and_then(|col| col.get_row(i as u32));
+                            if ctx.has_added_default(other)
+                                && let Some(ext) = span_extensions
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case(other))
+                            {
+                                resolve_builtin_ext_value(ext, raw.as_ref(), 0, 0, &[])
+                            } else {
+                                raw.unwrap_or(JsonValue::Null)
+                            }
+                        }
                     };
                     rm.insert(c.clone(), v);
                 }
@@ -136854,7 +140794,7 @@ fn eval_win_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
     }
     if let Expr::Column(c) = expr {
-        let v = lookup_group_col(row, c);
+        let v = lookup_group_col(row, c, ctx);
         if !matches!(v, JsonValue::Null) || row.contains_key(c) {
             return v;
         }
@@ -136932,7 +140872,7 @@ fn compute_window_columns(
             } else {
                 partition_by
                     .iter()
-                    .map(|c| to_group_key(&lookup_group_col(r, c)))
+                    .map(|c| to_group_key(&lookup_group_col(r, c, ctx)))
                     .collect()
             };
             partitions.entry(pkey).or_default().push(idx);
@@ -137027,7 +140967,7 @@ fn compute_window_columns(
                             if let Some(ref oe) = ob.expr {
                                 eval_win_expr(oe, &rows[idx], ctx)
                             } else {
-                                lookup_group_col(&rows[idx], &ob.column)
+                                lookup_group_col(&rows[idx], &ob.column, ctx)
                             }
                         })
                         .collect();
@@ -142736,6 +146676,13 @@ fn render_explain_statement(
             } else {
                 load_rls_policies_for_table_locked(&inner_guard, active_role, &table_lower)?
             };
+            let (span_exts, span_added_defaults) = if matches!(sel.from, TableRef::Spans) {
+                let exts = db.builtin_table_extensions("spans");
+                let defs = AddedDefaults::build(db, &exts, &rls_policies);
+                (exts, defs)
+            } else {
+                (Vec::new(), None)
+            };
             let has_rls = !sees_scan_counters && !rls_policies.is_empty();
             let mut effective_sel = sel.clone();
             if has_rls {
@@ -142774,6 +146721,21 @@ fn render_explain_statement(
                 has_ft,
                 has_rls,
             );
+            if matches!(sel.from, TableRef::Spans) {
+                let explain_ctx = EvalContext {
+                    span_alter_step_covered: db.builtin_alter_raft_step_covered(),
+                    added_defaults: span_added_defaults,
+                    ..Default::default()
+                };
+                reduce_plan_hints(
+                    db,
+                    &mut plan,
+                    effective_sel.where_clause.as_ref(),
+                    plan_zms,
+                    &span_exts,
+                    &explain_ctx,
+                );
+            }
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
             if sees_scan_counters
@@ -145021,6 +148983,7 @@ fn try_execute_cbo_hybrid_search(
     // evaluating any WHERE/correlated-subquery predicates so inner queries cannot
     // re-enter `db.inner.read()` while a writer is queued on `std::sync::RwLock`.
     let rls_active = !caller_is_admin || !rls_policies.is_empty();
+    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
     let (
         segments_snap,
         mem_snap_all,
@@ -145074,13 +149037,21 @@ fn try_execute_cbo_hybrid_search(
             })
             .unwrap_or((None, HashSet::new(), false, false));
 
-        let plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
+        let mut plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
             stmt,
             &zms,
             corpus_rows,
             ivf_opt.is_some(),
             has_ft,
             rls_active,
+        );
+        reduce_plan_hints(
+            db,
+            &mut plan,
+            stmt.where_clause.as_ref(),
+            &zms,
+            &span_exts,
+            ctx,
         );
         (
             guard.columnar.segments.clone(),
@@ -145158,7 +149129,6 @@ fn try_execute_cbo_hybrid_search(
     let limit = stmt.limit.unwrap_or(100);
     let offset = stmt.offset;
     let needed_k = offset.saturating_add(limit).max(1);
-    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
 
     // Inline tenant pushdown for `TIV2` RaBitQ++ (prefer caller RLS tenant scope; never override RLS!).
     let inline_tenant: Option<String> = if !caller_is_admin {
@@ -152484,6 +156454,672 @@ mod tests {
             );
         }
 
+        // Helper for UPDATE tests across duplicate removal off/on and apply levels 1, 2, 3.
+        let run_update_case = |label: &str,
+                               spans: Vec<Span>,
+                               flushed: bool,
+                               dedup: bool,
+                               level: u32,
+                               subquery_sql: &str,
+                               expected: i64| {
+            let dir = test_temp_dir("attr_map_upd_lvl");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE dst (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO dst VALUES (1, -1)").unwrap();
+            db.ingest_spans(spans.clone()).unwrap();
+            if dedup {
+                if flushed {
+                    db.flush().unwrap();
+                }
+                db.ingest_spans(vec![spans[0].clone()]).unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+            }
+            let upd = format!("UPDATE dst SET c = ({subquery_sql}) WHERE id = 1");
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                950 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    db.query(&upd).unwrap();
+                },
+            );
+            let stored = db
+                .query("SELECT c FROM dst WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                stored, expected,
+                "{label} (flushed={flushed}, dedup={dedup}, level={level}, sql={subquery_sql})"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // Bullet 1: SET c = (SELECT count() FROM spans WHERE spans.attrs_string.region='eu'):
+        // 2/2 at level 3; 2/0 at levels 1, 2.
+        for (level, exp_off, exp_on) in [
+            (LEVEL_DOTTED_ATTR_ROW_PATH, 2i64, 2i64),
+            (2, 2, 0),
+            (1, 2, 0),
+        ] {
+            for (dedup, exp) in [(false, exp_off), (true, exp_on)] {
+                run_update_case(
+                    "region='eu'",
+                    make_t(),
+                    true,
+                    dedup,
+                    level,
+                    "SELECT count() FROM spans WHERE spans.attrs_string.region = 'eu'",
+                    exp,
+                );
+            }
+        }
+
+        // Bullet 1b ("Conditions above: equal"): at level 3, dedup off and dedup on store the
+        // exact same count for representative Test 1 predicates.
+        for (cond_label, where_sql, exp) in [
+            ("ok = 1", "spans.attrs_bool.ok = 1", 2i64),
+            ("ok != 1", "spans.attrs_bool.ok != 1", 1),
+            ("ok != (SELECT 1)", "spans.attrs_bool.ok != (SELECT 1)", 1),
+            ("ok = CAST(1 AS UInt8)", "spans.attrs_bool.ok = CAST(1 AS UInt8)", 2),
+            ("ok != CAST(1 AS UInt8)", "spans.attrs_bool.ok != CAST(1 AS UInt8)", 1),
+            ("ok IN (0, 1)", "spans.attrs_bool.ok IN (0, 1)", 2),
+            ("ok NOT IN (0, 1)", "spans.attrs_bool.ok NOT IN (0, 1)", 1),
+            ("ok NOT IN (SELECT 1)", "spans.attrs_bool.ok NOT IN (SELECT 1)", 1),
+            ("region IS NULL", "spans.attrs_string.region IS NULL", 1),
+            ("NOT ok", "NOT spans.attrs_bool.ok", 0),
+        ] {
+            for flushed in [false, true] {
+                for dedup in [false, true] {
+                    run_update_case(
+                        cond_label,
+                        make_t(),
+                        flushed,
+                        dedup,
+                        LEVEL_DOTTED_ATTR_ROW_PATH,
+                        &format!("SELECT count() FROM spans WHERE {where_sql}"),
+                        exp,
+                    );
+                }
+            }
+        }
+
+        // Bullet 2: countIf(ok=1): 2/2; 2/0. count(DISTINCT ok): 3/3; 3/0.
+        // items.0='x', unflushed: 1/1; 1/0.
+        for (level, exp_off, exp_on) in [
+            (LEVEL_DOTTED_ATTR_ROW_PATH, 2i64, 2i64),
+            (2, 2, 0),
+            (1, 2, 0),
+        ] {
+            for (dedup, exp) in [(false, exp_off), (true, exp_on)] {
+                run_update_case(
+                    "countIf(ok=1)",
+                    make_t(),
+                    true,
+                    dedup,
+                    level,
+                    "SELECT countIf(spans.attrs_bool.ok = 1) FROM spans",
+                    exp,
+                );
+            }
+        }
+        for (level, exp_off, exp_on) in [
+            (LEVEL_DOTTED_ATTR_ROW_PATH, 3i64, 3i64),
+            (2, 3, 0),
+            (1, 3, 0),
+        ] {
+            for (dedup, exp) in [(false, exp_off), (true, exp_on)] {
+                run_update_case(
+                    "count(DISTINCT ok)",
+                    make_t(),
+                    true,
+                    dedup,
+                    level,
+                    "SELECT count(DISTINCT spans.attrs_bool.ok) FROM spans",
+                    exp,
+                );
+            }
+        }
+        let make_items = || {
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "i1".into(),
+                start_ns: 1_790_000_010_000_000_000,
+                end_ns: 1_790_000_010_001_000_000,
+                ..Default::default()
+            };
+            s1.attributes.insert(
+                "items".into(),
+                JsonValue::Array(vec![JsonValue::String("x".into())]),
+            );
+            vec![s1]
+        };
+        for (level, exp_off, exp_on) in [
+            (LEVEL_DOTTED_ATTR_ROW_PATH, 1i64, 1i64),
+            (2, 1, 0),
+            (1, 1, 0),
+        ] {
+            for (dedup, exp) in [(false, exp_off), (true, exp_on)] {
+                run_update_case(
+                    "items.0='x' unflushed",
+                    make_items(),
+                    false,
+                    dedup,
+                    level,
+                    "SELECT count() FROM spans WHERE spans.attrs_string.items.0 = 'x'",
+                    exp,
+                );
+            }
+        }
+
+        // Bullet 3: s1 due '2026-01-01', s3 due 'n/a',
+        // CAST(due AS DateTime) < '2026-06-01' AND region = 'eu', flushed and not: 1/1; 0/0.
+        let make_due = || {
+            let mut spans = make_t();
+            spans[0]
+                .attributes
+                .insert("due".into(), JsonValue::String("2026-01-01".into()));
+            spans[2]
+                .attributes
+                .insert("due".into(), JsonValue::String("n/a".into()));
+            spans
+        };
+        for flushed in [false, true] {
+            for (level, exp_off, exp_on) in [
+                (LEVEL_DOTTED_ATTR_ROW_PATH, 1i64, 1i64),
+                (2, 0, 0),
+                (1, 0, 0),
+            ] {
+                for (dedup, exp) in [(false, exp_off), (true, exp_on)] {
+                    run_update_case(
+                        "CAST(due AS DateTime) AND region='eu'",
+                        make_due(),
+                        flushed,
+                        dedup,
+                        level,
+                        "SELECT count() FROM spans WHERE CAST(spans.attrs_string.due AS DateTime) < '2026-06-01' AND spans.attrs_string.region = 'eu'",
+                        exp,
+                    );
+                }
+            }
+        }
+
+        // Worker pool check for UPDATE whole-row evaluation at levels 2 and 3 (both unflushed
+        // dedup and flushed CAST-error-suppression whole-row paths on a distinct worker thread).
+        for (level, exp_region, exp_due) in [
+            (LEVEL_DOTTED_ATTR_ROW_PATH - 1, 0i64, 0i64),
+            (LEVEL_DOTTED_ATTR_ROW_PATH, 2i64, 1i64),
+        ] {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                960 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    let barrier = std::sync::Barrier::new(2);
+                    pool.run_scoped_limited(2, 2, |_| {
+                        barrier.wait();
+                        if std::thread::current().id() != caller_tid {
+                            helper_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        // (a) Unflushed spans with duplicate removal on
+                        let dir = test_temp_dir("attr_map_upd_worker_unflushed");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query(
+                            "CREATE TABLE dst (id Int64, c Int64) ENGINE = MergeTree ORDER BY id",
+                        )
+                        .unwrap();
+                        db.query("INSERT INTO dst VALUES (1, -1)").unwrap();
+                        let spans = make_t();
+                        db.ingest_spans(spans.clone()).unwrap();
+                        db.ingest_spans(vec![spans[0].clone()]).unwrap();
+                        db.query(
+                            "UPDATE dst SET c = (SELECT count() FROM spans WHERE spans.attrs_string.region = 'eu') WHERE id = 1",
+                        )
+                        .unwrap();
+                        let stored = db
+                            .query("SELECT c FROM dst WHERE id = 1")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64()
+                            .unwrap();
+                        assert_eq!(stored, exp_region, "worker UPDATE unflushed level={level} mismatch");
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+
+                        // (b) Flushed spans with CAST(due AS DateTime) < '2026-06-01' AND region = 'eu'
+                        let dir2 = test_temp_dir("attr_map_upd_worker_flushed");
+                        let mut cfg2 = DbConfig::new(&dir2);
+                        cfg2.enable_query_cache = false;
+                        let db2 = TrajectDb::open(cfg2).unwrap();
+                        db2.query(
+                            "CREATE TABLE dst (id Int64, c Int64) ENGINE = MergeTree ORDER BY id",
+                        )
+                        .unwrap();
+                        db2.query("INSERT INTO dst VALUES (1, -1)").unwrap();
+                        let spans2 = make_due();
+                        db2.ingest_spans(spans2.clone()).unwrap();
+                        db2.flush().unwrap();
+                        db2.ingest_spans(vec![spans2[0].clone()]).unwrap();
+                        db2.flush().unwrap();
+                        db2.query(
+                            "UPDATE dst SET c = (SELECT count() FROM spans WHERE CAST(spans.attrs_string.due AS DateTime) < '2026-06-01' AND spans.attrs_string.region = 'eu') WHERE id = 1",
+                        )
+                        .unwrap();
+                        let stored2 = db2
+                            .query("SELECT c FROM dst WHERE id = 1")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64()
+                            .unwrap();
+                        assert_eq!(stored2, exp_due, "worker UPDATE flushed CAST level={level} mismatch");
+                        drop(db2);
+                        let _ = std::fs::remove_dir_all(&dir2);
+                    });
+                },
+            );
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::SeqCst),
+                "worker UPDATE level={level}: expected distinct worker thread"
+            );
+        }
+
+        // Bullet 5: ReplicatedApplyGuard::enter(0) (single-node migration):
+        // `note` of 2,100 characters stored whole (not NULL or pointer);
+        // `project_id` needs no hydration.
+        {
+            let dir = test_temp_dir("attr_map_mig_note");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(
+                "CREATE TABLE dst_note (id Int64, body String) ENGINE = MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO dst_note VALUES (1, '')").unwrap();
+            let long_note = "n".repeat(2_100);
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "note_span".into(),
+                start_ns: 1_790_000_020_000_000_000,
+                end_ns: 1_790_000_020_001_000_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("note".into(), JsonValue::String(long_note.clone()));
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String("proj-1".into()));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                assert!(
+                    expr_needs_payload_hydration(&Expr::Column("attrs_string.note".into())),
+                    "migration must hydrate attrs_string.note"
+                );
+                assert!(
+                    !expr_needs_payload_hydration(&Expr::Column("attrs_string.project_id".into())),
+                    "migration must not hydrate inline attrs_string.project_id"
+                );
+                assert!(
+                    !expr_needs_payload_hydration(&Expr::Column(
+                        "spans.attributes.project_id".into()
+                    )),
+                    "migration must not hydrate inline spans.attributes.project_id"
+                );
+                db.query(
+                    "UPDATE dst_note SET body = (SELECT spans.attrs_string.note FROM spans LIMIT 1) WHERE id = 1",
+                )
+                .unwrap();
+            }
+            let stored = db
+                .query("SELECT body FROM dst_note WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                stored, long_note,
+                "migration must store the full 2,100-char note (not NULL or pointer)"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn dollar_key_delete_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let make_data_d = || {
+            let mut a = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_a".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                ..Default::default()
+            };
+            a.attributes.insert("$ai_model".into(), JsonValue::String("gpt-4o".into()));
+            a.attributes.insert("region".into(), JsonValue::String("eu".into()));
+
+            let mut b = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_b".into(),
+                start_ns: 1_790_000_001_000_000_000,
+                end_ns: 1_790_000_001_001_000_000,
+                ..Default::default()
+            };
+            b.attributes.insert("region".into(), JsonValue::String("eu".into()));
+
+            vec![a, b]
+        };
+
+        let run_case = |label: &str, flushed: bool, sql: &str, expected: i64, exec: &dyn Fn(&TrajectDb, &str) -> i64| {
+            let dir = test_temp_dir("dollar_key_del_lvl");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(make_data_d()).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let deleted = exec(&db, sql);
+            assert_eq!(
+                deleted, expected,
+                "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+            );
+            let remaining = db
+                .query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                remaining,
+                2 - expected,
+                "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // (sql, legacy_expected_for_unstamped_l1_l2, new_expected_for_direct_migration_l3)
+        let cases: &[(&str, i64, i64)] = &[
+            ("DELETE FROM spans WHERE attributes['$ai_model'] IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE attributes['$ai_model'] IS NOT NULL", 0, 1),
+            ("DELETE FROM spans WHERE attributes['$region'] = 'eu'", 2, 0),
+            ("DELETE FROM spans WHERE JSONExtractString(attributes, '$region') = 'eu'", 2, 0),
+            ("DELETE FROM spans WHERE attributes['$.region'] = 'eu'", 2, 2),
+            ("DELETE FROM spans WHERE attrs_string['$ai_model'] IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE attributes->'$ai_model' IS NULL", 2, 1),
+            (r#"DELETE FROM spans WHERE attributes."$ai_model" IS NULL"#, 2, 1),
+            ("DELETE FROM spans WHERE attributes.$ai_model IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE NOT mapContains(attributes, '$ai_model')", 2, 1),
+            ("ALTER TABLE spans DELETE WHERE attributes['$ai_model'] IS NULL", 2, 1),
+        ];
+
+        for flushed in [false, true] {
+            for &(sql, legacy_expected, new_expected) in cases {
+                run_case("direct", flushed, sql, new_expected, &|db, q| {
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+                run_case("unstamped_raft", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950, || {
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_1", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 951, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_2", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 952, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_3", flushed, sql, new_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 953, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("standalone_migration", flushed, sql, new_expected, &|db, q| {
+                    let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+            }
+        }
+
+        // Verify apply-level forwarding when DELETE executes on a scoped pool worker thread.
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        for flushed in [false, true] {
+            for (level, expected) in [
+                (LEVEL_DOTTED_ATTR_ROW_PATH - 1, 2i64),
+                (LEVEL_DOTTED_ATTR_ROW_PATH, 1i64),
+            ] {
+                let helper_ran = std::sync::atomic::AtomicBool::new(false);
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    960 + u64::from(level) + u64::from(flushed) * 10,
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        let barrier = std::sync::Barrier::new(2);
+                        pool.run_scoped_limited(2, 2, |_| {
+                            barrier.wait();
+                            if std::thread::current().id() != caller_tid {
+                                helper_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let dir = test_temp_dir("dollar_key_del_worker");
+                            let mut cfg = DbConfig::new(&dir);
+                            cfg.enable_query_cache = false;
+                            let db = TrajectDb::open(cfg).unwrap();
+                            db.ingest_spans(make_data_d()).unwrap();
+                            if flushed {
+                                db.flush().unwrap();
+                            }
+                            let deleted = db
+                                .query("DELETE FROM spans WHERE attributes['$ai_model'] IS NULL")
+                                .unwrap()
+                                .rows[0][1]
+                                .as_i64()
+                                .unwrap();
+                            assert_eq!(
+                                deleted, expected,
+                                "worker level={level} flushed={flushed} deleted count mismatch"
+                            );
+                            drop(db);
+                            let _ = std::fs::remove_dir_all(&dir);
+                        });
+                    },
+                );
+                assert!(
+                    helper_ran.load(std::sync::atomic::Ordering::SeqCst),
+                    "worker level={level} flushed={flushed}: expected a distinct pool worker thread to execute DELETE"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dollar_key_order_by_limit() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let dir = test_temp_dir("dollar_key_order_by_limit");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let fixed_tid = TraceId([1u8; 16]);
+        let mut s1 = Span {
+            trace_id: fixed_tid,
+            span_id: SpanId(1u64.to_be_bytes()),
+            name: "s1".into(),
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            tool_args: r#"{"$rank":1,"rank":9}"#.into(),
+            ..Default::default()
+        };
+        s1.attributes.insert("$rank".into(), JsonValue::Int(1));
+        s1.attributes.insert("rank".into(), JsonValue::Int(9));
+
+        let mut s2 = Span {
+            trace_id: fixed_tid,
+            span_id: SpanId(2u64.to_be_bytes()),
+            name: "s2".into(),
+            start_ns: 1_790_000_001_000_000_000,
+            end_ns: 1_790_000_001_001_000_000,
+            tool_args: r#"{"$rank":2,"rank":1}"#.into(),
+            ..Default::default()
+        };
+        s2.attributes.insert("$rank".into(), JsonValue::Int(2));
+        s2.attributes.insert("rank".into(), JsonValue::Int(1));
+
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+
+        let queries = [
+            "SELECT name FROM spans ORDER BY attributes.$rank DESC LIMIT 1",
+            "SELECT name, output_text FROM spans ORDER BY attributes.$rank DESC LIMIT 1",
+            "SELECT name FROM spans ORDER BY tool_args.$rank DESC LIMIT 1",
+        ];
+
+        for sql in queries {
+            let direct = db
+                .query(sql)
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(direct, "s2", "direct ({sql}): expected s2");
+
+            for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+                let legacy = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    970 + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql)
+                            .unwrap()
+                            .rows[0][0]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    },
+                );
+                assert_eq!(legacy, "s1", "level {level} ({sql}): expected s1");
+            }
+
+            let l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(sql)
+                    .unwrap()
+                    .rows[0][0]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            });
+            assert_eq!(l3, "s2", "level 3 ({sql}): expected s2");
+        }
+
+        // Cover the aliased projection ORDER BY path where the alias matches the leading-`$` key.
+        let alias_sql = "SELECT attributes.$rank AS `$rank` FROM spans ORDER BY `$rank` DESC LIMIT 1";
+        let alias_direct = db.query(alias_sql).unwrap().rows[0][0].as_i64();
+        assert_eq!(alias_direct, Some(2), "direct ({alias_sql}): expected 2");
+        let alias_l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 974, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            db.query(alias_sql).unwrap().rows[0][0].as_i64()
+        });
+        assert_eq!(alias_l3, Some(2), "level 3 ({alias_sql}): expected 2");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dollar_key_custom_json_delete() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let run_custom_case = |label: &str, flushed: bool, expected_deleted: i64, expected_ids: &[i64], exec: &dyn Fn(&TrajectDb) -> i64| {
+            let dir = test_temp_dir("dollar_key_custom_json_del");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE ev (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(r#"INSERT INTO ev VALUES (1, '{"$keep":"1"}'), (2, '{}')"#)
+                .unwrap();
+            if flushed {
+                db.custom_tables().flush_table("ev").unwrap();
+            }
+            let deleted = exec(&db);
+            assert_eq!(
+                deleted, expected_deleted,
+                "{label} (flushed={flushed}): deleted count mismatch"
+            );
+            let remaining: Vec<i64> = db
+                .query("SELECT id FROM ev ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                remaining, expected_ids,
+                "{label} (flushed={flushed}): remaining IDs mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        let sql = "DELETE FROM ev WHERE data->'$keep' IS NULL";
+        for flushed in [false, true] {
+            run_custom_case("direct", flushed, 1, &[1], &|db| {
+                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+            });
+            run_custom_case("unstamped", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 980, || {
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_1", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 981, || {
+                    let _lvl = ApplyLevelScope::enter(1);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_2", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 982, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_3", flushed, 1, &[1], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 983, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+        }
     }
 
     #[test]
@@ -153128,6 +157764,965 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn attr_map_row_path_followups() {
+        // 1. Key containing `__trajectdb_raw_` on an added `attrs_string` column is still selected
+        //    during span DELETE so `IS NULL` keeps the span (while DEFAULTs stay suppressed).
+        {
+            let dir = test_temp_dir("attr_map_followup_raw_key");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_raw",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            let mut m = BTreeMap::new();
+            m.insert(
+                "app__trajectdb_raw_id".to_string(),
+                JsonValue::String("keep".to_string()),
+            );
+            sp.attributes
+                .insert("attrs_string".to_string(), JsonValue::Object(m));
+            db.ingest_span(sp).unwrap();
+            let deleted = db
+                .query("DELETE FROM spans WHERE attrs_string.app__trajectdb_raw_id IS NULL")
+                .unwrap()
+                .rows[0][1]
+                .as_i64()
+                .unwrap();
+            assert_eq!(deleted, 0, "stored app__trajectdb_raw_id must not be deleted by IS NULL");
+            assert_eq!(
+                db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_i64(),
+                Some(1)
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Array-indexed dotted path (`attrs_string.messages.0.message.role`) with flat dotted
+        //    subkey inside array element resolves in both `String` and `JSON` added columns.
+        for col_type in ["String", "JSON"] {
+            let dir = test_temp_dir("attr_map_followup_arr_path");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(&format!(
+                "ALTER TABLE spans ADD COLUMN attrs_string {col_type}"
+            ))
+            .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_arr",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            let raw_json = r#"{"messages":[{"message.role":"user"}]}"#;
+            let val = if col_type == "String" {
+                JsonValue::String(raw_json.to_string())
+            } else {
+                crate::codec::json::parse(raw_json).unwrap()
+            };
+            sp.attributes.insert("attrs_string".to_string(), val);
+            db.ingest_span(sp).unwrap();
+            let rows = db
+                .query("SELECT attrs_string.messages.0.message.role FROM spans")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::String("user".to_string())]],
+                "attrs_string.messages.0.message.role failed for {col_type} column"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Plain range comparison in HAVING must not hide invalid-comparison errors for an
+        //    added JSON column when `attr_maps` is active.
+        {
+            let dir = test_temp_dir("attr_map_followup_having_cmp");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN payload JSON")
+                .unwrap();
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s_hav",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            sp.attributes.insert(
+                "payload".to_string(),
+                crate::codec::json::parse(r#"{"attributes":{"count":"n/a"}}"#).unwrap(),
+            );
+            sp.attributes
+                .insert("k".to_string(), JsonValue::String("v".to_string()));
+            sp.input_tokens = 10;
+            db.ingest_span(sp).unwrap();
+            assert!(
+                db.query(
+                    "SELECT payload, count() FROM spans GROUP BY payload, payload.attributes.count HAVING payload.attributes.count >= count()"
+                )
+                .is_err(),
+                "plain HAVING comparison on added JSON column against count() must report invalid-comparison error"
+            );
+            assert!(
+                db.query(
+                    "SELECT payload, attrs_string.k, input_tokens FROM spans GROUP BY payload, attrs_string.k, payload.attributes.count, input_tokens HAVING payload.attributes.count >= input_tokens"
+                )
+                .is_err(),
+                "plain HAVING comparison on added JSON column alongside attrs_string must report invalid-comparison error"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn attr_map_pre_upgrade_attrs_string_delete_matrix() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let long_note = "n".repeat(3_000);
+
+        let make_pre_upgrade_span = |name: &str,
+                                     start_ns: u64,
+                                     attrs_string_entries: Vec<(&str, JsonValue)>,
+                                     direct_attrs: Vec<(&str, JsonValue)>|
+         -> Span {
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                name,
+                SpanKind::Llm,
+                start_ns,
+                start_ns + 1_000,
+            );
+            for (k, v) in direct_attrs {
+                sp.attributes.insert(k.to_string(), v);
+            }
+            if !attrs_string_entries.is_empty() {
+                let mut m = BTreeMap::new();
+                for (k, v) in attrs_string_entries {
+                    m.insert(k.to_string(), v);
+                }
+                sp.attributes
+                    .insert("attrs_string".to_string(), JsonValue::Object(m));
+            }
+            sp
+        };
+
+        let run_del = |db: &TrajectDb, is_alter: bool, where_sql: &str| -> i64 {
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+            } else {
+                format!("DELETE FROM spans WHERE {where_sql}")
+            };
+            db.query(&sql)
+                .unwrap_or_else(|e| panic!("failed {sql}: {e:?}"))
+                .rows[0][1]
+                .as_i64()
+                .unwrap()
+        };
+
+        let span_count = |db: &TrajectDb| -> i64 {
+            db.query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        // 1. Pre-upgrade span (`note` only in added `attrs_string`, NOT in `attributes`):
+        //    `attrs_string['note'] IS NULL` removes 0 directly, at level 3, and in standalone
+        //    migration; removes 1 at levels 1, 2, and unstamped Raft (flushed & unflushed,
+        //    DELETE & ALTER).
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                type ExecCase = (&'static str, i64, fn(&TrajectDb, bool, &str) -> i64);
+                let cases: [ExecCase; 6] = [
+                    ("direct", 0, |db, alt, w| {
+                        let sql = if alt {
+                            format!("ALTER TABLE spans DELETE WHERE {w}")
+                        } else {
+                            format!("DELETE FROM spans WHERE {w}")
+                        };
+                        db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                    }),
+                    ("level_3", 0, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 970, || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("standalone_migration", 0, |db, alt, w| {
+                        let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                        let sql = if alt {
+                            format!("ALTER TABLE spans DELETE WHERE {w}")
+                        } else {
+                            format!("DELETE FROM spans WHERE {w}")
+                        };
+                        db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                    }),
+                    ("level_1", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 971, || {
+                            let _lvl = ApplyLevelScope::enter(1);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("level_2", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 972, || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("unstamped_raft", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                ];
+                for (label, expected, exec) in cases {
+                    let dir = test_temp_dir("pre_upg_attrs_str_lvl");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![
+                            ("note", JsonValue::String(long_note.clone())),
+                            ("cfg", JsonValue::String(r#"{"a":1}"#.to_string())),
+                        ],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let deleted = exec(&db, is_alter, "attrs_string['note'] IS NULL");
+                    assert_eq!(
+                        deleted, expected,
+                        "{label} (flushed={flushed}, alter={is_alter}): deleted mismatch"
+                    );
+                    assert_eq!(
+                        span_count(&db),
+                        1 - expected,
+                        "{label} (flushed={flushed}, alter={is_alter}): remaining mismatch"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 2. `= '<the text>'`, `!= 'x'`, and `LIKE` all remove 0, matching `count()`.
+                let eq_pred = format!("attrs_string['note'] = '{long_note}'");
+                for pred in [
+                    eq_pred.as_str(),
+                    "attrs_string['note'] != 'x'",
+                    "attrs_string['note'] LIKE 'n%'",
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_cmp");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let sel_cnt = db
+                        .query(&format!("SELECT count() FROM spans WHERE {pred}"))
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    assert_eq!(
+                        sel_cnt, 0,
+                        "SELECT count() mismatch for {pred} (flushed={flushed})"
+                    );
+                    let deleted = run_del(&db, is_alter, pred);
+                    assert_eq!(
+                        deleted, sel_cnt,
+                        "DELETE must match count()=0 for {pred} (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 3. Additional `attributes` / `attrs_string` query forms (arrow, mapContains,
+                //    dotted, qualified `spans.attributes.note`, JSONExtractString, object `cfg`)
+                //    all keep the pre-upgrade span directly and at level 3.
+                for pred in [
+                    "attrs_string['cfg'] IS NULL",
+                    "attrs_string->'note' IS NULL",
+                    "attributes['note'] IS NULL",
+                    "attributes->'note' IS NULL",
+                    "attributes.note IS NULL",
+                    "spans.attributes.note IS NULL",
+                    "attributes_extra['note'] IS NULL",
+                    "attrs_number['note'] IS NULL",
+                    "attrs_bool['note'] IS NULL",
+                    "NOT mapContains(attrs_string, 'note')",
+                    "JSONExtractString(attributes, 'note') IS NULL",
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_forms");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![
+                            ("note", JsonValue::String(long_note.clone())),
+                            ("cfg", JsonValue::String(r#"{"a":1}"#.to_string())),
+                        ],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, pred),
+                        0,
+                        "direct form {pred} (flushed={flushed}, alter={is_alter}) must keep span"
+                    );
+                    let l3_del = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        974,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            run_del(&db, is_alter, pred)
+                        },
+                    );
+                    assert_eq!(
+                        l3_del, 0,
+                        "level-3 form {pred} (flushed={flushed}, alter={is_alter}) must keep span"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 4. After a direct `CLEAR COLUMN attrs_string` (epoch clear):
+                //    `attrs_string['note'] IS NULL` removes 1 for pre-clear span and keeps a
+                //    post-clear span. After a level-1 clock clear (`cleared_at_epoch == 0`):
+                //    level-3 `attrs_string['note'] IS NULL` removes 0.
+                {
+                    let dir = test_temp_dir("pre_upg_attrs_str_clear_epoch");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s_old = make_pre_upgrade_span(
+                        "s_old",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s_old).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    db.query("ALTER TABLE spans CLEAR COLUMN attrs_string")
+                        .unwrap();
+                    let s_new = make_pre_upgrade_span(
+                        "s_new",
+                        1_700_000_002_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s_new).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, "attrs_string['note'] IS NULL"),
+                        1,
+                        "direct CLEAR COLUMN must remove cleared span and keep post-clear span (flushed={flushed}, alter={is_alter})"
+                    );
+                    let rem: Vec<String> = db
+                        .query("SELECT name FROM spans")
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(rem, vec!["s_new"]);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                {
+                    let dir = test_temp_dir("pre_upg_attrs_str_clear_clock");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 975, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query("ALTER TABLE spans CLEAR COLUMN attrs_string")
+                            .unwrap();
+                    });
+                    assert_eq!(
+                        db.spans_clear_modes().unwrap().get("attrs_string"),
+                        Some(&crate::engine::SpansClearMode::Level1Timestamp)
+                    );
+                    let l3_del = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        976,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            run_del(&db, is_alter, "attrs_string['note'] IS NULL")
+                        },
+                    );
+                    assert_eq!(
+                        l3_del, 0,
+                        "level-1 clock clear must keep second check at level 3 (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 5. `attrs_string['k'] = 'x'` with `k` sent in `attributes` removes 1 (both when
+                //    `k` is absent from `attrs_string` and when `attrs_string` holds a different
+                //    value for `k`, because the second copy only fills keys `attributes` lacks).
+                for attrs_str_entries in [
+                    vec![("note", JsonValue::String(long_note.clone()))],
+                    vec![
+                        ("note", JsonValue::String(long_note.clone())),
+                        ("k", JsonValue::String("other".to_string())),
+                    ],
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_k_in_attrs");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        attrs_str_entries,
+                        vec![("k", JsonValue::String("x".to_string()))],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, "attrs_string['k'] = 'x'"),
+                        1,
+                        "attrs_string['k'] = 'x' with k in attributes must remove 1 (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 0);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 6. Renamed column (`attr_key == "attrs_string"` after `RENAME COLUMN`), String-typed
+        //    `attrs_string` column, combined `#448` metadata OR check, and isolated scalar
+        //    subquery error handling in the second check.
+        {
+            let dir = test_temp_dir("pre_upg_attrs_str_rename");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s1 = make_pre_upgrade_span(
+                "s1",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![],
+            );
+            db.ingest_span(s1).unwrap();
+            db.query("ALTER TABLE spans RENAME COLUMN attrs_string TO legacy_attrs")
+                .unwrap();
+            assert_eq!(run_del(&db, false, "attrs_string['note'] IS NULL"), 0);
+            assert_eq!(run_del(&db, false, "attrs_string.note IS NULL"), 0);
+            assert_eq!(span_count(&db), 1);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("pre_upg_attrs_str_string_col");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+                    .unwrap();
+                let mut s1 = make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "s1",
+                    SpanKind::Llm,
+                    1_700_000_001_000_000_000,
+                    1_700_000_001_000_001_000,
+                );
+                s1.attributes.insert(
+                    "attrs_string".to_string(),
+                    JsonValue::String(format!(r#"{{"note":"{long_note}"}}"#)),
+                );
+                db.ingest_span(s1).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                assert_eq!(
+                    run_del(&db, is_alter, "attrs_string['note'] IS NULL"),
+                    0,
+                    "String attrs_string must keep span (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(span_count(&db), 1);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        {
+            // Combined #448 metadata copy + Step 4 attrs_string second check:
+            // s1 has metadata.region='eu' (in attributes) and long note (only in attrs_string);
+            // s2 has neither -> OR must keep s1 and delete only s2.
+            let dir = test_temp_dir("pre_upg_attrs_str_with_meta");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s1 = make_pre_upgrade_span(
+                "s1",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![("region", JsonValue::String("eu".to_string()))],
+            );
+            let s2 = make_pre_upgrade_span("s2", 1_700_000_002_000_000_000, vec![], vec![]);
+            db.ingest_spans(vec![s1, s2]).unwrap();
+            db.flush().unwrap();
+            assert_eq!(
+                run_del(
+                    &db,
+                    false,
+                    "metadata.region IS NULL OR attrs_string['note'] IS NULL"
+                ),
+                1
+            );
+            // Qualified `spans.attrs_string['note'] IS NULL` (#476 with #419) must also keep s1.
+            assert_eq!(
+                run_del(&db, false, "spans.attrs_string['note'] IS NULL"),
+                0,
+                "qualified spans.attrs_string['note'] IS NULL must keep s1"
+            );
+            assert_eq!(
+                run_del(&db, true, "spans.attrs_string['note'] IS NULL"),
+                0,
+                "qualified ALTER spans.attrs_string['note'] IS NULL must keep s1"
+            );
+            let rem: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(rem, vec!["s1"]);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            // Fresh error slots & #448 error rule in second check: two-row scalar subquery
+            // triggered only on the augmented copy keeps s1 without leaking an error to s2.
+            for s1_first in [true, false] {
+                let dir = test_temp_dir("pre_upg_attrs_str_subq_err");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                    .unwrap();
+                db.query("CREATE TABLE two_row_t (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO two_row_t (v) VALUES ('a'), ('b')")
+                    .unwrap();
+                let s1 = make_pre_upgrade_span(
+                    "s1",
+                    1_700_000_001_000_000_000,
+                    vec![("note", JsonValue::String(long_note.clone()))],
+                    vec![],
+                );
+                let s2 = make_pre_upgrade_span("s2", 1_700_000_002_000_000_000, vec![], vec![]);
+                let spans = if s1_first { vec![s1, s2] } else { vec![s2, s1] };
+                db.ingest_spans(spans).unwrap();
+                assert_eq!(
+                    run_del(
+                        &db,
+                        false,
+                        "attrs_string['note'] IS NULL OR name = (SELECT v FROM two_row_t)"
+                    ),
+                    1,
+                    "scalar subquery error in second check must keep s1 and delete s2 (s1_first={s1_first})"
+                );
+                let rem: Vec<String> = db
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(rem, vec!["s1"]);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // 7. `prepare_span_delete` flag activation boundaries: requires `!legacy`, added
+        //    `attrs_string` column (by name or `attr_key`), and a `WHERE` reading `attributes`
+        //    or `attrs_string`; clears when `where_clause` is `None`.
+        {
+            let parse_where = |where_sql: &str| -> Expr {
+                let stmt = crate::query::parser::parse_query(&format!(
+                    "DELETE FROM spans WHERE {where_sql}"
+                ))
+                .unwrap();
+                match stmt {
+                    Statement::DeleteFrom {
+                        where_clause: Some(e),
+                        ..
+                    } => e,
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+            };
+            let dir = test_temp_dir("pre_upg_attrs_str_flag");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ctx = EvalContext::default();
+            let w_sub = parse_where("attrs_string['note'] IS NULL");
+            assert!(
+                !prepare_span_delete(&db, Some(&w_sub), &base_ctx)
+                    .unwrap()
+                    .has_span_delete_attrs_string_fallback(),
+                "flag must stay false without an added attrs_string column"
+            );
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            for pos in [
+                "attrs_string['note'] IS NULL",
+                "attributes->'note' IS NULL",
+                "spans.attributes.note IS NULL",
+                "NOT mapContains(attrs_string, 'note')",
+                "JSONExtractString(attributes, 'note') IS NULL",
+                "attributes_extra['note'] IS NULL",
+                "spans.attributes_extra['note'] IS NULL",
+                "attributes_extra->'note' IS NULL",
+                "attributes_extra.note IS NULL",
+                "attrs_number['k'] IS NULL",
+                "attrs_number.k IS NULL",
+                "attrs_bool['k'] IS NULL",
+                "attrs_bool.k IS NULL",
+                "input = ''",
+                "INPUT = ''",
+                "spans.input = ''",
+                "input_text = ''",
+                "INPUT_TEXT = ''",
+                "spans.input_text = ''",
+                "default.spans.input_text = ''",
+                "guardrail_policy IS NULL",
+                "GUARDRAIL_POLICY IS NULL",
+                "spans.guardrail_policy IS NULL",
+                "guardrail_triggered = true",
+                "spans.guardrail_triggered = true",
+                "ttft_ms IS NULL",
+                "spans.ttft_ms IS NULL",
+                "cache_hit IS NULL",
+                "spans.cache_hit IS NULL",
+                "fallback_used IS NULL",
+                "spans.fallback_used IS NULL",
+                "arrayExists(attributes -> attributes_extra['note'] IS NULL, tags)",
+            ] {
+                let w = parse_where(pos);
+                let p = prepare_span_delete(&db, Some(&w), &base_ctx).unwrap();
+                assert!(
+                    p.has_span_delete_attrs_string_fallback(),
+                    "expected flag true for {pos}"
+                );
+                assert!(
+                    !prepare_span_delete(&db, None, p.as_ref())
+                        .unwrap()
+                        .has_span_delete_attrs_string_fallback(),
+                    "expected flag cleared when where_clause is None"
+                );
+            }
+            for neg in [
+                "name = 's1'",
+                "metadata.region IS NULL",
+                "tool_args.attrs_string['note'] IS NULL",
+                "tool_args.attributes_extra['note'] IS NULL",
+                "tool_args.input_text = ''",
+                "arrayExists(attrs_string -> attrs_string['note'] IS NULL, tags)",
+                "arrayExists(attributes_extra -> attributes_extra['note'] IS NULL, tags)",
+                "arrayExists(attrs_number -> attrs_number['k'] IS NULL, tags)",
+                "arrayExists(attrs_bool -> attrs_bool['k'] IS NULL, tags)",
+                "arrayExists(input_text -> input_text = '', tags)",
+            ] {
+                let w = parse_where(neg);
+                assert!(
+                    !prepare_span_delete(&db, Some(&w), &base_ctx)
+                        .unwrap()
+                        .has_span_delete_attrs_string_fallback(),
+                    "expected flag false for {neg}"
+                );
+            }
+            let l2_flag = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 977, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                prepare_span_delete(&db, Some(&w_sub), &base_ctx)
+                    .unwrap()
+                    .has_span_delete_attrs_string_fallback()
+            });
+            assert!(!l2_flag, "flag must stay false at level 2");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 8. Combined #457 + #448 + Step 4: `metadata.region IS NULL AND attrs_string.k = 'x'`
+        //    deletes the matching span with `k = 'x'` and missing `region` while keeping the span
+        //    with `metadata.region = 'eu'`.
+        {
+            let dir = test_temp_dir("pre_upg_attrs_str_meta_attr_map");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s_keep = make_pre_upgrade_span(
+                "s_keep",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![
+                    ("k", JsonValue::String("x".to_string())),
+                    ("region", JsonValue::String("eu".to_string())),
+                ],
+            );
+            let s_del = make_pre_upgrade_span(
+                "s_del",
+                1_700_000_002_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![("k", JsonValue::String("x".to_string()))],
+            );
+            db.ingest_spans(vec![s_keep, s_del]).unwrap();
+            assert_eq!(
+                run_del(&db, false, "metadata.region IS NULL AND attrs_string.k = 'x'"),
+                1
+            );
+            let rem: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(rem, vec!["s_keep"]);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 9. Built-in columns filled from `attributes` (`input_text = ''` and
+        //    `guardrail_policy IS NULL`): remove 0 directly and at level 3, 1 at levels 1 and 2
+        //    (flushed & unflushed, DELETE & ALTER).
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                for (where_sql, attr_key, attr_val) in [
+                    ("input_text = ''", "input", "i".repeat(3_000)),
+                    ("guardrail_policy IS NULL", "guardrail_policy", "g".repeat(3_000)),
+                ] {
+                    type ExecCase = (&'static str, i64, fn(&TrajectDb, bool, &str) -> i64);
+                    let cases: [ExecCase; 4] = [
+                        ("direct", 0, |db, alt, w| {
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        }),
+                        ("level_3", 0, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                978,
+                                || {
+                                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                        ("level_1", 1, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                979,
+                                || {
+                                    let _lvl = ApplyLevelScope::enter(1);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                        ("level_2", 1, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                980,
+                                || {
+                                    let _lvl =
+                                        ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                    ];
+                    for (label, expected, exec) in cases {
+                        let dir = test_temp_dir("pre_upg_attrs_str_builtin_cols");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                            .unwrap();
+                        let s1 = make_pre_upgrade_span(
+                            "s1",
+                            1_700_000_001_000_000_000,
+                            vec![(attr_key, JsonValue::String(attr_val.clone()))],
+                            vec![],
+                        );
+                        db.ingest_span(s1).unwrap();
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let deleted = exec(&db, is_alter, where_sql);
+                        assert_eq!(
+                            deleted, expected,
+                            "{where_sql} {label} (flushed={flushed}, alter={is_alter}) deleted mismatch"
+                        );
+                        assert_eq!(
+                            span_count(&db),
+                            1 - expected,
+                            "{where_sql} {label} (flushed={flushed}, alter={is_alter}) remaining mismatch"
+                        );
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+
+        // 10. Original non-empty `input_text()` guard in the second check:
+        //     `attributes.k = 'x' AND input_text = 'hello'` with a long `attrs_string.input`
+        //     removes 1 (flushed & unflushed, DELETE & ALTER), while `attributes['input'] IS NULL`
+        //     on the same span shape still removes 0.
+        let long_input = "i".repeat(3_000);
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("pre_upg_attrs_str_keep_input_text");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                    .unwrap();
+                let mut s1 = make_pre_upgrade_span(
+                    "s1",
+                    1_700_000_001_000_000_000,
+                    vec![("input", JsonValue::String(long_input.clone()))],
+                    vec![("k", JsonValue::String("x".to_string()))],
+                );
+                s1.input_messages = vec![crate::model::span::ChatMessage::new("user", "hello")];
+                db.ingest_span(s1).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                assert_eq!(
+                    run_del(&db, is_alter, "attributes['input'] IS NULL"),
+                    0,
+                    "attributes['input'] IS NULL must still keep span (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(
+                    run_del(&db, is_alter, "attributes.k = 'x' AND input_text = 'hello'"),
+                    1,
+                    "attributes.k = 'x' AND input_text = 'hello' must remove 1 (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(span_count(&db), 0);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     #[test]
     fn added_column_volatile_default_delete_in_log_entry() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_DELETE_ADDED_COLUMNS};
@@ -153585,6 +159180,733 @@ mod tests {
     }
 
     #[test]
+    fn added_column_select_default_in_log_entry_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+
+        let del_sql = "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE environment = 'prod')";
+
+        let open_one_missing_span = |tag: &str, flushed: bool| {
+            let dir = test_temp_dir(tag);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'prod'")
+                .unwrap();
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "missing_env".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                ..Default::default()
+            };
+            db.ingest_spans(vec![sp]).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            (dir, db)
+        };
+
+        // 1. Flushed span without `environment`: levels 1, 2, unstamped -> 0;
+        //    level 3 and standalone migration -> 1; second run -> 0.
+        for (label, expected_first, run) in [
+            (
+                "level_1",
+                0i64,
+                Box::new(|db: &TrajectDb| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 970, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                }) as Box<dyn Fn(&TrajectDb) -> i64>,
+            ),
+            (
+                "level_2",
+                0i64,
+                Box::new(|db: &TrajectDb| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 971, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS - 1);
+                        db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                }),
+            ),
+            (
+                "unstamped_raft",
+                0i64,
+                Box::new(|db: &TrajectDb| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 972, || {
+                        db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                }),
+            ),
+            (
+                "level_3",
+                1i64,
+                Box::new(|db: &TrajectDb| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                        db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                }),
+            ),
+            (
+                "standalone_migration",
+                1i64,
+                Box::new(|db: &TrajectDb| {
+                    let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                    db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+                }),
+            ),
+        ] {
+            let (dir, db) = open_one_missing_span("sel_def_l3_lvl", true);
+            let first = run(&db);
+            assert_eq!(first, expected_first, "{label}: first run deleted mismatch");
+            let remaining = db
+                .query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(remaining, 1 - expected_first, "{label}: remaining mismatch");
+            // Second run removes nothing.
+            let second = run(&db);
+            assert_eq!(second, 0, "{label}: second run must delete 0");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Three stores at level 3 (flushed, unflushed, and one with a `_version` span forcing
+        //    the LWW/row path) delete the exact same spans.
+        let tid = TraceId([0x66; 16]);
+        let sid_none = SpanId(1u64.to_be_bytes());
+        let sid_prod = SpanId(2u64.to_be_bytes());
+        let sid_dev = SpanId(3u64.to_be_bytes());
+        let sid_ver = SpanId(4u64.to_be_bytes());
+        let make_base_spans = || {
+            let s_none = Span {
+                trace_id: tid,
+                span_id: sid_none,
+                name: "none".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                ..Default::default()
+            };
+            let mut s_prod = Span {
+                trace_id: tid,
+                span_id: sid_prod,
+                name: "prod".into(),
+                start_ns: 1_700_000_002_000_000_000,
+                end_ns: 1_700_000_002_000_001_000,
+                ..Default::default()
+            };
+            s_prod
+                .attributes
+                .insert("environment".into(), JsonValue::String("prod".into()));
+            let mut s_dev = Span {
+                trace_id: tid,
+                span_id: sid_dev,
+                name: "dev".into(),
+                start_ns: 1_700_000_003_000_000_000,
+                end_ns: 1_700_000_003_000_001_000,
+                ..Default::default()
+            };
+            s_dev
+                .attributes
+                .insert("environment".into(), JsonValue::String("dev".into()));
+            vec![s_none, s_prod, s_dev]
+        };
+
+        let mut deleted_sets: Vec<Vec<String>> = Vec::new();
+        for (label, flushed, add_versioned_dev) in [
+            ("flushed", true, false),
+            ("unflushed", false, false),
+            ("versioned_row_way", true, true),
+        ] {
+            let dir = test_temp_dir("sel_def_l3_parity");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'prod'")
+                .unwrap();
+            let mut spans = make_base_spans();
+            if add_versioned_dev {
+                let mut s_ver = Span {
+                    trace_id: tid,
+                    span_id: sid_ver,
+                    name: "ver_dev".into(),
+                    start_ns: 1_700_000_004_000_000_000,
+                    end_ns: 1_700_000_004_000_001_000,
+                    ..Default::default()
+                };
+                s_ver
+                    .attributes
+                    .insert("_version".into(), JsonValue::Int(1));
+                s_ver
+                    .attributes
+                    .insert("environment".into(), JsonValue::String("dev".into()));
+                spans.push(s_ver);
+            }
+            db.ingest_spans(spans).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let before_names: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY start_ns ASC")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 974, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
+            });
+            assert_eq!(deleted, 2, "{label}: level 3 must delete missing + explicit prod");
+            let surviving: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY start_ns ASC")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let expected_surviving = if add_versioned_dev {
+                vec!["dev".to_string(), "ver_dev".to_string()]
+            } else {
+                vec!["dev".to_string()]
+            };
+            assert_eq!(
+                surviving, expected_surviving,
+                "{label}: wrong surviving spans at level 3"
+            );
+            let deleted_names: Vec<String> = before_names
+                .into_iter()
+                .filter(|name| !surviving.contains(name))
+                .collect();
+            deleted_sets.push(deleted_names);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(
+            deleted_sets[0],
+            vec!["none".to_string(), "prod".to_string()]
+        );
+        assert_eq!(deleted_sets[0], deleted_sets[1]);
+        assert_eq!(deleted_sets[1], deleted_sets[2]);
+
+        // 3. When a shared-store migration restarts inside a Raft entry whose step is already
+        //    covered by a saved built-in ALTER (`builtin_alter_raft_step_covered() == true`),
+        //    SELECT before that step keeps the pre-level-3 result.
+        {
+            let dir = test_temp_dir("sel_def_l3_step_covered");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "pre_alter".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                ..Default::default()
+            };
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            // Record a built-in ALTER at (shard=0, raft_index=975) so step 0..=saved is covered.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 975, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'prod'")
+                    .unwrap();
+            });
+            // Re-entering raft_index=975 starts at step 0 <= saved_step -> covered -> old result (0).
+            let covered_cnt =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 975, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(
+                        db.builtin_alter_raft_step_covered(),
+                        "expected step 0 of replayed ALTER entry to be covered"
+                    );
+                    db.query("SELECT count() FROM spans WHERE environment = 'prod'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            assert_eq!(
+                covered_cnt, 0,
+                "covered step in replayed entry must keep pre-level-3 result"
+            );
+            // A subsequent entry (raft_index=976) is NOT covered -> new level-3 result (1).
+            let uncovered_cnt =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 976, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(
+                        !db.builtin_alter_raft_step_covered(),
+                        "next raft index must not be covered"
+                    );
+                    db.query("SELECT count() FROM spans WHERE environment = 'prod'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            assert_eq!(
+                uncovered_cnt, 1,
+                "uncovered level-3 entry must apply added-column DEFAULT"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn added_column_plan_hints_in_log_entry_follow_apply_level_and_guards() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+
+        // 1. Renamed column (`billed_cost` -> `cost`, `cost > 10`), level-3 cleared column
+        //    (`cost Float64 DEFAULT 0`, `cost < 1`), and `AddedDefaults` (`project_id DEFAULT 'p1'`,
+        //    `FROM spans s WHERE s.project_id = 'p1'`) on a flushed segment:
+        //    levels 1, 2, unstamped -> 0 (pre-level-3 hints prune the flushed segment);
+        //    level 3 and standalone migration -> 1 (reduced hints scan the flushed segment).
+        for (scenario, setup, del_sqls) in [
+            (
+                "renamed_cost",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+                        .unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_hi".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        cost_usd: 0.0,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    sp.attributes
+                        .insert("billed_cost".into(), JsonValue::Float(25.0));
+                    db.ingest_spans(vec![sp]).unwrap();
+                    db.flush().unwrap();
+                    db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                        .unwrap();
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost > 10)",
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+            (
+                "cleared_cost_l3",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+                        .unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_clr".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        cost_usd: 50.0,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    sp.attributes.insert("cost".into(), JsonValue::Float(50.0));
+                    db.ingest_spans(vec![sp]).unwrap();
+                    db.flush().unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 979, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                        db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+                    });
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1)",
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+            (
+                "default_project_id_alias",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                        .unwrap();
+                    let s_none = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_none".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    let mut s_p2 = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_p2".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_002_000_001_000,
+                        embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    s_p2.attributes
+                        .insert("project_id".into(), JsonValue::String("p2".into()));
+                    db.ingest_spans(vec![s_none, s_p2]).unwrap();
+                    db.flush().unwrap();
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.project_id = 'p1')",
+                    "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.project_id = 'p1' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+        ] {
+            for (sql_idx, del_sql) in del_sqls.iter().enumerate() {
+                for (label, expected, run) in [
+                    (
+                        "level_1",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 980, || {
+                                let _lvl = ApplyLevelScope::enter(1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "level_2",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 981, || {
+                                let _lvl =
+                                    ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS - 1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "unstamped_raft",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 982, || {
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "level_3",
+                        1i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 983, || {
+                                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "standalone_migration",
+                        1i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                            db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                ] {
+                    let dir = test_temp_dir("hint_lvl_gate");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    cfg.auto_sketch_embeddings = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    setup(&db);
+                    let deleted = run(&db, del_sql);
+                    assert_eq!(
+                        deleted, expected,
+                        "{scenario}[{sql_idx}] {label}: deleted count mismatch"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 2. Covered built-in ALTER replay step (`builtin_alter_raft_step_covered() == true`)
+        //    must keep pre-level-3 hints on both standard SELECT and vector ORDER BY.
+        {
+            let dir = test_temp_dir("hint_step_covered");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+                .unwrap();
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_hi".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("billed_cost".into(), JsonValue::Float(25.0));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                    .unwrap();
+            });
+            let cov_cnt =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db.builtin_alter_raft_step_covered());
+                    db.query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            let cov_vec =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db.builtin_alter_raft_step_covered());
+                    db.query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len()
+                });
+            assert_eq!((cov_cnt, cov_vec), (0, 0), "covered step must keep old hints");
+
+            let (uncov_cnt, uncov_vec) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 985, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(!db.builtin_alter_raft_step_covered());
+                    let c = db
+                        .query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v = db
+                        .query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    (c, v)
+                });
+            assert_eq!(
+                (uncov_cnt, uncov_vec),
+                (1, 1),
+                "uncovered level-3 step must reduce hints"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Column cleared at level 1 (`cleared_at_epoch == 0 && cleared_before_ns.is_some()`):
+        //    inside a level-3 log entry nothing changes (0 on both standard and vector ORDER BY),
+        //    while direct queries reduce hints and return 1.
+        {
+            let dir = test_temp_dir("hint_l1_clear");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+                .unwrap();
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_l1".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 50.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            sp.attributes.insert("cost".into(), JsonValue::Float(50.0));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 986, || {
+                let _lvl = ApplyLevelScope::enter(1);
+                db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+            });
+            assert_eq!(
+                db.spans_clear_modes().unwrap().get("cost"),
+                Some(&crate::engine::SpansClearMode::Level1Timestamp),
+                "expected level-1 timestamp clear mode"
+            );
+
+            let (log_cnt, log_vec, log_del) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 987, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    let c = db
+                        .query("SELECT count() FROM spans WHERE cost < 1")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v = db
+                        .query("SELECT name FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    let d = db
+                        .query("DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1)")
+                        .unwrap()
+                        .rows[0][1]
+                        .as_i64()
+                        .unwrap();
+                    (c, v, d)
+                });
+            assert_eq!(
+                (log_cnt, log_vec, log_del),
+                (0, 0, 0),
+                "column cleared at level 1 must not change hints inside a log entry"
+            );
+
+            let dir_cnt = db
+                .query("SELECT count() FROM spans WHERE cost < 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let dir_vec = db
+                .query("SELECT name FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                .unwrap()
+                .rows
+                .len();
+            assert_eq!(
+                (dir_cnt, dir_vec),
+                (1, 1),
+                "direct query must still reduce hints for level-1 cleared column"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 4. Changing (volatile) DEFAULT in `WHERE`: inside a level-3 log entry nothing changes
+        //    (both for a renamed/cleared column with volatile DEFAULT and when another column with
+        //    volatile DEFAULT appears in the same WHERE), while direct queries reduce hints and
+        //    unrelated volatile columns NOT in WHERE do not block reduction.
+        {
+            let dir = test_temp_dir("hint_volatile_def");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64 DEFAULT now()")
+                .unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()")
+                .unwrap();
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_vol".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            s1.attributes
+                .insert("billed_cost".into(), JsonValue::Float(25.0));
+            s1.attributes
+                .insert("rid".into(), JsonValue::String("fixed-rid".into()));
+            let mut s2 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_p2".into(),
+                start_ns: 1_700_000_002_000_000_000,
+                end_ns: 1_700_000_002_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            s2.attributes
+                .insert("project_id".into(), JsonValue::String("p2".into()));
+            db.ingest_spans(vec![s1, s2]).unwrap();
+            db.flush().unwrap();
+            db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                .unwrap();
+
+            let (vol_cost_cnt, vol_cost_vec, vol_combo_cnt, clean_proj_cnt) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 988, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    let c1 = db
+                        .query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v1 = db
+                        .query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    let c2 = db
+                        .query("SELECT count() FROM spans WHERE project_id = 'p1' AND rid = 'fixed-rid'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let c3 = db
+                        .query("SELECT count() FROM spans WHERE project_id = 'p1'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    (c1, v1, c2, c3)
+                });
+            assert_eq!(
+                (vol_cost_cnt, vol_cost_vec),
+                (0, 0),
+                "volatile DEFAULT on renamed cost must keep hints unchanged inside log entry"
+            );
+            assert_eq!(
+                vol_combo_cnt, 0,
+                "volatile DEFAULT column `rid` in WHERE must keep hints unchanged inside log entry"
+            );
+            assert_eq!(
+                clean_proj_cnt, 1,
+                "unrelated volatile columns NOT in WHERE must not block hint reduction"
+            );
+
+            assert_eq!(
+                db.query("SELECT count() FROM spans WHERE cost > 10")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct query must reduce hints for renamed volatile-default column"
+            );
+            assert_eq!(
+                db.query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                    .unwrap()
+                    .rows
+                    .len(),
+                1,
+                "direct vector query must reduce hints for renamed volatile-default column"
+            );
+            assert_eq!(
+                db.query("SELECT count() FROM spans WHERE project_id = 'p1' AND rid = 'fixed-rid'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct query with volatile rid + defaulted project_id must reduce hints"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn attr_map_key_and_span_attr_value_rules() {
         let base_row = span_to_row(&Span::default());
         assert_eq!(attr_map_key("attrs_string.region", &base_row), Some("region"));
@@ -153616,10 +159938,41 @@ mod tests {
         assert_eq!(attr_map_key("attrs_string.", &base_row), None);
         assert_eq!(attr_map_key("attrs_string.*", &base_row), None);
 
-        // When a row has a column named `attrs_number`, `attrs_number.<key>` stays a row path.
+        // On spans, row keys named `attrs_string`, `attrs_number`, or `attrs_bool` (alone or
+        // qualified with a spans table/alias prefix) come from ADD COLUMN and do not disable
+        // `attr_map_key`, nor does `<alias>.attributes` alongside `<alias>.span_id`. Other custom
+        // row columns still disable it.
         let mut custom_row = base_row.clone();
+        custom_row.insert("attrs_string".into(), JsonValue::Object(BTreeMap::new()));
         custom_row.insert("attrs_number".into(), JsonValue::Object(BTreeMap::new()));
-        assert_eq!(attr_map_key("attrs_number.score", &custom_row), None);
+        custom_row.insert("attrs_bool".into(), JsonValue::Object(BTreeMap::new()));
+        custom_row.insert("custom_payload".into(), JsonValue::Object(BTreeMap::new()));
+        assert_eq!(
+            attr_map_key("attrs_number.score", &custom_row),
+            Some("score")
+        );
+        assert_eq!(
+            attr_map_key("attrs_string.region", &custom_row),
+            Some("region")
+        );
+        assert_eq!(attr_map_key("attrs_bool.ok", &custom_row), Some("ok"));
+        assert_eq!(
+            attr_map_key("custom_payload.attrs_string.region", &custom_row),
+            None
+        );
+
+        let mut qual_row = custom_row.clone();
+        qual_row.insert("s.span_id".into(), JsonValue::String("0001".into()));
+        qual_row.insert("s.attributes".into(), JsonValue::Object(BTreeMap::new()));
+        qual_row.insert("s.attrs_string".into(), JsonValue::Object(BTreeMap::new()));
+        assert_eq!(
+            attr_map_key("s.attrs_string.region", &qual_row),
+            Some("region")
+        );
+        assert_eq!(
+            attr_map_key("s.attributes.region", &qual_row),
+            Some("region")
+        );
 
         // Added span extension columns named `attrs_string`, `attrs_number`, `attrs_bool` (such as
         // from the ClickHouse v2 schema or `ALTER TABLE spans ADD COLUMN attrs_string ...`) must
@@ -153709,6 +160062,389 @@ mod tests {
         );
         assert_eq!(span_attr_value(&attrs, "$missing.0"), None);
         assert_eq!(span_attr_value(&attrs, "a.b.c"), Some(&JsonValue::Int(2)));
+    }
+
+    #[test]
+    fn attr_map_between_custom_table_unchanged_at_level_2_and_direct() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        for flushed in [false, true] {
+            for at_level_2 in [false, true] {
+                let dir = test_temp_dir("attr_map_between_custom_tbl");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query(
+                    "CREATE TABLE t (id Int64, finished_at Nullable(DateTime64(3)), created_at DateTime) ENGINE = MergeTree ORDER BY id",
+                )
+                .unwrap();
+                db.query("INSERT INTO t VALUES (1, NULL, 1700000100)")
+                    .unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+
+                // Pre-PR behavior (`eval_between` with `row = None` for non-attr-map expressions):
+                // `expr_temporal_type` picks `finished_at`'s `DateTime64(3)` type rather than
+                // resolving the row's `NULL` branch to `created_at`'s `DateTime` type.
+                let run_del = || {
+                    db.query(
+                        "DELETE FROM t WHERE coalesce(finished_at, created_at) BETWEEN 1700000000 AND 1700086400",
+                    )
+                    .unwrap()
+                    .rows[0][1]
+                        .as_i64()
+                        .unwrap()
+                };
+                let deleted = if at_level_2 {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 970, || {
+                        let _lvl = ApplyLevelScope::enter(2);
+                        run_del()
+                    })
+                } else {
+                    run_del()
+                };
+                assert_eq!(
+                    deleted, 0,
+                    "custom-table COALESCE BETWEEN DELETE must match pre-PR behavior (flushed={flushed}, level2={at_level_2})"
+                );
+                assert_eq!(
+                    db.query("SELECT count() FROM t").unwrap().rows[0][0].as_i64(),
+                    Some(1),
+                    "custom-table row must remain (flushed={flushed}, level2={at_level_2})"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn attr_map_cmp_cache_pointer_key_and_correlated_subquery() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CompileCounterGuard;
+        impl Drop for CompileCounterGuard {
+            fn drop(&mut self) {
+                ATTR_MAP_CMP_COMPILE_COUNTER.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        ATTR_MAP_CMP_COMPILE_COUNTER.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&counter));
+        });
+        let _guard = CompileCounterGuard;
+
+        // 1. 1,000 rows + IN list evaluated on whole rows compiles exactly one predicate pair.
+        let dir = test_temp_dir("attr_map_cmp_cache_1k");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut spans = Vec::with_capacity(1_000);
+        for i in 0..1_000u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("row_{i}"),
+                start_ns: 1_790_000_000_000_000_000 + i * 1_000_000,
+                end_ns: 1_790_000_000_001_000_000 + i * 1_000_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("k".into(), JsonValue::String(format!("v{i}")));
+            spans.push(sp);
+        }
+        db.ingest_spans(spans.clone()).unwrap();
+        // Send one duplicate span so LWW dedup forces whole-row evaluation on all 1,000 rows.
+        db.ingest_spans(vec![spans[0].clone()]).unwrap();
+
+        let in_items = (0..50)
+            .map(|i| format!("'v{}'", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // (a) `SELECT count() ... WHERE attrs_string.k IN (...)` on 1,000 whole rows (LWW dedup):
+        let sql_count = format!("SELECT count() FROM spans WHERE attrs_string.k IN ({in_items})");
+        counter.store(0, AtomicOrdering::SeqCst);
+        let cnt = db.query(&sql_count).unwrap().rows[0][0].as_i64().unwrap();
+        assert_eq!(cnt, 50, "1,000 rows IN list count()");
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            1,
+            "1,000 rows + IN list count() must compile exactly 1 predicate pair"
+        );
+
+        // (b) Whole-row SELECT with binary comparison on 1,000 rows compiles 1 pair:
+        let sql_bin = "SELECT count() FROM spans WHERE attrs_string.k = 'v420'";
+        counter.store(0, AtomicOrdering::SeqCst);
+        let bin_cnt = db.query(sql_bin).unwrap().rows[0][0].as_i64().unwrap();
+        assert_eq!(bin_cnt, 1, "1,000 rows binary eq count()");
+        assert_eq!(
+            counter.load(AtomicOrdering::SeqCst),
+            1,
+            "1,000 rows + binary eq must compile exactly 1 predicate pair"
+        );
+
+        // 2. Correlated subquery with changing outer values returns the exact right rows.
+        db.query("CREATE TABLE targets (id Int64, want String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO targets VALUES (1, 'v0'), (2, 'v10'), (3, 'v999'), (4, 'missing')",
+        )
+        .unwrap();
+        let corr_res = db
+            .query(
+                "SELECT id, (SELECT count() FROM spans WHERE attrs_string.k = targets.want AND lower(name) != '') \
+                 FROM targets ORDER BY id",
+            )
+            .unwrap();
+        assert_eq!(
+            corr_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(1)],
+                vec![JsonValue::Int(2), JsonValue::Int(1)],
+                vec![JsonValue::Int(3), JsonValue::Int(1)],
+                vec![JsonValue::Int(4), JsonValue::Int(0)],
+            ],
+            "correlated subquery with changing outer values must return exact counts"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Direct in-place address reuse check across binary, IN list, and BETWEEN:
+        //    mutating operands at the exact same address must never reuse a stale cached pair.
+        let attr_maps = AttrMapEvalState::default();
+        let ctx = EvalContext::default();
+        let mut row = span_default_row().clone();
+        row.insert(
+            "attributes".into(),
+            JsonValue::Object(BTreeMap::from([
+                ("k".into(), JsonValue::String("beta".into())),
+                ("n".into(), JsonValue::Int(15)),
+            ])),
+        );
+
+        // Binary at fixed addresses
+        counter.store(0, AtomicOrdering::SeqCst);
+        let lhs = Expr::Column("attrs_string.k".into());
+        let mut rhs = Expr::Literal(Literal::Str("alpha".into()));
+        let lv = JsonValue::String("beta".into());
+        let rv_alpha = JsonValue::String("alpha".into());
+        let rv_beta = JsonValue::String("beta".into());
+        assert_eq!(
+            eval_attr_map_binary(&lhs, BinOp::Eq, &rhs, &lv, &rv_alpha, &row, &attr_maps, &ctx),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(
+            eval_attr_map_binary(&lhs, BinOp::Eq, &rhs, &lv, &rv_alpha, &row, &attr_maps, &ctx),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 1);
+        rhs = Expr::Literal(Literal::Str("beta".into()));
+        assert_eq!(
+            eval_attr_map_binary(&lhs, BinOp::Eq, &rhs, &lv, &rv_beta, &row, &attr_maps, &ctx),
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 2);
+
+        // IN list at fixed Vec buffer address
+        let mut list = vec![Literal::Str("alpha".into()), Literal::Str("gamma".into())];
+        assert_eq!(
+            eval_attr_map_in_list("attrs_string.k", &lhs, &list, false, &lv, &attr_maps, &ctx),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(
+            eval_attr_map_in_list("attrs_string.k", &lhs, &list, false, &lv, &attr_maps, &ctx),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 3);
+        list[0] = Literal::Str("beta".into());
+        assert_eq!(
+            eval_attr_map_in_list("attrs_string.k", &lhs, &list, false, &lv, &attr_maps, &ctx),
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 4);
+
+        // BETWEEN at fixed addresses
+        let num_col = Expr::Column("attrs_number.n".into());
+        let mut low = Expr::Literal(Literal::Int(1));
+        let mut high = Expr::Literal(Literal::Int(10));
+        let nv = JsonValue::Int(15);
+        assert_eq!(
+            eval_attr_map_between(
+                "attrs_number.n",
+                &num_col,
+                &low,
+                &high,
+                false,
+                &nv,
+                &attr_maps,
+                &ctx,
+            ),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 5);
+        low = Expr::Literal(Literal::Int(10));
+        high = Expr::Literal(Literal::Int(20));
+        assert_eq!(
+            eval_attr_map_between(
+                "attrs_number.n",
+                &num_col,
+                &low,
+                &high,
+                false,
+                &nv,
+                &attr_maps,
+                &ctx,
+            ),
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), 6);
+    }
+
+    #[test]
+    fn attr_map_log_entry_select_ignores_added_col_long_text() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let ddl = include_str!("../../tests/fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+        let long_note = "a".repeat(3_000);
+        let trace = "4a5b6c7d8e9f40a1b2c3d4e5f6a7b8c9";
+        let span_row = format!(
+            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60099","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
+        );
+
+        let mut stored_pairs = Vec::new();
+        for dedup in [false, true] {
+            let dir = test_temp_dir("attr_map_log_entry_long_text");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            for stmt in crate::storage::migrations::split_sql_statements(ddl) {
+                db.query_as_role_clickhouse_dialect(&stmt, None)
+                    .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}\nSQL: {stmt}"));
+            }
+            db.query("CREATE TABLE res (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO res VALUES (1, -1)").unwrap();
+
+            // Simulate pre-level-3 spans whose long `attrs_string.note` was pruned from
+            // `Span.attributes` and stored only in the added `attrs_string` column (#464 retains
+            // `attrs_string` keys in `Span.attributes` at level 3 / direct HTTP ingest).
+            let ingest_pre_l3 = |db: &TrajectDb| {
+                let raw = crate::codec::json::parse(&span_row).unwrap();
+                let mut sp = Span::from_json(&raw).unwrap();
+                let _l2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                let exts = db.builtin_table_extensions("spans");
+                crate::server::routes::apply_span_builtin_extensions_with_exts(&exts, &raw, &mut sp);
+                db.ingest_spans(vec![sp]).unwrap();
+                db.flush().unwrap();
+            };
+            ingest_pre_l3(&db);
+            if dedup {
+                ingest_pre_l3(&db);
+            }
+
+            // Inside a level-3 cluster log entry, SELECT must NOT read the added column so
+            // dedup-on (whole-row) and dedup-off (scan) produce the exact same number for both
+            // `UPDATE ... (SELECT ... FROM spans AS s WHERE s.attrs_string.note IS NULL)` and
+            // unqualified `SELECT count() FROM spans WHERE attrs_string.note IS NULL`.
+            let log_entry_unqual = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                980,
+                || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    db.query(
+                        "UPDATE res SET n = (SELECT count() FROM spans AS s WHERE s.attrs_string.note IS NULL) WHERE id = 1",
+                    )
+                    .unwrap();
+                    db.query("SELECT count() FROM spans WHERE attrs_string.note IS NULL")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                },
+            );
+            let stored_upd = db
+                .query("SELECT n FROM res WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            stored_pairs.push((stored_upd, log_entry_unqual));
+
+            // Direct SELECT outside a log entry still finds the span's 3,000-char text.
+            let direct = db
+                .query("SELECT attrs_string.note FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                direct, long_note,
+                "direct SELECT attrs_string.note must still return full long text (dedup={dedup})"
+            );
+            let direct_aliased = db
+                .query("SELECT s.attrs_string.note FROM spans AS s")
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                direct_aliased, long_note,
+                "direct SELECT s.attrs_string.note must still return full long text (dedup={dedup})"
+            );
+
+            // Non-hydrated top-key evaluation (`span_hydrated = false`) over the flushed
+            // CDC-interned `attrs_string` column: falls back when `fallback_path` is Some and
+            // returns NULL when `fallback_path` is None (log-entry mode).
+            if !dedup {
+                let exts = db.builtin_table_extensions("spans");
+                let guard = db.inner.read().unwrap();
+                let merkle_handle = guard.merkle.read_handle();
+                let seg = guard.columnar.segments.first().expect("flushed segment");
+                let raw_sp = seg
+                    .read_all_spans()
+                    .expect("read spans")
+                    .into_iter()
+                    .next()
+                    .expect("span");
+                let row = span_to_row_with_exts(&raw_sp, &exts);
+                let qctx = QueryExecutionContext::default();
+                let with_fallback = eval_span_top_key_attr(
+                    &row,
+                    "note",
+                    Some("attrs_string"),
+                    false,
+                    &merkle_handle,
+                    &qctx,
+                )
+                .unwrap();
+                assert_eq!(
+                    with_fallback,
+                    JsonValue::String(long_note.clone()),
+                    "non-hydrated eval_span_top_key_attr must hydrate and return added-col long text"
+                );
+                let without_fallback =
+                    eval_span_top_key_attr(&row, "note", None, false, &merkle_handle, &qctx)
+                        .unwrap();
+                assert_eq!(
+                    without_fallback,
+                    JsonValue::Null,
+                    "eval_span_top_key_attr without fallback_path must return NULL"
+                );
+            }
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(
+            stored_pairs[0], stored_pairs[1],
+            "level-3 log-entry UPDATE/INSERT must store identical counts with dedup off vs on: {stored_pairs:?}"
+        );
+        assert_eq!(stored_pairs[0], (1, 1));
     }
 
     #[test]
@@ -154047,6 +160783,7 @@ mod tests {
             }
         }
     }
+
 
 
     #[test]
@@ -154636,6 +161373,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&flushed_dir);
         let _ = std::fs::remove_dir_all(&unflushed_dir);
     }
+
 
     #[test]
     fn select_item_position_handles_wildcard_layouts() {
@@ -164843,6 +171581,294 @@ mod tests {
     }
 
     #[test]
+    fn delete_with_limit_by_attribute_name_subquery_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE,
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE name IN (            SELECT s.name FROM spans s ORDER BY s.name LIMIT 1 BY s.attributes.status        )";
+
+        let run_case = |label: &str, flushed: bool, level: Option<u32>, expected_remaining: &[&str]| {
+            let dir = test_temp_dir(&format!("del_lb_attr_{label}_{flushed}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+            for (idx, (name, attr_status)) in [("n1", "a"), ("n2", "a"), ("n3", "b")].into_iter().enumerate() {
+                let mut sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: SpanStatus::Ok,
+                    start_ns: base_ns + (idx as u64) * 1_000_000,
+                    end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("status".into(), JsonValue::String(attr_status.into()));
+                sp.attributes
+                    .insert("team".into(), JsonValue::String(attr_status.into()));
+                db.ingest_span(sp).unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+            }
+            match level {
+                None => {
+                    db.query(delete_sql).unwrap();
+                }
+                Some(lvl) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950 + lvl as u64, || {
+                        let _lvl = ApplyLevelScope::enter(lvl);
+                        db.query(delete_sql).unwrap();
+                    });
+                }
+            }
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let want: Vec<String> = expected_remaining.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                remaining, want,
+                "{label} (flushed={flushed}): unexpected remaining spans after DELETE"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        for flushed in [false, true] {
+            // Levels 1 and 2 preserve prior behaviour: subquery returns only n1, so DELETE
+            // removes n1 and leaves n2, n3.
+            run_case("level1", flushed, Some(APPLY_LEVEL_MIN), &["n2", "n3"]);
+            run_case("level2", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1), &["n2", "n3"]);
+            // Level 3 and direct execution resolve s.attributes.status: subquery returns n1 and
+            // n3, so DELETE removes both and leaves only n2.
+            run_case("level3", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE), &["n2"]);
+            run_case("direct", flushed, None, &["n2"]);
+        }
+    }
+
+    #[test]
+    fn delete_with_limit_by_flushed_output_text_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE,
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE name IN (SELECT name FROM spans ORDER BY name LIMIT 1 BY output_text)";
+
+        let run_case = |label: &str, level: Option<u32>, expected_remaining: &[&str]| {
+            let dir = test_temp_dir(&format!("del_lb_out_{label}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+            for (idx, (name, out_txt)) in [("n1", "out_a"), ("n2", "out_a"), ("n3", "out_b")]
+                .into_iter()
+                .enumerate()
+            {
+                let sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: SpanStatus::Ok,
+                    output_text: out_txt.into(),
+                    start_ns: base_ns + (idx as u64) * 1_000_000,
+                    end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                    ..Span::default()
+                };
+                db.ingest_span(sp).unwrap();
+            }
+            db.flush().unwrap();
+            match level {
+                None => {
+                    db.query(delete_sql).unwrap();
+                }
+                Some(lvl) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        970 + lvl as u64,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(lvl);
+                            db.query(delete_sql).unwrap();
+                        },
+                    );
+                }
+            }
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let want: Vec<String> = expected_remaining.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                remaining, want,
+                "{label}: unexpected remaining spans after flushed output_text LIMIT BY DELETE"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // At levels 1 and 2, LIMIT BY payload hydration stays off: flushed output_text is not
+        // hydrated for the subquery, so only n1 is deleted and n2, n3 remain.
+        run_case("level1", Some(APPLY_LEVEL_MIN), &["n2", "n3"]);
+        run_case("level2", Some(LEVEL_DERIVED_JSON_NO_MERGE - 1), &["n2", "n3"]);
+        // At level 3 and direct execution, flushed output_text is hydrated, deleting n1 and n3.
+        run_case("level3", Some(LEVEL_DERIVED_JSON_NO_MERGE), &["n2"]);
+        run_case("direct", None, &["n2"]);
+    }
+
+    #[test]
+    fn limit_by_select_alias_dot_path_direct_and_apply_levels() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE};
+
+        let dir = test_temp_dir("lb_select_alias_dot_path");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let base_ns: u64 = 1_700_000_000_000_000_000;
+        for (idx, (name, user, meta_status, svc, env)) in [
+            ("n1", "u1", "a", "svc_a", "prod"),
+            ("n2", "u1", "a", "svc_a", "prod"),
+            ("n3", "u2", "b", "svc_b", "staging"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                model: "m1".into(),
+                status: SpanStatus::Ok,
+                start_ns: base_ns + (idx as u64) * 1_000_000,
+                end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                ..Span::default()
+            };
+            let mut meta = BTreeMap::new();
+            meta.insert("user".into(), JsonValue::String(user.into()));
+            meta.insert("status".into(), JsonValue::String(meta_status.into()));
+            sp.attributes.insert("meta".into(), JsonValue::Object(meta));
+            sp.attributes
+                .insert("service_name".into(), JsonValue::String(svc.into()));
+            sp.attributes
+                .insert("environment".into(), JsonValue::String(env.into()));
+            db.ingest_span(sp).unwrap();
+        }
+        // Span without `meta` (built-in status is OK, model is m1).
+        let mut sp_missing = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "n4".into(),
+            model: "m1".into(),
+            status: SpanStatus::Ok,
+            start_ns: base_ns + 3_000_000,
+            end_ns: base_ns + 3_500_000,
+            ..Span::default()
+        };
+        sp_missing
+            .attributes
+            .insert("service_name".into(), JsonValue::String("svc_b".into()));
+        sp_missing
+            .attributes
+            .insert("environment".into(), JsonValue::String("staging".into()));
+        db.ingest_span(sp_missing).unwrap();
+
+        let query_names = |sql: &str, level: Option<u32>| -> Vec<String> {
+            let res = match level {
+                None => db.query(sql).unwrap(),
+                Some(lvl) => {
+                    let mut out = None;
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        980 + lvl as u64,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(lvl);
+                            out = Some(db.query(sql).unwrap());
+                        },
+                    );
+                    out.unwrap()
+                }
+            };
+            res.rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let sql_user = "SELECT name, attributes.meta AS model FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY model.user";
+        let sql_status = "SELECT name, attributes.meta AS model FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY model.status";
+        let sql_status_with_missing = "SELECT name, attributes.meta AS model FROM spans ORDER BY name LIMIT 1 BY model.status";
+        let sql_alias_only = "SELECT name, attributes.meta AS m FROM spans ORDER BY name LIMIT 1 BY m.status";
+        let sql_svc = "SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY service_name";
+        let sql_env = "SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY environment";
+
+        for phase in ["in_memory", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            // Path below SELECT alias `model` resolves via projected row directly, at level 3, and at level 2.
+            assert_eq!(query_names(sql_user, None), vec!["n1", "n3"], "{phase}: direct model.user");
+            assert_eq!(
+                query_names(sql_user, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3"],
+                "{phase}: level3 model.user"
+            );
+            assert_eq!(
+                query_names(sql_user, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1)),
+                vec!["n1", "n3"],
+                "{phase}: level2 model.user"
+            );
+
+            // When the nested key collides with built-in `status`, level 2 keeps short-name
+            // fallback (1 row), while level 3 and direct resolve the full projected path and
+            // never fall back to short `status`.
+            assert_eq!(
+                query_names(sql_status, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1)),
+                vec!["n1"],
+                "{phase}: level2 model.status keeps short-name fallback"
+            );
+            assert_eq!(
+                query_names(sql_status, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3"],
+                "{phase}: level3 model.status"
+            );
+            assert_eq!(
+                query_names(sql_status, None),
+                vec!["n1", "n3"],
+                "{phase}: direct model.status"
+            );
+            assert_eq!(
+                query_names(sql_status_with_missing, None),
+                vec!["n1", "n3", "n4"],
+                "{phase}: direct model.status with missing meta"
+            );
+            assert_eq!(
+                query_names(sql_status_with_missing, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3", "n4"],
+                "{phase}: level3 model.status with missing meta"
+            );
+            assert_eq!(
+                query_names(sql_alias_only, None),
+                vec!["n1", "n3", "n4"],
+                "{phase}: direct alias-only m.status with missing meta"
+            );
+
+            // Promoted fast-path columns (`service_name`, `environment`) evaluate identically.
+            assert_eq!(query_names(sql_svc, None), vec!["n1", "n3"], "{phase}: service_name");
+            assert_eq!(query_names(sql_env, None), vec!["n1", "n3"], "{phase}: environment");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn totypename_legacy_deep_sum_preserved_under_replicated_apply() {
         let dir = test_temp_dir("totypename_legacy_deep_sum");
         let mut cfg = DbConfig::new(&dir);
@@ -169415,6 +176441,303 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+    }
+
+    #[test]
+    fn test_group_key_memory_disk_parity_and_apply_levels() {
+        let seed_payments = |db: &TrajectDb| {
+            db.query("CREATE TABLE payments (team String, amount Int64) ENGINE = MergeTree ORDER BY team")
+                .unwrap();
+            let mut values = Vec::with_capacity(40);
+            values.extend(std::iter::repeat_n("('a', 60)", 2));
+            values.extend(std::iter::repeat_n("('b', 150)", 38));
+            let insert_sql = format!(
+                "INSERT INTO payments (team, amount) VALUES {}",
+                values.join(", ")
+            );
+            db.query(&insert_sql).unwrap();
+        };
+
+        let q1 = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big HAVING big";
+        let q2 = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 ORDER BY CASE WHEN amount > 100 THEN 0 ELSE 1 END, team LIMIT 1";
+        let q3 = "SELECT team, sum(amount) AS amount, amount > 100 AS big FROM payments GROUP BY team, amount > 100";
+        let q1_order_case = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big ORDER BY CASE WHEN big THEN 0 ELSE 1 END, team LIMIT 1";
+        let q2_having_not = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 HAVING NOT (amount > 100)";
+        let q2_having_and = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 HAVING amount > 100 AND count(*) > 1";
+        let ctrl_len_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, length(team) HAVING amount > 100";
+        let ctrl_case_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 HAVING amount > 100";
+        let ctrl_case_order = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 ORDER BY amount > 100 DESC, team LIMIT 1";
+        let q_ci_order = "SELECT team, count(*) AS n FROM payments GROUP BY team, amount > 100 ORDER BY Amount > 100 DESC, team LIMIT 1";
+        let mem_limit = Some(1usize << 30);
+
+        for spill_limit in [mem_limit, Some(1usize)] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_group_key_mem_disk_{:?}_{}",
+                spill_limit,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.query_spill_threshold_bytes = spill_limit;
+            let db = TrajectDb::open(cfg).unwrap();
+            seed_payments(&db);
+
+            // Query 1: HAVING on derived computed group key `big` (`amount > 100`)
+            let r1 = db.query(q1).unwrap();
+            let teams1: Vec<&str> = r1.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(teams1, vec!["b"], "q1 spill={spill_limit:?}: {:?}", r1.rows);
+            assert_eq!(r1.rows[0][1].as_i64(), Some(5700));
+
+            // Query 2: ORDER BY CASE WHEN amount > 100 THEN 0 ELSE 1 END, team LIMIT 1
+            let r2 = db.query(q2).unwrap();
+            assert_eq!(r2.rows.len(), 1, "q2 spill={spill_limit:?}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][0].as_str(), Some("b"), "q2 spill={spill_limit:?}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][1].as_i64(), Some(5700));
+
+            // Query 3: later SELECT item `amount > 100 AS big` after `sum(amount) AS amount`
+            let r3 = db.query(q3).unwrap();
+            let mut rows3: Vec<(String, i64, bool)> = r3
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap().to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            rows3.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                rows3,
+                vec![("a".to_string(), 120, false), ("b".to_string(), 5700, true)],
+                "q3 spill={spill_limit:?}: {rows3:?}"
+            );
+
+            // Query 1 with ORDER BY CASE WHEN big THEN 0 ELSE 1 END, team LIMIT 1
+            let r1_ob = db.query(q1_order_case).unwrap();
+            assert_eq!(r1_ob.rows.len(), 1, "q1_order_case spill={spill_limit:?}: {:?}", r1_ob.rows);
+            assert_eq!(
+                r1_ob.rows[0][0].as_str(),
+                Some("b"),
+                "q1_order_case spill={spill_limit:?}: {:?}",
+                r1_ob.rows
+            );
+            assert_eq!(r1_ob.rows[0][1].as_i64(), Some(5700));
+
+            // Query 2 without ORDER BY/LIMIT: HAVING NOT (amount > 100) -> a
+            let r2_not = db.query(q2_having_not).unwrap();
+            let teams2_not: Vec<&str> = r2_not.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                teams2_not,
+                vec!["a"],
+                "q2_having_not spill={spill_limit:?}: {:?}",
+                r2_not.rows
+            );
+            assert_eq!(r2_not.rows[0][1].as_i64(), Some(120));
+
+            // Query 2 without ORDER BY/LIMIT: HAVING amount > 100 AND count(*) > 1 -> b
+            let r2_and = db.query(q2_having_and).unwrap();
+            let teams2_and: Vec<&str> = r2_and.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                teams2_and,
+                vec!["b"],
+                "q2_having_and spill={spill_limit:?}: {:?}",
+                r2_and.rows
+            );
+            assert_eq!(r2_and.rows[0][1].as_i64(), Some(5700));
+
+            // Unchanged controls
+            let rc1 = db.query(ctrl_len_having).unwrap();
+            let mut tc1: Vec<&str> = rc1.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            tc1.sort_unstable();
+            assert_eq!(tc1, vec!["a", "b"], "ctrl_len_having spill={spill_limit:?}: {:?}", rc1.rows);
+
+            let rc2 = db.query(ctrl_case_having).unwrap();
+            let mut tc2: Vec<&str> = rc2.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            tc2.sort_unstable();
+            assert_eq!(tc2, vec!["a", "b"], "ctrl_case_having spill={spill_limit:?}: {:?}", rc2.rows);
+
+            let rc3 = db.query(ctrl_case_order).unwrap();
+            assert_eq!(rc3.rows.len(), 1, "ctrl_case_order spill={spill_limit:?}: {:?}", rc3.rows);
+            assert_eq!(
+                rc3.rows[0][0].as_str(),
+                Some("a"),
+                "ctrl_case_order spill={spill_limit:?}: {:?}",
+                rc3.rows
+            );
+
+            let r_ci_ob = db.query(q_ci_order).unwrap();
+            assert_eq!(r_ci_ob.rows.len(), 1, "q_ci_order spill={spill_limit:?}: {:?}", r_ci_ob.rows);
+            assert_eq!(
+                r_ci_ob.rows[0][0].as_str(),
+                Some("b"),
+                "q_ci_order spill={spill_limit:?}: {:?}",
+                r_ci_ob.rows
+            );
+
+            // Preserve grouping context and Date comparison types when HAVING rebinds an output alias
+            db.query("CREATE TABLE dated_events (team String, d Date, ts DateTime64(9)) ENGINE = MergeTree ORDER BY team")
+                .unwrap();
+            db.query(
+                "INSERT INTO dated_events (team, d, ts) VALUES \
+                 ('a', '2025-01-01', '2026-01-01 00:00:00'), \
+                 ('a', '2025-01-01', '2026-01-02 00:00:00'), \
+                 ('b', '2025-09-01', '2026-01-01 00:00:00')",
+            )
+            .unwrap();
+            let r_date = db
+                .query("SELECT team, max(ts) AS d FROM dated_events GROUP BY team, d > '2025-06-01' HAVING d > '2025-06-01'")
+                .unwrap();
+            let date_teams: Vec<&str> = r_date.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                date_teams,
+                vec!["b"],
+                "Date group key must evaluate with grouping context (spill={spill_limit:?}): {:?}",
+                r_date.rows
+            );
+            let r_todate = db
+                .query("SELECT team, max(ts) AS d FROM dated_events GROUP BY team, toDate(d) HAVING toDate(d) > '2025-06-01'")
+                .unwrap();
+            let todate_teams: Vec<&str> = r_todate.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                todate_teams,
+                vec!["b"],
+                "Computed Date group key comparison must keep Date typing (spill={spill_limit:?}): {:?}",
+                r_todate.rows
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Query 4 as a replicated log entry across levels 1, 2, 3 (and direct) in memory and on disk:
+        // - Levels 1 and 2 delete `a` and `b` in memory (leaving []), only `b` on disk (leaving ["a"]).
+        // - Level 3 and direct delete only `b` in both memory and disk (leaving ["a"]).
+        let q4_delete = format!("DELETE FROM victims WHERE v IN (SELECT team FROM ({q1}) t)");
+        for spill_limit in [mem_limit, Some(1usize)] {
+            for mode in [None, Some(1u32), Some(2u32), Some(3u32)] {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_group_key_del_{:?}_{:?}_{}",
+                    spill_limit,
+                    mode,
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut cfg = DbConfig::new(&dir);
+                cfg.query_spill_threshold_bytes = spill_limit;
+                let db = TrajectDb::open(cfg).unwrap();
+                seed_payments(&db);
+                db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO victims (v) VALUES ('a'), ('b')")
+                    .unwrap();
+
+                match mode {
+                    None => {
+                        db.query(&q4_delete).unwrap();
+                    }
+                    Some(level) => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            700 + u64::from(level),
+                            || {
+                                let _guard =
+                                    crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                                db.query(&q4_delete).unwrap();
+                            },
+                        );
+                    }
+                }
+
+                let rem = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+                let remaining: Vec<&str> = rem.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+                let expected: Vec<&str> = match (spill_limit == mem_limit, mode) {
+                    (true, Some(1) | Some(2)) => vec![],
+                    _ => vec!["a"],
+                };
+                assert_eq!(
+                    remaining, expected,
+                    "q4 DELETE spill={spill_limit:?}, mode={mode:?}: expected {expected:?}, got {remaining:?}"
+                );
+
+                // Level-3 DELETE subquery with mixed-case ORDER BY group key removes `b` in both memory and disk.
+                if mode == Some(3u32) {
+                    let q_ci_del = format!("DELETE FROM victims_ci WHERE v IN (SELECT team FROM ({q_ci_order}) t)");
+                    db.query("CREATE TABLE victims_ci (v String) ENGINE = MergeTree ORDER BY v")
+                        .unwrap();
+                    db.query("INSERT INTO victims_ci (v) VALUES ('a'), ('b')")
+                        .unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 799, || {
+                        let _guard = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+                        db.query(&q_ci_del).unwrap();
+                    });
+                    let rem_ci = db.query("SELECT v FROM victims_ci ORDER BY v").unwrap();
+                    let remaining_ci: Vec<&str> = rem_ci
+                        .rows
+                        .iter()
+                        .map(|r| r[0].as_str().unwrap())
+                        .collect();
+                    assert_eq!(
+                        remaining_ci,
+                        vec!["a"],
+                        "q_ci_order level-3 DELETE spill={spill_limit:?}: expected ['a'], got {remaining_ci:?}"
+                    );
+                }
+
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // ROLLUP always stays in memory:
+        // - `GROUP BY amount > 100, team WITH ROLLUP HAVING amount > 100`
+        //   -> (b, 5700), (NULL, 5700), (NULL, 5820)
+        // - `GROUP BY team, amount > 100 WITH ROLLUP HAVING amount > 100`
+        //   -> (b, 5700), (a, 120), (b, 5700), (NULL, 5820)
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_group_key_rollup_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        seed_payments(&db);
+
+        let r_roll1 = db
+            .query("SELECT team, sum(amount) AS amount FROM payments GROUP BY amount > 100, team WITH ROLLUP HAVING amount > 100")
+            .unwrap();
+        let roll1: Vec<(Option<&str>, i64)> = r_roll1
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            roll1,
+            vec![(Some("b"), 5700), (None, 5700), (None, 5820)],
+            "ROLLUP (amount > 100, team): {roll1:?}"
+        );
+
+        let r_roll2 = db
+            .query("SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 WITH ROLLUP HAVING amount > 100")
+            .unwrap();
+        let roll2: Vec<(Option<&str>, i64)> = r_roll2
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            roll2,
+            vec![
+                (Some("b"), 5700),
+                (Some("a"), 120),
+                (Some("b"), 5700),
+                (None, 5820),
+            ],
+            "ROLLUP (team, amount > 100): {roll2:?}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -174134,6 +181457,268 @@ mod tests {
             build_decorr_probe_qctx(&no_spill_override).expect("probe context");
         assert_eq!(probe_none.spill_memory_limit_bytes, None);
     }
+    #[test]
+    fn span_delete_array_conjunct_dotted_object_and_or_meta_matrix() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let run_del = |db: &TrajectDb, is_alter: bool, pred: &str| -> i64 {
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {pred}")
+            } else {
+                format!("DELETE FROM spans WHERE {pred}")
+            };
+            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+        };
+
+        // 1. Conjunct without attrs_* naming an array-indexed attribute path (`path_may_index_array`)
+        //    beside an `attrs_string.*` conjunct: row evaluates the array path and removes the span.
+        for msg_json in [r#"[{"tool":{"name":"search"}}]"#, r#"[{"tool.name":"search"}]"#] {
+            for flushed in [false, true] {
+                for is_alter in [false, true] {
+                    let dir = test_temp_dir("del_array_conjunct");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_arr".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    sp.attributes.insert(
+                        "messages".into(),
+                        crate::codec::json::parse(msg_json).unwrap(),
+                    );
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attrs_string.region IS NULL AND attributes.messages.0.tool.name = 'search'",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "msg_json={msg_json}, flushed={flushed}, alter={is_alter}: array conjunct with attrs_string must delete matching span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 2. Dotted attribute key holding a nested object (`{"llm.usage":{"total":5}}`):
+        //    at level 3, `attributes.llm.usage.total IS NULL` and `spans.attributes.llm.usage.total IS NULL`
+        //    remove 0 spans for both DELETE and ALTER TABLE ... DELETE WHERE.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                for pred in [
+                    "attributes.llm.usage.total IS NULL",
+                    "spans.attributes.llm.usage.total IS NULL",
+                ] {
+                    let dir = test_temp_dir("del_dotted_obj_l3");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_llm_usage".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = {
+                        let _lvl = ApplyLevelScope::enter(3);
+                        run_del(&db, is_alter, pred)
+                    };
+                    assert_eq!(
+                        removed, 0,
+                        "flushed={flushed}, alter={is_alter}, pred={pred}: dotted key holding object must not be treated as NULL at level 3"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 2b. Dotted attribute key holding an object when Part 3 (`metadata.*`) or Part 4
+        //     (`attrs_string` fallback) runs a second probe check: both DELETE and ALTER remove 1
+        //     flushed and unflushed because both probe contexts carry `span_delete_dotted_attrs_fallback`.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                // Case A (Part 3 with added `metadata` column): `attributes.llm.usage.total = 5 AND metadata.tier = 'gold'` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_meta_eq");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN metadata Map(String, String)")
+                        .unwrap();
+                    let raw = crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"s_llm_usage_gold","start_ns":1700000001000000000,"end_ns":1700000002000000000,"attributes":{{"llm.usage":{{"total":5}},"tier":"gold"}},"metadata":{{"tier":"gold"}}}}"#,
+                        TraceId::new_random().to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ))
+                    .unwrap();
+                    let mut sp = Span::from_json(&raw).unwrap();
+                    let exts = db.builtin_table_extensions("spans");
+                    crate::server::routes::apply_span_builtin_extensions_with_exts(&exts, &raw, &mut sp);
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attributes.llm.usage.total = 5 AND metadata.tier = 'gold'",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with metadata.tier = 'gold' must delete 1 span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                // Case B (Part 3 on plain spans): `attributes.llm.usage.total = 5 AND metadata.tier IS NULL` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_meta_null");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_llm_usage_nometa".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attributes.llm.usage.total = 5 AND metadata.tier IS NULL",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with metadata.tier IS NULL must delete 1 span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                // Case C (Part 4 with added `attrs_string` column): `attributes.llm.usage.total = 5` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_attrs_str");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let exts = db.builtin_table_extensions("spans");
+                    let ext_key = exts[0].attr_key.clone();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_llm_usage_as".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    let mut as_map = BTreeMap::new();
+                    as_map.insert("extra".into(), JsonValue::String("v".into()));
+                    sp.attributes.insert(ext_key, JsonValue::Object(as_map));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(&db, is_alter, "attributes.llm.usage.total = 5");
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with attrs_string second check must delete 1 span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 3. Matrix case for #476: `attrs_string.region IS NULL OR metadata.tier IS NULL`
+        //    with spans {region, tier} and {} removes 1.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("del_attrs_or_meta");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let mut s1 = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "has_both".into(),
+                    start_ns: 1_700_000_001_000_000_000,
+                    end_ns: 1_700_000_002_000_000_000,
+                    ..Default::default()
+                };
+                s1.attributes
+                    .insert("region".into(), JsonValue::String("eu".into()));
+                s1.attributes
+                    .insert("tier".into(), JsonValue::String("gold".into()));
+                let s2 = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "empty".into(),
+                    start_ns: 1_700_000_003_000_000_000,
+                    end_ns: 1_700_000_004_000_000_000,
+                    ..Default::default()
+                };
+                db.ingest_spans(vec![s1, s2]).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let removed = run_del(
+                    &db,
+                    is_alter,
+                    "attrs_string.region IS NULL OR metadata.tier IS NULL",
+                );
+                assert_eq!(
+                    removed, 1,
+                    "flushed={flushed}, alter={is_alter}: OR matrix must remove only empty span"
+                );
+                let rem: Vec<String> = db
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(rem, vec!["has_both"]);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
 }
 #[cfg(test)]
 mod policy_comparisons;

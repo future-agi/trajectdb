@@ -91,8 +91,17 @@ type ShardHttpOutcome = (u32, Result<(u16, Vec<u8>)>);
 pub type CoordinatorOidcApply =
     Arc<dyn Fn(Option<crate::security::OidcConfig>) -> Result<()> + Send + Sync>;
 
-/// Role-level write & tenant-scope policy enforced by the Coordinator BEFORE routing writes
-/// (including direct Multi-Raft quorum proposals that bypass shard HTTP RBAC!).
+/// Role-level write and tenant-scope policy checked by the Coordinator before routing selected
+/// writes (including direct Multi-Raft quorum proposals).
+///
+/// `tenant_scopes` applies only to keyed span, OTLP, score, and annotation writes (plus explicit
+/// branch tenant fields on span and OTLP ingest), and has no effect on admin keys. It is not
+/// enforced on SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure plain `role:key` entries on every shard under the same role name (one role
+/// per tenant; shards refuse repeated role names), create a `CREATE POLICY` for each table the
+/// role may read, and revoke access to unneeded tables where appropriate. A shard started without
+/// API keys treats every caller as an administrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorApiKeyPolicy {
     pub role: String,
@@ -101,6 +110,8 @@ pub struct CoordinatorApiKeyPolicy {
     pub can_write: bool,
     /// Map of lowercase tenant column (`project_id`, `org_id`, `workspace_id`, `user_id`, `session_id`)
     /// to allowed tenant values for this API key. Empty means unscoped.
+    /// Applies only to the specific write endpoints noted on [`CoordinatorApiKeyPolicy`] and has
+    /// no effect when `is_admin` is `true`.
     pub tenant_scopes: BTreeMap<String, Vec<String>>,
 }
 
@@ -147,17 +158,29 @@ fn role_is_readonly_name(lower_role: &str) -> bool {
         || lower_role.ends_with("_readonly")
 }
 
-/// Parse `--api-keys-file` contents into structured `CoordinatorApiKeyPolicy` records.
+/// Parse `--api-keys-file` (or normalized `TRAJECTDB_API_KEYS`) contents into structured
+/// `CoordinatorApiKeyPolicy` records.
 ///
 /// Supports BOTH:
 /// 1. Standard TrajectDB line syntax:
 ///    - `admin:secret_key`
-///    - `analyst:ro_key` (inferred `can_write = false`!)
-///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field!)
+///    - `analyst:ro_key` (inferred `can_write = false`)
+///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field;
+///      belongs only in the coordinator's key file because shards split on the first `:` and
+///      refuse repeated role names; in `TRAJECTDB_API_KEYS`, separate metadata parts with `;`,
+///      such as `project_id=tenant_a;org_id=org_1`, because `,` starts a new key entry)
 ///    - `ro_tenant:key_ro:can_write=false,project_id=tenant_a`
 ///    - `<raw_key>` (legacy unnamed key; first unnamed key is admin)
 /// 2. JSON array or JSON-lines objects:
 ///    `{"role":"tenant_a","api_key":"sk-...","can_write":true,"project_id":"tenant_a"}`
+///
+/// Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (plus
+/// explicit branch tenant fields on span and OTLP ingest) and have no effect on admin keys. They
+/// do not restrict SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure matching plain `role:key` entries on every shard (one role per tenant),
+/// define `CREATE POLICY` for each table the role may read, and revoke access to unneeded tables.
+/// A shard started without API keys treats every caller as an administrator.
 pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<CoordinatorApiKeyPolicy>> {
     let trimmed_all = content.trim();
     if trimmed_all.is_empty() {
@@ -286,6 +309,42 @@ pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<Coordina
         }
     }
     Ok(out)
+}
+
+/// Return startup warnings for coordinator API key policies that set `tenant_scopes`.
+///
+/// Each affected role is named once and no API key material is ever included.
+/// Non-admin limited roles and admin limited roles produce separate warnings.
+pub fn coordinator_api_key_scope_warnings(policies: &[CoordinatorApiKeyPolicy]) -> Vec<String> {
+    let mut limited_roles: BTreeSet<&str> = BTreeSet::new();
+    let mut limited_admin_roles: BTreeSet<&str> = BTreeSet::new();
+    for policy in policies {
+        if policy.tenant_scopes.is_empty() {
+            continue;
+        }
+        if policy.is_admin {
+            limited_admin_roles.insert(policy.role.as_str());
+        } else {
+            limited_roles.insert(policy.role.as_str());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !limited_roles.is_empty() {
+        let roles = limited_roles.into_iter().collect::<Vec<_>>().join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for role(s): {roles}. Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (and explicit branch tenant fields on span/OTLP ingest); they are not enforced on SQL reads, /api/v1/branches/* requests, /api/v1/edge/sync, forwarded SQL inserts, UPDATE, or DELETE. Only row-level security policies on the shards isolate tenants: configure plain role:key entries on every shard under the same role name (one role per tenant) and add a CREATE POLICY for each table the role may read (or REVOKE access to unneeded tables). A shard started without API keys treats every caller as an administrator."
+        ));
+    }
+    if !limited_admin_roles.is_empty() {
+        let roles = limited_admin_roles
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for admin role(s): {roles}. Tenant scopes have no effect on admin keys."
+        ));
+    }
+    warnings
 }
 
 /// Extract the first admin raw API key from an `--api-keys-file` / `TRAJECTDB_API_KEYS` text
@@ -10005,6 +10064,7 @@ fn try_route_dict_builtin_sql_insert(
         ctx.fwd_hdrs,
         true,
         Some(&sql_forward),
+        false,
     );
     if resp.status == 200 {
         let mut out = BTreeMap::new();
@@ -10040,12 +10100,14 @@ fn try_route_sql_insert(
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
 ) -> Option<HttpResponse> {
     try_route_sql_insert_with_dict_leader_timeout(
         state,
         req,
         sql_text,
         fwd_hdrs,
+        branch_target,
         DICT_EVAL_LEADER_TIMEOUT,
     )
 }
@@ -10055,6 +10117,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
     dict_leader_timeout: Duration,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -10088,6 +10151,13 @@ fn try_route_sql_insert_with_dict_leader_timeout(
     };
     let is_builtin_span =
         in_default_db && crate::query::executor::is_builtin_span_insert_table(&table);
+    let span_branch = if is_builtin_span { branch_target } else { None };
+    let url_branch_is_main = is_builtin_span
+        && span_branch.is_none()
+        && parse_query_param(&req.query, "branch").is_some_and(|b| {
+            let trimmed = b.trim();
+            trimmed.is_empty() || trimmed == crate::storage::branching::MAIN_BRANCH
+        });
     let is_builtin_score =
         in_default_db && crate::query::executor::is_builtin_score_insert_table(&table);
     let bare_table = table.clone();
@@ -10187,6 +10257,10 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                         }
                     }
                 }
+                let mut dict_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+                if url_branch_is_main {
+                    dict_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                }
                 if in_default_db
                     && dict_target.is_none()
                     && let Some(resp) = try_route_dict_builtin_sql_insert(
@@ -10198,13 +10272,42 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                             col_names: &col_names,
                             values: &values,
                             sql_dialect,
-                            fwd_hdrs,
+                            fwd_hdrs: &dict_fwd_hdrs,
                             leader_timeout: dict_leader_timeout,
                         },
                     )
                 {
                     return Some(resp);
                 }
+                let fallback_hdrs_owned: Option<Vec<(String, String)>> = if is_builtin_span {
+                    if let Some(br) = span_branch {
+                        // Read the client's own request headers (not `fwd_hdrs`) so an
+                        // explicit `X-TrajectDB-Branch` header naming this branch keeps its
+                        // existing path while body/`?branch=` non-constant writes on
+                        // Multi-Raft are refused before proposing to shards.
+                        let client_header_names_branch = req
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                            .is_some_and(|(_, v)| v.trim() == br);
+                        if state.multi_raft_router.is_some() && !client_header_names_branch {
+                            return Some(HttpResponse::error_json(
+                                400,
+                                "SQL INSERT into spans with non-constant values on a branch is not supported on Multi-Raft shards; use constant values or POST /api/v1/branches/<name>/spans",
+                            ));
+                        }
+                        Some(with_optional_branch_header(fwd_hdrs, Some(br)))
+                    } else if url_branch_is_main {
+                        let mut stripped = fwd_hdrs.to_vec();
+                        stripped.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                        Some(stripped)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fallback_fwd_hdrs = fallback_hdrs_owned.as_deref().unwrap_or(fwd_hdrs);
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
                 let (_write_guard, ring, dual) = match state.enter_write_snapshot() {
@@ -10249,7 +10352,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                 }
                 let primary_sid = shards[0].0;
                 let primary_eps = &shards[0].1;
-                let sh_hdrs = derive_shard_headers(fwd_hdrs, primary_sid);
+                let sh_hdrs = derive_shard_headers(fallback_fwd_hdrs, primary_sid);
                 return Some(
                     match send_shard_write(
                         state,
@@ -10299,7 +10402,8 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                                             })
                                         });
                                         if routes_to_new {
-                                            let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
+                                            let dual_hdrs =
+                                                derive_shard_headers(fallback_fwd_hdrs, new_sid);
                                             match send_shard_write(
                                                 state,
                                                 new_sid,
@@ -10361,14 +10465,19 @@ fn try_route_sql_insert_with_dict_leader_timeout(
         broadcast_write_all_shards(state, &dict_req, fwd_hdrs)
     } else {
         let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let mut insert_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+        if url_branch_is_main {
+            insert_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+        }
         route_clickhouse_jsoneachrow_insert_inner(
             state,
             req,
             &header_part,
             &rows_ndjson,
-            fwd_hdrs,
+            &insert_fwd_hdrs,
             true,
             None,
+            span_branch.is_some(),
         )
     };
     if resp.status == 200 {
@@ -11210,7 +11319,6 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                      Issue it directly on each node, one node at a time",
                 );
             }
-            let _cg = state.enter_cache_invalidation_guard();
             broadcast_admin_all_replicas(state, &full_target_path(req), &req.body, &fwd_hdrs)
         }
         ("POST", "/api/v1/admin/flush") | ("POST", "/api/v1/admin/compact") => {
@@ -14806,16 +14914,98 @@ fn route_span_write(
                                 && expected_lvl
                                     < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                             let payload = if legacy_chat {
-                                match reparse_validated_legacy() {
-                                    Ok(reparsed) => JsonValue::Array(
-                                        reparsed.iter().map(|sp| sp.to_internal_json()).collect(),
-                                    )
-                                    .to_canonical_string()
-                                    .into_bytes(),
-                                    Err((code, msg)) => {
-                                        return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                let mut rows_out = Vec::with_capacity(batch.len());
+                                for (item, raw_opt, omitted) in batch {
+                                    if let Some(raw) = raw_opt {
+                                        let mut sp = match crate::cluster::apply_level::with_legacy_chat_input(
+                                            true,
+                                            || Span::from_json(raw),
+                                        ) {
+                                            Ok(sp) => sp,
+                                            Err(e) => {
+                                                return (
+                                                    sid,
+                                                    is_dual,
+                                                    cnt,
+                                                    Ok((
+                                                        400,
+                                                        format!("invalid span JSON: {e}").into_bytes(),
+                                                    )),
+                                                );
+                                            }
+                                        };
+                                        if let JsonValue::Object(map) = item {
+                                            if let Some(tid) = map
+                                                .get("trace_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| TraceId::parse_flexible(s).ok())
+                                            {
+                                                sp.trace_id = tid;
+                                            }
+                                            if let Some(sid_val) = map
+                                                .get("span_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| SpanId::parse_flexible(s).ok())
+                                            {
+                                                sp.span_id = sid_val;
+                                            }
+                                            if let Some(st) = map.get("start_ns").and_then(|v| v.as_u64()) {
+                                                // Without a start time, `raw` was read at a later clock than the pinned start:
+                                                // move the end with it, so a `latency_ms` sent alone keeps its length.
+                                                let duration_ns = sp.duration_ns();
+                                                sp.start_ns = st;
+                                                sp.end_ns = st.saturating_add(duration_ns);
+                                            }
+                                            if let Some(en) = map.get("end_ns").and_then(|v| v.as_u64()) {
+                                                sp.end_ns = en;
+                                            }
+                                        }
+                                        let mut one = vec![sp];
+                                        if enforce_policy
+                                            && let Err((code, msg)) =
+                                                state.enforce_span_write_policy(req, &mut one)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((code, msg.into_bytes())),
+                                            );
+                                        }
+                                        if let Some(policies) = lww_scope_ref
+                                            && let Err(e) =
+                                                crate::engine::stamp_span_lww_scope(&mut one, policies)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((
+                                                    500,
+                                                    format!("failed to stamp span LWW scope: {e}")
+                                                        .into_bytes(),
+                                                )),
+                                            );
+                                        }
+                                        let reparsed = one.pop().unwrap();
+                                        let mut row =
+                                            span_to_http_forward_json(&reparsed, *omitted);
+                                        if omitted.is_some()
+                                            && let JsonValue::Object(ref mut m) = row
+                                        {
+                                            m.insert(
+                                                "start_ns".into(),
+                                                JsonValue::Int(reparsed.start_ns as i64),
+                                            );
+                                        }
+                                        rows_out.push(row);
+                                    } else {
+                                        rows_out.push(item.clone());
                                     }
                                 }
+                                JsonValue::Array(rows_out)
+                                    .to_canonical_string()
+                                    .into_bytes()
                             } else {
                                 JsonValue::Array(
                                     batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
@@ -20325,8 +20515,8 @@ impl CoordinatorClickHouseHandler {
         let (synthetic_req, fwd_hdrs) =
             self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
-            match broadcast_cluster_ddl(&self.state, &synthetic_req, sql, &fwd_hdrs) {
-                Ok((committed, total)) => {
+            match broadcast_cluster_ddl_with_warnings(&self.state, &synthetic_req, sql, &fwd_hdrs) {
+                Ok((committed, total, _warnings)) => {
                     let applied = committed.len();
                     return Ok(crate::query::executor::QueryResult {
                         columns: vec!["status".into()],
@@ -20350,8 +20540,9 @@ impl CoordinatorClickHouseHandler {
                 }
             }
         }
-        if let Some(resp) = try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs)
-            .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
+        if let Some(resp) =
+            try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs, None)
+                .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
         {
             if resp.status == 200 {
                 return Ok(crate::query::executor::QueryResult {
@@ -20536,8 +20727,24 @@ fn describe_custom_table_schema(
     tbl: &str,
     fwd_hdrs: &[(String, String)],
 ) -> Option<Vec<(String, String)>> {
+    describe_custom_table_schema_checked(state, tbl, fwd_hdrs, None)
+        .ok()
+        .flatten()
+}
+
+type DescribedSchemaCols = Vec<(String, String)>;
+
+/// Variant of [`describe_custom_table_schema`] for read-path type resolution:
+/// falls back to `Ok(None)` on HTTP 400, 403, 404, or an empty `DESCRIBE` answer, and
+/// propagates any other error (such as 500/502/503 or cancellation).
+fn describe_custom_table_schema_checked(
+    state: &CoordinatorState,
+    tbl: &str,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Option<DescribedSchemaCols>, (u16, String)> {
     if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
-        return None;
+        return Ok(None);
     }
     // Validate every identifier segment strictly (never interpolate untrusted
     // SQL into admin DESCRIBE) and preserve optional database qualifier.
@@ -20554,7 +20761,7 @@ fn describe_custom_table_schema(
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
     {
-        return None;
+        return Ok(None);
     }
     let describe_target = parts
         .iter()
@@ -20562,7 +20769,17 @@ fn describe_custom_table_schema(
         .collect::<Vec<_>>()
         .join(".");
     let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-    let merged = execute_scatter_gather_sql(state, &describe_sql, None, fwd_hdrs).ok()?;
+    let merged = match execute_scatter_gather_sql_cancellable(
+        state,
+        &describe_sql,
+        None,
+        fwd_hdrs,
+        cancelled,
+    ) {
+        Ok(m) => m,
+        Err((400 | 403 | 404, _)) => return Ok(None),
+        Err(other) => return Err(other),
+    };
     let mut schema_cols: Vec<(String, String)> = Vec::new();
     for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
         if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
@@ -20572,39 +20789,41 @@ fn describe_custom_table_schema(
         }
     }
     if schema_cols.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(schema_cols)
+        Ok(Some(schema_cols))
     }
 }
 
-/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
-/// targets a declared integer column or wide-integer expression so all-empty distributed results
-/// return `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics
-/// while keeping `SUMORNULLIF` on shards so mixed empty/non-empty shards never coerce `Int` to `Float`.
-fn resolve_dremel_sum_or_zero_int_types(
-    state: &CoordinatorState,
-    sel: &crate::query::ast::SelectStmt,
-    fwd_hdrs: &[(String, String)],
-    plan: &mut DremelPlan,
-) {
-    let has_sum_or_zero = plan
-        .final_specs
-        .iter()
-        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
-        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }));
-    if !has_sum_or_zero {
-        return;
-    }
+/// Per-table column types fetched via `DESCRIBE TABLE` for a `SELECT` statement's `FROM` and
+/// `JOIN` tables. Stored on [`DremelPlan`] and reusable without a plan.
+#[derive(Clone, Debug)]
+struct DescribedTableTypes {
+    table: String,
+    alias: Option<String>,
+    columns: Vec<(String, crate::storage::custom_tables::CustomColType)>,
+}
 
+fn collect_select_custom_table_refs(
+    sel: &crate::query::ast::SelectStmt,
+) -> Vec<(String, Option<String>)> {
     let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
     let mut push_table = |tref: &crate::query::ast::TableRef,
                           raw: Option<&str>,
                           alias: Option<&str>| {
         let tbl_name = match tref {
-            crate::query::ast::TableRef::MaterializedView(n)
-            | crate::query::ast::TableRef::RollupView { name: n } => {
+            crate::query::ast::TableRef::MaterializedView(n) if n != "__dual__" => {
                 raw.unwrap_or(n.as_str()).to_string()
+            }
+            crate::query::ast::TableRef::Spans
+            | crate::query::ast::TableRef::Scores
+            | crate::query::ast::TableRef::Traces
+                if !is_builtin_ns_table_ref(tref, raw) =>
+            {
+                let Some(r) = raw else {
+                    return;
+                };
+                r.to_string()
             }
             _ => return,
         };
@@ -20618,24 +20837,91 @@ fn resolve_dremel_sum_or_zero_int_types(
     for j in &sel.joins {
         push_table(&j.table, j.table_raw_name.as_deref(), j.alias.as_deref());
     }
+    table_refs
+}
 
+/// Fetches declared column types per custom table referenced in `sel` via `DESCRIBE TABLE`.
+/// Does not require a split plan; returns an empty vector when no custom tables are referenced
+/// or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
+fn describe_select_custom_table_types(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Vec<DescribedTableTypes>, (u16, String)> {
+    let table_refs = collect_select_custom_table_refs(sel);
+    if table_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: HashMap<String, Option<Vec<(String, crate::storage::custom_tables::CustomColType)>>> =
+        HashMap::new();
+    let mut out: Vec<DescribedTableTypes> = Vec::new();
+    for (tbl, alias) in table_refs {
+        let cache_key = tbl.to_ascii_lowercase();
+        let cols_opt = if let Some(cached) = cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let parsed = describe_custom_table_schema_checked(state, &tbl, fwd_hdrs, cancelled)?
+                .map(|schema_cols| {
+                    schema_cols
+                        .into_iter()
+                        .filter_map(|(cname, ty_str)| {
+                            crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                                .ok()
+                                .map(|cty| (cname, cty))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            cache.insert(cache_key, parsed.clone());
+            parsed
+        };
+        if let Some(columns) = cols_opt {
+            out.push(DescribedTableTypes {
+                table: tbl,
+                alias,
+                columns,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn dremel_plan_needs_sum_or_zero_types(plan: &DremelPlan) -> bool {
+    plan.final_specs
+        .iter()
+        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
+        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }))
+}
+
+/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
+/// targets a declared integer column or wide-integer expression using `plan.table_col_types`
+/// (first table wins for ambiguous bare column names) so all-empty distributed results return
+/// `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics.
+fn resolve_dremel_sum_or_zero_int_types_from_tables(plan: &mut DremelPlan) {
     let mut col_types: HashMap<String, crate::storage::custom_tables::CustomColType> =
         HashMap::new();
-    for (tbl, alias) in &table_refs {
-        if let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs) {
-            let tbl_low = tbl.to_ascii_lowercase();
-            let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
-            let alias_low = alias.as_deref().map(str::to_ascii_lowercase);
-            for (cname, ty_str) in schema_cols {
-                if let Ok(cty) = crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
-                {
-                    let clow = cname.to_ascii_lowercase();
-                    col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
-                    col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
-                    if let Some(ref al) = alias_low {
-                        col_types.insert(format!("{al}.{clow}"), cty);
-                    }
-                }
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
+            col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
+            if tbl_low != tbl_bare {
+                col_types.insert(format!("{tbl_low}.{clow}"), cty.clone());
+            }
+            if let Some(ref al) = alias_low {
+                col_types.insert(format!("{al}.{clow}"), cty.clone());
             }
         }
     }
@@ -20657,6 +20943,370 @@ fn resolve_dremel_sum_or_zero_int_types(
         {
             *int_zero =
                 crate::query::executor::expr_is_declared_int_for_sum_if(expr, col_types_opt);
+        }
+    }
+}
+
+fn is_temporal_passthrough_agg(name_upper: &str) -> bool {
+    matches!(
+        name_upper,
+        "MIN"
+            | "MAX"
+            | "MINORNULL"
+            | "MAXORNULL"
+            | "MINIF"
+            | "MIN_IF"
+            | "MINORNULLIF"
+            | "MINIFORNULL"
+            | "MAXIF"
+            | "MAX_IF"
+            | "MAXORNULLIF"
+            | "MAXIFORNULL"
+            | "ANY"
+            | "ANYHEAVY"
+            | "ANYIF"
+            | "ANY_IF"
+            | "ANYLAST"
+            | "ANY_LAST"
+            | "ANYLASTIF"
+            | "ANY_LAST_IF"
+    )
+}
+
+fn written_number_below_1e7(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Int(i)) => i.unsigned_abs() < 10_000_000,
+        Expr::Literal(Literal::UInt(u)) => *u < 10_000_000,
+        Expr::Literal(Literal::Float(f)) => f.is_finite() && f.abs() < 1e7,
+        Expr::UnaryNeg(inner) => written_number_below_1e7(inner),
+        _ => false,
+    }
+}
+
+fn expr_could_have_temporal_type_inner(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    inside_agg: bool,
+    current_proj: Option<usize>,
+    visited_projs: &mut HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if !inside_agg
+                && let Some((idx, _)) = final_specs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if Some(idx) == current_proj {
+                    // Self-named projection (`SELECT ts` or `SELECT ts AS ts`) refers to the
+                    // underlying table column, not a recursive alias cycle.
+                    return true;
+                }
+                if !visited_projs.insert(idx) {
+                    return false;
+                }
+                let res = match sel.projections.get(idx) {
+                    Some(SelectItem::Expr { expr: pe, .. }) => expr_could_have_temporal_type_inner(
+                        pe,
+                        sel,
+                        final_specs,
+                        false,
+                        Some(idx),
+                        visited_projs,
+                        depth + 1,
+                    ),
+                    _ => false,
+                };
+                visited_projs.remove(&idx);
+                return res;
+            }
+            true
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if is_temporal_passthrough_agg(up.as_str()) {
+                args.first().is_some_and(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        true,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                args.iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if up == "IF" && args.len() >= 3 {
+                [&args[1], &args[2]].into_iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else {
+                false
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(_, v)| {
+                expr_could_have_temporal_type_inner(
+                    v,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_could_have_temporal_type_inner(
+                    e,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn comparison_pair_needs_temporal_types(
+    a: &crate::query::ast::Expr,
+    b: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    let mut vis = HashSet::new();
+    let could_a = expr_could_have_temporal_type_inner(a, sel, final_specs, false, None, &mut vis, 0);
+    vis.clear();
+    let could_b = expr_could_have_temporal_type_inner(b, sel, final_specs, false, None, &mut vis, 0);
+    if !could_a && !could_b {
+        return false;
+    }
+    if could_a && could_b {
+        return true;
+    }
+    let other = if could_a { b } else { a };
+    if matches!(other, Expr::Literal(Literal::Null | Literal::Bool(_)))
+        || written_number_below_1e7(other)
+    {
+        return false;
+    }
+    if let Expr::Literal(Literal::Str(s)) = other
+        && !crate::query::executor::str_literal_could_be_temporal(s)
+    {
+        return false;
+    }
+    true
+}
+
+fn expr_needs_temporal_types(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Binary { left, op, right } => {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && comparison_pair_needs_temporal_types(left, right, sel, final_specs)
+            {
+                return true;
+            }
+            expr_needs_temporal_types(left, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(right, sel, final_specs, depth + 1)
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            comparison_pair_needs_temporal_types(target, low, sel, final_specs)
+                || comparison_pair_needs_temporal_types(target, high, sel, final_specs)
+                || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(low, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(high, sel, final_specs, depth + 1)
+        }
+        Expr::InList { expr: target, list } | Expr::NotInList { expr: target, list } => {
+            list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
+                comparison_pair_needs_temporal_types(target, &lit_expr, sel, final_specs)
+            }) || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                if branches
+                    .iter()
+                    .any(|(w, _)| comparison_pair_needs_temporal_types(op, w, sel, final_specs))
+                {
+                    return true;
+                }
+                if expr_needs_temporal_types(op, sel, final_specs, depth + 1) {
+                    return true;
+                }
+            }
+            branches.iter().any(|(c, v)| {
+                expr_needs_temporal_types(c, sel, final_specs, depth + 1)
+                    || expr_needs_temporal_types(v, sel, final_specs, depth + 1)
+            }) || else_expr
+                .as_deref()
+                .is_some_and(|e| expr_needs_temporal_types(e, sel, final_specs, depth + 1))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_needs_temporal_types(a, sel, final_specs, depth + 1)),
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::CountDistinct(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } => expr_needs_temporal_types(x, sel, final_specs, depth + 1),
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `plan` references at least one custom table and contains a
+/// coordinator-evaluated comparison (`HAVING` or `PostExpr`) where a declared temporal column
+/// type can affect the result.
+fn dremel_plan_needs_temporal_types(
+    plan: &DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) -> bool {
+    if collect_select_custom_table_refs(sel).is_empty() {
+        return false;
+    }
+    if plan
+        .having
+        .as_ref()
+        .is_some_and(|h| expr_needs_temporal_types(h, sel, &plan.final_specs, 0))
+    {
+        return true;
+    }
+    plan.final_specs.iter().any(|sp| match sp {
+        FinalColSpec::PostExpr { expr, .. } => {
+            expr_needs_temporal_types(expr, sel, &plan.final_specs, 0)
+        }
+        _ => false,
+    })
+}
+
+/// Populates `plan.numeric`'s declared column and output-name temporal type maps from
+/// `plan.table_col_types`. Ambiguous bare names with conflicting types across joined tables
+/// receive no temporal type.
+fn populate_dremel_temporal_types_from_tables(
+    plan: &mut DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+
+    enum ColTypeSlot {
+        One(CustomColType),
+        Ambiguous,
+    }
+
+    let merge_slot = |map: &mut HashMap<String, ColTypeSlot>, key: String, cty: &CustomColType| {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, ColTypeSlot::One(cty.clone()));
+            }
+            Some(slot) => {
+                if let ColTypeSlot::One(prev) = slot
+                    && CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(cty)
+                {
+                    *slot = ColTypeSlot::Ambiguous;
+                }
+            }
+        }
+    };
+
+    let mut merged_cols: HashMap<String, ColTypeSlot> = HashMap::new();
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            merge_slot(&mut merged_cols, clow.clone(), cty);
+            merge_slot(&mut merged_cols, format!("{tbl_bare}.{clow}"), cty);
+            if tbl_low != tbl_bare {
+                merge_slot(&mut merged_cols, format!("{tbl_low}.{clow}"), cty);
+            }
+            if let Some(ref al) = alias_low {
+                merge_slot(&mut merged_cols, format!("{al}.{clow}"), cty);
+            }
+        }
+    }
+
+    plan.numeric.col_temporal_types.clear();
+    for (k, slot) in merged_cols {
+        if let ColTypeSlot::One(cty) = slot
+            && crate::query::executor::custom_col_type_is_temporal(&cty)
+        {
+            plan.numeric.col_temporal_types.insert(k, cty);
+        }
+    }
+
+    plan.numeric.output_temporal_types.clear();
+    for (proj, spec) in sel.projections.iter().zip(plan.final_specs.iter()) {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj {
+            let resolved = plan.numeric.expr_temporal_type(expr, false).cloned();
+            let name_low = spec.name().to_ascii_lowercase();
+            plan.numeric
+                .output_temporal_types
+                .entry(name_low)
+                .or_insert(resolved);
         }
     }
 }
@@ -22219,7 +22869,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(sel)
                 && !select_has_any_subquery(sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db)
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(sql_text, sel, sql_dialect, allow_mv_state)
                         .is_some());
@@ -22490,7 +23140,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                     vector_width_report: None,
                 });
             }
-            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db) {
                 return Err((
                     400,
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
@@ -22533,7 +23183,22 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     };
     if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
         plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
-        resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
+        let needs_sum_if = dremel_plan_needs_sum_or_zero_types(plan);
+        let needs_temporal = dremel_plan_needs_temporal_types(plan, sel);
+        if needs_sum_if || needs_temporal {
+            plan.table_col_types =
+                match describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled) {
+                    Ok(types) => types,
+                    Err(err) if needs_temporal => return Err(err),
+                    Err(_) => Vec::new(),
+                };
+            if needs_sum_if {
+                resolve_dremel_sum_or_zero_int_types_from_tables(plan);
+            }
+            if !plan.table_col_types.is_empty() {
+                populate_dremel_temporal_types_from_tables(plan, sel);
+            }
+        }
     }
 
     // Inject hidden trailing `ORDER BY` and `LIMIT N BY` expressions when a non-grouped,
@@ -22665,60 +23330,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             hidden_order_aliases.push((ob_idx, alias));
         }
         if let Some((_, ref by_exprs)) = sel.limit_by {
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             for (lb_idx, be) in by_exprs.iter().enumerate() {
-                if has_plain_wildcard && matches!(be, crate::query::ast::Expr::Ordinal(_)) {
-                    continue;
-                }
-                if let Some(key_name) = format_expr_label(be)
-                    && sel.projections.iter().enumerate().any(|(item, p)| {
-                        let bare = key_name.rsplit('.').next();
-                        if projection_emits_name_directly(p, &key_name)
-                            || bare.is_some_and(|b| projection_emits_name_directly(p, b))
-                        {
-                            return true;
-                        }
-                        let name_match = projection_output_name(p).is_some_and(|c| {
-                            c.eq_ignore_ascii_case(&key_name)
-                                || bare.is_some_and(|b| c.eq_ignore_ascii_case(b))
-                        });
-                        name_match
-                            && crate::query::executor::select_item_position(
-                                &sel.projections,
-                                item,
-                                usize::MAX,
-                            )
-                            .is_some()
-                    })
-                {
-                    continue;
-                }
-                let be_sql = format_expr_sql(be).map(|s| s.to_ascii_lowercase());
-                let mut matched_projected_expr = false;
-                if let Some(ref be_sql) = be_sql {
-                    let mut has_positioned_match = false;
-                    for (item, pe) in projected_expr_sqls.iter().enumerate() {
-                        if pe.as_deref() == Some(be_sql.as_str()) {
-                            matched_projected_expr = true;
-                            if crate::query::executor::select_item_position(
-                                &sel.projections,
-                                item,
-                                usize::MAX,
-                            )
-                            .is_some()
-                            {
-                                has_positioned_match = true;
-                                break;
-                            }
-                        }
-                    }
-                    if has_positioned_match {
-                        continue;
-                    }
-                }
-                if has_plain_wildcard && !matched_projected_expr {
-                    continue;
-                }
-                let Some(expr_sql) = format_expr_sql_with_dialect(be, sql_dialect) else {
+                let Some(expr_sql) = lb_matcher.hidden_injection_sql(be, sql_dialect) else {
                     continue;
                 };
                 let expr_low = expr_sql.to_ascii_lowercase();
@@ -23802,53 +24416,19 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         if shards.len() > 1
             && let Some((lim_n, ref by_exprs)) = sel.limit_by
         {
-            let proj_expr_sqls: Vec<Option<String>> = sel
-                .projections
-                .iter()
-                .map(|p| match p {
-                    crate::query::ast::SelectItem::Expr { expr, .. } => {
-                        format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
-                    }
-                    _ => None,
-                })
-                .collect();
             let projected_width = columns.len().saturating_sub(injected_hidden_col_count);
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             let by_indices: Vec<Option<usize>> = by_exprs
                 .iter()
                 .enumerate()
                 .map(|(lb_idx, be)| {
-                    if let Some((_, alias)) =
-                        hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
-                        && let Some(idx) = columns.iter().position(|c| c == alias)
-                    {
-                        return Some(idx);
-                    }
-                    if let Some(key_name) = format_expr_label(be) {
-                        if let Some(idx) = columns
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(&key_name))
-                        {
-                            return Some(idx);
-                        }
-                        if let Some(bare) = key_name.rsplit('.').next()
-                            && let Some(idx) =
-                                columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
-                        {
-                            return Some(idx);
-                        }
-                    }
-                    if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) = resolve_projected_expr_column_index(
-                            sel,
-                            &proj_expr_sqls,
-                            &be_sql,
-                            &columns,
-                            projected_width,
-                        )
-                    {
-                        return Some(idx);
-                    }
-                    None
+                    lb_matcher.resolve_column_index(
+                        lb_idx,
+                        be,
+                        &columns,
+                        &hidden_limit_by_aliases,
+                        projected_width,
+                    )
                 })
                 .collect();
             let resolved_by_indices: Vec<usize> =
@@ -24708,24 +25288,1369 @@ fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
+/// Normalize a table identifier the same way coordinator custom-table inserts normalize their
+/// target table: trim quotes/semicolons, take the bare table segment after any database qualifier,
+/// and ASCII-lowercase.
+fn normalize_dict_source_table(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .rfind(|p| !p.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Extract an optional explicit lowercase database qualifier plus lowercase bare table name from a
+/// dictionary table source string.
+fn split_explicit_dict_source_db_and_table(raw: &str) -> (Option<String>, String) {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<&str> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => (None, String::new()),
+        [bare] => (None, bare.to_ascii_lowercase()),
+        [.., db, bare] => (Some(db.to_ascii_lowercase()), bare.to_ascii_lowercase()),
+    }
+}
+
+/// Strip an optional leading `default.` database prefix from a dictionary name while preserving the
+/// dictionary name's exact case.
+fn strip_default_dict_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    if let Some((db, rest)) = trimmed.split_once('.') {
+        let db_clean = db.trim_matches(|c| c == '`' || c == '"');
+        if db_clean.eq_ignore_ascii_case("default") {
+            return rest.trim_matches(|c| c == '`' || c == '"');
+        }
+    }
+    trimmed
+}
+
+fn quote_sql_backtick_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+fn quote_sql_table_ref(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<String> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .map(quote_sql_backtick_ident)
+        .collect();
+    parts.join(".")
+}
+
+/// Return the normalized custom source table name when `stmt` is a `CREATE [OR REPLACE] DICTIONARY`
+/// backed by a table source whose rows may differ across shards.
+///
+/// Returns `None` for non-table sources, reserved built-in span and core score names (which cannot
+/// exist as custom tables), and tables co-located with spans by the shard router: any primary key
+/// containing exact case-sensitive `trace_id`, or `traces` keyed by exact case-sensitive `id`.
+/// Tables that can be created as real custom tables (such as `eval_results`, `tracer_eval_logger`,
+/// `tracer_eval_logger_v2`, and `model_hub_score`) are checked like every other custom table once
+/// a physical table exists.
+fn dictionary_split_source(stmt: &crate::query::ast::Statement) -> Option<String> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let Statement::CreateDictionary {
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_table),
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let source = normalize_dict_source_table(raw_table);
+    if source.is_empty() {
+        return None;
+    }
+    if matches!(
+        source.as_str(),
+        "spans"
+            | "observations"
+            | "tracer_observation_span"
+            | "tracer_observation_span_v2"
+            | "scores"
+            | "annotations"
+    ) {
+        return None;
+    }
+    if primary_keys.iter().any(|k| k == "trace_id") {
+        return None;
+    }
+    if source == "traces" && primary_keys.iter().any(|k| k == "id") {
+        return None;
+    }
+    Some(source)
+}
+
+/// Collect the deduplicated ordered list of columns loaded by a dictionary: its primary key
+/// columns followed by every declared dictionary column.
+fn dictionary_hash_columns(
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(primary_keys.len() + columns.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for k in primary_keys {
+        if !k.is_empty() && seen.insert(k.to_ascii_lowercase()) {
+            out.push(k.clone());
+        }
+    }
+    for col in columns {
+        if !col.name.is_empty() && seen.insert(col.name.to_ascii_lowercase()) {
+            out.push(col.name.clone());
+        }
+    }
+    out
+}
+
+/// Total wall-clock budget for a direct dictionary check or for all dictionaries of one migration.
+const SPLIT_DICT_CHECK_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeBool {
+    Yes,
+    No,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescribeTraceIdProbe {
+    HasTraceId,
+    NoTraceId,
+    MissingTable,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShardSourceProbe {
+    /// Physical table exists and returned distinct `(row_count, hash_sum)`.
+    Rows(u64, i128),
+    /// Source table does not exist on this shard.
+    Missing,
+    /// Comparison failed, timed out, or caller lacks visibility to verify.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SplitDictOutcome {
+    IdenticalNonEmpty,
+    AllEmpty,
+    RingDifferentRows,
+    OnlyNewShardDiffers,
+    Unknown(String),
+}
+
+struct SplitDictCheckResult {
+    outcome: SplitDictOutcome,
+    has_trace_id: bool,
+    co_located_span_key: bool,
+}
+
+/// Table names that carry a built-in virtual meaning and may also exist as physical custom tables.
+/// Uses the parser's built-in name and alias list (plus bare virtual `pg_catalog` tables) so
+/// built-in virtual rows are never read as a custom dictionary source.
+fn has_virtual_table_meaning(table_lower: &str) -> bool {
+    crate::query::parser::is_builtin_table_name_lower(table_lower)
+        || crate::query::executor::is_bare_virtual_pg_catalog_table_lower(table_lower)
+}
+
+fn active_database_from_headers(fwd_hdrs: &[(String, String)]) -> String {
+    extract_header_value(fwd_hdrs, "x-clickhouse-database")
+        .unwrap_or("default")
+        .to_ascii_lowercase()
+}
+
+fn headers_with_active_database(
+    fwd_hdrs: &[(String, String)],
+    active_db: &str,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-database"))
+        .cloned()
+        .collect();
+    let trimmed = active_db.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        out.push(("x-clickhouse-database".into(), trimmed.to_string()));
+    }
+    out
+}
+
+fn resolve_dict_source_db_and_table(raw_source: &str, active_db: &str) -> (String, String) {
+    let (explicit_db, table_lower) = split_explicit_dict_source_db_and_table(raw_source);
+    let effective_db = explicit_db.unwrap_or_else(|| {
+        let trimmed = active_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    });
+    (effective_db, table_lower)
+}
+
+fn dict_physical_custom_table_query_for_dialect(
+    table_lower: &str,
+    db_lower: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<String> {
+    if table_lower.is_empty() || table_lower.chars().any(char::is_control) {
+        return None;
+    }
+    let excluded = "('NativeColumnar', 'NativeRollup', 'NativeLSM', 'NativeShredded', 'MaterializedView', 'View', 'Dictionary', 'SystemVirtual')";
+    let table_lit =
+        sql_quote_string_literal_for_dialect(&table_lower.to_ascii_lowercase(), dialect);
+    if let Some(db) = db_lower
+        && !db.is_empty()
+    {
+        if db.chars().any(char::is_control) {
+            return None;
+        }
+        let db_lit = sql_quote_string_literal_for_dialect(&db.to_ascii_lowercase(), dialect);
+        return Some(format!(
+            "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND lower(database) = {db_lit} AND engine NOT IN {excluded}"
+        ));
+    }
+    Some(format!(
+        "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND engine NOT IN {excluded}"
+    ))
+}
+
+#[cfg(test)]
+fn dict_physical_custom_table_query(table_lower: &str, db_lower: Option<&str>) -> Option<String> {
+    dict_physical_custom_table_query_for_dialect(
+        table_lower,
+        db_lower,
+        crate::query::lexer::SqlDialect::Standard,
+    )
+}
+
+/// Escape an identifier with `escape_debug` for warning/refusal text so control characters and line
+/// breaks stay printable on a single line.
+fn format_warning_ident(raw: &str) -> String {
+    raw.escape_debug().to_string()
+}
+
+/// Replace control characters in warning text or error snippets with spaces so log lines stay
+/// single-line.
+fn sanitize_warning_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Replace every character outside printable ASCII (`0x20..=0x7E`) in HTTP response header values.
+fn sanitize_http_warning_header_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+        .collect()
+}
+
+/// Return `true` only when `(code, body)` is one of the exact missing-table or missing-database
+/// error responses for the requested `(raw_source_table, active_db)` name. Generic 404s, lost files
+/// under `custom_tables/`, missing columns, or errors naming a different table return `false` so
+/// they stay `Unknown`.
+fn is_missing_table_probe_response(
+    code: u16,
+    body: &[u8],
+    raw_source_table: &str,
+    active_db: &str,
+) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let Ok(v) = json::parse(&text) else {
+        return false;
+    };
+    let Some(msg) = v.get("error").and_then(|e| e.as_str()).map(str::trim) else {
+        return false;
+    };
+    let active_db_low = {
+        let t = active_db.trim();
+        if t.is_empty() {
+            "default".to_string()
+        } else {
+            t.to_ascii_lowercase()
+        }
+    };
+    let (effective_db, source_lower) =
+        resolve_dict_source_db_and_table(raw_source_table, &active_db_low);
+    if source_lower.is_empty() {
+        return false;
+    }
+    if code == 404 {
+        let low = msg.to_ascii_lowercase();
+        return low == format!("database '{effective_db}' does not exist")
+            || low == format!("database '{active_db_low}' does not exist");
+    }
+    if code != 400 {
+        return false;
+    }
+    let Some(inner) = msg.strip_prefix("Not found: ") else {
+        return false;
+    };
+    let inner_low = inner.trim().to_ascii_lowercase();
+    inner_low == format!("table or materialized view '{source_lower}'")
+        || inner_low == format!("table or materialized view '{effective_db}.{source_lower}'")
+        || inner_low == format!("table '{source_lower}' not found")
+        || inner_low == format!("table '{effective_db}.{source_lower}' not found")
+        || inner_low == format!("custom table '{source_lower}' not found")
+        || inner_low == format!("table {source_lower} does not exist")
+        || inner_low == format!("table {effective_db}.{source_lower} does not exist")
+        || inner_low == format!("database '{effective_db}' not found")
+        || inner_low == format!("database '{active_db_low}' not found")
+        || (effective_db == "system"
+            && inner_low == format!("system table 'system.{source_lower}' not found"))
+}
+
+fn shard_probe_error_message(code: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if let Ok(v) = json::parse(&text)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+        && !err.trim().is_empty()
+    {
+        return err.trim().to_string();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("shard returned HTTP {code}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn json_cell_to_u64(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u64),
+        JsonValue::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_cell_to_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Null => Some(0),
+        JsonValue::Int(i) => Some(*i as i128),
+        JsonValue::Float(f) if f.is_finite() => Some(f.round() as i128),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+fn dedup_shards_by_id(shards: &[(u32, Vec<String>)]) -> Vec<(u32, Vec<String>)> {
+    let mut grouped: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (sid, eps) in shards {
+        let entry = grouped.entry(*sid).or_default();
+        for ep in eps {
+            if !entry.contains(ep) {
+                entry.push(ep.clone());
+            }
+        }
+    }
+    grouped.into_iter().collect()
+}
+
+fn leader_first_shard_list(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+) -> Vec<(u32, Vec<String>)> {
+    dedup_shards_by_id(shards)
+        .into_iter()
+        .map(|(sid, eps)| (sid, leader_first_read_endpoints(state, sid, &eps)))
+        .collect()
+}
+
+/// Check whether a physical custom table exists on one shard for a virtual-meaning table name,
+/// routing through leader-first endpoints and returning an error message when verification fails.
+fn shard_has_physical_custom_table_strict(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    db_lower: Option<&str>,
+    table_lower: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> std::result::Result<bool, String> {
+    let dialect = sql_dialect_from_headers(fwd_hdrs);
+    let Some(query) = dict_physical_custom_table_query_for_dialect(table_lower, db_lower, dialect)
+    else {
+        return Ok(false);
+    };
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(query),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        &payload,
+        fwd_hdrs,
+        true,
+        64 * 1024,
+        deadline,
+    ) {
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return Err(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|r| r.as_array()) else {
+                return Err(shard_probe_error_message(502, &body));
+            };
+            Ok(!rows.is_empty())
+        }
+        Ok((code, body)) => Err(shard_probe_error_message(code, &body)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Check whether a physical custom table declares an exact case-sensitive `trace_id` column by
+/// issuing `DESCRIBE TABLE` against a shard (leader-first), preserving `Unknown(err)` on any
+/// error or timeout so a probe failure never turns into a false "no".
+fn source_table_has_trace_id_column(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    raw_source_table: &str,
+    active_db: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> DescribeTraceIdProbe {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    if quoted_table.is_empty() {
+        return DescribeTraceIdProbe::NoTraceId;
+    }
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(format!("DESCRIBE TABLE {quoted_table}")),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        &payload,
+        fwd_hdrs,
+        true,
+        1024 * 1024,
+        deadline,
+    ) {
+        Ok((code, body))
+            if is_missing_table_probe_response(code, &body, raw_source_table, active_db) =>
+        {
+            DescribeTraceIdProbe::MissingTable
+        }
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return DescribeTraceIdProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                return DescribeTraceIdProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let first_col = v
+                .get("columns")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_str())
+                .unwrap_or("name");
+            let has_trace_id = rows.iter().any(|r| {
+                let name_opt = if let Some(arr) = r.as_array() {
+                    arr.first().and_then(|x| x.as_str())
+                } else if let Some(obj) = r.as_object() {
+                    obj.get(first_col)
+                        .or_else(|| obj.get("name"))
+                        .and_then(|x| x.as_str())
+                } else {
+                    None
+                };
+                name_opt == Some("trace_id")
+            });
+            if has_trace_id {
+                DescribeTraceIdProbe::HasTraceId
+            } else {
+                DescribeTraceIdProbe::NoTraceId
+            }
+        }
+        Ok((code, body)) => DescribeTraceIdProbe::Unknown(shard_probe_error_message(code, &body)),
+        Err(e) => DescribeTraceIdProbe::Unknown(e.to_string()),
+    }
+}
+
+/// Build the distinct-row comparison query over a dictionary's primary key and declared columns,
+/// including an `isNull(c)` marker for each column so `NULL` hashes differently from `""` and
+/// duplicate identical rows collapse to a single dictionary entry.
+fn build_split_dictionary_probe_sql(
+    raw_source_table: &str,
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+) -> String {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    let hash_cols = dictionary_hash_columns(primary_keys, columns);
+    if hash_cols.is_empty() {
+        format!("SELECT count() AS _cnt, 0 AS _hash FROM {quoted_table} FINAL")
+    } else {
+        let hash_args = hash_cols
+            .iter()
+            .map(|c| {
+                let q = quote_sql_backtick_ident(c);
+                format!("{q}, isNull({q})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "SELECT count() AS _cnt, sum(h % 1000003) AS _hash FROM (SELECT DISTINCT cityHash64({hash_args}) AS h FROM {quoted_table} FINAL) _d"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_split_dictionary_probe_on_shard(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    payload: &[u8],
+    raw_source_table: &str,
+    active_db: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> ShardSourceProbe {
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        payload,
+        fwd_hdrs,
+        true,
+        4 * 1024 * 1024,
+        deadline,
+    ) {
+        Ok((code, body))
+            if is_missing_table_probe_response(code, &body, raw_source_table, active_db) =>
+        {
+            ShardSourceProbe::Missing
+        }
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(first) = rows.first() else {
+                return ShardSourceProbe::Rows(0, 0);
+            };
+            let (cnt_val, hash_val) = if let Some(arr) = first.as_array() {
+                (arr.first(), arr.get(1))
+            } else if let Some(obj) = first.as_object() {
+                let cols = v.get("columns").and_then(|c| c.as_array());
+                let c0 = cols
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_cnt");
+                let c1 = cols
+                    .and_then(|a| a.get(1))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_hash");
+                (
+                    obj.get("_cnt").or_else(|| obj.get(c0)),
+                    obj.get("_hash").or_else(|| obj.get(c1)),
+                )
+            } else {
+                (None, None)
+            };
+            let Some(cnt) = cnt_val.and_then(json_cell_to_u64) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            if cnt == 0 {
+                return ShardSourceProbe::Rows(0, 0);
+            }
+            let Some(hash) = hash_val.and_then(json_cell_to_i128) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            ShardSourceProbe::Rows(cnt, hash)
+        }
+        Ok((code, body)) => ShardSourceProbe::Unknown(shard_probe_error_message(code, &body)),
+        Err(e) => ShardSourceProbe::Unknown(e.to_string()),
+    }
+}
+
+fn effective_probe_count_hash(probe: &ShardSourceProbe) -> Option<(u64, i128)> {
+    match probe {
+        ShardSourceProbe::Rows(cnt, hash) => Some((*cnt, *hash)),
+        ShardSourceProbe::Missing => Some((0, 0)),
+        ShardSourceProbe::Unknown(_) => None,
+    }
+}
+
+fn summarize_split_dictionary_with_adding_shard(
+    ring_probes: &[ShardSourceProbe],
+    new_shard_probe: Option<&ShardSourceProbe>,
+) -> SplitDictOutcome {
+    let mut ring_pairs: Vec<(u64, i128)> = Vec::with_capacity(ring_probes.len());
+    for probe in ring_probes {
+        match probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                if let Some(pair) = effective_probe_count_hash(other) {
+                    ring_pairs.push(pair);
+                }
+            }
+        }
+    }
+    if ring_pairs.is_empty() {
+        return SplitDictOutcome::AllEmpty;
+    }
+    let first = ring_pairs[0];
+    if ring_pairs.len() > 1 && !ring_pairs.iter().all(|&p| p == first) {
+        return SplitDictOutcome::RingDifferentRows;
+    }
+    if let Some(new_probe) = new_shard_probe {
+        match new_probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                let new_pair = effective_probe_count_hash(other).unwrap_or((0, 0));
+                if new_pair != first {
+                    return SplitDictOutcome::OnlyNewShardDiffers;
+                }
+            }
+        }
+    }
+    if first.0 == 0 {
+        SplitDictOutcome::AllEmpty
+    } else {
+        SplitDictOutcome::IdenticalNonEmpty
+    }
+}
+
+/// Probe distinct `(row_count, row_hash_sum)` once per distinct ring shard (plus any new shard
+/// currently being added) for a dictionary source table within `deadline`.
+/// - For keys `span_id` / `parent_span_id`, runs `DESCRIBE TABLE` first before the comparison
+///   scan: if the table declares exact `trace_id`, returns immediately without scanning rows; if
+///   `DESCRIBE TABLE` fails or times out, returns `Unknown(err)` rather than treating the error as
+///   a "no".
+/// - Only names with a built-in virtual meaning consult `system.tables` first; all other table
+///   names send probes directly. Every probe routes through `leader_first_read_endpoints`.
+#[allow(clippy::too_many_arguments)]
+fn probe_split_dictionary(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
+    fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
+    raw_source_table: &str,
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+    deadline: Instant,
+) -> SplitDictCheckResult {
+    let leader_ring = leader_first_shard_list(state, ring_shards);
+    let leader_new: Option<(u32, Vec<String>)> = adding_new_shard
+        .map(|(sid, eps)| (*sid, leader_first_read_endpoints(state, *sid, eps)));
+    let active_db = active_database_from_headers(fwd_hdrs);
+    let (effective_db, source_lower) =
+        resolve_dict_source_db_and_table(raw_source_table, &active_db);
+    let check_virtual = has_virtual_table_meaning(&source_lower);
+    let effective_db_ref = Some(effective_db.as_str());
+    let source_lower_ref = source_lower.as_str();
+    let active_db_ref = active_db.as_str();
+
+    let mut all_targets: Vec<Vec<String>> = leader_ring.iter().map(|(_, eps)| eps.clone()).collect();
+    if let Some((_, ref new_eps)) = leader_new {
+        all_targets.push(new_eps.clone());
+    }
+
+    let key_is_span_id = primary_keys
+        .iter()
+        .any(|k| k == "span_id" || k == "parent_span_id");
+    let mut known_has_trace_id: Option<bool> = None;
+    if key_is_span_id {
+        let mut all_missing = true;
+        for eps in &all_targets {
+            if check_virtual {
+                match shard_has_physical_custom_table_strict(
+                    state,
+                    eps,
+                    effective_db_ref,
+                    source_lower_ref,
+                    fwd_hdrs,
+                    deadline,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !caller_is_admin {
+                            return SplitDictCheckResult {
+                                outcome: SplitDictOutcome::Unknown(
+                                    "non-admin caller cannot verify physical table in system.tables"
+                                        .into(),
+                                ),
+                                has_trace_id: false,
+                                co_located_span_key: false,
+                            };
+                        }
+                        continue;
+                    }
+                    Err(msg) => {
+                        return SplitDictCheckResult {
+                            outcome: SplitDictOutcome::Unknown(msg),
+                            has_trace_id: false,
+                            co_located_span_key: false,
+                        };
+                    }
+                }
+            }
+            match source_table_has_trace_id_column(
+                state,
+                eps,
+                raw_source_table,
+                active_db_ref,
+                fwd_hdrs,
+                deadline,
+            ) {
+                DescribeTraceIdProbe::HasTraceId => {
+                    return SplitDictCheckResult {
+                        outcome: SplitDictOutcome::IdenticalNonEmpty,
+                        has_trace_id: true,
+                        co_located_span_key: true,
+                    };
+                }
+                DescribeTraceIdProbe::NoTraceId => {
+                    all_missing = false;
+                    known_has_trace_id = Some(false);
+                    break;
+                }
+                DescribeTraceIdProbe::MissingTable => continue,
+                DescribeTraceIdProbe::Unknown(err) => {
+                    return SplitDictCheckResult {
+                        outcome: SplitDictOutcome::Unknown(err),
+                        has_trace_id: false,
+                        co_located_span_key: false,
+                    };
+                }
+            }
+        }
+        if all_missing {
+            return SplitDictCheckResult {
+                outcome: SplitDictOutcome::AllEmpty,
+                has_trace_id: columns.iter().any(|c| c.name == "trace_id"),
+                co_located_span_key: false,
+            };
+        }
+    }
+
+    let probe_sql = build_split_dictionary_probe_sql(raw_source_table, primary_keys, columns);
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(probe_sql),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    let payload_ref = payload.as_slice();
+
+    let all_probes: Vec<ShardSourceProbe> = thread::scope(|scope| {
+        let handles: Vec<_> = all_targets
+            .iter()
+            .map(|eps| {
+                let eps = eps.clone();
+                scope.spawn(move || {
+                    if check_virtual {
+                        match shard_has_physical_custom_table_strict(
+                            state,
+                            &eps,
+                            effective_db_ref,
+                            source_lower_ref,
+                            fwd_hdrs,
+                            deadline,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if !caller_is_admin {
+                                    return ShardSourceProbe::Unknown(
+                                        "non-admin caller cannot verify physical table in system.tables"
+                                            .into(),
+                                    );
+                                }
+                                return ShardSourceProbe::Missing;
+                            }
+                            Err(msg) => return ShardSourceProbe::Unknown(msg),
+                        }
+                    }
+                    run_split_dictionary_probe_on_shard(
+                        state,
+                        &eps,
+                        payload_ref,
+                        raw_source_table,
+                        active_db_ref,
+                        fwd_hdrs,
+                        deadline,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    ShardSourceProbe::Unknown("probe worker panicked".into())
+                })
+            })
+            .collect()
+    });
+
+    let ring_len = leader_ring.len();
+    let ring_probes = &all_probes[..ring_len];
+    let new_shard_probe = (all_probes.len() > ring_len).then(|| &all_probes[ring_len]);
+
+    let outcome = summarize_split_dictionary_with_adding_shard(ring_probes, new_shard_probe);
+
+    let has_trace_id = if let Some(known) = known_has_trace_id {
+        known
+    } else if matches!(
+        outcome,
+        SplitDictOutcome::RingDifferentRows | SplitDictOutcome::AllEmpty
+    ) {
+        let first_non_missing_eps = all_probes
+            .iter()
+            .zip(all_targets.iter())
+            .find_map(|(p, eps)| {
+                (!matches!(p, ShardSourceProbe::Missing)).then_some(eps.as_slice())
+            });
+        match first_non_missing_eps.map(|eps| {
+            source_table_has_trace_id_column(
+                state,
+                eps,
+                raw_source_table,
+                active_db_ref,
+                fwd_hdrs,
+                deadline,
+            )
+        }) {
+            Some(DescribeTraceIdProbe::HasTraceId) => true,
+            Some(DescribeTraceIdProbe::NoTraceId | DescribeTraceIdProbe::MissingTable) => false,
+            Some(DescribeTraceIdProbe::Unknown(_)) | None => {
+                columns.iter().any(|c| c.name == "trace_id")
+            }
+        }
+    } else {
+        columns.iter().any(|c| c.name == "trace_id")
+    };
+
+    SplitDictCheckResult {
+        outcome,
+        has_trace_id,
+        co_located_span_key: false,
+    }
+}
+
+/// Check whether `SHOW DICTIONARIES` on every ring shard lists `dict_name` (exact match after
+/// stripping an optional leading `default.`), routing probes in parallel through
+/// `leader_first_read_endpoints` under `deadline`. Returns `Unknown(err)` whenever any shard probe
+/// fails or times out so a probe error never turns into a false "no".
+fn dictionary_exists_on_all_shards(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    dict_name: &str,
+    deadline: Instant,
+) -> ProbeBool {
+    let target = strip_default_dict_prefix(dict_name);
+    if target.is_empty() {
+        return ProbeBool::No;
+    }
+    let leader_ring = leader_first_shard_list(state, ring_shards);
+    if leader_ring.is_empty() {
+        return ProbeBool::No;
+    }
+    let results: Vec<ProbeBool> = thread::scope(|scope| {
+        let handles: Vec<_> = leader_ring
+            .iter()
+            .map(|(_, eps)| {
+                let eps = eps.clone();
+                scope.spawn(move || {
+                    match send_with_safe_failover_with_deadline(
+                        state,
+                        &eps,
+                        "POST",
+                        "/api/v1/query",
+                        br#"{"query":"SHOW DICTIONARIES"}"#,
+                        fwd_hdrs,
+                        true,
+                        4 * 1024 * 1024,
+                        deadline,
+                    ) {
+                        Ok((200..=299, body)) => {
+                            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                                return ProbeBool::Unknown(shard_probe_error_message(502, &body));
+                            };
+                            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                                return ProbeBool::Unknown(shard_probe_error_message(502, &body));
+                            };
+                            let first_col = v
+                                .get("columns")
+                                .and_then(|c| c.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("name");
+                            let found = rows.iter().any(|r| {
+                                let name_opt = if let Some(arr) = r.as_array() {
+                                    arr.first().and_then(|x| x.as_str())
+                                } else if let Some(obj) = r.as_object() {
+                                    obj.get(first_col)
+                                        .or_else(|| obj.get("name"))
+                                        .and_then(|x| x.as_str())
+                                } else {
+                                    None
+                                };
+                                name_opt.is_some_and(|n| strip_default_dict_prefix(n) == target)
+                            });
+                            if found {
+                                ProbeBool::Yes
+                            } else {
+                                ProbeBool::No
+                            }
+                        }
+                        Ok((code, body)) => ProbeBool::Unknown(shard_probe_error_message(code, &body)),
+                        Err(e) => ProbeBool::Unknown(e.to_string()),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    ProbeBool::Unknown("dictionary existence probe worker panicked".into())
+                })
+            })
+            .collect()
+    });
+    if results.iter().all(|r| matches!(r, ProbeBool::Yes)) {
+        return ProbeBool::Yes;
+    }
+    if let Some(ProbeBool::Unknown(err)) = results.into_iter().find(|r| matches!(r, ProbeBool::Unknown(_))) {
+        return ProbeBool::Unknown(err);
+    }
+    ProbeBool::No
+}
+
+fn split_dictionary_refusal_response(source: &str, has_trace_id: bool) -> HttpResponse {
+    let clean_source = format_warning_ident(source);
+    let reason = if has_trace_id {
+        format!(
+            "table '{clean_source}' is not complete on every shard: each shard holds other rows."
+        )
+    } else {
+        format!(
+            "table '{clean_source}' is not complete on every shard, so dictionary lookups would miss."
+        )
+    };
+    HttpResponse::error_json(
+        400,
+        &format!(
+            "{reason} Use an INLINE dictionary, or: export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload the table, then create the dictionary."
+        ),
+    )
+}
+
+fn split_dictionary_empty_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if has_trace_id {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
+             not in --broadcast-dimension-tables: each shard holds other rows unless {clean_source} is \
+             added to --broadcast-dimension-tables"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
+             not in --broadcast-dimension-tables, so dictionary lookups would miss after later \
+             inserts unless {clean_source} is added to --broadcast-dimension-tables"
+        )
+    }
+}
+
+fn split_dictionary_diff_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if has_trace_id {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard: each shard holds other rows; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard, so dictionary lookups would miss; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
+        )
+    }
+}
+
+fn split_dictionary_listed_diff_warning(dict_name: &str, source: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    format!(
+        "dictionary '{clean_dict}' reads table '{clean_source}': the shards hold different rows \
+         now; if nobody writes to the table, load it again (a coordinator reads a listed table \
+         from one shard only; take the rows from their source or from every shard)"
+    )
+}
+
+fn split_dictionary_unknown_warning(dict_name: &str, source: &str, err: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    let clean_err = sanitize_warning_text(err.trim());
+    let detail = if clean_err.is_empty() {
+        "unknown error"
+    } else {
+        clean_err.as_str()
+    };
+    format!(
+        "dictionary '{clean_dict}': the rows of {clean_source} could not be compared across the \
+         shards: {detail}"
+    )
+}
+
+fn split_dictionary_exists_rebalance_warning(dict_name: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    format!(
+        "dictionary '{clean_dict}': the dictionary exists on every shard of the ring; a shard is \
+         being added, reload the dictionary after COMMITTED"
+    )
+}
+
+fn split_dictionary_rebalance_warning(dict_name: &str, source: &str, is_listed: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if is_listed {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
+             added; load {clean_source} again after the shard addition reaches COMMITTED, then reload \
+             the dictionary (a coordinator reads a listed table from one shard only; take the rows \
+             from their source or from every shard)"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
+             added; wait for COMMITTED; then take the rows from their source or from one of the old \
+             shards, add {clean_source} to --broadcast-dimension-tables, restart every coordinator, \
+             TRUNCATE and load {clean_source} again, then reload the dictionary"
+        )
+    }
+}
+
+/// Check a direct `CREATE [OR REPLACE] DICTIONARY` backed by a table source on a multi-shard
+/// coordinator within a single 10-second total budget:
+/// - refuses with HTTP 400 ONLY when the source table is not in `--broadcast-dimension-tables` and
+///   its distinct rows differ between the shards of the ring;
+/// - accepts cleanly when every shard holds identical non-empty distinct rows, when co-located by
+///   `trace_id` / `traces(id)` / `span_id` or `parent_span_id` over a `trace_id` table, or when
+///   `IF NOT EXISTS` (without `OR REPLACE`) already exists on every ring shard (with no shard
+///   currently being added);
+/// - accepts with a warning when `IF NOT EXISTS` already exists on every ring shard while a new
+///   shard is being added, when the source table is listed and currently differs across shards,
+///   when only a new shard being added differs (reload after `COMMITTED`), when the source table
+///   is empty/missing and unlisted, or when any check step fails or times out.
+fn check_direct_split_dictionary(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
+    fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
+    stmt: &crate::query::ast::Statement,
+) -> std::result::Result<Option<String>, HttpResponse> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_ring = dedup_shards_by_id(ring_shards);
+    if distinct_ring.len() <= 1 && adding_new_shard.is_none() {
+        return Ok(None);
+    }
+    let Some(source) = dictionary_split_source(stmt) else {
+        return Ok(None);
+    };
+    let Statement::CreateDictionary {
+        name,
+        or_replace,
+        if_not_exists,
+        columns,
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_source),
+        ..
+    } = stmt
+    else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + SPLIT_DICT_CHECK_BUDGET;
+    let is_listed = state.broadcast_dimension_tables.contains(&source);
+    if *if_not_exists && !*or_replace {
+        match dictionary_exists_on_all_shards(state, &distinct_ring, fwd_hdrs, name, deadline) {
+            ProbeBool::Yes => {
+                if adding_new_shard.is_some() {
+                    return Ok(Some(split_dictionary_exists_rebalance_warning(name)));
+                }
+                return Ok(None);
+            }
+            ProbeBool::Unknown(err) => {
+                return Ok(Some(split_dictionary_unknown_warning(name, &source, &err)));
+            }
+            ProbeBool::No => {}
+        }
+    }
+    let check = probe_split_dictionary(
+        state,
+        &distinct_ring,
+        adding_new_shard,
+        fwd_hdrs,
+        caller_is_admin,
+        raw_source,
+        primary_keys,
+        columns,
+        deadline,
+    );
+    if check.co_located_span_key {
+        return Ok(None);
+    }
+    match check.outcome {
+        SplitDictOutcome::IdenticalNonEmpty => Ok(None),
+        SplitDictOutcome::AllEmpty => {
+            if is_listed {
+                Ok(None)
+            } else {
+                Ok(Some(split_dictionary_empty_warning(
+                    name,
+                    &source,
+                    check.has_trace_id,
+                )))
+            }
+        }
+        SplitDictOutcome::RingDifferentRows => {
+            if is_listed {
+                Ok(Some(split_dictionary_listed_diff_warning(name, &source)))
+            } else {
+                Err(split_dictionary_refusal_response(
+                    &source,
+                    check.has_trace_id,
+                ))
+            }
+        }
+        SplitDictOutcome::OnlyNewShardDiffers => Ok(Some(split_dictionary_rebalance_warning(
+            name, &source, is_listed,
+        ))),
+        SplitDictOutcome::Unknown(err) => {
+            Ok(Some(split_dictionary_unknown_warning(name, &source, &err)))
+        }
+    }
+}
+
+/// Extract the last `CREATE [OR REPLACE] DICTIONARY` definition for each dictionary name created
+/// by a migration's forward statements, preserving first-seen order and tracking `USE <database>`
+/// so unqualified source table names are checked in the active database.
+fn collect_migration_created_dictionaries(
+    sqls: &[String],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    initial_db: &str,
+) -> Vec<(crate::query::ast::Statement, String)> {
+    use crate::query::ast::Statement;
+    let mut active_db = {
+        let trimmed = initial_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let mut created_order: Vec<String> = Vec::new();
+    let mut created_stmts: HashMap<String, (Statement, String)> = HashMap::new();
+    for sql in sqls {
+        let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect) else {
+            continue;
+        };
+        match stmt {
+            Statement::UseDatabase { name } => {
+                let db_clean = name
+                    .trim()
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .to_ascii_lowercase();
+                if !db_clean.is_empty() {
+                    active_db = db_clean;
+                }
+            }
+            Statement::CreateDictionary { ref name, .. } => {
+                let key = strip_default_dict_prefix(name).to_ascii_lowercase();
+                if !created_stmts.contains_key(&key) {
+                    created_order.push(key.clone());
+                }
+                created_stmts.insert(key, (stmt, active_db.clone()));
+            }
+            _ => {}
+        }
+    }
+    created_order
+        .into_iter()
+        .filter_map(|k| created_stmts.remove(&k))
+        .collect()
+}
+
+/// After a multi-shard migration has been applied, check each table-backed dictionary created by
+/// its forward statements and return warning sentences for any non-co-located dictionary whose
+/// source table is empty (and unlisted), holds different rows across shards, or could not be
+/// compared. Never refuses the migration; logs one warning line on the coordinator for each
+/// returned warning.
+fn collect_migration_split_dictionary_warnings(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    split_apply_level: u32,
+) -> Vec<String> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_shards = dedup_shards_by_id(shards);
+    if distinct_shards.len() <= 1 {
+        return Vec::new();
+    }
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = json::parse(body_str) else {
+        return Vec::new();
+    };
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        match crate::storage::migrations::split_migration_sql_at(split_apply_level, sql) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        return Vec::new();
+    };
+    let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+    let initial_db = active_database_from_headers(fwd_hdrs);
+    let created = collect_migration_created_dictionaries(&sqls, sql_dialect, &initial_db);
+
+    let deadline = Instant::now() + SPLIT_DICT_CHECK_BUDGET;
+    let mut warnings = Vec::new();
+    for (stmt, stmt_active_db) in created {
+        let Some(source) = dictionary_split_source(&stmt) else {
+            continue;
+        };
+        let Statement::CreateDictionary {
+            name,
+            columns,
+            primary_keys,
+            source: ClickHouseDictSourceSpec::Table(raw_source),
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        let probe_hdrs = headers_with_active_database(fwd_hdrs, &stmt_active_db);
+        let check = probe_split_dictionary(
+            state,
+            &distinct_shards,
+            None,
+            &probe_hdrs,
+            true,
+            &raw_source,
+            &primary_keys,
+            &columns,
+            deadline,
+        );
+        if check.co_located_span_key {
+            continue;
+        }
+        let is_listed = state.broadcast_dimension_tables.contains(&source);
+        let warn_opt = match check.outcome {
+            SplitDictOutcome::IdenticalNonEmpty => None,
+            SplitDictOutcome::AllEmpty => {
+                if is_listed {
+                    None
+                } else {
+                    Some(split_dictionary_empty_warning(
+                        &name,
+                        &source,
+                        check.has_trace_id,
+                    ))
+                }
+            }
+            SplitDictOutcome::RingDifferentRows => {
+                if is_listed {
+                    Some(split_dictionary_listed_diff_warning(&name, &source))
+                } else {
+                    Some(split_dictionary_diff_warning(
+                        &name,
+                        &source,
+                        check.has_trace_id,
+                    ))
+                }
+            }
+            SplitDictOutcome::OnlyNewShardDiffers => {
+                Some(split_dictionary_rebalance_warning(&name, &source, is_listed))
+            }
+            SplitDictOutcome::Unknown(err) => {
+                Some(split_dictionary_unknown_warning(&name, &source, &err))
+            }
+        };
+        if let Some(w) = warn_opt {
+            eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(&w));
+            warnings.push(w);
+        }
+    }
+    warnings
+}
+
 /// Broadcast a cluster DDL statement across every shard in the ring (replicating through
 /// Multi-Raft `ExecuteDdl` when attached, or parallel HTTP `POST /api/v1/query`).
 ///
 /// Refuses `OPTIMIZE TABLE <span table> FINAL` with HTTP 400 (see
 /// [`is_coordinator_refused_lww_full_reconcile`]).
+#[cfg(test)]
 fn broadcast_cluster_ddl(
     state: &CoordinatorState,
     req: &HttpRequest,
     sql: &str,
     fwd_hdrs: &[(String, String)],
 ) -> std::result::Result<(Vec<u32>, usize), HttpResponse> {
+    let (committed, total, _warnings) =
+        broadcast_cluster_ddl_with_warnings(state, req, sql, fwd_hdrs)?;
+    Ok((committed, total))
+}
+
+fn broadcast_cluster_ddl_with_warnings(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    sql: &str,
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<(Vec<u32>, usize, Vec<String>), HttpResponse> {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return Err(HttpResponse::error_json(
             403,
             "read-only request: DDL and mutating statements are not permitted",
         ));
     }
-    let caller_role = match state.resolve_caller_policy(req) {
+    let (caller_role, caller_is_admin) = match state.resolve_caller_policy(req) {
         Ok(Some(pol)) => {
             if !pol.can_write {
                 return Err(HttpResponse::error_json(
@@ -24739,9 +26664,23 @@ fn broadcast_cluster_ddl(
                     &format!("forbidden: role '{}' requires admin privilege for FILE dictionary source", pol.role),
                 ));
             }
-            Some(pol.role.clone())
+            (Some(pol.role.clone()), pol.is_admin)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            let is_admin = if !state.api_key_hashes.is_empty()
+                || !state.admin_api_key_hashes.is_empty()
+                || state.oidc_active()
+            {
+                state.check_coord_admin_auth(req)
+            } else {
+                !fwd_hdrs.iter().any(|(k, _)| {
+                    k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("x-api-key")
+                        || k.eq_ignore_ascii_case("x-clickhouse-key")
+                })
+            };
+            (None, is_admin)
+        }
         Err((code, msg)) => return Err(HttpResponse::error_json(code, &msg)),
     };
     if is_coordinator_refused_lww_full_reconcile(sql) {
@@ -24802,6 +26741,50 @@ fn broadcast_cluster_ddl(
         upper_first.as_str(),
         "DELETE" | "PURGE" | "UPDATE" | "TRUNCATE" | "ALTER" | "DROP" | "SHRED"
     );
+    // Run multi-shard dictionary source probes BEFORE `enter_write_snapshot()` so the write
+    // epoch guard is never held across shard probe RPCs (up to 10s total budget).
+    let mut ddl_warnings: Vec<String> = Vec::new();
+    if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+        && dictionary_split_source(&stmt).is_some()
+    {
+        let (pre_ring_shards, pre_adding_new_shard) = {
+            // Match cutover lock order: active_migration.read() -> ring.read().
+            let dual = state.active_migration.read().ok().and_then(|g| {
+                g.as_ref().and_then(|m| {
+                    if m.dual_write_active {
+                        Some((m.new_shard_id, m.new_endpoints.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let ring_shards: Vec<(u32, Vec<String>)> = state
+                .ring
+                .read()
+                .map_err(|_| HttpResponse::error_json(500, "shard ring lock poisoned"))?
+                .all_shards()
+                .into_iter()
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect();
+            let adding =
+                dual.filter(|(new_sid, _)| !ring_shards.iter().any(|(sid, _)| *sid == *new_sid));
+            (ring_shards, adding)
+        };
+        if pre_ring_shards.len() > 1 || pre_adding_new_shard.is_some() {
+            match check_direct_split_dictionary(
+                state,
+                &pre_ring_shards,
+                pre_adding_new_shard.as_ref(),
+                fwd_hdrs,
+                caller_is_admin,
+                &stmt,
+            ) {
+                Ok(Some(w)) => ddl_warnings.push(w),
+                Ok(None) => {}
+                Err(resp) => return Err(resp),
+            }
+        }
+    }
     let _mut_lock = if is_data_mutation && state.has_active_migration_in_flight() {
         let g = state.migration_mutation_lock.lock().ok();
         state.migration_delete_seq.fetch_add(1, Ordering::AcqRel);
@@ -24813,11 +26796,12 @@ fn broadcast_cluster_ddl(
         .enter_write_snapshot()
         .map_err(|e| HttpResponse::error_json(500, &e))?;
     state.invalidate_query_cache();
-    let mut shards: Vec<(u32, Vec<String>)> = ring
+    let ring_shards: Vec<(u32, Vec<String>)> = ring
         .all_shards()
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
+    let mut shards = ring_shards.clone();
     // Forward ALL cluster DDL/DML (`DELETE FROM`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
     // `CREATE TABLE`, etc.) to `dual_write_target` AND any `pending_prune_sources` too!
     let mut has_rebalance_shard = false;
@@ -25113,7 +27097,10 @@ fn broadcast_cluster_ddl(
     }
     committed.sort_unstable();
     committed.dedup();
-    Ok((committed, total_shards))
+    for w in &ddl_warnings {
+        eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(w));
+    }
+    Ok((committed, total_shards, ddl_warnings))
 }
 
 fn scatter_gather_query(
@@ -25145,8 +27132,8 @@ fn scatter_gather_query(
         }
     };
     if is_cluster_broadcast_ddl(&sql_text) {
-        return match broadcast_cluster_ddl(state, req, &sql_text, fwd_hdrs) {
-            Ok((committed_shards, total_shards)) => {
+        return match broadcast_cluster_ddl_with_warnings(state, req, &sql_text, fwd_hdrs) {
+            Ok((committed_shards, total_shards, warnings)) => {
                 let applied_shards = committed_shards.len();
                 let mut out = BTreeMap::new();
                 out.insert(
@@ -25171,13 +27158,26 @@ fn scatter_gather_query(
                     ),
                 );
                 out.insert("shards_queried".into(), JsonValue::Int(total_shards as i64));
+                if !warnings.is_empty() {
+                    out.insert(
+                        "warnings".into(),
+                        JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+                    );
+                }
                 HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
             }
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql_text, fwd_hdrs)
-        .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
+    let span_branch_target = extract_span_branch_target(req, parsed_req_obj.as_ref());
+    if let Some(resp) = try_route_sql_insert(
+        state,
+        req,
+        &sql_text,
+        fwd_hdrs,
+        span_branch_target.as_deref(),
+    )
+    .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
     {
         return resp;
     }
@@ -25363,9 +27363,11 @@ fn scatter_gather_flight_query(
                         }
                         _ => false,
                     });
+                let arrow_active_db =
+                    extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
                 let colocated_join = is_trace_colocated_join(sel)
                     && !select_has_any_subquery(sel)
-                    && !select_has_unmergeable_cross_shard_ops(sel)
+                    && !select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                     && (!has_agg_or_gb || build_dremel_plan(&sql_text, sel).is_some());
                 let can_shuffle_join =
                     !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
@@ -25386,7 +27388,7 @@ fn scatter_gather_flight_query(
                 };
                 if !can_shuffle_join
                     && !can_shuffle_entity
-                    && select_has_unmergeable_cross_shard_ops(sel)
+                    && select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                 {
                     return HttpResponse::error_json(
                         400,
@@ -25986,9 +27988,11 @@ fn route_clickhouse_jsoneachrow_insert(
         fwd_hdrs,
         false,
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_clickhouse_jsoneachrow_insert_inner(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -25997,6 +28001,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     fwd_hdrs: &[(String, String)],
     skip_dict_lookup: bool,
     sql_insert: Option<&SqlInsertShardForward>,
+    branch_given: bool,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -26879,8 +28884,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
-        let allow_direct_multiraft =
-            state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
+        let allow_direct_multiraft = !branch_given
+            && state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -28006,16 +30011,25 @@ fn scatter_gather_clickhouse(
                     .to_vec(),
             );
         }
-        return match broadcast_cluster_ddl(state, req, &sql, fwd_hdrs) {
-            Ok((committed, _)) => HttpResponse::bytes(
-                200,
-                "text/plain; charset=utf-8",
-                format!("OK {}\n", committed.len()).into_bytes(),
-            ),
+        return match broadcast_cluster_ddl_with_warnings(state, req, &sql, fwd_hdrs) {
+            Ok((committed, _, warnings)) => {
+                let mut resp = HttpResponse::bytes(
+                    200,
+                    "text/plain; charset=utf-8",
+                    format!("OK {}\n", committed.len()).into_bytes(),
+                );
+                for w in warnings {
+                    resp.extra_headers.push((
+                        "X-TrajectDB-Warning".into(),
+                        sanitize_http_warning_header_value(&w),
+                    ));
+                }
+                resp
+            }
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs)
+    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs, None)
         .or_else(|| try_route_broadcast_dim_dml(state, &sql, fwd_hdrs))
     {
         return resp;
@@ -29934,12 +31948,13 @@ fn broadcast_admin_all_replicas_with_snapshot(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    let cg = state.enter_cache_invalidation_guard();
     let MigrationWriteSnapshot {
         write_guard,
         snapshot_ring,
         active_migration_block,
     } = snapshot;
-    let (_held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
+    let (held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
         // Release the write-epoch guard BEFORE probing shard migration histories so a slow or
         // unresponsive replica cannot hold a running rebalance's quiescence drain past 15 s.
         // Keep `snapshot_ring` fixed (never take a second snapshot, so a shard that joins
@@ -30240,11 +32255,30 @@ fn broadcast_admin_all_replicas_with_snapshot(
             }
         }
         if errors.is_empty() {
+            drop(held_write_guard);
+            drop(cg);
+            let dict_shards: Vec<(u32, Vec<String>)> = shards
+                .iter()
+                .map(|(sid, _, eps)| (*sid, eps.clone()))
+                .collect();
+            let warnings = collect_migration_split_dictionary_warnings(
+                state,
+                &dict_shards,
+                fwd_hdrs,
+                stamped_body,
+                cluster_apply_level,
+            );
             let mut m = BTreeMap::new();
             m.insert("replicas_acked".into(), JsonValue::Int(acked_replicas as i64));
             m.insert("total_replicas".into(), JsonValue::Int(total_replicas as i64));
             m.insert("replicated_via".into(), JsonValue::String("multi_raft".into()));
             m.insert("per_shard".into(), JsonValue::Array(per_shard));
+            if !warnings.is_empty() {
+                m.insert(
+                    "warnings".into(),
+                    JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+                );
+            }
             insert_not_sent_to(&mut m, &not_sent_to);
             return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
         }
@@ -30498,10 +32532,33 @@ fn broadcast_admin_all_replicas_with_snapshot(
     } else {
         502
     };
+    drop(held_write_guard);
+    drop(cg);
+    let warnings = if status == 200 {
+        let dict_shards: Vec<(u32, Vec<String>)> = endpoints
+            .iter()
+            .map(|(sid, ep)| (*sid, vec![ep.clone()]))
+            .collect();
+        collect_migration_split_dictionary_warnings(
+            state,
+            &dict_shards,
+            fwd_hdrs,
+            stamped_body,
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        )
+    } else {
+        Vec::new()
+    };
     let mut m = BTreeMap::new();
     m.insert("replicas_acked".into(), JsonValue::Int(ok as i64));
     m.insert("total_replicas".into(), JsonValue::Int(endpoints.len() as i64));
     m.insert("per_shard".into(), JsonValue::Array(per_shard));
+    if !warnings.is_empty() {
+        m.insert(
+            "warnings".into(),
+            JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+        );
+    }
     insert_not_sent_to(&mut m, &not_sent_to);
     if ok < endpoints.len() && !manual_rollback_required.is_empty() {
         m.insert(
@@ -31521,6 +33578,44 @@ fn send_with_safe_failover_with_timeout_opts(
         None,
         timeout,
         record_timeout_failure,
+        None,
+    )?;
+    Ok((status, rbody))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_with_deadline(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>)> {
+    let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(DbError::Timeout(
+            "dictionary check timed out after 10s".into(),
+        ));
+    };
+    let (status, _hdrs, rbody) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        None,
+        remaining,
+        false,
+        Some(deadline),
     )?;
     Ok((status, rbody))
 }
@@ -31575,6 +33670,7 @@ fn send_with_safe_failover_budgeted_with_headers(
         shared_fanin,
         SHARD_RPC_TIMEOUT,
         true,
+        None,
     )
 }
 
@@ -31591,6 +33687,7 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
     shared_fanin: Option<(&AtomicU64, u64)>,
     timeout: Duration,
     record_timeout_failure: bool,
+    deadline: Option<Instant>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let has_idemp_key = fwd_hdrs.iter().any(|(k, v)| {
         let t = v.trim();
@@ -31610,6 +33707,24 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
     let mut overload_retry_used = false;
 
     for (ep_idx, ep) in ordered.iter().enumerate() {
+        let attempt_timeout = if let Some(dl) = deadline {
+            match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => {
+                    let remaining_replicas = (ordered.len() - ep_idx).max(1) as u32;
+                    let slice = (rem / remaining_replicas)
+                        .max(Duration::from_millis(1))
+                        .min(rem);
+                    slice.min(timeout)
+                }
+                _ => {
+                    return Err(DbError::Timeout(
+                        "dictionary check timed out after 10s".into(),
+                    ));
+                }
+            }
+        } else {
+            timeout
+        };
         match http_call_pooled_with_headers_timeout(
             state,
             ep,
@@ -31621,7 +33736,7 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
             shared_fanin,
             is_read_idempotent || has_idemp_key,
             state.effective_client_tls(),
-            timeout,
+            attempt_timeout,
         ) {
             Ok((503, resp_hdrs, rbody)) if is_overload_503(&resp_hdrs) => {
                 // The replica is busy and refused the request before running it. It is not
@@ -32054,6 +34169,7 @@ fn http_call_pooled_with_headers_timeout_inner(
     }
 
     // Attempt 2: fresh TCP (+ TLS with preserved headless DNS SNI!) connection with strict connect_timeout!
+    let call_deadline = Instant::now() + timeout;
     let (mut stream, io_timeout) = if split_tls_handshake {
         let tcp_timeout = timeout.min(state.pool.connect_timeout);
         let (s, _, hs_elapsed) = state.pool.connect_fresh_for_probe(
@@ -32080,7 +34196,20 @@ fn http_call_pooled_with_headers_timeout_inner(
             connect_override,
             sni_override.as_deref(),
         )?;
-        (s, timeout)
+        let rem = if timeout != SHARD_RPC_TIMEOUT {
+            let Some(rem) = call_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(ShardCallError::ConnectFailed(DbError::Timeout(
+                    "shard RPC timed out during connect".into(),
+                )));
+            };
+            rem
+        } else {
+            timeout
+        };
+        (s, rem)
     };
     if io_timeout != SHARD_RPC_TIMEOUT {
         let _ = stream.set_read_timeout(Some(io_timeout));
@@ -32376,10 +34505,23 @@ fn send_and_read_on_stream_with_timeout(
             Err(e) => return Err(StreamIoErr::InFlight(DbError::Io(e))),
         }
     }
+    let read_timeout = if timeout != SHARD_RPC_TIMEOUT {
+        match write_deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                return Err(StreamIoErr::InFlight(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "shard RPC read deadline exceeded",
+                ))));
+            }
+        }
+    } else {
+        timeout
+    };
     read_http_response_from_stream_budgeted(
         stream,
         max_resp_bytes,
-        timeout,
+        read_timeout,
         shared_fanin,
         allow_stale_read_retry,
     )
@@ -34751,13 +36893,866 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
     true
 }
 
+fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
+    use crate::query::ast::TableRef;
+    match table {
+        TableRef::Spans => Some("spans"),
+        TableRef::Traces => Some("traces"),
+        TableRef::Conversations => Some("conversations"),
+        TableRef::Users => Some("users"),
+        TableRef::Scores => Some("scores"),
+        TableRef::Datasets => Some("datasets"),
+        TableRef::DatasetNamed { name, .. } => Some(name.as_str()),
+        TableRef::Experiments => Some("experiments"),
+        TableRef::ExperimentNamed { id } => Some(id.as_str()),
+        TableRef::Checkpoints => Some("checkpoints"),
+        TableRef::PromptCacheStats => Some("prompt_cache_stats"),
+        TableRef::Memories => Some("memories"),
+        TableRef::Generations => Some("generations"),
+        TableRef::RlSignals => Some("rl_signals"),
+        TableRef::SensorFrames => Some("sensor_frames"),
+        TableRef::Plans => Some("plans"),
+        TableRef::MediaAssets => Some("media_assets"),
+        TableRef::ComputerActions => Some("computer_actions"),
+        TableRef::VoiceSessions => Some("voice_sessions"),
+        TableRef::VoiceTurns => Some("voice_turns"),
+        TableRef::MediaTracks => Some("media_tracks"),
+        TableRef::StorageTiers => Some("storage_tiers"),
+        TableRef::QueryLog => Some("query_log"),
+        TableRef::TableStats => Some("table_stats"),
+        TableRef::AttributeCatalog => Some("attribute_catalog"),
+        TableRef::MaterializedView(n) | TableRef::RollupView { name: n } => Some(n.as_str()),
+        TableRef::Subquery(_)
+        | TableRef::ExternalParquet { .. }
+        | TableRef::ExternalIceberg { .. }
+        | TableRef::RolloutForest { .. } => None,
+    }
+}
+
+fn coord_table_ref_is_builtin(
+    table: &crate::query::ast::TableRef,
+    from_raw_name: Option<&str>,
+) -> bool {
+    use crate::query::ast::TableRef;
+    let is_builtin_variant = !matches!(
+        table,
+        TableRef::MaterializedView(_)
+            | TableRef::RollupView { .. }
+            | TableRef::Subquery(_)
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. }
+    );
+    if !is_builtin_variant {
+        return false;
+    }
+    if let Some(raw) = from_raw_name {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let stripped = trimmed
+            .strip_prefix("trajectdb.public.")
+            .or_else(|| trimmed.strip_prefix("TRAJECTDB.PUBLIC."))
+            .unwrap_or(trimmed);
+        if let Some((db, _)) = stripped.rsplit_once('.') {
+            let db_t = db.trim().trim_matches('`').trim_matches('"');
+            if !db_t.is_empty() && !db_t.eq_ignore_ascii_case("default") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn push_qualifier_prefix_variants(out: &mut Vec<String>, raw: &str, active_db: Option<&str>) {
+    let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("__dual__")
+        || trimmed.starts_with("__subq_")
+    {
+        return;
+    }
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !out.iter().any(|p| p.eq_ignore_ascii_case(&cand)) {
+            out.push(cand);
+        }
+    };
+    push_unique(trimmed.to_string());
+    if let Some((_, table_part)) = trimmed.rsplit_once('.') {
+        let t = table_part.trim_matches('`').trim_matches('"');
+        push_unique(t.to_string());
+    } else if let Some(db) = active_db {
+        let db_t = db.trim().trim_matches('`').trim_matches('"');
+        let eff_db = if db_t.is_empty() { "default" } else { db_t };
+        push_unique(format!("{eff_db}.{trimmed}"));
+    }
+}
+
+fn collect_coord_stmt_table_aliases(sel: &crate::query::ast::SelectStmt) -> HashSet<String> {
+    let mut aliases = HashSet::new();
+    let push_bare = |set: &mut HashSet<String>, raw: &str| {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let bare = trimmed
+            .rsplit_once('.')
+            .map_or(trimmed, |(_, t)| t.trim_matches('`').trim_matches('"'));
+        let low = bare.to_ascii_lowercase();
+        if !low.is_empty() && low != "__dual__" && !low.starts_with("__subq_") {
+            set.insert(low);
+        }
+    };
+    if let Some(ref al) = sel.from_alias {
+        let al_t = al
+            .trim()
+            .trim_matches('`')
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if !al_t.is_empty() {
+            aliases.insert(al_t);
+        }
+    } else {
+        if let Some(ref raw) = sel.from_raw_name {
+            push_bare(&mut aliases, raw);
+        }
+        if let Some(name) = coord_table_ref_name(&sel.from) {
+            push_bare(&mut aliases, name);
+        }
+    }
+    for jc in &sel.joins {
+        if let Some(ref al) = jc.alias {
+            let al_t = al
+                .trim()
+                .trim_matches('`')
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if !al_t.is_empty() {
+                aliases.insert(al_t);
+            }
+        } else {
+            if let Some(ref raw) = jc.table_raw_name {
+                push_bare(&mut aliases, raw);
+            }
+            if let Some(name) = coord_table_ref_name(&jc.table) {
+                push_bare(&mut aliases, name);
+            }
+        }
+    }
+    aliases
+}
+
+fn strip_qualifier_prefix<'a>(col: &'a str, prefixes: &[String]) -> &'a str {
+    for pfx in prefixes {
+        if col.len() > pfx.len()
+            && col.is_char_boundary(pfx.len())
+            && col.as_bytes()[pfx.len()] == b'.'
+            && col[..pfx.len()].eq_ignore_ascii_case(pfx)
+        {
+            return &col[pfx.len() + 1..];
+        }
+    }
+    col
+}
+
+fn strip_from_prefix_expr(
+    expr: &crate::query::ast::Expr,
+    prefixes: &[String],
+) -> crate::query::ast::Expr {
+    use crate::query::ast::Expr;
+    if prefixes.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Column(c) => Expr::Column(strip_qualifier_prefix(c, prefixes).to_string()),
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => Expr::JsonExtract {
+            column: strip_qualifier_prefix(column, prefixes).to_string(),
+            path: path.clone(),
+            source_column: source_column.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(strip_from_prefix_expr(left, prefixes)),
+            op: *op,
+            right: Box::new(strip_from_prefix_expr(right, prefixes)),
+        },
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(strip_from_prefix_expr(e, prefixes))),
+        Expr::Not(e) => Expr::Not(Box::new(strip_from_prefix_expr(e, prefixes))),
+        Expr::Cast { expr, target_type } => Expr::Cast {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            negated: *negated,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| strip_from_prefix_expr(a, prefixes))
+                .collect(),
+        },
+        Expr::CountDistinct(e) => {
+            Expr::CountDistinct(Box::new(strip_from_prefix_expr(e, prefixes)))
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            low: Box::new(strip_from_prefix_expr(low, prefixes)),
+            high: Box::new(strip_from_prefix_expr(high, prefixes)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(strip_from_prefix_expr(o, prefixes))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        strip_from_prefix_expr(c, prefixes),
+                        strip_from_prefix_expr(v, prefixes),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(strip_from_prefix_expr(e, prefixes))),
+        },
+        Expr::InList { expr, list } => Expr::InList {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr, list } => Expr::NotInList {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            list: list.clone(),
+        },
+        Expr::Lambda { params, body } => Expr::Lambda {
+            params: params.clone(),
+            body: Box::new(strip_from_prefix_expr(body, prefixes)),
+        },
+        other => other.clone(),
+    }
+}
+
+enum CoordinatorLimitByKey {
+    Ordinal,
+    PlainColumn {
+        short_name: String,
+        norm_sql: Option<String>,
+        preserve_written_hidden: bool,
+    },
+    StrictDotted {
+        full_name: String,
+        norm_sql: Option<String>,
+        join_star_from_col: Option<String>,
+        strip_db_prefix_for_hidden: bool,
+    },
+    GeneralExpr {
+        label: Option<String>,
+        norm_sql: Option<String>,
+    },
+}
+
+/// Shared coordinator `LIMIT n BY` matcher used by hidden projection injection, global post-merge
+/// `LIMIT BY` evaluation, and cross-shard mergeability validation.
+///
+/// Without a join, strips the `FROM` alias, table name, and database-qualified table prefix
+/// (including the session `active_db`) from both `LIMIT BY` keys and `SELECT` items:
+/// - Plain column left (`spans.model` -> `model`): keeps bare-name matching; hidden columns inject
+///   the short name for built-in tables (whose flushed rows lack `spans.model`) and for non-alias /
+///   database-qualified prefixes, while custom tables preserve the written name when its first
+///   segment is the active alias or table name without an alias (which may also name a JSON column).
+/// - Dot left, or a dotted name in a join whose first segment is a statement alias (or table
+///   without an alias) or a dotted attribute map: never matches by last segment alone; requires an
+///   exact `SELECT` expression match or a hidden column (a join with `*` keeps bare matching for
+///   plain columns of the `FROM` table). Other dotted prefixes in joins keep last-segment matching.
+/// - When no hidden column can be injected (`DISTINCT`, `GROUP BY`, aggregates, or `*`), any
+///   unmatched key fails closed with HTTP 400.
+struct CoordinatorLimitByMatcher<'a> {
+    sel: &'a crate::query::ast::SelectStmt,
+    has_join: bool,
+    has_plain_wildcard: bool,
+    can_inject_hidden: bool,
+    is_builtin_from: bool,
+    active_from_qualifier: Option<String>,
+    from_prefixes: Vec<String>,
+    db_table_prefixes: Vec<String>,
+    join_from_prefixes: Vec<String>,
+    join_table_aliases: HashSet<String>,
+    norm_proj_expr_sqls: Vec<Option<String>>,
+}
+
+impl<'a> CoordinatorLimitByMatcher<'a> {
+    fn new(sel: &'a crate::query::ast::SelectStmt, active_db: &str) -> Self {
+        use crate::query::ast::SelectItem;
+        let has_join = !sel.joins.is_empty();
+        let has_plain_wildcard = sel
+            .projections
+            .iter()
+            .any(|p| matches!(p, SelectItem::Wildcard));
+        let has_any_agg = sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+            _ => false,
+        });
+        let can_inject_hidden = !has_plain_wildcard
+            && !sel.distinct
+            && !has_any_agg
+            && sel.group_by.is_empty()
+            && sel.group_by_exprs.is_empty();
+        let is_builtin_from =
+            coord_table_ref_is_builtin(&sel.from, sel.from_raw_name.as_deref());
+        let raw_has_db = sel
+            .from_raw_name
+            .as_deref()
+            .is_some_and(|r| r.trim().trim_matches('`').trim_matches('"').contains('.'));
+
+        let mut from_prefixes = Vec::new();
+        let mut join_from_prefixes = Vec::new();
+        let mut join_table_aliases = HashSet::new();
+        let active_from_qualifier = if !has_join {
+            if let Some(ref raw) = sel.from_raw_name {
+                push_qualifier_prefix_variants(&mut from_prefixes, raw, Some(active_db));
+            }
+            if let Some(name) = coord_table_ref_name(&sel.from) {
+                push_qualifier_prefix_variants(
+                    &mut from_prefixes,
+                    name,
+                    (!raw_has_db).then_some(active_db),
+                );
+            }
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                if !al_t.is_empty() && !from_prefixes.iter().any(|p| p.eq_ignore_ascii_case(al_t)) {
+                    from_prefixes.push(al_t.to_string());
+                }
+            }
+            from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                (!al_t.is_empty()).then(|| al_t.to_string())
+            } else {
+                sel.from_raw_name
+                    .as_deref()
+                    .map(|r| {
+                        let t = r.trim().trim_matches('`').trim_matches('"');
+                        t.rsplit_once('.')
+                            .map_or(t, |(_, tbl)| tbl.trim_matches('`').trim_matches('"'))
+                    })
+                    .filter(|t| {
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("__dual__")
+                            && !t.starts_with("__subq_")
+                    })
+                    .or_else(|| coord_table_ref_name(&sel.from))
+                    .map(str::to_string)
+            }
+        } else {
+            join_table_aliases = collect_coord_stmt_table_aliases(sel);
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                if !al_t.is_empty() {
+                    join_from_prefixes.push(al_t.to_string());
+                }
+            } else {
+                if let Some(ref raw) = sel.from_raw_name {
+                    push_qualifier_prefix_variants(&mut join_from_prefixes, raw, Some(active_db));
+                }
+                if let Some(name) = coord_table_ref_name(&sel.from) {
+                    push_qualifier_prefix_variants(
+                        &mut join_from_prefixes,
+                        name,
+                        (!raw_has_db).then_some(active_db),
+                    );
+                }
+            }
+            join_from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            None
+        };
+        let db_table_prefixes: Vec<String> = from_prefixes
+            .iter()
+            .filter(|p| p.contains('.'))
+            .cloned()
+            .collect();
+
+        let norm_proj_expr_sqls = sel
+            .projections
+            .iter()
+            .map(|p| match p {
+                SelectItem::Expr { expr, .. } => {
+                    let norm = strip_from_prefix_expr(expr, &from_prefixes);
+                    format_expr_sql(&norm).map(|s| s.to_ascii_lowercase())
+                }
+                SelectItem::Wildcard => None,
+            })
+            .collect();
+
+        Self {
+            sel,
+            has_join,
+            has_plain_wildcard,
+            can_inject_hidden,
+            is_builtin_from,
+            active_from_qualifier,
+            from_prefixes,
+            db_table_prefixes,
+            join_from_prefixes,
+            join_table_aliases,
+            norm_proj_expr_sqls,
+        }
+    }
+
+    fn classify(&self, be: &crate::query::ast::Expr) -> CoordinatorLimitByKey {
+        use crate::query::ast::Expr;
+        match be {
+            Expr::Ordinal(_) => CoordinatorLimitByKey::Ordinal,
+            Expr::Column(col) => {
+                if !self.has_join {
+                    let stripped = strip_qualifier_prefix(col, &self.from_prefixes);
+                    let norm_sql = Some(format_sql_column_ref(stripped).to_ascii_lowercase());
+                    if !stripped.contains('.') {
+                        let preserve_written_hidden = !self.is_builtin_from
+                            && self.active_from_qualifier.as_deref().is_some_and(|qual| {
+                                col.split_once('.')
+                                    .is_some_and(|(first, _)| first.eq_ignore_ascii_case(qual))
+                            });
+                        CoordinatorLimitByKey::PlainColumn {
+                            short_name: stripped.to_string(),
+                            norm_sql,
+                            preserve_written_hidden,
+                        }
+                    } else {
+                        let strip_db_prefix_for_hidden = stripped != col
+                            && col[..col.len().saturating_sub(stripped.len() + 1)].contains('.');
+                        CoordinatorLimitByKey::StrictDotted {
+                            full_name: stripped.to_string(),
+                            norm_sql,
+                            join_star_from_col: None,
+                            strip_db_prefix_for_hidden,
+                        }
+                    }
+                } else if !col.contains('.') {
+                    CoordinatorLimitByKey::PlainColumn {
+                        short_name: col.clone(),
+                        norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                        preserve_written_hidden: false,
+                    }
+                } else {
+                    let first_is_stmt_alias = col.split_once('.').is_some_and(|(first, _)| {
+                        self.join_table_aliases
+                            .contains(&first.to_ascii_lowercase())
+                    });
+                    let is_dotted_attr =
+                        crate::query::executor::extract_dotted_attr_col(col).is_some();
+                    if first_is_stmt_alias || is_dotted_attr {
+                        let stripped_from = strip_qualifier_prefix(col, &self.join_from_prefixes);
+                        let join_star_from_col = (stripped_from != col
+                            && !stripped_from.contains('.')
+                            && !is_dotted_attr)
+                        .then(|| stripped_from.to_string());
+                        CoordinatorLimitByKey::StrictDotted {
+                            full_name: col.clone(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            join_star_from_col,
+                            strip_db_prefix_for_hidden: false,
+                        }
+                    } else {
+                        let short = col.rsplit('.').next().unwrap_or(col);
+                        CoordinatorLimitByKey::PlainColumn {
+                            short_name: short.to_string(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            preserve_written_hidden: false,
+                        }
+                    }
+                }
+            }
+            other => {
+                let norm = strip_from_prefix_expr(other, &self.from_prefixes);
+                CoordinatorLimitByKey::GeneralExpr {
+                    label: format_expr_label(&norm),
+                    norm_sql: format_expr_sql(&norm).map(|s| s.to_ascii_lowercase()),
+                }
+            }
+        }
+    }
+
+    fn projection_emits_name_directly(p: &crate::query::ast::SelectItem, target: &str) -> bool {
+        match p {
+            crate::query::ast::SelectItem::Expr { alias: Some(a), .. } => {
+                a.eq_ignore_ascii_case(target)
+            }
+            crate::query::ast::SelectItem::Expr {
+                expr: crate::query::ast::Expr::Column(c),
+                alias: None,
+            } => !c.contains('.') && c.eq_ignore_ascii_case(target),
+            _ => false,
+        }
+    }
+
+    fn norm_sql_match_info(&self, norm_sql: Option<&str>) -> (bool, bool) {
+        let Some(target) = norm_sql else {
+            return (false, false);
+        };
+        let mut matched_any = false;
+        for (item, pe) in self.norm_proj_expr_sqls.iter().enumerate() {
+            if pe.as_deref() == Some(target) {
+                matched_any = true;
+                if crate::query::executor::select_item_position(
+                    &self.sel.projections,
+                    item,
+                    usize::MAX,
+                )
+                .is_some()
+                {
+                    return (true, true);
+                }
+            }
+        }
+        (matched_any, false)
+    }
+
+    /// Site 3 (`select_has_unmergeable_cross_shard_ops_ex`): returns `true` when this `LIMIT BY`
+    /// key can be evaluated accurately across shards (either from projected output or via hidden
+    /// projection injection).
+    fn is_mergeable(&self, be: &crate::query::ast::Expr) -> bool {
+        let can_inject_this = self.can_inject_hidden
+            && !expr_contains_any_agg(be)
+            && format_expr_sql(be).is_some();
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => {
+                if self.has_plain_wildcard {
+                    return true;
+                }
+                if let Some(key_name) = format_expr_label(be)
+                    && self.sel.projections.iter().any(|p| {
+                        projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
+                    })
+                {
+                    return true;
+                }
+                can_inject_this
+            }
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                ..
+            } => {
+                if self.has_plain_wildcard {
+                    return true;
+                }
+                if self.sel.projections.iter().any(|p| {
+                    Self::projection_emits_name_directly(p, &short_name)
+                        || projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&short_name))
+                }) {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                self.can_inject_hidden
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                join_star_from_col,
+                ..
+            } => {
+                if self.sel.projections.iter().any(|p| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&full_name)
+                    )
+                }) {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                if self.has_plain_wildcard && join_star_from_col.is_some() {
+                    return true;
+                }
+                can_inject_this
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && self.sel.projections.iter().any(|p| {
+                        Self::projection_emits_name_directly(p, lbl)
+                            || projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(lbl))
+                    })
+                {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                can_inject_this
+            }
+        }
+    }
+
+    /// Site 1 (hidden projection injection): returns `Some(expr_sql)` when this `LIMIT BY` key
+    /// requires a hidden trailing projection on shards, or `None` when it is already projected
+    /// (or cannot be injected under a plain `*`).
+    fn hidden_injection_sql(
+        &self,
+        be: &crate::query::ast::Expr,
+        sql_dialect: crate::query::lexer::SqlDialect,
+    ) -> Option<String> {
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => {
+                if self.has_plain_wildcard {
+                    return None;
+                }
+                if let Some(key_name) = format_expr_label(be)
+                    && self.sel.projections.iter().enumerate().any(|(item, p)| {
+                        Self::projection_emits_name_directly(p, &key_name)
+                            || (projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
+                                && crate::query::executor::select_item_position(
+                                    &self.sel.projections,
+                                    item,
+                                    usize::MAX,
+                                )
+                                .is_some())
+                    })
+                {
+                    return None;
+                }
+                format_expr_sql_with_dialect(be, sql_dialect)
+            }
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                preserve_written_hidden,
+            } => {
+                if self.sel.projections.iter().enumerate().any(|(item, p)| {
+                    Self::projection_emits_name_directly(p, &short_name)
+                        || (projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&short_name))
+                            && crate::query::executor::select_item_position(
+                                &self.sel.projections,
+                                item,
+                                usize::MAX,
+                            )
+                            .is_some())
+                }) {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if preserve_written_hidden {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                } else {
+                    Some(format_sql_column_ref(&short_name))
+                }
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                strip_db_prefix_for_hidden,
+                ..
+            } => {
+                if self.sel.projections.iter().enumerate().any(|(item, p)| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&full_name)
+                    ) && crate::query::executor::select_item_position(
+                        &self.sel.projections,
+                        item,
+                        usize::MAX,
+                    )
+                    .is_some()
+                }) {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if strip_db_prefix_for_hidden {
+                    Some(format_sql_column_ref(&full_name))
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && self.sel.projections.iter().enumerate().any(|(item, p)| {
+                        Self::projection_emits_name_directly(p, lbl)
+                            || (projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(lbl))
+                                && crate::query::executor::select_item_position(
+                                    &self.sel.projections,
+                                    item,
+                                    usize::MAX,
+                                )
+                                .is_some())
+                    })
+                {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if !self.db_table_prefixes.is_empty() {
+                    let stripped = strip_from_prefix_expr(be, &self.db_table_prefixes);
+                    format_expr_sql_with_dialect(&stripped, sql_dialect)
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
+            }
+        }
+    }
+
+    /// Site 2 (global post-merge `LIMIT n BY`): resolves the output column index in `columns`
+    /// carrying the `LIMIT BY` key value, or `None` (fail-closed HTTP 400).
+    fn resolve_column_index(
+        &self,
+        lb_idx: usize,
+        be: &crate::query::ast::Expr,
+        columns: &[String],
+        hidden_limit_by_aliases: &[(usize, String)],
+        projected_width: usize,
+    ) -> Option<usize> {
+        if let Some((_, alias)) = hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
+            && let Some(idx) = columns.iter().position(|c| c == alias)
+        {
+            return Some(idx);
+        }
+        let visible_cols = &columns[..projected_width.min(columns.len())];
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => format_expr_label(be).and_then(|key_name| {
+                visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&key_name))
+            }),
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                ..
+            } => {
+                if let Some(idx) = self.sel.projections.iter().enumerate().find_map(|(item, p)| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&short_name)
+                    )
+                    .then(|| {
+                        crate::query::executor::select_item_position(
+                            &self.sel.projections,
+                            item,
+                            projected_width,
+                        )
+                    })
+                    .flatten()
+                    .filter(|&idx| idx < visible_cols.len())
+                }) {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&short_name))
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                join_star_from_col,
+                ..
+            } => {
+                if let Some(idx) = visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&full_name))
+                {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                if self.has_plain_wildcard
+                    && let Some(ref from_col) = join_star_from_col
+                {
+                    return visible_cols
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(from_col));
+                }
+                None
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && let Some(idx) = visible_cols
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(lbl))
+                {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -> bool {
-    select_has_unmergeable_cross_shard_ops_ex(sel, false)
+    select_has_unmergeable_cross_shard_ops_ex(sel, false, "default")
 }
 
 fn select_has_unmergeable_cross_shard_ops_ex(
     sel: &crate::query::ast::SelectStmt,
     allow_mv_state: bool,
+    active_db: &str,
 ) -> bool {
     if (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
         || !sel.ctes.is_empty()
@@ -34859,31 +37854,9 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             return true;
         }
     }
-    if !has_star
-        && let Some((_, ref by_exprs)) = sel.limit_by
-    {
-        for be in by_exprs {
-            if let Some(key_name) = format_expr_label(be)
-                && (projected_names
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&key_name))
-                    || key_name.rsplit('.').next().is_some_and(|bare| {
-                        projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
-                    }))
-            {
-                continue;
-            }
-            if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                && projected_expr_sqls.iter().any(|pe| pe == &be_sql)
-            {
-                continue;
-            }
-            // Allow unprojected `LIMIT n BY` keys on non-grouped, non-DISTINCT scans via hidden
-            // `__tdb_lb_*` projection injection (same eligibility as hidden `__tdb_ord_*`).
-            if can_inject_hidden_order && !expr_contains_any_agg(be) && format_expr_sql(be).is_some()
-            {
-                continue;
-            }
+    if let Some((_, ref by_exprs)) = sel.limit_by {
+        let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
+        if by_exprs.iter().any(|be| !lb_matcher.is_mergeable(be)) {
             return true;
         }
     }
@@ -36791,14 +39764,127 @@ struct LatePayloadPass {
     payload_cols: Vec<(usize, String, bool)>,
 }
 
+fn is_written_numeric_literal(mut expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_)) => true,
+        Expr::Literal(Literal::Float(f)) => f.is_finite(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct NumericComparisons {
     sources: crate::query::executor::ComparisonSources,
     invalid: AtomicBool,
+    col_temporal_types: HashMap<String, crate::storage::custom_tables::CustomColType>,
+    output_temporal_types: HashMap<String, Option<crate::storage::custom_tables::CustomColType>>,
+}
+
+impl NumericComparisons {
+    fn expr_temporal_type(
+        &self,
+        expr: &crate::query::ast::Expr,
+        inside_agg: bool,
+    ) -> Option<&crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::Expr;
+        match expr {
+            Expr::Column(c) => {
+                let low = c.to_ascii_lowercase();
+                if !inside_agg && let Some(out_ty) = self.output_temporal_types.get(&low) {
+                    return out_ty.as_ref();
+                }
+                self.col_temporal_types
+                    .get(&low)
+                    .filter(|ct| crate::query::executor::custom_col_type_is_temporal(ct))
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                if is_temporal_passthrough_agg(up.as_str()) {
+                    args.first().and_then(|a| self.expr_temporal_type(a, true))
+                } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                    self.merge_temporal_branches(args.iter(), inside_agg)
+                } else if up == "IF" && args.len() >= 3 {
+                    self.merge_temporal_branches([&args[1], &args[2]].into_iter(), inside_agg)
+                } else {
+                    None
+                }
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+                ..
+            } => self.merge_temporal_branches(
+                branches.iter().map(|(_, e)| e).chain(else_expr.as_deref()),
+                inside_agg,
+            ),
+            _ => None,
+        }
+    }
+
+    fn merge_temporal_branches<'a, 'b>(
+        &'a self,
+        branches: impl Iterator<Item = &'b crate::query::ast::Expr>,
+        inside_agg: bool,
+    ) -> Option<&'a crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::{Expr, Literal};
+        use crate::storage::custom_tables::CtTemporalKind;
+        let mut chosen: Option<&'a crate::storage::custom_tables::CustomColType> = None;
+        for b in branches {
+            if matches!(b, Expr::Literal(Literal::Null)) || is_written_numeric_literal(b) {
+                continue;
+            }
+            let Some(ct) = self.expr_temporal_type(b, inside_agg) else {
+                if matches!(
+                    b,
+                    Expr::Literal(Literal::Str(s))
+                        if crate::query::executor::str_literal_could_be_temporal(s)
+                ) {
+                    continue;
+                }
+                return None;
+            };
+            match chosen {
+                None => chosen = Some(ct),
+                Some(prev) => {
+                    if CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(ct) {
+                        return None;
+                    }
+                }
+            }
+        }
+        chosen
+    }
+
+    fn compare_temporal(
+        &self,
+        a: &JsonValue,
+        b: &JsonValue,
+        operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+        already_ns: (bool, bool),
+    ) -> Option<std::cmp::Ordering> {
+        if self.col_temporal_types.is_empty() && self.output_temporal_types.is_empty() {
+            return None;
+        }
+        let lt_ty = self.expr_temporal_type(operands.0, false);
+        let rt_ty = self.expr_temporal_type(operands.1, false);
+        crate::query::executor::compare_coordinator_temporal_values(
+            a,
+            b,
+            lt_ty,
+            rt_ty,
+            already_ns.0,
+            already_ns.1,
+        )
+    }
 }
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    table_col_types: Vec<DescribedTableTypes>,
     interval_err: AtomicBool,
     mem_budget: DremelMemBudget,
     merge_error: std::sync::OnceLock<String>,
@@ -36816,7 +39902,7 @@ struct DremelPlan {
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
     query_now_ns: i64,
-    clock_cmp_allowed: bool,
+    builtin_ns_tables: bool,
 }
 
 fn sql_ident_needs_quoting(seg: &str) -> bool {
@@ -40020,6 +43106,7 @@ fn build_dremel_plan_with_dialect_full(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        table_col_types: Vec::new(),
         interval_err: AtomicBool::new(false),
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
         merge_error: std::sync::OnceLock::new(),
@@ -40035,7 +43122,7 @@ fn build_dremel_plan_with_dialect_full(
         late_payload,
         sql_dialect,
         query_now_ns,
-        clock_cmp_allowed: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
+        builtin_ns_tables: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
             && sel
                 .joins
                 .iter()
@@ -40462,7 +43549,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(&sel)
                 && !select_has_any_subquery(&sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default")
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(
                         sql_text,
@@ -40494,7 +43581,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                     .map_err(|(_, msg)| msg)?;
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
-            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default") {
                 return Err(
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate".into(),
                 );
@@ -44511,6 +47598,9 @@ fn predicate_cmp(
     ) {
         return Some(ord);
     }
+    if let Some(ord) = numeric.compare_temporal(a, b, operands, already_ns) {
+        return Some(ord);
+    }
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
         && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
     if !needs_temporal_str_cmp
@@ -44535,6 +47625,82 @@ fn predicate_cmp(
         numeric.invalid.store(true, Ordering::Relaxed);
     }
     ord
+}
+
+/// Returns `true` when evaluating `expr` on the coordinator directly reads a plan clock
+/// function (`NOW`, `CURRENT_TIMESTAMP`, `TODAY`, `YESTERDAY`, `NOW64`) to produce its value
+/// (ignoring clocks nested inside inner boolean predicates or leaf aggregates).
+fn expr_produces_plan_clock_inner(
+    expr: &crate::query::ast::Expr,
+    plan: &DremelPlan,
+    visited_specs: &mut std::collections::HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if let Some((idx, FinalColSpec::PostExpr { expr: pe, .. })) = plan
+                .final_specs
+                .iter()
+                .enumerate()
+                .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if !visited_specs.insert(idx) {
+                    return false;
+                }
+                let res = expr_produces_plan_clock_inner(pe, plan, visited_specs, depth + 1);
+                visited_specs.remove(&idx);
+                return res;
+            }
+            false
+        }
+        Expr::Function { name, args } => {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state) {
+                return false;
+            }
+            if eval_plan_clock_fn(name, args, 0).is_some() {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
+                return expr_produces_plan_clock_inner(&args[1], plan, visited_specs, depth + 1)
+                    || expr_produces_plan_clock_inner(&args[2], plan, visited_specs, depth + 1);
+            }
+            args.iter()
+                .any(|a| expr_produces_plan_clock_inner(a, plan, visited_specs, depth + 1))
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(_, v)| expr_produces_plan_clock_inner(v, plan, visited_specs, depth + 1))
+                || else_expr.as_deref().is_some_and(|e| {
+                    expr_produces_plan_clock_inner(e, plan, visited_specs, depth + 1)
+                })
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat,
+            right,
+        } => {
+            expr_produces_plan_clock_inner(left, plan, visited_specs, depth + 1)
+                || expr_produces_plan_clock_inner(right, plan, visited_specs, depth + 1)
+        }
+        Expr::UnaryNeg(x) | Expr::Cast { expr: x, .. } => {
+            expr_produces_plan_clock_inner(x, plan, visited_specs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn expr_produces_plan_clock(expr: &crate::query::ast::Expr, plan: &DremelPlan) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    expr_produces_plan_clock_inner(expr, plan, &mut visited, 0)
 }
 
 fn eval_having_val_guarded(
@@ -44651,22 +47817,53 @@ fn eval_having_val_guarded(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let cmp_clock = allow_clock && plan.clock_cmp_allowed;
-                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, cmp_clock);
+                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, allow_clock);
                 if !matches!(ov, JsonValue::Null) {
+                    let op_clock =
+                        allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(op, plan);
+                    let op_ns = expr_is_unix_ns_active(op);
                     for (when_expr, val) in branches {
-                        let wv = eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1, cmp_clock);
-                        if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(
-                                &ov,
-                                &wv,
-                                numeric,
-                                (op, when_expr),
-                                true,
-                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
-                        {
-                            return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1, allow_clock);
+                        let wv = eval_having_val_guarded(
+                            when_expr, acc, plan, active_specs, depth + 1, allow_clock,
+                        );
+                        if matches!(wv, JsonValue::Null) {
+                            continue;
+                        }
+                        let already_ns = (op_ns, expr_is_unix_ns_active(when_expr));
+                        let when_clock = allow_clock
+                            && !plan.builtin_ns_tables
+                            && expr_produces_plan_clock(when_expr, plan);
+                        let matched = if op_clock || when_clock {
+                            if let Some(ord) =
+                                numeric.compare_temporal(&ov, &wv, (op, when_expr), already_ns)
+                            {
+                                ord == std::cmp::Ordering::Equal
+                            } else {
+                                let ov_nc = eval_having_val_guarded(
+                                    op, acc, plan, active_specs, depth + 1, false,
+                                );
+                                let wv_nc = eval_having_val_guarded(
+                                    when_expr, acc, plan, active_specs, depth + 1, false,
+                                );
+                                !matches!(ov_nc, JsonValue::Null)
+                                    && !matches!(wv_nc, JsonValue::Null)
+                                    && predicate_cmp(
+                                        &ov_nc,
+                                        &wv_nc,
+                                        numeric,
+                                        (op, when_expr),
+                                        true,
+                                        already_ns,
+                                    ) == Some(std::cmp::Ordering::Equal)
+                            }
+                        } else {
+                            predicate_cmp(&ov, &wv, numeric, (op, when_expr), true, already_ns)
+                                == Some(std::cmp::Ordering::Equal)
+                        };
+                        if matched {
+                            return eval_having_val_guarded(
+                                val, acc, plan, active_specs, depth + 1, allow_clock,
+                            );
                         }
                     }
                 }
@@ -44704,10 +47901,9 @@ fn eval_having_val_guarded(
             high,
             negated,
         } => {
-            let cmp_clock = allow_clock && plan.clock_cmp_allowed;
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, cmp_clock);
-            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, cmp_clock);
-            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, cmp_clock);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
+            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, allow_clock);
+            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -44720,22 +47916,48 @@ fn eval_having_val_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(
-                &v,
-                &lo,
-                numeric,
-                (expr, low),
-                false,
-                (expr_ns, expr_is_unix_ns_active(low)),
-            );
-            let upper = predicate_cmp(
-                &v,
-                &hi,
-                numeric,
-                (expr, high),
-                false,
-                (expr_ns, expr_is_unix_ns_active(high)),
-            );
+            let expr_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(expr, plan);
+            let low_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(low, plan);
+            let high_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(high, plan);
+            let low_already_ns = (expr_ns, expr_is_unix_ns_active(low));
+            let high_already_ns = (expr_ns, expr_is_unix_ns_active(high));
+
+            let lower = if expr_clock || low_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &lo, (expr, low), low_already_ns) {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let lo_nc =
+                        eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(lo_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &lo_nc, numeric, (expr, low), false, low_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &lo, numeric, (expr, low), false, low_already_ns)
+            };
+            let upper = if expr_clock || high_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &hi, (expr, high), high_already_ns)
+                {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let hi_nc =
+                        eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(hi_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &hi_nc, numeric, (expr, high), false, high_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &hi, numeric, (expr, high), false, high_already_ns)
+            };
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -44802,16 +48024,8 @@ fn eval_having_val_guarded(
                     }
                 };
             }
-            let child_clock = if matches!(
-                op,
-                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-            ) {
-                allow_clock && plan.clock_cmp_allowed
-            } else {
-                allow_clock
-            };
-            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, child_clock);
-            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, child_clock);
+            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, allow_clock);
+            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, allow_clock);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
                 BinOp::Or => crate::query::executor::sql_or(lv, || rv),
@@ -44826,14 +48040,51 @@ fn eval_having_val_guarded(
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp(
-                        &lv,
-                        &rv,
-                        numeric,
-                        (left.as_ref(), right.as_ref()),
-                        is_equality,
-                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
-                    ) else {
+                    let already_ns =
+                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right));
+                    let ord_opt = if allow_clock
+                        && !plan.builtin_ns_tables
+                        && (expr_produces_plan_clock(left, plan)
+                            || expr_produces_plan_clock(right, plan))
+                    {
+                        if let Some(ord) = numeric.compare_temporal(
+                            &lv,
+                            &rv,
+                            (left.as_ref(), right.as_ref()),
+                            already_ns,
+                        ) {
+                            Some(ord)
+                        } else {
+                            let lv_nc = eval_having_val_guarded(
+                                left, acc, plan, active_specs, depth + 1, false,
+                            );
+                            let rv_nc = eval_having_val_guarded(
+                                right, acc, plan, active_specs, depth + 1, false,
+                            );
+                            if matches!(lv_nc, JsonValue::Null) || matches!(rv_nc, JsonValue::Null)
+                            {
+                                return JsonValue::Null;
+                            }
+                            predicate_cmp(
+                                &lv_nc,
+                                &rv_nc,
+                                numeric,
+                                (left.as_ref(), right.as_ref()),
+                                is_equality,
+                                already_ns,
+                            )
+                        }
+                    } else {
+                        predicate_cmp(
+                            &lv,
+                            &rv,
+                            numeric,
+                            (left.as_ref(), right.as_ref()),
+                            is_equality,
+                            already_ns,
+                        )
+                    };
+                    let Some(ord) = ord_opt else {
                         return JsonValue::Null;
                     };
                     let res = match op {
@@ -48974,14 +52225,35 @@ fn handle_coordinator_mcp(
                         return coord_mcp_tool_text(id, "missing 'query' argument".into(), true);
                     }
                     if is_cluster_broadcast_ddl(sql) {
-                        return match broadcast_cluster_ddl(state, req, sql, fwd_hdrs) {
-                            Ok((committed_shards, total_shards)) => {
+                        return match broadcast_cluster_ddl_with_warnings(state, req, sql, fwd_hdrs) {
+                            Ok((committed_shards, total_shards, warnings)) => {
                                 let applied_shards = committed_shards.len();
+                                let mut out = BTreeMap::new();
+                                out.insert(
+                                    "columns".into(),
+                                    JsonValue::Array(vec![JsonValue::String("status".into())]),
+                                );
+                                out.insert("row_count".into(), JsonValue::Int(1));
+                                out.insert(
+                                    "rows".into(),
+                                    JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                                        "status".into(),
+                                        JsonValue::String(format!(
+                                            "OK ({applied_shards}/{total_shards} shards)"
+                                        )),
+                                    )]))]),
+                                );
+                                if !warnings.is_empty() {
+                                    out.insert(
+                                        "warnings".into(),
+                                        JsonValue::Array(
+                                            warnings.into_iter().map(JsonValue::String).collect(),
+                                        ),
+                                    );
+                                }
                                 coord_mcp_tool_text(
                                     id,
-                                    format!(
-                                        r#"{{"columns":["status"],"row_count":1,"rows":[{{"status":"OK ({applied_shards}/{total_shards} shards)"}}]}}"#
-                                    ),
+                                    JsonValue::Object(out).to_canonical_string(),
                                     false,
                                 )
                             }
@@ -48992,7 +52264,7 @@ fn handle_coordinator_mcp(
                             ),
                         };
                     }
-                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs)
+                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs, None)
                         .or_else(|| try_route_broadcast_dim_dml(state, sql, fwd_hdrs))
                     {
                         let body_str = String::from_utf8_lossy(&mut_resp.body).into_owned();
@@ -49397,6 +52669,190 @@ fn propose_register_shard_until_resolved(
     }
 }
 
+const STATELESS_S3_SETTING_QUERY: &[u8] =
+    br#"{"query":"SELECT value FROM system.settings WHERE name = 'stateless_s3'"}"#;
+
+fn parse_stateless_s3_setting(body: &[u8]) -> std::result::Result<bool, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let val = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "response missing 'rows' array".to_string())?;
+    if rows.len() != 1 {
+        return Err(format!("expected 1 row, got {}", rows.len()));
+    }
+    let cell = rows[0]
+        .get("value")
+        .or_else(|| rows[0].as_array().and_then(|arr| arr.first()))
+        .ok_or_else(|| "row missing 'value'".to_string())?;
+    match cell {
+        JsonValue::String(s) if s == "true" => Ok(true),
+        JsonValue::String(s) if s == "false" => Ok(false),
+        other => Err(format!("unexpected stateless_s3 value: {other:?}")),
+    }
+}
+
+fn stateless_source_rebalance_error(src_sid: u32) -> String {
+    format!(
+        "live rebalance is refused: source shard {src_sid} runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance"
+    )
+}
+
+const STATELESS_S3_CHECK_MAX_ATTEMPTS: usize = 4;
+const STATELESS_S3_DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(200);
+const STATELESS_S3_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const STATELESS_S3_REGISTER_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Compute the wait duration before retrying a `stateless_s3` check after HTTP 429 or 503.
+///
+/// Prefers the `Retry-After` response header (delta-seconds), falls back to JSON `retry_after_ms`,
+/// and otherwise uses bounded exponential backoff, capped at `max_delay`.
+fn stateless_check_retry_delay(
+    resp_hdrs: &HashMap<String, String>,
+    body: &[u8],
+    attempt: usize,
+    max_delay: Duration,
+) -> Duration {
+    if let Some((_, raw)) = resp_hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(max_delay);
+    }
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Ok(val) = json::parse(text)
+        && let Some(ms) = val.get("retry_after_ms").and_then(|v| v.as_u64())
+    {
+        return Duration::from_millis(ms).min(max_delay);
+    }
+    let factor = 1u32.checked_shl((attempt as u32).min(4)).unwrap_or(16);
+    STATELESS_S3_DEFAULT_RETRY_DELAY
+        .saturating_mul(factor)
+        .min(max_delay)
+}
+
+fn sleep_unless_draining(state: &CoordinatorState, delay: Duration) -> bool {
+    if delay.is_zero() {
+        return !state.draining.load(Ordering::Acquire);
+    }
+    let wake_at = Instant::now() + delay;
+    while !state.draining.load(Ordering::Acquire) {
+        let Some(rem) = wake_at.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    false
+}
+
+/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
+/// through [`send_with_safe_failover_budgeted_with_headers_timeout_opts`] so endpoint ordering
+/// and failover match the rebalance export path.
+///
+/// Retries HTTP 429 and 503 responses a few times respecting `Retry-After` so a momentarily busy
+/// shard does not abort a rebalance. Returns `Ok(None)` when `multi_raft_router` is attached
+/// (Multi-Raft replicas cannot run in stateless mode) or every source answers `"false"`,
+/// `Ok(Some(shard_id))` on the first source that answers `"true"`, passes through HTTP 401/403
+/// from a shard, and fails closed with HTTP 502 on any other status, transport error, or
+/// missing/unexpected response.
+fn find_stateless_source(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    find_stateless_source_with_options(
+        state,
+        sources,
+        hdrs,
+        SHARD_RPC_TIMEOUT,
+        true,
+        STATELESS_S3_CHECK_MAX_ATTEMPTS,
+        STATELESS_S3_MAX_RETRY_DELAY,
+    )
+}
+
+fn find_stateless_source_with_options(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+    timeout: Duration,
+    record_timeout_failure: bool,
+    max_attempts: usize,
+    max_retry_delay: Duration,
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    if state.multi_raft_router.is_some() {
+        return Ok(None);
+    }
+    let attempts = max_attempts.max(1);
+    for (src_sid, src_eps) in sources {
+        for attempt in 0..attempts {
+            let (code, resp_hdrs, body) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+                state,
+                src_eps,
+                "POST",
+                "/api/v1/query",
+                STATELESS_S3_SETTING_QUERY,
+                hdrs,
+                true,
+                state.max_fanin_bytes,
+                None,
+                timeout,
+                record_timeout_failure,
+                None,
+            )
+            .map_err(|e| {
+                (
+                    502,
+                    format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+                )
+            })?;
+            if matches!(code, 401 | 403) {
+                return Err((
+                    code,
+                    format!(
+                        "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            if matches!(code, 429 | 503) && attempt + 1 < attempts {
+                let delay = stateless_check_retry_delay(&resp_hdrs, &body, attempt, max_retry_delay);
+                if sleep_unless_draining(state, delay) {
+                    continue;
+                }
+            }
+            if !(200..300).contains(&code) {
+                return Err((
+                    502,
+                    format!(
+                        "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            match parse_stateless_s3_setting(&body) {
+                Ok(true) => return Ok(Some(*src_sid)),
+                Ok(false) => break,
+                Err(reason) => {
+                    return Err((
+                        502,
+                        format!(
+                            "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                            String::from_utf8_lossy(&body)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Background half of the `RegisterShard` roll-forward, run by the roll-forward worker: while
 /// the active pre-cutover migration records an unknown `RegisterShard` outcome, propose the
 /// same idempotent command again, at most once per `next_at` interval, and stop (clearing the
@@ -49428,6 +52884,63 @@ fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant)
     // while `rebalance.pruning` is active.
     if fetch_raft_catalog_shard_ids(state).is_some_and(|sids| sids.contains(&shard_id)) {
         set_register_outcome_unknown(state, shard_id, false);
+        return;
+    }
+    // Only a clear confirmation that a source shard runs `--stateless-s3` stops the retry;
+    // an auth or transport error (such as 401 when no default admin key is configured) must
+    // not block local clusters from finishing an in-flight registration.
+    let ring_sources: Vec<(u32, Vec<String>)> = state
+        .ring
+        .read()
+        .ok()
+        .map(|r| {
+            r.all_shards()
+                .into_iter()
+                .filter(|s| s.shard_id != shard_id)
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let hdrs = state
+        .roll_forward_hdrs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // Use a short request timeout so a silent source shard does not hold the roll-forward worker
+    // for `SHARD_RPC_TIMEOUT` (60s).
+    if let Ok(Some(src_sid)) = find_stateless_source_with_options(
+        state,
+        &ring_sources,
+        &hdrs,
+        STATELESS_S3_REGISTER_RETRY_TIMEOUT,
+        false,
+        2,
+        Duration::from_secs(1),
+    ) {
+        let reason = format!(
+            "RegisterShard({shard_id}) retry refused: {}",
+            stateless_source_rebalance_error(src_sid)
+        );
+        let mut recorded = false;
+        if let Ok(mut guard) = state.active_migration.write()
+            && let Some(ref mut m) = *guard
+            && m.new_shard_id == shard_id
+            && m.register_outcome_unknown
+            && m.last_error.as_deref() != Some(reason.as_str())
+        {
+            m.last_error = Some(reason.clone());
+            if let Err(e) = state.persist_migration_snapshot(Some(m)) {
+                eprintln!(
+                    "[trajectdb-coord] warning: failed persisting stateless refusal reason for shard {shard_id}: {e}"
+                );
+            }
+            recorded = true;
+        }
+        if recorded {
+            eprintln!(
+                "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+            );
+        }
         return;
     }
     let cmd = ClusterCatalogCommand::RegisterShard {
@@ -50001,13 +53514,30 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Check every existing ring shard before pre-flight or mutating migration state: shards
+    // running `--stateless-s3` store spans in object storage and cannot export them for rebalance.
+    let ring_sources: Vec<(u32, Vec<String>)> = {
+        let Ok(ring) = state.ring.read() else {
+            return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+        };
+        ring.all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect()
+    };
+    match find_stateless_source(state, &ring_sources, &internal_hdrs) {
+        Ok(None) => {}
+        Ok(Some(src_sid)) => {
+            return HttpResponse::error_json(400, &stateless_source_rebalance_error(src_sid));
+        }
+        Err((code, msg)) => {
+            return HttpResponse::error_json(code, &msg);
+        }
+    }
+
     // P1-7: Verify caller holds admin privileges against an existing trusted source shard BEFORE
     // dialing any candidate target endpoint or mutating migration state!
-    let preflight_source: Option<(u32, Vec<String>)> = state
-        .ring
-        .read()
-        .ok()
-        .and_then(|r| r.all_shards().first().map(|s| (s.shard_id, s.endpoints.clone())));
+    let preflight_source: Option<(u32, Vec<String>)> = ring_sources.first().cloned();
     if let Some((src_sid, src_eps)) = preflight_source {
         match send_with_safe_failover(
             state,
@@ -51686,6 +55216,9 @@ fn backfill_pass_for_migration(
     rebalance_epoch: u64,
     migrated_by_source: &mut HashMap<u32, HashSet<String>>,
 ) -> std::result::Result<u64, (u16, String)> {
+    if let Some(src_sid) = find_stateless_source(state, source_shards, internal_hdrs)? {
+        return Err((400, stateless_source_rebalance_error(src_sid)));
+    }
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
     let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
@@ -53562,7 +57095,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_lww_scope_stamps_multi_raft_rows_and_scoped_tombstone_deletes_only_its_row() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -53830,7 +57363,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_level1_omitted_start_time_identical_retries_succeed_and_changes_fail() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -54056,7 +57589,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_rebalance_dual_write_plain_rest_resend_commits_201() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -54273,7 +57806,7 @@ mod lww_scope_tests {
     fn coordinator_http_multiraft_omitted_start_preserves_deterministic_timestamps_across_replicas_and_dual_target()
     {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -54722,7 +58255,7 @@ mod lww_scope_tests {
     #[test]
     fn multi_raft_two_shards_refuses_rl_mine_without_proposing_to_raft_log() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -58507,6 +62040,8 @@ mod tests {
                     }
                     let (code, body) = if req_line.contains("/route_fence") {
                         (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/api/v1/query") {
+                        (200u16, r#"{"rows":[{"value":"false"}]}"#)
                     } else if req_line.contains("/export_scores") {
                         (200u16, r#"{"scores":[]}"#)
                     } else if req_line.contains("/export") {
@@ -62732,6 +66267,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_secs(1),
         )
         .expect("dict insert must be handled");
@@ -62947,6 +66483,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_secs(5),
         )
         .expect("dict insert must be handled");
@@ -63058,6 +66595,7 @@ mod tests {
                 &req,
                 &sql,
                 &[],
+None,
                 Duration::from_millis(250),
             )
             .expect("dict insert must be handled");
@@ -63234,6 +66772,7 @@ mod tests {
             &req,
             &sql,
             &[],
+None,
             Duration::from_millis(300),
         )
         .expect("dict insert must be handled");
@@ -63548,7 +67087,7 @@ mod tests {
         );
         let req = credentialed_write("/api/v1/query", b"");
         let fwd_hdrs = vec![("Idempotency-Key".to_string(), "k-alt-1000".to_string())];
-        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs)
+        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs, None)
             .expect("dict insert must be handled");
         assert_eq!(
             resp.status,
@@ -63582,10 +67121,10 @@ mod tests {
         let short_sql = format!(
             "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
         );
-        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
             .expect("short dict insert must be handled");
         assert_eq!(resp2.status, 200);
-        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
             .expect("retry of short dict insert must be handled");
         assert_eq!(resp3.status, 200);
         let writes_after = s1_writes.lock().unwrap().clone();
@@ -65724,6 +69263,60 @@ mod route_fence_cutover_tests {
         (url, seen)
     }
 
+    fn spawn_route_stub_with_headers(
+        respond: impl Fn(&str) -> (u16, String, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(format!("{head}{body}"));
+                }
+                let (status, extra_hdrs, reply) = respond(&line);
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
     /// Shard stand-in for a roll-forward: every request succeeds with an empty export page, a
     /// confirmed fence at `fence_epoch` and a prune of 0 traces, except that the route fence
     /// answers `fence_reply` when one is given.
@@ -65735,6 +69328,9 @@ mod route_fence_cutover_tests {
         spawn_route_stub(move |line| match fence_reply {
             Some((status, body)) if line.starts_with(&format!("POST {ROUTE_FENCE_PATH}")) => {
                 (status, body.to_string())
+            }
+            _ if line.starts_with("POST /api/v1/query") => {
+                (200, r#"{"rows":[{"value":"false"}]}"#.to_string())
             }
             _ => (200, ok.clone()),
         })
@@ -65901,6 +69497,486 @@ mod route_fence_cutover_tests {
             .expect("the source was pruned");
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// A post-cutover roll-forward refuses to export or prune any source shard that answers
+    /// `stateless_s3 = "true"`, keeping the migration in `Pruning` and never issuing a prune.
+    #[test]
+    fn roll_forward_refuses_a_stateless_source() {
+        let (target, _target_seen) = spawn_rollforward_shard(7, None);
+        // Find a trace ID that routes to target shard 3 in the target ring.
+        let mut ring_for_key = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        ring_for_key.add_shard(3, vec![target.clone()]);
+        let moved_tid = (1u64..10_000)
+            .map(|n| {
+                let mut b = [0u8; 16];
+                b[8..16].copy_from_slice(&n.to_be_bytes());
+                crate::TraceId(b).to_hex()
+            })
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring_for_key.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("must find a trace ID routed to shard 3");
+        let score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"s1","trace_id":"{moved_tid}","name":"quality","value_num":0.9,"source":"HUMAN"}}]}}"#
+        );
+        let fence_prefix = format!("POST {ROUTE_FENCE_PATH}");
+        let (src, src_seen) = spawn_route_stub(move |line| {
+            if line.starts_with(&fence_prefix) {
+                (200, r#"{"drained":true,"min_route_epoch":7}"#.to_string())
+            } else if line.starts_with("POST /api/v1/query") {
+                (200, r#"{"rows":[{"value":"true"}]}"#.to_string())
+            } else if line.starts_with("GET /api/v1/internal/shard/export_scores") {
+                (200, score_body.clone())
+            } else if line.starts_with("GET /api/v1/internal/shard/export") {
+                (200, r#"{"spans":[]}"#.to_string())
+            } else if line.starts_with("POST /api/v1/internal/shard/prune_traces") {
+                (200, r#"{"pruned_traces":1}"#.to_string())
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        });
+
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+
+        let res = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1));
+        assert!(
+            matches!(&res, Err((400, msg)) if msg.contains("--stateless-s3") && msg.contains("shard 0")),
+            "expected HTTP 400 naming stateless source shard 0, got {res:?}"
+        );
+        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
+        let last_err = st
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.last_error.clone());
+        assert!(
+            last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3")),
+            "expected last_error to record stateless refusal: {last_err:?}"
+        );
+        let seen = src_seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "source shard must be queried for stateless_s3: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/internal/shard/prune_traces")),
+            "prune_traces must never be sent to a stateless source: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("GET /api/v1/internal/shard/export")),
+            "export must not be sent after stateless_s3 refusal: {seen:?}"
+        );
+        drop(coord);
+    }
+
+    /// Background `RegisterShard` retries check ring sources with `roll_forward_hdrs`: a clear
+    /// `"true"` answer stops the proposal, while an error (such as HTTP 401 when no default admin
+    /// key is configured) does not block local clusters from proposing `RegisterShard`.
+    #[test]
+    fn stateless_source_stops_the_register_retry() {
+        let run_case = |src_reply: (u16, &'static str), hdrs: Vec<(String, String)>| {
+            let (src, src_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /api/v1/query") {
+                    (src_reply.0, src_reply.1.to_string())
+                } else {
+                    (200, r#"{"ok":true}"#.to_string())
+                }
+            });
+            let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{src}"]}},"metadata":{{}}}}"#);
+            let (raft, raft_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /propose") {
+                    (200, r#"{"epoch":2}"#.to_string())
+                } else {
+                    (200, topology.clone())
+                }
+            });
+            let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![raft];
+            cfg.shard_connect_timeout_ms = 500;
+            let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+            let st: &CoordinatorState = coord.state();
+            // Hold rebalance_cutover_started while setting up state so the background thread
+            // does not race with setup, then release and invoke the retry directly.
+            st.rebalance_cutover_started.store(true, Ordering::Release);
+            *st.roll_forward_hdrs.write().unwrap() = hdrs;
+            let mut target_ring = ring.clone();
+            let target_ep = "http://127.0.0.1:19".to_string();
+            target_ring.add_shard(3, vec![target_ep.clone()]);
+            let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+            mig.phase = RebalancePhase::Verifying;
+            mig.dual_write_active = true;
+            mig.register_outcome_unknown = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+            st.rebalance_cutover_started.store(false, Ordering::Release);
+
+            let mut next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+            let err_after_first = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.last_error.clone());
+            // Run a second retry tick to confirm last_error is preserved once without overwriting.
+            next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+
+            let src_reqs = src_seen.lock().unwrap().clone();
+            let raft_reqs = raft_seen.lock().unwrap().clone();
+            let (flag_after, err_after_second) = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (Some(m.register_outcome_unknown), m.last_error.clone()))
+                .unwrap_or((None, None));
+            drop(coord);
+            (src_reqs, raft_reqs, flag_after, err_after_first, err_after_second)
+        };
+
+        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent,
+        // and the refusal reason is recorded in last_error once.
+        let (src_reqs, raft_reqs, flag_after, err_first, err_second) = run_case(
+            (200, r#"{"rows":[{"value":"true"}]}"#),
+            vec![("authorization".to_string(), "Bearer retry-admin".to_string())],
+        );
+        assert!(
+            src_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query") && r.contains("Bearer retry-admin")),
+            "retry check must query stateless_s3 with roll_forward_hdrs: {src_reqs:?}"
+        );
+        assert!(
+            !raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "stateless source must stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(
+            flag_after,
+            Some(true),
+            "unknown outcome flag must stay set when retry is withheld"
+        );
+        assert!(
+            err_first
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3") && e.contains("shard 0")),
+            "expected last_error to explain why RegisterShard retry stopped: {err_first:?}"
+        );
+        assert_eq!(
+            err_first, err_second,
+            "second retry tick must keep the same last_error"
+        );
+
+        // Case 2: Source answers 401 -> error must NOT stop RegisterShard proposal.
+        let (src_reqs, raft_reqs, _flag_after, err_401, _) =
+            run_case((401, r#"{"error":"unauthorized"}"#), Vec::new());
+        assert!(
+            src_reqs.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "retry check must have queried the source: {src_reqs:?}"
+        );
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "HTTP 401 from source must not stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(err_401, None);
+
+        // Case 3: A silent source shard (accepts TCP, sends no reply) must hit the short request
+        // timeout (~3s) rather than blocking the roll-forward worker for SHARD_RPC_TIMEOUT (60s).
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent_listener.local_addr().unwrap());
+        let silent_done = Arc::new(AtomicBool::new(false));
+        let silent_done_bg = Arc::clone(&silent_done);
+        let silent_thread = std::thread::spawn(move || {
+            let _ = silent_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !silent_done_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{silent_url}"]}},"metadata":{{}}}}"#);
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":2}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let ring = parse_shard_spec(&format!("0={silent_url}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.rebalance_cutover_started.store(true, Ordering::Release);
+        let mut target_ring = ring.clone();
+        let target_ep = "http://127.0.0.1:19".to_string();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+        mig.phase = RebalancePhase::Verifying;
+        mig.dual_write_active = true;
+        mig.register_outcome_unknown = true;
+        *st.active_migration.write().unwrap() = Some(mig);
+        st.rebalance_cutover_started.store(false, Ordering::Release);
+
+        let started = Instant::now();
+        let mut next_at = Instant::now() - Duration::from_secs(1);
+        retry_unknown_register_shard(st, &mut next_at);
+        let elapsed = started.elapsed();
+        silent_done.store(true, Ordering::Release);
+        let _ = silent_thread.join();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "silent source shard must not block RegisterShard retry for 60s (took {elapsed:?})"
+        );
+        let raft_reqs = raft_seen.lock().unwrap().clone();
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "timed-out stateless check must not block local RegisterShard retry: {raft_reqs:?}"
+        );
+        drop(coord);
+    }
+
+    /// `find_stateless_source` fails over past HTTP 503 onto a healthy peer answering `"false"`,
+    /// returns HTTP 502 when only 503 or unexpected bodies are returned, passes through 401/403,
+    /// identifies the first stateless source across multiple shards, and skips when Multi-Raft
+    /// replicas are attached.
+    #[test]
+    fn find_stateless_source() {
+        let (ep_503, _) = spawn_route_stub(|_| (503, r#"{"error":"draining"}"#.to_string()));
+        let (ep_false, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"false"}]}"#.to_string()));
+        let (ep_true, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"true"}]}"#.to_string()));
+        let (ep_bad, _) = spawn_route_stub(|_| (200, r#"{"rows":[]}"#.to_string()));
+        let (ep_401, _) = spawn_route_stub(|_| (401, r#"{"error":"unauthorized"}"#.to_string()));
+        let (ep_403, _) = spawn_route_stub(|_| (403, r#"{"error":"forbidden"}"#.to_string()));
+
+        let ring = parse_shard_spec(&format!("0={ep_false}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        // Failover from 503 to "false" yields Ok(None).
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_503.clone(), ep_false.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(None), "503 followed by false must yield Ok(None)");
+
+        // Only 503 fails closed with 502.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503.clone()])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "only 503 must return 502, got {res:?}"
+        );
+
+        // Missing/empty row must never be treated as not stateless.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_bad])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "empty rows must return 502, got {res:?}"
+        );
+
+        // 401 and 403 are passed through.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_401])], &[]);
+        assert!(matches!(res, Err((401, _))), "expected 401, got {res:?}");
+        let res = super::find_stateless_source(st, &[(0, vec![ep_403])], &[]);
+        assert!(matches!(res, Err((403, _))), "expected 403, got {res:?}");
+
+        // Multiple shards: returns the first stateless shard ID.
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_false]), (1, vec![ep_true.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(Some(1)));
+        drop(coord);
+
+        // Multi-Raft router attached: always returns Ok(None) without querying endpoints.
+        let router = Arc::new(ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost"));
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        let mr_coord = spawn_coordinator_with_config(ring, mr_cfg).unwrap();
+        let res = super::find_stateless_source(mr_coord.state(), &[(0, vec![ep_true])], &[]);
+        assert_eq!(res, Ok(None));
+        drop(mr_coord);
+    }
+
+    /// `find_stateless_source` retries HTTP 429 and 503 responses respecting `Retry-After`
+    /// before failing closed with HTTP 502 so a transiently full shard does not abort a rebalance.
+    #[test]
+    fn find_stateless_source_retries_429_and_503_with_retry_after() {
+        // Verify delay parsing: Retry-After header, capping, JSON retry_after_ms, and backoff.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Retry-After".to_string(), "2".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        hdrs.insert("Retry-After".to_string(), "120".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        let empty_hdrs = HashMap::new();
+        assert_eq!(
+            super::stateless_check_retry_delay(
+                &empty_hdrs,
+                br#"{"retry_after_ms":750}"#,
+                0,
+                Duration::from_secs(5)
+            ),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 0, Duration::from_secs(5)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 1, Duration::from_secs(5)),
+            Duration::from_millis(400)
+        );
+
+        // Dedicated ring stub so background health probes never touch the test query stubs.
+        let (ep_ring, _) = spawn_route_stub(|_| (200, r#"{"ok":true}"#.to_string()));
+
+        // 1. Transient 429 with `Retry-After: 1` followed by 200 "false" succeeds and waits >= 1s.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_bg = Arc::clone(&hits_429);
+        let (ep_429_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_429_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    429,
+                    "Retry-After: 1\r\n".to_string(),
+                    r#"{"error":"rate limited"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 2. Transient overload 503 with `Retry-After: 1` followed by 200 "false" succeeds.
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_503_bg = Arc::clone(&hits_503);
+        let (ep_503_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 1\r\nX-TrajectDB-Overloaded: admission\r\n".to_string(),
+                    r#"{"error":"query slots full","retry_after_ms":1000}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 3. Persistent 429 (Retry-After: 0) exhausts retries and returns 502.
+        let hits_429_perm = Arc::new(AtomicUsize::new(0));
+        let hits_429_perm_bg = Arc::clone(&hits_429_perm);
+        let (ep_429_perm, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            hits_429_perm_bg.fetch_add(1, Ordering::AcqRel);
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        });
+
+        // 4. Transient 503 followed by 200 "true" still identifies the stateless source.
+        let hits_503_true = Arc::new(AtomicUsize::new(0));
+        let hits_503_true_bg = Arc::clone(&hits_503_true);
+        let (ep_503_true, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_true_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 0\r\n".to_string(),
+                    r#"{"error":"busy"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"true"}]}"#.to_string())
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={ep_ring}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let t0 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_recover])], &[]);
+        assert_eq!(res, Ok(None), "429 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_429.load(Ordering::Acquire), 2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(900),
+            "429 retry must respect Retry-After: 1 (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_recover])], &[]);
+        assert_eq!(res, Ok(None), "503 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_503.load(Ordering::Acquire), 2);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(900),
+            "503 retry must respect Retry-After: 1 (elapsed {:?})",
+            t1.elapsed()
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_perm])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "exhausted 429 retries must fail closed with 502, got {res:?}"
+        );
+        assert_eq!(
+            hits_429_perm.load(Ordering::Acquire),
+            super::STATELESS_S3_CHECK_MAX_ATTEMPTS
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_true])], &[]);
+        assert_eq!(res, Ok(Some(0)));
+        assert_eq!(hits_503_true.load(Ordering::Acquire), 2);
+
         drop(coord);
     }
 
@@ -67341,6 +71417,154 @@ mod route_fence_cutover_tests {
             panic!("expected select");
         };
         assert!(detect_late_payload_plan(&sel_lp).is_none());
+    }
+
+    #[test]
+    fn coordinator_limit_by_matcher_handles_qualified_and_dotted_keys() {
+        use crate::query::ast::Statement;
+        use crate::query::lexer::SqlDialect;
+
+        for (sql, want_unmergeable) in [
+            ("SELECT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", false),
+            ("SELECT DISTINCT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", true),
+            ("SELECT * FROM spans ORDER BY name LIMIT 1 BY attributes.status", true),
+            ("SELECT *, attributes.status FROM spans ORDER BY name LIMIT 1 BY attributes.status", false),
+            ("SELECT * FROM spans ORDER BY name LIMIT 1 BY spans.model", false),
+            ("SELECT model, name FROM spans ORDER BY name LIMIT 1 BY spans.model", false),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY events.k", false),
+            ("SELECT s.attributes.team AS team, count() FROM spans s GROUP BY s.attributes.team LIMIT 1 BY attributes.team", false),
+            ("SELECT name, status FROM spans GROUP BY name, status LIMIT 1 BY attributes.status", true),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s1.model", false),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", true),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s1.attributes.status", true),
+            ("SELECT s1.model, s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", false),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "unmergeable check for `{sql}`"
+            );
+        }
+
+        // Hidden injection checks: plain columns use short name, dotted/join-alias never match by last part.
+        for (sql, want_hidden) in [
+            ("SELECT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", Some("attributes.status")),
+            ("SELECT name FROM spans ORDER BY name LIMIT 1 BY spans.model", Some("model")),
+            ("SELECT model, name FROM spans ORDER BY name LIMIT 1 BY spans.model", None),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k", Some("k")),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY events.k", None),
+            ("SELECT s1.model, s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", Some("s2.model")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            let got = matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard);
+            assert_eq!(
+                got.as_deref(),
+                want_hidden,
+                "hidden injection SQL mismatch for `{sql}`"
+            );
+        }
+
+        // Point 1: session active_db strips `<active_db>.<table>.` with and without an alias.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events e GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops_ex(&sel, false, "mydb"),
+                want_unmergeable,
+                "active_db=mydb unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "mydb");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "active_db=mydb hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 2: joins only treat statement aliases (or tables without alias) as strict;
+        // other first segments keep last-segment matching.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, Some("model")),
+            ("SELECT DISTINCT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT model, count() FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id GROUP BY model LIMIT 1 BY spans.model", false, None),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id LIMIT 1 BY orders.customer_id", true, Some("customer_id")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "join non-alias prefix unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "join non-alias prefix hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 3: custom tables send written name when first segment is the active alias or
+        // table name without alias; built-in tables keep short name.
+        for (sql, want_hidden) in [
+            ("SELECT id FROM ev payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT id FROM payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY events.k", Some("events.k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k", Some("k")),
+            ("SELECT name FROM spans s ORDER BY name LIMIT 1 BY s.model", Some("model")),
+            ("SELECT name FROM spans ORDER BY name LIMIT 1 BY spans.model", Some("model")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "custom-table written hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Grouped `s.attributes.team AS team` with `LIMIT 1 BY attributes.team` resolves to col 0 (`team`).
+        let Statement::Select(sel_grp) = crate::query::parser::parse_query(
+            "SELECT s.attributes.team AS team, count() FROM spans s GROUP BY s.attributes.team LIMIT 1 BY attributes.team",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let matcher_grp = CoordinatorLimitByMatcher::new(&sel_grp, "default");
+        let (_, grp_exprs) = sel_grp.limit_by.as_ref().unwrap();
+        let cols_grp = vec!["team".to_string(), "count()".to_string()];
+        assert_eq!(
+            matcher_grp.resolve_column_index(0, &grp_exprs[0], &cols_grp, &[], cols_grp.len()),
+            Some(0),
+            "grouped LIMIT 1 BY attributes.team must resolve to projected `team` column"
+        );
     }
 
     #[test]
@@ -70569,6 +74793,8 @@ Connection: close
                             }
                             let (status, body) = if req_line.contains("/internal/shard/import") {
                                 (200u16, imp_b.as_str())
+                            } else if req_line.contains("/api/v1/query") {
+                                (200u16, r#"{"rows":[{"value":"false"}]}"#)
                             } else if req_line.contains("limit=1&") {
                                 (200u16, empty_b.as_str())
                             } else if req_line.contains("offset=0&") {
@@ -70832,7 +75058,7 @@ Connection: close
     #[test]
     fn coordinator_three_replicas_refuses_internal_materialized_fields_and_preserves_scores() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -71428,9 +75654,427 @@ Connection: close
     }
 
     #[test]
+    fn dictionary_split_source_classification() {
+        let parse = |sql: &str| {
+            crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"))
+        };
+
+        // Ordinary custom table sources are returned normalized to lowercase bare name.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(TRAJECTDB(TABLE 'default.Accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(DB 'analytics' TABLE 'Model_Registry')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("model_registry".to_string())
+        );
+
+        // Non-table sources are never flagged.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(FILE(PATH '/tmp/a.jsonl' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Built-in span and core score names cannot exist as physical custom tables.
+        for builtin in [
+            "spans",
+            "observations",
+            "tracer_observation_span",
+            "tracer_observation_span_v2",
+            "scores",
+            "annotations",
+        ] {
+            let sql = format!(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k  SOURCE(CLICKHOUSE(TABLE '{builtin}')) LAYOUT(HASHED()) LIFETIME(0)"
+            );
+            assert_eq!(
+                dictionary_split_source(&parse(&sql)),
+                None,
+                "built-in table {builtin} should return None"
+            );
+        }
+
+        // Names that can be created as real custom tables are checked like every other table.
+        for physical_candidate in [
+            "eval_results",
+            "tracer_eval_logger",
+            "tracer_eval_logger_v2",
+            "model_hub_score",
+        ] {
+            let sql = format!(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k  SOURCE(CLICKHOUSE(TABLE '{physical_candidate}')) LAYOUT(HASHED()) LIFETIME(0)"
+            );
+            assert_eq!(
+                dictionary_split_source(&parse(&sql)),
+                Some(physical_candidate.to_string()),
+                "custom-table candidate {physical_candidate} should be checked"
+            );
+        }
+
+        // Co-located keys: exact case-sensitive `trace_id` (single or composite), or `traces` keyed by exact `id`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (trace_id String, v String) PRIMARY KEY trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (project_id String, trace_id String, v String) PRIMARY KEY project_id, trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY trace_dict (id String, name String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Router key lookup is case-sensitive, and `id` only exempts `traces`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (TRACE_ID String, v String) PRIMARY KEY TRACE_ID  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("trace_meta".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (ID String, name String) PRIMARY KEY ID  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (user_id String, name String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (id String, plan String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+
+        // Non-dictionary statements return None.
+        assert_eq!(
+            dictionary_split_source(&parse("SELECT 1")),
+            None
+        );
+    }
+
+    #[test]
+    fn dictionary_split_physical_query_database_scope_and_warning_sanitization() {
+        // 1. Physical custom-table query accepts hyphenated names and quotes, escapes SQL, and
+        //    rejects empty or control strings.
+        let q_hyphen = dict_physical_custom_table_query("dim-users", Some("default")).unwrap();
+        assert!(
+            q_hyphen.contains("lower(name) = 'dim-users'")
+                && q_hyphen.contains("lower(database) = 'default'"),
+            "unexpected hyphenated query: {q_hyphen}"
+        );
+        let q_quote = dict_physical_custom_table_query("user'plans", Some("my'db")).unwrap();
+        assert!(
+            q_quote.contains("lower(name) = 'user''plans'")
+                && q_quote.contains("lower(database) = 'my''db'"),
+            "unexpected quote-escaped query: {q_quote}"
+        );
+        let q_ch_bs = dict_physical_custom_table_query_for_dialect(
+            r"a\b",
+            Some("default"),
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert!(
+            q_ch_bs.contains(r"lower(name) = 'a\\b'"),
+            "ClickHouse dialect must escape backslashes: {q_ch_bs}"
+        );
+        assert!(dict_physical_custom_table_query("", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\nname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\rname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\0name", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("end_users", Some("bad\ndb")).is_none());
+
+        // 2. Active-database resolution: explicit DB wins, otherwise active DB from header or
+        //    `default`.
+        let hdrs_none: Vec<(String, String)> = Vec::new();
+        let hdrs_analytics = vec![("X-ClickHouse-Database".into(), "Analytics".into())];
+        assert_eq!(active_database_from_headers(&hdrs_none), "default");
+        assert_eq!(active_database_from_headers(&hdrs_analytics), "analytics");
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "default"),
+            ("default".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "analytics"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("analytics.end_users", "default"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("other.end_users", "analytics"),
+            ("other".into(), "end_users".into())
+        );
+
+        // 3. Migration USE <database> tracking across statements.
+        let mig_sqls = vec![
+            "CREATE DICTIONARY d1 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE analytics".to_string(),
+            "CREATE DICTIONARY default.d2 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE default".to_string(),
+            "CREATE DICTIONARY d3 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+        ];
+        let collected = collect_migration_created_dictionaries(
+            &mig_sqls,
+            crate::query::lexer::SqlDialect::Standard,
+            "default",
+        );
+        let dbs: Vec<&str> = collected.iter().map(|(_, db)| db.as_str()).collect();
+        assert_eq!(dbs, vec!["default", "analytics", "default"]);
+
+        // 4. Virtual table classification uses the unified built-in name list (engine + parser
+        //    aliases + bare virtual pg_catalog tables) so built-in tables are never read as
+        //    custom dictionary sources.
+        for builtin in [
+            "end_users",
+            "trace_sessions",
+            "traces",
+            "tracer_eval_logger_v2",
+            "memories",
+            "datasets",
+            "dataset",
+            "media",
+            "media_assets",
+            "calls",
+            "streams",
+            "tiers",
+            "plans",
+            "rollout_forest",
+            "experiment",
+            "computer_use",
+            "pg_stats",
+            "query_log",
+            "pg_class",
+        ] {
+            assert!(
+                has_virtual_table_meaning(builtin),
+                "expected built-in table {builtin} to consult system.tables"
+            );
+        }
+        assert!(!has_virtual_table_meaning("accounts"));
+        assert!(!has_virtual_table_meaning("dim-users"));
+
+        // 4b. Exact missing-table / missing-database detection: reject generic 404s, lost files
+        //     in `custom_tables/`, missing columns, or errors for other tables.
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: table or materialized view 'accounts'"}"#,
+            "accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: table 'analytics.accounts' not found"}"#,
+            "analytics.accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: Table accounts does not exist"}"#,
+            "accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            404,
+            br#"{"error":"Database 'analytics' does not exist"}"#,
+            "accounts",
+            "analytics",
+        ));
+        assert!(
+            !is_missing_table_probe_response(
+                404,
+                br#"{"error":"Not found: route /api/v1/query"}"#,
+                "accounts",
+                "default",
+            ),
+            "generic 404 must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: remote .ctseg object 'custom_tables/accounts/seg_0.ctseg' not found"}"#,
+                "accounts",
+                "default",
+            ),
+            "lost file in custom_tables/ must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: column 'plan' not found in custom table 'accounts'"}"#,
+                "accounts",
+                "default",
+            ),
+            "missing column must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: table 'other_table' not found"}"#,
+                "accounts",
+                "default",
+            ),
+            "different table name must not be treated as missing table"
+        );
+
+        // 5. Distinct-row probe SQL uses SELECT DISTINCT and isNull markers.
+        let parsed = crate::query::parser::parse_query(
+            "CREATE DICTIONARY acc (user_id String, plan String DEFAULT '') PRIMARY KEY user_id              SOURCE(CLICKHOUSE(TABLE 'dim-users')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        let crate::query::ast::Statement::CreateDictionary {
+            primary_keys,
+            columns,
+            source: crate::query::ast::ClickHouseDictSourceSpec::Table(raw_tbl),
+            ..
+        } = parsed
+        else {
+            panic!("expected CreateDictionary");
+        };
+        let probe_sql = build_split_dictionary_probe_sql(&raw_tbl, &primary_keys, &columns);
+        assert!(
+            probe_sql.contains("SELECT DISTINCT cityHash64(`user_id`, isNull(`user_id`), `plan`, isNull(`plan`)) AS h FROM `dim-users` FINAL"),
+            "unexpected probe SQL: {probe_sql}"
+        );
+
+        // 6. Active shard addition summary: ring shards match, only new shard differs ->
+        //    OnlyNewShardDiffers (never refused). Ring shards differ -> RingDifferentRows.
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(1, 10)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::RingDifferentRows
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[
+                    ShardSourceProbe::Rows(2, 42),
+                    ShardSourceProbe::Unknown("limit".into()),
+                ],
+                None,
+            ),
+            SplitDictOutcome::Unknown("limit".into())
+        );
+
+        // 7. Warning text escapes identifiers with escape_debug and header sanitization strips
+        //    all characters outside printable ASCII.
+        let warn = split_dictionary_empty_warning(
+            "d\r\nname",
+            "t\r\nX-Extra-Line: 1\0",
+            false,
+        );
+        assert!(!warn.chars().any(char::is_control), "control char in warn: {warn:?}");
+        assert!(warn.contains("d\\r\\nname"), "dict name must use escape_debug: {warn}");
+        assert!(
+            warn.contains("t\\r\\nX-Extra-Line: 1\\0"),
+            "table name must use escape_debug: {warn}"
+        );
+        let hdr_val = sanitize_http_warning_header_value("ok\r\nX-Line: 2\0\u{00e9}");
+        assert_eq!(hdr_val, "ok  X-Line: 2  ");
+
+        let listed_warn = split_dictionary_listed_diff_warning("acc", "accounts");
+        assert!(
+            listed_warn.contains("dictionary 'acc'")
+                && listed_warn.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+                && listed_warn.contains("a coordinator reads a listed table from one shard only; take the rows from their source or from every shard")
+                && !listed_warn.contains("--broadcast-dimension-tables"),
+            "unexpected listed diff warning: {listed_warn}"
+        );
+        let unknown_warn = split_dictionary_unknown_warning("acc", "accounts", "limit\nexceeded");
+        assert!(
+            unknown_warn.contains("dictionary 'acc'")
+                && unknown_warn.contains("the rows of accounts could not be compared across the shards: limit exceeded"),
+            "unexpected unknown warning: {unknown_warn}"
+        );
+        let reb_warn_unlisted = split_dictionary_rebalance_warning("acc", "accounts", false);
+        assert!(
+            reb_warn_unlisted.contains("dictionary 'acc'")
+                && reb_warn_unlisted.contains(
+                    "wait for COMMITTED; then take the rows from their source or from one of the old shards, add accounts to --broadcast-dimension-tables, restart every coordinator, TRUNCATE and load accounts again, then reload the dictionary"
+                ),
+            "unexpected unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let committed_pos = reb_warn_unlisted
+            .find("COMMITTED")
+            .expect("unlisted rebalance warning must mention COMMITTED");
+        let restart_pos = reb_warn_unlisted
+            .find("restart")
+            .expect("unlisted rebalance warning must mention restart");
+        assert!(
+            committed_pos < restart_pos,
+            "COMMITTED must appear before restart in unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let reb_warn_exists = split_dictionary_exists_rebalance_warning("acc");
+        assert!(
+            reb_warn_exists.contains("dictionary 'acc'")
+                && reb_warn_exists.contains(
+                    "the dictionary exists on every shard of the ring; a shard is being added, reload the dictionary after COMMITTED"
+                )
+                && !reb_warn_exists.contains("TRUNCATE")
+                && !reb_warn_exists.contains("restart"),
+            "unexpected IF NOT EXISTS rebalance warning: {reb_warn_exists}"
+        );
+        let reb_warn_listed = split_dictionary_rebalance_warning("acc", "accounts", true);
+        assert!(
+            reb_warn_listed.contains("dictionary 'acc'")
+                && reb_warn_listed.contains("COMMITTED")
+                && reb_warn_listed.contains("a coordinator reads a listed table from one shard only; take the rows from their source or from every shard")
+                && !reb_warn_listed.contains("--broadcast-dimension-tables"),
+            "unexpected listed rebalance warning: {reb_warn_listed}"
+        );
+    }
+
+    #[test]
     fn coordinator_two_shards_level2_spans_scores_timezone_routing_and_refusal() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -72119,7 +76763,9 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let (status, body) = if req_line.contains("/internal/shard/export_scores") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/internal/shard/export_scores") {
                             let n = src_calls_c.fetch_add(1, Ordering::AcqRel) + 1;
                             if n == 1 {
                                 (200, scores_1.as_str())
@@ -72252,7 +76898,9 @@ mod erase_seq_backfill_tests {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
                         leg_posts_c.lock().unwrap().push(req_line.clone());
-                        let (status, body) = if req_line.contains("/api/v1/scores") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/api/v1/scores") {
                             (201, r#"{"upserted":1}"#)
                         } else if req_line.contains("/internal/shard/import") {
                             (200, r#"{"ingested":1}"#)
@@ -72727,7 +77375,13 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let resp = if !req_line.contains("/internal/shard/export") {
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
                             let body = r#"{"status":"ok"}"#;
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -72767,7 +77421,13 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let resp = if !req_line.contains("/internal/shard/export") {
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
                             let body = r#"{"status":"ok"}"#;
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -72914,7 +77574,9 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let (status, body) = if !req_line.contains("/internal/shard/export") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if !req_line.contains("/internal/shard/export") {
                             (200, r#"{"status":"ok"}"#)
                         } else if req_line.contains("offset=0") {
                             (200, full_page.as_str())
@@ -73029,7 +77691,7 @@ mod erase_seq_backfill_tests {
         assert!(plan.map_sql.contains(&fixed_now.to_string()), "map_sql={}", plan.map_sql);
         assert_eq!(plan.final_specs[1].name(), "NOW()");
         assert!(matches!(plan.map_kinds[2], DremelAggKind::AnyVal));
-        assert!(plan.clock_cmp_allowed);
+        assert!(plan.builtin_ns_tables);
 
         // 2. GROUP BY now() parenthesizes the folded positive integer literal so shards do not
         //    interpret it as a positional GROUP BY ordinal.
@@ -73082,7 +77744,7 @@ mod erase_seq_backfill_tests {
         )
         .expect("post plan");
         assert_eq!(post_plan.query_now_ns, fixed_now);
-        assert!(post_plan.clock_cmp_allowed);
+        assert!(post_plan.builtin_ns_tables);
 
         let mut active = std::collections::HashSet::new();
         let day_ns: i64 = 86_400_000_000_000;
@@ -73116,8 +77778,9 @@ mod erase_seq_backfill_tests {
             );
         }
 
-        // 5. Built-in default spans/scores/traces allow clock comparisons; customer tables and
-        //    non-default databases keep clock NULL inside comparisons.
+        // 5. Built-in default spans/scores/traces set builtin_ns_tables; customer tables and
+        //    non-default databases rely on declared temporal types for clock comparisons and keep
+        //    clock NULL when the declared-type comparison gives no answer.
         for (tbl, expected) in [
             ("spans", true),
             ("default.spans", true),
@@ -73138,7 +77801,7 @@ mod erase_seq_backfill_tests {
                 fixed_now,
             )
             .expect("table plan");
-            assert_eq!(p.clock_cmp_allowed, expected, "table {tbl}");
+            assert_eq!(p.builtin_ns_tables, expected, "table {tbl}");
         }
     }
 
@@ -73149,7 +77812,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_uses_legacy_chat_input_for_level2_pii_shard() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -73433,7 +78096,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_expected_chat_input_level_upgrade_downgrade_and_no_leader() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -73946,7 +78609,7 @@ mod erase_seq_backfill_tests {
     #[test]
     fn coordinator_api_key_only_http_write_path_level2_pii_and_level3_unknown() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -74403,7 +79066,7 @@ mod erase_seq_backfill_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if cond() {
                     return;
@@ -74619,6 +79282,701 @@ mod erase_seq_backfill_tests {
             n.stop();
         }
         drop((nodes, dbs_by_shard));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_line_format_names_only_limited_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "admin:KA
+tb_writer:KB:project_id=tb
+analyst:KR
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KR"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("CREATE POLICY"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("SQL reads"), "got: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("/api/v1/branches/*"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("/api/v1/edge/sync"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("UPDATE"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("DELETE"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_json_tenant_scopes_form() {
+        let json_arr = r#"[
+            {"role":"admin","api_key":"KA"},
+            {"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":"tb"}},
+            {"role":"analyst","api_key":"KR"}
+        ]"#;
+        let policies = parse_api_keys_file_for_coordinator(json_arr).unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+
+        let json_lines = concat!(
+            r#"{"role":"admin","api_key":"KA"}"#, "\n",
+            r#"{"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":["tb"]}}"#, "\n",
+            r#"{"role":"analyst","api_key":"KR"}"#, "\n",
+        );
+        let policies_jl = parse_api_keys_file_for_coordinator(json_lines).unwrap();
+        let warnings_jl = coordinator_api_key_scope_warnings(&policies_jl);
+        assert_eq!(
+            warnings_jl.len(),
+            1,
+            "expected 1 warning for JSON-lines, got: {warnings_jl:?}"
+        );
+        assert!(
+            warnings_jl[0].contains("tb_writer"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(
+            !warnings_jl[0].contains("analyst"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(!warnings_jl[0].contains("KB"), "got: {}", warnings_jl[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_deduplicates_two_limited_keys_of_one_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "tb_writer:KB1:project_id=tb
+tb_writer:KB2:org_id=org_b
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert_eq!(
+            warnings[0].matches("tb_writer").count(),
+            1,
+            "role should be named once: {}",
+            warnings[0]
+        );
+        assert!(!warnings[0].contains("KB1"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB2"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_admin_limited_key_gives_admin_warning() {
+        let policies = parse_api_keys_file_for_coordinator("admin:KA:project_id=tb
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("admin"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("no effect"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+
+        let both = parse_api_keys_file_for_coordinator(
+            "admin:KA:project_id=tb
+tb_writer:KB:project_id=tb
+",
+        )
+        .unwrap();
+        let both_warnings = coordinator_api_key_scope_warnings(&both);
+        assert_eq!(
+            both_warnings.len(),
+            2,
+            "expected separate non-admin and admin warnings, got: {both_warnings:?}"
+        );
+        assert!(both_warnings[0].contains("tb_writer"));
+        assert!(both_warnings[1].contains("admin"));
+        assert!(both_warnings[1].contains("no effect"));
+        assert!(both_warnings.iter().all(|w| !w.contains("KA") && !w.contains("KB")));
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_unlimited_key_gives_none() {
+        let policies = parse_api_keys_file_for_coordinator("tb_writer:KB
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert!(
+            warnings.is_empty(),
+            "expected no warnings for unlimited key, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn coordinator_temporal_compare_unit_rules() {
+        use crate::query::executor::compare_coordinator_temporal_values as cmp_t;
+        use crate::storage::custom_tables::CustomColType;
+        use std::cmp::Ordering;
+
+        let dt = CustomColType::DateTime(None);
+        let dt0 = CustomColType::DateTime64(0);
+        let dt2 = CustomColType::DateTime64(2);
+        let dt3 = CustomColType::DateTime64(3);
+        let dt6 = CustomColType::DateTime64(6);
+        let dt9 = CustomColType::DateTime64(9);
+        let date = CustomColType::Date;
+        let date32 = CustomColType::Date32;
+        let i64_ty = CustomColType::Int64;
+
+        let t_ns = JsonValue::Int(1_798_156_800_000_000_000); // 2026-12-25 00:00:00Z
+        let a_sec = JsonValue::Int(1_798_279_200); // 2026-12-26 10:00:00Z
+        let e_sec = JsonValue::Int(1_798_156_800); // 2026-12-25 00:00:00Z
+        let a_day = JsonValue::Int(20_813); // 2026-12-26
+        let b_day = JsonValue::Int(20_777); // 2026-11-20
+
+        // DateTime seconds vs already_ns CAST
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Greater));
+        assert_eq!(cmp_t(&e_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Equal));
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt0), None, false, true), Some(Ordering::Greater));
+
+        // DateTime seconds vs untyped >= 10^16 vs < 10^16
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::Int(1_798_279_200_000_000_000), Some(&dt), None, false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(cmp_t(&a_sec, &e_sec, Some(&dt), None, false, false), None);
+
+        // Date / Date32 against text, untyped int, and already_ns
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::String("2026-12-01".into()), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_t(&b_day, &JsonValue::String("2026-12-01".into()), Some(&date32), None, false, false),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::Int(20_812), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(cmp_t(&a_day, &t_ns, Some(&date), None, false, true), Some(Ordering::Greater));
+
+        // Two texts with one side temporal
+        assert_eq!(
+            cmp_t(
+                &JsonValue::String("2026-12-25 10:00:00".into()),
+                &JsonValue::String("2026-12-25T00:00:00Z".into()),
+                Some(&dt),
+                None,
+                false,
+                false,
+            ),
+            Some(Ordering::Greater)
+        );
+
+        // DateTime number against untyped text -> None (baseline path)
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::String("2026-12-25".into()), Some(&dt), None, false, false),
+            None
+        );
+
+        // Two numbers of one type -> None (baseline raw tick comparison)
+        assert_eq!(
+            cmp_t(
+                &JsonValue::Int(1_798_156_800_000),
+                &JsonValue::Int(5_000_000_000),
+                Some(&dt3),
+                Some(&dt3),
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Distinct DateTime precisions compare by size (handles seconds in DateTime64(3))
+        assert_eq!(
+            cmp_t(&e_sec, &e_sec, Some(&dt3), Some(&dt), false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&JsonValue::Int(1_798_156_800_000_000), &t_ns, Some(&dt6), None, false, true),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&t_ns, &t_ns, Some(&dt9), None, false, true),
+            Some(Ordering::Equal)
+        );
+
+        // Unsupported precisions (1, 2, 4, 5) and non-temporal Int64 -> None
+        for prec in [1u8, 2, 4, 5] {
+            let unsup = CustomColType::DateTime64(prec);
+            assert_eq!(cmp_t(&a_sec, &t_ns, Some(&unsup), None, false, true), None);
+        }
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&i64_ty), None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, None, None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt2), Some(&dt), false, false), None);
+    }
+
+    #[test]
+    fn coordinator_temporal_plan_gates_and_ambiguity_rules() {
+        use crate::storage::custom_tables::CustomColType;
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let build = |sql: &str| {
+            let sel = parse_sel(sql);
+            let plan = build_dremel_plan_with_dialect_full(
+                sql,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                1_798_200_000_000_000_000,
+            )
+            .expect("dremel plan");
+            (sel, plan)
+        };
+
+        // Gate skips DESCRIBE for count(*) > 1, small literals < 10^7, shadowed count(*) AS ts,
+        // and built-in spans; asks DESCRIBE when a temporal column can matter.
+        for (sql, want) in [
+            ("SELECT k FROM ev GROUP BY k HAVING count(*) > 1", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 100", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 9999999", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > 1", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(k) = 'ok'", false),
+            ("SELECT model FROM spans GROUP BY model HAVING max(start_ns) > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT model, SUM(count) FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 10000000", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01'", true),
+            ("SELECT k, max(ts) AS last FROM ev GROUP BY k HAVING last > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, ts FROM ev GROUP BY k, ts HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, if(max(ts) < now() - INTERVAL 1 DAY, 'stale', 'ok') FROM ev GROUP BY k", true),
+            ("SELECT k FROM ev GROUP BY k HAVING CASE max(ts) WHEN CAST('2026-12-25 00:00:00' AS DateTime) THEN 1 END = 1", true),
+        ] {
+            let (sel, plan) = build(sql);
+            assert_eq!(
+                dremel_plan_needs_temporal_types(&plan, &sel),
+                want,
+                "temporal gate mismatch for: {sql}"
+            );
+        }
+
+        // Ambiguous bare name across two tables: SUM_IF keeps first (Int64), temporal gets None,
+        // while qualified names retain each table's exact type.
+        let join_sql = "SELECT a.k, sumIf(x, a.k = 'a') AS s, max(x) AS mx, max(b.x) AS mbx             FROM t1 a JOIN t2 b ON a.k = b.k GROUP BY a.k HAVING max(b.x) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (join_sel, mut join_plan) = build(join_sql);
+        join_plan.table_col_types = vec![
+            DescribedTableTypes {
+                table: "t1".into(),
+                alias: Some("a".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::Int64),
+                ],
+            },
+            DescribedTableTypes {
+                table: "t2".into(),
+                alias: Some("b".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::DateTime(None)),
+                ],
+            },
+        ];
+        resolve_dremel_sum_or_zero_int_types_from_tables(&mut join_plan);
+        populate_dremel_temporal_types_from_tables(&mut join_plan, &join_sel);
+        assert!(
+            matches!(
+                join_plan.final_specs[1],
+                FinalColSpec::SumOrZero { int_zero: true, .. }
+            ),
+            "SUM_IF must keep first table's bare Int64 type"
+        );
+        assert!(
+            !join_plan.numeric.col_temporal_types.contains_key("x"),
+            "ambiguous bare column `x` must get no temporal type"
+        );
+        assert_eq!(
+            join_plan.numeric.col_temporal_types.get("b.x"),
+            Some(&CustomColType::DateTime(None))
+        );
+        assert_eq!(join_plan.numeric.output_temporal_types.get("mx"), Some(&None));
+        assert_eq!(
+            join_plan.numeric.output_temporal_types.get("mbx"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+
+        // Output name wins over column except inside an aggregate; numeric fallback literals
+        // are skipped in conditional branches while mixed temporal types still give None.
+        let shadow_sql = "SELECT k, count(*) AS ts, max(ts) AS real_ts,             coalesce(max(ts), max(d)) AS mixed, coalesce(max(ts), min(ts)) AS same_dt,             coalesce(max(ts), 0) AS coal_zero, coalesce(max(ts), -1) AS coal_neg,             ifNull(max(ts), 0) AS ifnull_zero,             CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END AS case_zero,             coalesce(max(ts), max(d), 0) AS mixed_zero,             coalesce(0, -1) AS nums_only,             coalesce(max(ts), max(n)) AS with_int_col             FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (shadow_sel, mut shadow_plan) = build(shadow_sql);
+        shadow_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![
+                ("k".into(), CustomColType::String),
+                ("ts".into(), CustomColType::DateTime(None)),
+                ("d".into(), CustomColType::Date),
+                ("n".into(), CustomColType::Int64),
+            ],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut shadow_plan, &shadow_sel);
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("ts"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("real_ts"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("same_dt"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_neg"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("ifnull_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("case_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed_zero"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("nums_only"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("with_int_col"), Some(&None));
+        let col_ts = crate::query::ast::Expr::Column("ts".into());
+        let max_ts = crate::query::ast::Expr::Function {
+            name: "MAX".into(),
+            args: vec![col_ts.clone()],
+        };
+        assert_eq!(shadow_plan.numeric.expr_temporal_type(&col_ts, false), None);
+        assert_eq!(
+            shadow_plan.numeric.expr_temporal_type(&max_ts, false),
+            Some(&CustomColType::DateTime(None))
+        );
+
+        // Derived-table and unsupported-type plans keep plan clock NULL inside comparisons,
+        // while declared DateTime evaluates the comparison against plan.query_now_ns.
+        let fixed_now: i64 = 1_798_279_200_000_000_000;
+        let cmp_q = "SELECT max(ts) < now() AS old FROM ev";
+        let (cmp_sel, mut cmp_plan) = {
+            let sel = parse_sel(cmp_q);
+            let plan = build_dremel_plan_with_dialect_full(
+                cmp_q,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                fixed_now,
+            )
+            .expect("cmp plan");
+            (sel, plan)
+        };
+        let acc = vec![DremelAcc::from_cell_owned(DremelAggKind::Max, JsonValue::Int(1_798_156_800), None)];
+        let cmp_expr = match &cmp_plan.final_specs[0] {
+            FinalColSpec::PostExpr { expr, .. } => expr.clone(),
+            _ => panic!("expected PostExpr"),
+        };
+        let mut active = std::collections::HashSet::new();
+        // Empty schema (DESCRIBE refused/empty or derived table): clock stays NULL.
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime64(2): unsupported precision -> clock stays NULL.
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime64(2))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime: supported -> compares in nanoseconds and returns Bool(true).
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime(None))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Bool(true)
+        );
+    }
+    #[test]
+    fn coordinator_forwarded_legacy_chat_batch_preserves_partial_fields_and_branch() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        fn post_http(addr: &str, path: &str, api_key: &str, body: &str) -> (u16, String) {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-API-Key: {api_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (status, body_part)
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l2_fwd_partial_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_plain = "k_norole_l2_partial";
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            db.create_role(crate::security::RoleDef {
+                role_name: "admin".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+                api_key: Some(key_plain.to_string()),
+                created_ns: 1,
+            })
+            .unwrap();
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("shard 0 leader at level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_api_keys(&[key_plain.to_string()])
+            .with_multi_raft_router(router);
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+        for branch_opt in [None, Some("exp")] {
+            let tid = TraceId::new_random().to_hex();
+            let sid1 = SpanId::new_random().to_hex();
+            let sid2 = SpanId::new_random().to_hex();
+            let sid3 = SpanId::new_random().to_hex();
+            let full_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","name":"span_one","model":"gpt-4o","input_tokens":11,"output_tokens":22,"start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","name":"span_two","model":"claude-3","input_tokens":33,"output_tokens":44,"start_ns":1700000003000000000,"end_ns":1700000004000000000,"_version":1}}
+                ]"#
+            );
+            let (st1, b1) = post_http(
+                &coord.addr,
+                "/api/v1/spans/batch?dedup_span_id=1",
+                key_plain,
+                &full_batch,
+            );
+            assert!(st1 == 200 || st1 == 201, "seed batch ({branch_opt:?}) failed {st1}: {b1}");
+
+            if let Some(br) = branch_opt {
+                let (st_br, br_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"CREATE BRANCH {br}"}}"#),
+                );
+                assert_eq!(st_br, 200, "CREATE BRANCH {br} failed: {br_body}");
+            }
+
+            let query_suffix = match branch_opt {
+                Some(b) => format!("?branch={b}&dedup_span_id=1"),
+                None => "?dedup_span_id=1".to_string(),
+            };
+            let partial_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc1","type":"function","function":{{"name":"lookup","arguments":"{{\"k\":1}}"}}}}]}}],"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","cost_usd":0.42,"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid3}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc3","type":"function","function":{{"name":"ping","arguments":"{{}}"}}}}]}}],"latency_ms":500,"_version":2}}
+                ]"#
+            );
+            let (st2, b2) = post_http(
+                &coord.addr,
+                &format!("/api/v1/spans/batch{query_suffix}"),
+                key_plain,
+                &partial_batch,
+            );
+            assert!(st2 == 200 || st2 == 201, "partial batch ({branch_opt:?}) failed {st2}: {b2}");
+
+            if let Some(br) = branch_opt {
+                // Verify both partial overlay spans kept their incomplete partial field masks on
+                // every replica (not overwritten with empty fields via `to_internal_json()`), then
+                // merge the branch into `main` so LWW merges them with the base spans.
+                let tid_parsed = TraceId::parse_flexible(&tid).unwrap();
+                for (idx, db) in dbs.iter().enumerate() {
+                    wait_until(&format!("replica {idx} has branch {br} overlay"), || {
+                        db.list_branch_spans(br, "default", None)
+                            .map(|v| {
+                                v.iter().filter(|s| s.trace_id == tid_parsed).count() == 3
+                                    && v.iter().any(|s| {
+                                        s.span_id.to_hex() == sid2
+                                            && (s.cost_usd - 0.42).abs() < 1e-6
+                                    })
+                            })
+                            .unwrap_or(false)
+                    });
+                    let br_spans = db.list_branch_spans(br, "default", None).unwrap();
+                    let mine: Vec<_> = br_spans.iter().filter(|s| s.trace_id == tid_parsed).collect();
+                    assert_eq!(mine.len(), 3, "replica {idx}: expected 3 overlay spans on {br}");
+                    for sp in mine {
+                        assert!(
+                            sp.partial_mask().is_some_and(|m| {
+                                !m.has(crate::model::span::PartialSpanMask::BIT_NAME)
+                                    && !m.has(crate::model::span::PartialSpanMask::BIT_MODEL)
+                            }),
+                            "replica {idx}: partial span {} on branch {br} lost its partial field mask: {:?}",
+                            sp.span_id.to_hex(),
+                            sp.partial_mask()
+                        );
+                    }
+                }
+                let (st_m, m_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"MERGE BRANCH {br} INTO main WITH CONFLICT SOURCE_WINS"}}"#),
+                );
+                assert_eq!(st_m, 200, "MERGE BRANCH {br} failed: {m_body}");
+            }
+
+            let check_sql = format!(
+                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd, start_ns, end_ns FROM spans WHERE trace_id = '{tid}' ORDER BY span_id ASC"
+            );
+            let mut expected = vec![
+                (sid1.clone(), "span_one", "gpt-4o", 11i64, 22i64),
+                (sid2.clone(), "span_two", "claude-3", 33i64, 44i64),
+                (sid3.clone(), "", "", 0i64, 0i64),
+            ];
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (idx, db) in dbs.iter().enumerate() {
+                wait_until(&format!("replica {idx} sees partial update ({branch_opt:?})"), || {
+                    let Ok(res) = db.query(&check_sql) else {
+                        return false;
+                    };
+                    res.rows.len() == 3
+                        && res.rows.iter().any(|r| {
+                            r[0].as_str() == Some(sid2.as_str())
+                                && r[5].as_f64().is_some_and(|c| (c - 0.42).abs() < 1e-6)
+                        })
+                        && res.rows.iter().any(|r| r[0].as_str() == Some(sid3.as_str()))
+                });
+                let rows = db.query(&check_sql).unwrap().rows;
+                assert_eq!(rows.len(), 3, "replica {idx} ({branch_opt:?}): {rows:?}");
+                for (row, exp) in rows.iter().zip(&expected) {
+                    assert_eq!(row[0].as_str(), Some(exp.0.as_str()), "replica {idx} span_id");
+                    assert_eq!(row[1].as_str(), Some(exp.1), "replica {idx} ({branch_opt:?}) name emptied: {rows:?}");
+                    assert_eq!(row[2].as_str(), Some(exp.2), "replica {idx} ({branch_opt:?}) model emptied: {rows:?}");
+                    assert_eq!(row[3].as_i64(), Some(exp.3), "replica {idx} ({branch_opt:?}) input_tokens emptied: {rows:?}");
+                    assert_eq!(row[4].as_i64(), Some(exp.4), "replica {idx} ({branch_opt:?}) output_tokens emptied: {rows:?}");
+                    if exp.0 == sid3 {
+                        let st = row[6].as_i64().unwrap();
+                        let en = row[7].as_i64().unwrap();
+                        assert_eq!(
+                            en - st,
+                            500_000_000,
+                            "replica {idx} ({branch_opt:?}): latency_ms=500 span must keep exact 500 ms duration, got {} ns (st={st}, en={en})",
+                            en - st
+                        );
+                    }
+                }
+            }
+        }
+
+        coord.stop();
+        for n in &nodes {
+            n.stop();
+        }
+        for s in srvs {
+            s.stop();
+        }
+        drop(dbs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

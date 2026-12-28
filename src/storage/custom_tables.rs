@@ -15705,7 +15705,15 @@ impl CustomTableTtlPlan {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
                     Some(e) => crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)
+                        crate::cluster::apply_level::with_worker_legacy_dotted_attr_row_path(
+                            true,
+                            || {
+                                crate::query::executor::eval_standalone_where_expr_checked(
+                                    e,
+                                    &row.data,
+                                )
+                            },
+                        )
                     })?,
                 };
                 if cond_ok {
@@ -22805,6 +22813,12 @@ impl CustomTableStore {
             CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
         });
         let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
+        let in_replicated_apply_scope = crate::cluster::apply_level::is_in_replicated_apply_scope();
+        #[cfg(test)]
+        let test_rows_compared: Option<Arc<AtomicUsize>> =
+            TEST_TOPK_ROWS_COMPARED.with(|c| c.borrow().clone());
+        #[cfg(test)]
+        let test_rows_compared_ref = test_rows_compared.as_deref();
         let order_wide = if legacy_wide_topk {
             CtWideIntKind::None
         } else {
@@ -23088,6 +23102,10 @@ impl CustomTableStore {
                 && !memtable_row_matches_plan(mr, &state.schema, &pred_plan)
             {
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(c) = test_rows_compared_ref {
+                c.fetch_add(1, AtomicOrdering::Relaxed);
             }
             let cleared = state
                 .schema
@@ -23581,6 +23599,7 @@ impl CustomTableStore {
             let ord_temporal_sorted_ok = !order_temporal_v2
                 || ord_entry.is_some_and(|e| seg_ord_col_is_level2_monotonic(e, order_tkind));
             let ord_wide_tail_ok = order_wide == CtWideIntKind::None
+                || !in_replicated_apply_scope
                 || ord_entry.is_some_and(|e| matches!(e.zone_map, Some(ZoneMapRange::Int { .. })));
 
             let sorted_tail_ok = all_non_null
@@ -23875,6 +23894,10 @@ impl CustomTableStore {
                                         .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                         .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                     let mut eval_row = |row_idx: usize| {
+                                        #[cfg(test)]
+                                        if let Some(c) = test_rows_compared_ref {
+                                            c.fetch_add(1, AtomicOrdering::Relaxed);
+                                        }
                                         let val_opt = if has_nulls && view.is_null_at(row_idx) {
                                             None
                                         } else if use_unpack {
@@ -24326,6 +24349,10 @@ impl CustomTableStore {
                                             .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                             .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                         for &row_idx in rows_in_tile {
+                                            #[cfg(test)]
+                                            if let Some(c) = test_rows_compared_ref {
+                                                c.fetch_add(1, AtomicOrdering::Relaxed);
+                                            }
                                             let bytes_opt = cursor.bytes_at(row_idx)?;
                                             let key = match bytes_opt {
                                                 None => TopKKey::Null,
@@ -24514,6 +24541,10 @@ impl CustomTableStore {
                                     .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                     .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                 let mut eval_row = |row_idx: usize| -> Result<()> {
+                                    #[cfg(test)]
+                                    if let Some(c) = test_rows_compared_ref {
+                                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                                    }
                                     let code_opt = code_reader.get(&view, row_idx, row_count);
                                     let key = match code_opt {
                                         None => TopKKey::Null,
@@ -24668,6 +24699,10 @@ impl CustomTableStore {
                             }
                             CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
                                 let mut eval_row = |row_idx: usize| {
+                                    #[cfg(test)]
+                                    if let Some(c) = test_rows_compared_ref {
+                                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                                    }
                                     let key = match view.f64_at(row_idx) {
                                         None => TopKKey::Null,
                                         Some(f) => {
@@ -24704,6 +24739,10 @@ impl CustomTableStore {
                             CtBlockView::Bool { .. } => {
                                 if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                                     let mut eval_row = |row_idx: usize| -> Result<()> {
+                                        #[cfg(test)]
+                                        if let Some(c) = test_rows_compared_ref {
+                                            c.fetch_add(1, AtomicOrdering::Relaxed);
+                                        }
                                         let val_opt = cur.val_at(row_idx)?;
                                         let key =
                                             TopKKey::from_raw_opt(val_opt, order_tkind, order_wide);
@@ -24728,6 +24767,10 @@ impl CustomTableStore {
                     } else if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                         handled_fast = true;
                         for &row_idx in ord_surviving {
+                            #[cfg(test)]
+                            if let Some(c) = test_rows_compared_ref {
+                                c.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
                             let val_opt = cur.val_at(row_idx)?;
                             if !order_is_temporal
                                 && order_wide == CtWideIntKind::None
@@ -24774,6 +24817,10 @@ impl CustomTableStore {
                     bc_ref,
                 )?;
                 for ((_, row), &row_idx) in ord_rows.into_iter().zip(ord_surviving.iter()) {
+                    #[cfg(test)]
+                    if let Some(c) = test_rows_compared_ref {
+                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     let v = row.get(&ord_def.name).unwrap_or(&JsonValue::Null);
                     let key = TopKKey::from_json(v, order_tkind, order_wide);
                     let loc = TopKLoc::Segment(seg_idx, row_idx);
@@ -27341,7 +27388,8 @@ impl CustomTableStore {
                 || (group_cols.len() == 1
                     && aggs.len() == 1
                     && matches!(aggs[0], CustomFastAgg::CountStar)
-                    && columnar_topk::is_count_star_desc_topk(top_k)))
+                    && columnar_topk::is_count_star_desc_topk(top_k)
+                    && !self.is_single_wide_int_group_key_in_order_by(table, group_cols, top_k)))
         {
             Some(64 * 1024 * 1024)
         } else if group_cols.len() == 2
@@ -27379,6 +27427,33 @@ impl CustomTableStore {
                 )
             },
         )
+    }
+
+    fn is_single_wide_int_group_key_in_order_by(
+        &self,
+        table: &str,
+        group_cols: &[String],
+        top_k: Option<&CtAggTopK>,
+    ) -> bool {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() || group_cols.len() != 1 {
+            return false;
+        }
+        let Some(tk) = top_k else {
+            return false;
+        };
+        if !tk
+            .order_by
+            .iter()
+            .any(|ok| ok.is_group_key && ok.index == 0)
+        {
+            return false;
+        }
+        let Ok(guard) = self.tables.get(table) else {
+            return false;
+        };
+        find_schema_col_index(&guard.schema, &group_cols[0]).is_some_and(|ci| {
+            CtWideIntKind::from_col_type(&guard.schema.columns[ci].col_type) != CtWideIntKind::None
+        })
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -28101,6 +28176,13 @@ impl CustomTableStore {
             .iter()
             .map(|gc| col_idx_by_low[&gc.to_ascii_lowercase()])
             .collect();
+        let single_seg_top_k = top_k;
+        let top_k = if single_wide_int_group_key_in_order_by(eff_schema, &group_col_indices, top_k)
+        {
+            None
+        } else {
+            top_k
+        };
 
         // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)`:
         // - Tier-0 single-term / pure-text queries hit `count_matches` with 0 `.ctseg` reads!
@@ -28667,7 +28749,7 @@ impl CustomTableStore {
                 &col_idx_by_low,
                 aggs,
                 true,
-                top_k,
+                single_seg_top_k,
                 Some(&mut pgm_tiles_skipped),
                 kr.as_ref(),
                 None,
@@ -29262,7 +29344,7 @@ impl CustomTableStore {
                 &col_idx_by_low,
                 aggs,
                 true,
-                top_k,
+                single_seg_top_k,
                 Some(&mut pgm_tiles_skipped),
                 kr.as_ref(),
                 None,
@@ -85871,6 +85953,13 @@ fn execute_segment_vectorized_agg(
             return Ok(None);
         }
     }
+    let top_k = if single_wide_int_group_key_in_order_by(schema, group_col_indices, top_k)
+        && !views[group_view_indices[0]].is_int_col()
+    {
+        None
+    } else {
+        top_k
+    };
 
     let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
     if bound_pred.always_false {
@@ -124838,6 +124927,35 @@ impl CtWideIntKind {
     }
 }
 
+#[inline]
+fn single_wide_int_group_key_in_order_by(
+    schema: &CustomTableSchema,
+    group_col_indices: &[usize],
+    top_k: Option<&CtAggTopK>,
+) -> bool {
+    if crate::cluster::apply_level::legacy_wide_int_topk_active() || group_col_indices.len() != 1 {
+        return false;
+    }
+    let Some(tk) = top_k else {
+        return false;
+    };
+    if !tk
+        .order_by
+        .iter()
+        .any(|ok| ok.is_group_key && ok.index == 0)
+    {
+        return false;
+    }
+    CtWideIntKind::from_col_type(&schema.columns[group_col_indices[0]].col_type)
+        != CtWideIntKind::None
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TOPK_ROWS_COMPARED: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TopKKey {
     Null,
@@ -148970,6 +149088,85 @@ mod compaction_rules_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn stored_ttl_keeps_dollar_reading() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let old_ts = now_secs() - 5 * DAY_SECS;
+        let after_expiry = secs_to_ns(old_ts + 2 * DAY_SECS);
+
+        let run_ttl_case = |label: &str,
+                            ttl_pred: &str,
+                            mode: Option<Option<u32>>,
+                            expected_left_id: i64| {
+            let dir = temp_dir(label);
+            let store = CustomTableStore::open(&dir).unwrap();
+            let mut schema = CustomTableSchema::new(
+                "ev",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::Int64),
+                    CustomColDef::new("data", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            schema.ttl = Some(format!("ts + INTERVAL 1 DAY DELETE WHERE {ttl_pred}"));
+            store.create_table(schema, false).unwrap();
+            let r1 = CustomRow::from([
+                ("id".into(), JsonValue::Int(1)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"$temp":"1"}"#).unwrap()),
+            ]);
+            let r2 = CustomRow::from([
+                ("id".into(), JsonValue::Int(2)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"temp":"1"}"#).unwrap()),
+            ]);
+            store.insert_rows("ev", vec![r1, r2]).unwrap();
+            let rep = match mode {
+                None => store.compact_table("ev").unwrap(),
+                Some(None) => with_raft_apply_compaction_entry_for_test(0, 10, after_expiry, true, || {
+                    store.compact_table("ev").unwrap()
+                }),
+                Some(Some(level)) => {
+                    with_raft_apply_compaction_entry_for_test(0, 10 + u64::from(level), after_expiry, true, || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        store.compact_table("ev").unwrap()
+                    })
+                }
+            };
+            assert_eq!(
+                rep.ttl_expired, 1,
+                "{label} ({ttl_pred}, mode={mode:?}): expected exactly 1 expired row"
+            );
+            let left = ids(store.scan_rows("ev", false).unwrap());
+            assert_eq!(
+                left,
+                vec![expected_left_id],
+                "{label} ({ttl_pred}, mode={mode:?}): unexpected surviving row IDs"
+            );
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        };
+
+        let modes = [
+            ("direct", None),
+            ("stamped_unstamped", Some(None)),
+            ("stamped_level_1", Some(Some(1u32))),
+            ("stamped_level_2", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH - 1))),
+            ("stamped_level_3", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH))),
+        ];
+        for (name, mode) in modes {
+            // `data->'$temp' = '1'` preserves the pre-level-3 reading (`temp` expires, `$temp` stays)
+            // at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_legacy_{name}"), "data->'$temp' = '1'", mode, 1);
+            // `data->'$.$temp' = '1'` explicitly targets `$temp` under both rules (`$temp` expires,
+            // `temp` stays) at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_root_{name}"), "data->'$.$temp' = '1'", mode, 2);
+        }
+    }
+
 }
 
 /// Two tables, `a_tbl` and `b_tbl`, each holding rows 1 and 2, in a new store under `dir/src`.
@@ -160550,4 +160747,154 @@ mod fdbp_storage_compact_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    struct TopkRowsComparedScope {
+        counter: Arc<AtomicUsize>,
+        prev: Option<Arc<AtomicUsize>>,
+    }
+
+    impl TopkRowsComparedScope {
+        fn enter() -> Self {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let prev =
+                TEST_TOPK_ROWS_COMPARED.with(|c| c.borrow_mut().replace(Arc::clone(&counter)));
+            Self { counter, prev }
+        }
+
+        fn count(&self) -> usize {
+            self.counter.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    impl Drop for TopkRowsComparedScope {
+        fn drop(&mut self) {
+            TEST_TOPK_ROWS_COMPARED.with(|c| {
+                *c.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    #[test]
+    fn wide_int_topk_scan_sorted_tail_compares_only_limit_rows() {
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_wide_int_topk_scan_100k_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_u64_100k (id UInt64, tag Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        const N: usize = 100_000;
+        for base in (0..N).step_by(5_000) {
+            let mut batch = Vec::with_capacity(5_000);
+            for i in base..(base + 5_000).min(N) {
+                let mut row = std::collections::BTreeMap::new();
+                let id = (i + 1) as i64;
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("tag".into(), JsonValue::Int(id * 10));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("t_u64_100k", batch).unwrap();
+        }
+        db.query("OPTIMIZE TABLE t_u64_100k FINAL").unwrap();
+
+        let scope = TopkRowsComparedScope::enter();
+        let res = db
+            .query("SELECT id, tag FROM t_u64_100k ORDER BY id DESC LIMIT 10")
+            .unwrap();
+        let compared = scope.count();
+        drop(scope);
+
+        assert_eq!(res.rows.len(), 10);
+        for (pos, row) in res.rows.iter().enumerate() {
+            let expected_id = (N - pos) as i64;
+            assert_eq!(row[0], JsonValue::Int(expected_id));
+            assert_eq!(row[1], JsonValue::Int(expected_id * 10));
+        }
+        assert_eq!(
+            compared, 10,
+            "ORDER BY id DESC LIMIT 10 on 100,000 optimized UInt64 rows must compare only 10 rows"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wide_int_topk_scan_tie_break_replicated_vs_non_replicated() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_wide_int_topk_scan_tie_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_u64_tie (id UInt64, tag Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_u64_tie VALUES (1, 10), (2, 20), (100, 30), (100, 40)")
+            .unwrap();
+        db.query("OPTIMIZE TABLE t_u64_tie FINAL").unwrap();
+
+        // Confirm stored row order for the tied maximum id.
+        let stored = db
+            .query("SELECT id, tag FROM t_u64_tie WHERE id = 100")
+            .unwrap();
+        assert_eq!(
+            stored.rows,
+            vec![
+                vec![JsonValue::Int(100), JsonValue::Int(30)],
+                vec![JsonValue::Int(100), JsonValue::Int(40)],
+            ]
+        );
+
+        // Inside ApplyLevelScope::enter(3), replicated apply scans all 4 rows and picks the row
+        // stored first for deterministic tie-breaking.
+        let (rep_rows, rep_compared) = {
+            let _l3 = ApplyLevelScope::enter(3);
+            let scope = TopkRowsComparedScope::enter();
+            let res = db
+                .query("SELECT id, tag FROM t_u64_tie ORDER BY id DESC LIMIT 1")
+                .unwrap();
+            (res.rows, scope.count())
+        };
+        assert_eq!(
+            rep_rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(30)]],
+            "inside ApplyLevelScope::enter(3), tied DESC LIMIT 1 must return the row stored first"
+        );
+        assert_eq!(
+            rep_compared, 4,
+            "inside ApplyLevelScope::enter(3), all 4 rows must be compared"
+        );
+
+        // Outside replicated apply, the sorted-tail shortcut compares only 1 row.
+        let (non_rep_rows, non_rep_compared) = {
+            let scope = TopkRowsComparedScope::enter();
+            let res = db
+                .query("SELECT id, tag FROM t_u64_tie ORDER BY id DESC LIMIT 1")
+                .unwrap();
+            (res.rows, scope.count())
+        };
+        assert_eq!(non_rep_rows.len(), 1);
+        assert_eq!(non_rep_rows[0][0], JsonValue::Int(100));
+        assert_eq!(
+            non_rep_compared, 1,
+            "outside replicated apply, sorted-tail DESC LIMIT 1 must compare only 1 row"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

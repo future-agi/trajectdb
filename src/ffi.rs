@@ -171,7 +171,9 @@ impl TrajectDbHandle {
         {
             let bundle = LockedBundle::acquire(p, None)?;
             let work_dir = bundle.prepare_workspace()?;
-            let db = match TrajectDb::open(DbConfig::new(&work_dir)) {
+            let mut cfg = DbConfig::new(&work_dir);
+            cfg.single_server = true;
+            let db = match TrajectDb::open(cfg) {
                 Ok(db) => db,
                 Err(e) => {
                     let _ = bundle.retire_workspace(&work_dir);
@@ -189,7 +191,9 @@ impl TrajectDbHandle {
             });
         }
 
-        let db = TrajectDb::open_path(p)?;
+        let mut cfg = DbConfig::new(p);
+        cfg.single_server = true;
+        let db = TrajectDb::open(cfg)?;
         Ok(Self {
             db: Some(db),
             mode: HandleMode::Directory,
@@ -606,8 +610,11 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
 
 /// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process. The response's
 /// `index` (repeated as `index_used`) is `ivf` for the `.tivf` index, or `hnsw` when none is
-/// attached and the in-memory HNSW index answered; `degraded_reason` says why when the answer
-/// did not come from an IVF index in good condition. With `"require_index":"ivf"` the call
+/// attached and the in-memory HNSW index answered; `degraded_reason` is `rows_unreadable` when
+/// candidate rows or multimodal records could not be read, cold/remote storage is not attached, or
+/// the check ran out of time (replacements can then be missing, and hits can be shown whose row no
+/// longer exists), or otherwise says why the answer did not come from an IVF index in good
+/// condition. With `"require_index":"ivf"` the call
 /// returns NULL with an error instead of an HNSW answer.
 ///
 /// # Safety

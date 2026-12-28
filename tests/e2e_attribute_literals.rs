@@ -292,7 +292,7 @@ fn dotted_array_position_filters_match_across_flush() {
 
 #[test]
 fn flat_dotted_numeric_key_keeps_shredded_prefilter_under_rls_budget() {
-    fn run_case(label: &str, sql: &str, mut populate: impl FnMut(u64, &mut Span)) {
+    fn run_case(label: &str, sqls: &[&str], mut populate: impl FnMut(u64, &mut Span)) {
         let dir = Store::new();
         let open_1mib = || {
             let mut cfg = DbConfig::new(&dir.0);
@@ -328,22 +328,29 @@ fn flat_dotted_numeric_key_keeps_shredded_prefilter_under_rls_budget() {
         db.ingest_spans(batch).unwrap();
         db.flush().unwrap();
 
-        assert_eq!(
-            db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
-            vec![vec![Int(10)]],
-            "{label}: cold flushed under 1 MiB RLS budget"
-        );
+        for sql in sqls {
+            assert_eq!(
+                db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
+                vec![vec![Int(10)]],
+                "{label} ({sql}): cold flushed under 1 MiB RLS budget"
+            );
+        }
         drop(db);
         let db = open_1mib();
-        assert_eq!(
-            db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
-            vec![vec![Int(10)]],
-            "{label}: reopened under 1 MiB RLS budget"
-        );
+        for sql in sqls {
+            assert_eq!(
+                db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
+                vec![vec![Int(10)]],
+                "{label} ({sql}): reopened under 1 MiB RLS budget"
+            );
+        }
     }
 
-    let q_llm =
-        "SELECT count(*) FROM spans WHERE attributes.llm.input_messages.0.message.role = 'user'";
+    let q_llm = &[
+        "SELECT count(*) FROM spans WHERE attributes.llm.input_messages.0.message.role = 'user'",
+        "SELECT count(*) FROM spans WHERE attrs_string.llm.input_messages.0.message.role = 'user'",
+        "SELECT count(*) FROM spans AS s WHERE s.attributes.llm.input_messages.0.message.role = 'user'",
+    ];
     run_case(
         "unrelated_long_and_array",
         q_llm,
@@ -417,7 +424,7 @@ fn flat_dotted_numeric_key_keeps_shredded_prefilter_under_rls_budget() {
     // (d) `gen_ai.prompt.0.role` as flat key with a long text `gen_ai.prompt`
     run_case(
         "flat_gen_ai_prompt_with_long_prefix",
-        "SELECT count(*) FROM spans WHERE attributes.gen_ai.prompt.0.role = 'user'",
+        &["SELECT count(*) FROM spans WHERE attributes.gen_ai.prompt.0.role = 'user'"],
         |i, sp| {
             sp.attributes.insert(
                 "gen_ai.prompt.0.role".into(),
@@ -433,7 +440,7 @@ fn flat_dotted_numeric_key_keeps_shredded_prefilter_under_rls_budget() {
     // (e) ten spans `{"messages":{"0":{"role":"user"}}}` and the rest `assistant`
     run_case(
         "split_numeric_nested_object_messages",
-        "SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'",
+        &["SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'"],
         |i, sp| {
             let role = if i < 10 { "user" } else { "assistant" };
             sp.attributes.insert(

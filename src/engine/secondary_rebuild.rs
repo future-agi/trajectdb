@@ -17,7 +17,7 @@ pub(super) struct Sources {
     budget: usize,
     dim: usize,
     profile: crate::codec::compress::CompressionProfile,
-    collect_exclusions: bool,
+    pub(super) collect_exclusions: bool,
     span_clear_epoch: u64,
     tombstones: lww_tombstones::LwwTombstoneSnapshot,
 }
@@ -28,6 +28,7 @@ pub(super) struct Built {
     pub vector: HnswIndex,
     pub vector_partitions: BTreeMap<usize, HnswIndex>,
     pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    pub multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>>,
     pub skipped_explicit_dims: HashSet<usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
@@ -81,6 +82,7 @@ impl Sources {
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
             vector_partitions: BTreeMap::new(),
             vector_partition_dims: HashMap::new(),
+            multimodal_vector_tenants: HashMap::new(),
             skipped_explicit_dims: HashSet::new(),
             excluded: HashSet::new(),
         };
@@ -342,24 +344,42 @@ impl Sources {
                 let (tid, sid, txt, attrs, embedding, own_id) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
-                        let sid = a
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
+                        let synth_sid = synthetic_multimodal_span_id("media", &a.asset_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            Vec::new(),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
-                        let sid = a.span_id.unwrap_or_else(|| {
-                            synthetic_multimodal_span_id("action", &a.action_id)
-                        });
+                        let synth_sid = synthetic_multimodal_span_id("action", &a.action_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            Vec::new(),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
                         let own_id = a.span_id.is_none();
-                        let sid = a
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
+                        let synth_sid = synthetic_multimodal_span_id("voice", &a.turn_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            crate::engine::extract_multimodal_tenant_tags(&a.attributes),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (
                             a.trace_id,
                             sid,
@@ -397,11 +417,12 @@ impl Sources {
                 Ok(())
             })?;
         }
-        let mut track_traces: std::collections::HashMap<String, TraceId> =
+        let mut track_traces: std::collections::HashMap<String, (TraceId, Vec<String>)> =
             std::collections::HashMap::new();
         linked.visit(LsmNamespace::MediaTrack, ctx, |payload| {
             let track = crate::multimodal::stream::MediaTrack::decode_bin(payload)?;
-            track_traces.insert(track.track_id, track.trace_id);
+            let tags = crate::engine::extract_multimodal_tenant_tags(&track.attributes);
+            track_traces.insert(track.track_id, (track.trace_id, tags));
             Ok(())
         })?;
         if !track_traces.is_empty() {
@@ -412,11 +433,11 @@ impl Sources {
                     .strip_prefix(&chunk_prefix)
                     .unwrap_or(composite_key);
                 if let Some((track_id, _chunk_idx)) = raw.rsplit_once(':')
-                    && let Some(&trace_id) = track_traces.get(track_id)
+                    && let Some((trace_id, tags)) = track_traces.get(track_id)
                 {
                     let chunk = crate::multimodal::stream::MediaChunkRef::decode_bin(payload)?;
-                    crate::engine::index_media_chunk_into_secondary(
-                        trace_id,
+                    if crate::engine::index_media_chunk_into_secondary(
+                        *trace_id,
                         track_id,
                         &chunk,
                         &mut out.fulltext,
@@ -425,12 +446,206 @@ impl Sources {
                         &mut out.vector_partition_dims,
                         self.profile,
                         self.auto_sketch,
-                    );
+                    ) {
+                        let sid = synthetic_multimodal_span_id(
+                            "chunk",
+                            &format!("{track_id}:{}", chunk.chunk_index),
+                        );
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            *trace_id,
+                            None,
+                            sid,
+                            tags.clone(),
+                        );
+                    }
                 }
                 Ok(())
             })?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct VectorRepairOutcome {
+    pub kept_by_bucket_or_detached: bool,
+}
+
+fn same_exact_vector(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            va.len() == vb.len()
+                && va.iter().zip(vb).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        _ => false,
+    }
+}
+
+/// Repair loaded HNSW vector graphs in place during a secondary-index rebuild when bucket-only or
+/// detached cold segments exist, without downloading any bucket files:
+/// 1. Remove erased IDs, erased traces, and IDs with active delete markers across all widths.
+/// 2. Keep remaining loaded entries that `ids_with_live_segment_rows` (asked with bucket files
+///    only) reports, or keep all remaining entries when a cold file is detached.
+/// 3. Remove other loaded entries that the newly rebuilt local graph lacks or holds with a
+///    different vector, pruning empty partitions and keeping `loaded_partition_dims` in step.
+/// 4. Insert missing vectors from the newly rebuilt local graphs via
+///    `insert_multimodal_vector_for_dim(..., own_id = false)` and merge `skipped_explicit_dims`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn repair_loaded_vectors(
+    loaded_vector: &mut HnswIndex,
+    loaded_partitions: &mut BTreeMap<usize, HnswIndex>,
+    loaded_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    loaded_skipped_dims: &mut HashSet<usize>,
+    new_vector: &HnswIndex,
+    new_partitions: &BTreeMap<usize, HnswIndex>,
+    new_skipped_dims: HashSet<usize>,
+    removed_ids: &HashSet<(TraceId, SpanId)>,
+    excluded_traces: &HashSet<TraceId>,
+    bucket_segments: &[Arc<ColumnarSegment>],
+    has_detached: bool,
+    compression_profile: crate::codec::compress::CompressionProfile,
+) -> VectorRepairOutcome {
+    if !excluded_traces.is_empty() {
+        loaded_vector.remove_traces(excluded_traces);
+        for part in loaded_partitions.values_mut() {
+            part.remove_traces(excluded_traces);
+        }
+        loaded_partition_dims.retain(|(tid, _), _| !excluded_traces.contains(tid));
+    }
+    for &(tid, sid) in removed_ids {
+        loaded_vector.remove(tid, sid);
+        loaded_partition_dims.remove(&(tid, sid));
+        for part in loaded_partitions.values_mut() {
+            part.remove(tid, sid);
+        }
+    }
+    loaded_partitions.retain(|_, p| !p.is_empty());
+
+    let bucket_live: HashSet<(TraceId, SpanId)> = if has_detached || bucket_segments.is_empty() {
+        HashSet::new()
+    } else {
+        let mut probe_ids: HashSet<(TraceId, SpanId)> = loaded_vector.live_ids().collect();
+        for part in loaded_partitions.values() {
+            probe_ids.extend(part.live_ids());
+        }
+        if probe_ids.is_empty() {
+            HashSet::new()
+        } else {
+            ids_with_live_segment_rows(bucket_segments, &probe_ids)
+        }
+    };
+
+    let mut kept_by_bucket_or_detached = false;
+    if has_detached {
+        if !loaded_vector.is_empty() {
+            kept_by_bucket_or_detached = true;
+        }
+    } else {
+        let mut to_remove = Vec::new();
+        for (tid, sid) in loaded_vector.live_ids() {
+            if bucket_live.contains(&(tid, sid)) {
+                kept_by_bucket_or_detached = true;
+                continue;
+            }
+            if !same_exact_vector(
+                loaded_vector.get_exact_vector_for_span(tid, sid),
+                new_vector.get_exact_vector_for_span(tid, sid),
+            ) {
+                to_remove.push((tid, sid));
+            }
+        }
+        for (tid, sid) in to_remove {
+            loaded_vector.remove(tid, sid);
+        }
+    }
+
+    for (&dim, part) in loaded_partitions.iter_mut() {
+        if has_detached {
+            if !part.is_empty() {
+                kept_by_bucket_or_detached = true;
+            }
+            continue;
+        }
+        let new_part = new_partitions.get(&dim);
+        let mut to_remove = Vec::new();
+        for (tid, sid) in part.live_ids() {
+            if bucket_live.contains(&(tid, sid)) {
+                kept_by_bucket_or_detached = true;
+                continue;
+            }
+            let same = new_part.is_some_and(|np| {
+                same_exact_vector(
+                    part.get_exact_vector_for_span(tid, sid),
+                    np.get_exact_vector_for_span(tid, sid),
+                )
+            });
+            if !same {
+                to_remove.push((tid, sid));
+            }
+        }
+        for (tid, sid) in to_remove {
+            part.remove(tid, sid);
+            if loaded_partition_dims.get(&(tid, sid)) == Some(&dim) {
+                loaded_partition_dims.remove(&(tid, sid));
+            }
+        }
+    }
+    loaded_partitions.retain(|_, p| !p.is_empty());
+    loaded_partition_dims.retain(|&(tid, sid), &mut dim| {
+        loaded_partitions
+            .get(&dim)
+            .is_some_and(|p| p.contains(tid, sid))
+    });
+    for (&dim, part) in loaded_partitions.iter() {
+        for id in part.live_ids() {
+            loaded_partition_dims.entry(id).or_insert(dim);
+        }
+    }
+
+    loaded_skipped_dims.extend(new_skipped_dims);
+
+    for (tid, sid) in new_vector.live_ids() {
+        if !loaded_vector.contains(tid, sid)
+            && let Some(emb) = new_vector.get_exact_vector_for_span(tid, sid)
+            && insert_multimodal_vector_for_dim(
+                tid,
+                sid,
+                emb,
+                false,
+                loaded_vector,
+                loaded_partitions,
+                loaded_partition_dims,
+                compression_profile,
+            ) == MultimodalVectorInsert::Skipped
+        {
+            loaded_skipped_dims.insert(emb.len());
+        }
+    }
+    for (&dim, new_part) in new_partitions {
+        for (tid, sid) in new_part.live_ids() {
+            let already_in_dim = loaded_partitions
+                .get(&dim)
+                .is_some_and(|p| p.contains(tid, sid));
+            if !already_in_dim
+                && let Some(emb) = new_part.get_exact_vector_for_span(tid, sid)
+                && insert_multimodal_vector_for_dim(
+                    tid,
+                    sid,
+                    emb,
+                    false,
+                    loaded_vector,
+                    loaded_partitions,
+                    loaded_partition_dims,
+                    compression_profile,
+                ) == MultimodalVectorInsert::Skipped
+            {
+                loaded_skipped_dims.insert(emb.len());
+            }
+        }
+    }
+
+    VectorRepairOutcome {
+        kept_by_bucket_or_detached,
     }
 }
 

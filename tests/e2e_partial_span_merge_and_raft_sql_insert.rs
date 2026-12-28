@@ -2369,7 +2369,8 @@ fn erased_full_row_clears_mark() {
 
 #[test]
 fn erased_partial_row_changes_nothing() {
-    // 1. ingest_spans_lww: delete 5, purge, JSON row 6, purge, version 3 -> 1 row.
+    // 1. ingest_spans_lww: delete 5, purge, JSON row 6, purge, version 3 -> 0 rows at level 3 /
+    //    standalone (1 row at level 2).
     {
         let tid = "b634567890abcdef1234567890abcdef";
         let sid = "b611222233334444";
@@ -2396,15 +2397,56 @@ fn erased_partial_row_changes_nothing() {
                     r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_lww","_version":3}}"#
                 ));
                 db.ingest_spans_lww(vec![v3]).unwrap();
-                let rows = db.query(&q).unwrap().rows;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "{phase}: ingest_spans_lww erased partial row 6 drops earlier unflushed delete 5 mark"
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "{phase}: ingest_spans_lww partial row 6 must keep earlier delete 5 mark intact"
                 );
-                assert_eq!(rows[0][0].as_str(), Some("v3_lww"));
             },
         );
+
+        // Level-2 shard guard: level 2 keeps prior behaviour (1 row live and after restart).
+        for restart in [false, true] {
+            let dir = TempDirGuard::new(&format!("erased_partial_lww_l2_{restart}"));
+            let shard_dir = dir.path().join("multi_raft").join("shard_0");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            std::fs::write(
+                shard_dir.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                trajectdb::cluster::apply_level::encode_apply_level_state(2),
+            )
+            .unwrap();
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            {
+                let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                let json_v6 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"partial_v6","_version":6}}"#
+                ));
+                db.ingest_spans_lww(vec![del5]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+                db.ingest_spans_lww(vec![json_v6]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            }
+            let db = if restart {
+                drop(db);
+                TrajectDb::open(test_db_cfg(dir.path())).unwrap()
+            } else {
+                db
+            };
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_lww_l2","_version":3}}"#
+            ));
+            db.ingest_spans_lww(vec![v3]).unwrap();
+            let rows = db.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "level2/restart={restart}: level 2 must keep prior erased partial LWW behaviour"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_lww_l2"));
+        }
     }
 
     // 2. ingest_spans: delete 5, flush, JSON row 6, purge, version 3 -> 0 rows.
@@ -2507,6 +2549,182 @@ fn follower_keeps_mark_after_row_delete() {
     }
 }
 
+fn post_spans_http_dedup(db: &TrajectDb, body: &str) -> (u16, String) {
+    let resp = trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: "dedup_span_id=1".into(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: body.as_bytes().to_vec(),
+        },
+    );
+    (
+        resp.status,
+        String::from_utf8_lossy(&resp.body).into_owned(),
+    )
+}
+
+#[test]
+fn delete_and_later_part_in_one_batch_keeps_deleted_fields_empty() {
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let v_json = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","_version":1}}"#
+    );
+    let d_json = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","_version":2,"is_deleted":true}}"#
+    );
+    let p_json = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","_version":3,"is_deleted":false}}"#
+    );
+    let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
+    let assert_clean = |db: &TrajectDb, label: &str| {
+        let res = db.query(&q).unwrap();
+        assert_eq!(res.rows.len(), 1, "{label}: expected 1 row, got {:?}", res.rows);
+        assert_eq!(res.rows[0][0].as_str(), Some(""), "{label}: name");
+        assert_eq!(res.rows[0][1].as_str(), Some(""), "{label}: user_id");
+        assert_eq!(res.rows[0][2].as_str(), Some("4"), "{label}: output_text");
+    };
+
+    for delete_first in [true, false] {
+        let ord = if delete_first { "d_then_p" } else { "p_then_d" };
+
+        // 1a. SQL path (in-memory, flushed, and reopened).
+        for flush_v_before in [false, true] {
+            let dir = TempDirGuard::new(&format!("del_part_sql_{ord}_{flush_v_before}"));
+            {
+                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+                db.query(&format!(
+                    "INSERT INTO spans (trace_id, span_id, name, user_id, _version) VALUES ('{tid}','{sid}','chat','alice',1)"
+                ))
+                .unwrap();
+                if flush_v_before {
+                    db.flush().unwrap();
+                }
+                let batch_sql = if delete_first {
+                    format!(
+                        "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','',2,1), ('{tid}','{sid}','4',3,0)"
+                    )
+                } else {
+                    format!(
+                        "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','4',3,0), ('{tid}','{sid}','',2,1)"
+                    )
+                };
+                db.query(&batch_sql).unwrap();
+                assert_clean(&db, &format!("sql/{ord}/flush_v={flush_v_before}/mem"));
+                db.flush().unwrap();
+                assert_clean(&db, &format!("sql/{ord}/flush_v={flush_v_before}/flushed"));
+            }
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_clean(&reopened, &format!("sql/{ord}/flush_v={flush_v_before}/reopened"));
+        }
+
+        // 1b. HTTP POST /api/v1/spans?dedup_span_id=1 path (in-memory, flushed, reopened).
+        for flush_v_before in [false, true] {
+            let dir = TempDirGuard::new(&format!("del_part_http_{ord}_{flush_v_before}"));
+            {
+                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+                let (st_v, body_v) = post_spans_http_dedup(&db, &format!("[{v_json}]"));
+                assert_eq!(st_v, 201, "POST V failed: {body_v}");
+                if flush_v_before {
+                    db.flush().unwrap();
+                }
+                let batch_body = if delete_first {
+                    format!("[{d_json},{p_json}]")
+                } else {
+                    format!("[{p_json},{d_json}]")
+                };
+                let (st_dp, body_dp) = post_spans_http_dedup(&db, &batch_body);
+                assert_eq!(st_dp, 201, "POST D+P failed: {body_dp}");
+                assert_clean(&db, &format!("http/{ord}/flush_v={flush_v_before}/mem"));
+                db.flush().unwrap();
+                assert_clean(&db, &format!("http/{ord}/flush_v={flush_v_before}/flushed"));
+            }
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_clean(&reopened, &format!("http/{ord}/flush_v={flush_v_before}/reopened"));
+        }
+
+        // 1c. Direct ingest_spans_lww path (in-memory, flushed, reopened).
+        for flush_v_before in [false, true] {
+            let dir = TempDirGuard::new(&format!("del_part_lww_{ord}_{flush_v_before}"));
+            {
+                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+                db.ingest_spans_lww(vec![parse_span(&v_json)]).unwrap();
+                if flush_v_before {
+                    db.flush().unwrap();
+                }
+                let batch = if delete_first {
+                    vec![parse_span(&d_json), parse_span(&p_json)]
+                } else {
+                    vec![parse_span(&p_json), parse_span(&d_json)]
+                };
+                db.ingest_spans_lww(batch).unwrap();
+                assert_clean(&db, &format!("lww/{ord}/flush_v={flush_v_before}/mem"));
+                db.flush().unwrap();
+                assert_clean(&db, &format!("lww/{ord}/flush_v={flush_v_before}/flushed"));
+            }
+            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            assert_clean(&reopened, &format!("lww/{ord}/flush_v={flush_v_before}/reopened"));
+        }
+
+        // 1d. Stateless S3 mode (SQL, ?dedup_span_id=1, and ingest_spans_lww).
+        for mode in ["sql", "http", "lww"] {
+            let s3_dir = TempDirGuard::new(&format!("del_part_s3_{mode}_{ord}"));
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let s3_cfg = |node: &str| {
+                StatelessS3Config::new("del-part-s3", s3_dir.path().join(node))
+                    .with_manifest_poll_ttl_ms(0)
+            };
+            let writer =
+                TrajectDb::open_stateless_s3(Arc::clone(&store), s3_cfg("writer"), None).unwrap();
+            writer.ingest_spans_lww(vec![parse_span(&v_json)]).unwrap();
+            writer.flush().unwrap();
+            match mode {
+                "sql" => {
+                    let batch_sql = if delete_first {
+                        format!(
+                            "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','',2,1), ('{tid}','{sid}','4',3,0)"
+                        )
+                    } else {
+                        format!(
+                            "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','4',3,0), ('{tid}','{sid}','',2,1)"
+                        )
+                    };
+                    writer.query(&batch_sql).unwrap();
+                }
+                "http" => {
+                    let batch_body = if delete_first {
+                        format!("[{d_json},{p_json}]")
+                    } else {
+                        format!("[{p_json},{d_json}]")
+                    };
+                    let (st, body) = post_spans_http_dedup(&writer, &batch_body);
+                    assert_eq!(st, 201, "S3 POST D+P failed: {body}");
+                }
+                _ => {
+                    let batch = if delete_first {
+                        vec![parse_span(&d_json), parse_span(&p_json)]
+                    } else {
+                        vec![parse_span(&p_json), parse_span(&d_json)]
+                    };
+                    writer.ingest_spans_lww(batch).unwrap();
+                }
+            }
+            writer.flush().unwrap();
+
+            let reader = TrajectDb::open(
+                test_db_cfg(&s3_dir.path().join("reader_db"))
+                    .with_stateless_s3(Arc::clone(&store), s3_cfg("reader"))
+                    .with_read_only(true),
+            )
+            .unwrap();
+            assert_clean(&reader, &format!("s3/{mode}/{ord}"));
+        }
+    }
+}
+
 #[test]
 fn late_delete_mark_survives_flushed_clear_and_erasure() {
     for (label, erase_sql) in [
@@ -2590,84 +2808,160 @@ fn unflushed_late_delete_after_full_row_leaves_mark_unset() {
 
 #[test]
 fn erased_plain_rows_behind_higher_partial_keep_mark() {
-    // 1. Plain ingest_spans: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE, crash -> 0 rows.
-    // the log does not show how these rows were grouped
+    // 1. Plain ingest_spans: delete 5, FLUSH, full row 6, JSON partial row 7, PURGE TRACE ->
+    //    1 row at level 3 / standalone (0 rows on level-2 crash).
     {
-        let dir = TempDirGuard::new("full_v6_partial_v7_purge_plain");
         let tid = "bb34567890abcdef1234567890abcdef";
         let sid = "bb11222233334444";
         let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
 
+        run_with_and_without_restart(
+            "full_v6_partial_v7_purge_plain",
+            |db| {
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![del5]).unwrap();
+                db.flush().unwrap();
+
+                let full_v6 = make_full_span(tid, sid, "full_v6", "", 6);
+                let json_v7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+                ));
+                assert!(json_v7.has_incomplete_partial_mask());
+                db.ingest_spans(vec![full_v6]).unwrap();
+                db.ingest_spans(vec![json_v7]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+                ));
+                db.ingest_spans(vec![v3]).unwrap();
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "plain/{phase}: complete row 6 clears flushed delete 5 even before partial row 7"
+                );
+                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
+            },
+        );
+
+        let dir_l2 = TempDirGuard::new("full_v6_partial_v7_purge_plain_l2");
+        let shard_l2 = dir_l2.path().join("multi_raft").join("shard_0");
+        std::fs::create_dir_all(&shard_l2).unwrap();
+        std::fs::write(
+            shard_l2.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .unwrap();
         {
-            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let db = TrajectDb::open(test_db_cfg(dir_l2.path())).unwrap();
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
             let del5 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
             ));
             db.ingest_spans(vec![del5]).unwrap();
             db.flush().unwrap();
-
             let full_v6 = make_full_span(tid, sid, "full_v6", "", 6);
             let json_v7 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
             ));
-            assert!(json_v7.has_incomplete_partial_mask());
             db.ingest_spans(vec![full_v6]).unwrap();
             db.ingest_spans(vec![json_v7]).unwrap();
             db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
-            // Drop WITHOUT calling flush().
         }
-
         {
-            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let reopened = TrajectDb::open(test_db_cfg(dir_l2.path())).unwrap();
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
             let v3 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
             ));
             reopened.ingest_spans(vec![v3]).unwrap();
             assert!(
                 reopened.query(&q).unwrap().rows.is_empty(),
-                "plain: flushed delete 5 stays set when higher partial row 7 hides grouping"
+                "plain/level2: crash at level 2 keeps flushed delete 5 set behind partial row 7"
             );
         }
     }
 
     // 2. Plain ingest_spans: delete 5 (alice), FLUSH, full row 6 (alice), JSON partial row 7 (bob),
-    //    DELETE USER bob, DELETE USER alice, crash, version 3 -> 0 rows.
-    // the log does not show how these rows were grouped
+    //    DELETE USER bob, DELETE USER alice -> 1 row at level 3 / standalone (0 rows on level-2 crash).
     {
-        let dir = TempDirGuard::new("full_v6_partial_v7_user_purge_drop");
         let tid = "bc34567890abcdef1234567890abcdef";
         let sid = "bc11222233334444";
         let q = format!("SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'");
 
+        run_with_and_without_restart(
+            "full_v6_partial_v7_user_purge_drop",
+            |db| {
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![del5]).unwrap();
+                db.flush().unwrap();
+
+                let full_v6 = make_full_span(tid, sid, "full_v6_alice", "alice", 6);
+                let json_v7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","output":"partial_v7","_version":7}}"#
+                ));
+                assert!(json_v7.has_incomplete_partial_mask());
+                db.ingest_spans(vec![full_v6]).unwrap();
+                db.ingest_spans(vec![json_v7]).unwrap();
+                db.query("DELETE USER 'bob'").unwrap();
+                db.query("DELETE USER 'alice'").unwrap();
+            },
+            |db, phase| {
+                let v3 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+                ));
+                db.ingest_spans(vec![v3]).unwrap();
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "plain/{phase}: complete row 6 clears flushed delete 5 even with partial row 7 and user purges"
+                );
+                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
+            },
+        );
+
+        let dir_l2 = TempDirGuard::new("full_v6_partial_v7_user_purge_drop_l2");
+        let shard_l2 = dir_l2.path().join("multi_raft").join("shard_0");
+        std::fs::create_dir_all(&shard_l2).unwrap();
+        std::fs::write(
+            shard_l2.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .unwrap();
         {
-            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let db = TrajectDb::open(test_db_cfg(dir_l2.path())).unwrap();
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
             let del5 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","is_deleted":true,"_version":5}}"#
             ));
             db.ingest_spans(vec![del5]).unwrap();
             db.flush().unwrap();
-
             let full_v6 = make_full_span(tid, sid, "full_v6_alice", "alice", 6);
             let json_v7 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"bob","output":"partial_v7","_version":7}}"#
             ));
-            assert!(json_v7.has_incomplete_partial_mask());
             db.ingest_spans(vec![full_v6]).unwrap();
             db.ingest_spans(vec![json_v7]).unwrap();
             db.query("DELETE USER 'bob'").unwrap();
             db.query("DELETE USER 'alice'").unwrap();
-            // Drop WITHOUT calling flush().
         }
-
         {
-            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            let reopened = TrajectDb::open(test_db_cfg(dir_l2.path())).unwrap();
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
             let v3 = parse_span(&format!(
                 r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
             ));
             reopened.ingest_spans(vec![v3]).unwrap();
             assert!(
                 reopened.query(&q).unwrap().rows.is_empty(),
-                "plain: flushed delete 5 stays set after higher partial row 7 and user purges"
+                "plain/level2: crash at level 2 keeps flushed delete 5 set after user purges"
             );
         }
     }
@@ -2929,7 +3223,8 @@ fn replay_top_preserves_flushed_and_batched_mark_invariants() {
         );
     }
 
-    // 4. One request with [JSON 6, delete 5], PURGE TRACE, version 3 -> 1 row.
+    // 4. One request with [JSON 6, delete 5], PURGE TRACE, version 3 -> 0 rows at level 3 /
+    //    standalone (1 row at level 2).
     {
         let tid = "c434567890abcdef1234567890abcdef";
         let sid = "c411222233334444";
@@ -2950,21 +3245,60 @@ fn replay_top_preserves_flushed_and_batched_mark_invariants() {
             },
             |db, phase| {
                 let v3 = parse_span(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
                 ));
                 db.ingest_spans(vec![v3]).unwrap();
-                let rows = db.query(&q).unwrap().rows;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "case4/{phase}: single batch [JSON 6, delete 5] must not create a delete mark"
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "case4/{phase}: single batch [JSON 6, delete 5] must keep delete 5 mark under partial JSON 6"
                 );
-                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
             },
         );
+
+        for restart in [false, true] {
+            let dir = TempDirGuard::new(&format!("replay_top_case4_l2_{restart}"));
+            let shard_dir = dir.path().join("multi_raft").join("shard_0");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            std::fs::write(
+                shard_dir.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                trajectdb::cluster::apply_level::encode_apply_level_state(2),
+            )
+            .unwrap();
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            {
+                let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+                let json6 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"partial_v6","_version":6}}"#
+                ));
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![json6, del5]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            }
+            let db = if restart {
+                drop(db);
+                TrajectDb::open(test_db_cfg(dir.path())).unwrap()
+            } else {
+                db
+            };
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_l2","_version":3}}"#
+            ));
+            db.ingest_spans(vec![v3]).unwrap();
+            let rows = db.query(&q).unwrap().rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "case4/level2/restart={restart}: level 2 keeps prior single-batch [JSON 6, delete 5] behaviour"
+            );
+            assert_eq!(rows[0][0].as_str(), Some("v3_l2"));
+        }
     }
 
-    // 5. Delete 5, FLUSH, one call with [full 6, JSON 7], PURGE TRACE, version 3 -> 0 rows.
+    // 5. Delete 5, FLUSH, one call with [full 6, JSON 7], PURGE TRACE, version 3 -> 1 row at
+    //    level 3 / standalone (0 rows at level 2).
     {
         let tid = "c534567890abcdef1234567890abcdef";
         let sid = "c511222233334444";
@@ -2989,15 +3323,59 @@ fn replay_top_preserves_flushed_and_batched_mark_invariants() {
             },
             |db, phase| {
                 let v3 = parse_span(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_hidden","_version":3}}"#
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_visible","_version":3}}"#
                 ));
                 db.ingest_spans(vec![v3]).unwrap();
-                assert!(
-                    db.query(&q).unwrap().rows.is_empty(),
-                    "case5/{phase}: single batch [full 6, JSON 7] must keep flushed delete 5 mark"
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "case5/{phase}: single batch [full 6, JSON 7] must let complete row 6 clear flushed delete 5"
                 );
+                assert_eq!(rows[0][0].as_str(), Some("v3_visible"));
             },
         );
+
+        for restart in [false, true] {
+            let dir = TempDirGuard::new(&format!("replay_top_case5_l2_{restart}"));
+            let shard_dir = dir.path().join("multi_raft").join("shard_0");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            std::fs::write(
+                shard_dir.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                trajectdb::cluster::apply_level::encode_apply_level_state(2),
+            )
+            .unwrap();
+            let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+            {
+                let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+                let del5 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":5}}"#
+                ));
+                db.ingest_spans(vec![del5]).unwrap();
+                db.flush().unwrap();
+                let full6 = make_full_span(tid, sid, "full_v6", "", 6);
+                let json7 = parse_span(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_v7","_version":7}}"#
+                ));
+                db.ingest_spans(vec![full6, json7]).unwrap();
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            }
+            let db = if restart {
+                drop(db);
+                TrajectDb::open(test_db_cfg(dir.path())).unwrap()
+            } else {
+                db
+            };
+            let _lvl2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+            let v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v3_l2","_version":3}}"#
+            ));
+            db.ingest_spans(vec![v3]).unwrap();
+            assert!(
+                db.query(&q).unwrap().rows.is_empty(),
+                "case5/level2/restart={restart}: level 2 keeps prior [full 6, JSON 7] behaviour"
+            );
+        }
     }
 
     // 6. JSON 7, PURGE TRACE, delete 5, PURGE TRACE, version 3 -> 0 rows.
@@ -3189,181 +3567,7 @@ fn replay_top_preserves_flushed_and_batched_mark_invariants() {
     }
 }
 
-fn post_spans_http_dedup(db: &TrajectDb, body: &str) -> (u16, String) {
-    let resp = trajectdb::server::routes::handle_request(
-        db,
-        &trajectdb::server::http::HttpRequest {
-            method: "POST".into(),
-            path: "/api/v1/spans".into(),
-            query: "dedup_span_id=1".into(),
-            headers: HashMap::from([("content-type".into(), "application/json".into())]),
-            body: body.as_bytes().to_vec(),
-        },
-    );
-    (
-        resp.status,
-        String::from_utf8_lossy(&resp.body).into_owned(),
-    )
-}
 
-#[test]
-fn delete_and_later_part_in_one_batch_keeps_deleted_fields_empty() {
-    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
-    let sid = "00f067aa0ba902b7";
-    let v_json = format!(
-        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","_version":1}}"#
-    );
-    let d_json = format!(
-        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","_version":2,"is_deleted":true}}"#
-    );
-    let p_json = format!(
-        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","_version":3,"is_deleted":false}}"#
-    );
-    let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
-    let assert_clean = |db: &TrajectDb, label: &str| {
-        let res = db.query(&q).unwrap();
-        assert_eq!(res.rows.len(), 1, "{label}: expected 1 row, got {:?}", res.rows);
-        assert_eq!(res.rows[0][0].as_str(), Some(""), "{label}: name");
-        assert_eq!(res.rows[0][1].as_str(), Some(""), "{label}: user_id");
-        assert_eq!(res.rows[0][2].as_str(), Some("4"), "{label}: output_text");
-    };
-
-    for delete_first in [true, false] {
-        let ord = if delete_first { "d_then_p" } else { "p_then_d" };
-
-        // 1a. SQL path (in-memory, flushed, and reopened).
-        for flush_v_before in [false, true] {
-            let dir = TempDirGuard::new(&format!("del_part_sql_{ord}_{flush_v_before}"));
-            {
-                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-                db.query(&format!(
-                    "INSERT INTO spans (trace_id, span_id, name, user_id, _version) VALUES ('{tid}','{sid}','chat','alice',1)"
-                ))
-                .unwrap();
-                if flush_v_before {
-                    db.flush().unwrap();
-                }
-                let batch_sql = if delete_first {
-                    format!(
-                        "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','',2,1), ('{tid}','{sid}','4',3,0)"
-                    )
-                } else {
-                    format!(
-                        "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','4',3,0), ('{tid}','{sid}','',2,1)"
-                    )
-                };
-                db.query(&batch_sql).unwrap();
-                assert_clean(&db, &format!("sql/{ord}/flush_v={flush_v_before}/mem"));
-                db.flush().unwrap();
-                assert_clean(&db, &format!("sql/{ord}/flush_v={flush_v_before}/flushed"));
-            }
-            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-            assert_clean(&reopened, &format!("sql/{ord}/flush_v={flush_v_before}/reopened"));
-        }
-
-        // 1b. HTTP POST /api/v1/spans?dedup_span_id=1 path (in-memory, flushed, reopened).
-        for flush_v_before in [false, true] {
-            let dir = TempDirGuard::new(&format!("del_part_http_{ord}_{flush_v_before}"));
-            {
-                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-                let (st_v, body_v) = post_spans_http_dedup(&db, &format!("[{v_json}]"));
-                assert_eq!(st_v, 201, "POST V failed: {body_v}");
-                if flush_v_before {
-                    db.flush().unwrap();
-                }
-                let batch_body = if delete_first {
-                    format!("[{d_json},{p_json}]")
-                } else {
-                    format!("[{p_json},{d_json}]")
-                };
-                let (st_dp, body_dp) = post_spans_http_dedup(&db, &batch_body);
-                assert_eq!(st_dp, 201, "POST D+P failed: {body_dp}");
-                assert_clean(&db, &format!("http/{ord}/flush_v={flush_v_before}/mem"));
-                db.flush().unwrap();
-                assert_clean(&db, &format!("http/{ord}/flush_v={flush_v_before}/flushed"));
-            }
-            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-            assert_clean(&reopened, &format!("http/{ord}/flush_v={flush_v_before}/reopened"));
-        }
-
-        // 1c. Direct ingest_spans_lww path (in-memory, flushed, reopened).
-        for flush_v_before in [false, true] {
-            let dir = TempDirGuard::new(&format!("del_part_lww_{ord}_{flush_v_before}"));
-            {
-                let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-                db.ingest_spans_lww(vec![parse_span(&v_json)]).unwrap();
-                if flush_v_before {
-                    db.flush().unwrap();
-                }
-                let batch = if delete_first {
-                    vec![parse_span(&d_json), parse_span(&p_json)]
-                } else {
-                    vec![parse_span(&p_json), parse_span(&d_json)]
-                };
-                db.ingest_spans_lww(batch).unwrap();
-                assert_clean(&db, &format!("lww/{ord}/flush_v={flush_v_before}/mem"));
-                db.flush().unwrap();
-                assert_clean(&db, &format!("lww/{ord}/flush_v={flush_v_before}/flushed"));
-            }
-            let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
-            assert_clean(&reopened, &format!("lww/{ord}/flush_v={flush_v_before}/reopened"));
-        }
-
-        // 1d. Stateless S3 mode (SQL, ?dedup_span_id=1, and ingest_spans_lww).
-        for mode in ["sql", "http", "lww"] {
-            let s3_dir = TempDirGuard::new(&format!("del_part_s3_{mode}_{ord}"));
-            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-            let s3_cfg = |node: &str| {
-                StatelessS3Config::new("del-part-s3", s3_dir.path().join(node))
-                    .with_manifest_poll_ttl_ms(0)
-            };
-            let writer =
-                TrajectDb::open_stateless_s3(Arc::clone(&store), s3_cfg("writer"), None).unwrap();
-            writer.ingest_spans_lww(vec![parse_span(&v_json)]).unwrap();
-            writer.flush().unwrap();
-            match mode {
-                "sql" => {
-                    let batch_sql = if delete_first {
-                        format!(
-                            "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','',2,1), ('{tid}','{sid}','4',3,0)"
-                        )
-                    } else {
-                        format!(
-                            "INSERT INTO spans (trace_id, span_id, output, _version, is_deleted) VALUES ('{tid}','{sid}','4',3,0), ('{tid}','{sid}','',2,1)"
-                        )
-                    };
-                    writer.query(&batch_sql).unwrap();
-                }
-                "http" => {
-                    let batch_body = if delete_first {
-                        format!("[{d_json},{p_json}]")
-                    } else {
-                        format!("[{p_json},{d_json}]")
-                    };
-                    let (st, body) = post_spans_http_dedup(&writer, &batch_body);
-                    assert_eq!(st, 201, "S3 POST D+P failed: {body}");
-                }
-                _ => {
-                    let batch = if delete_first {
-                        vec![parse_span(&d_json), parse_span(&p_json)]
-                    } else {
-                        vec![parse_span(&p_json), parse_span(&d_json)]
-                    };
-                    writer.ingest_spans_lww(batch).unwrap();
-                }
-            }
-            writer.flush().unwrap();
-
-            let reader = TrajectDb::open(
-                test_db_cfg(&s3_dir.path().join("reader_db"))
-                    .with_stateless_s3(Arc::clone(&store), s3_cfg("reader"))
-                    .with_read_only(true),
-            )
-            .unwrap();
-            assert_clean(&reader, &format!("s3/{mode}/{ord}"));
-        }
-    }
-}
 
 #[test]
 fn stale_delete_before_newer_stored_version_with_later_part_matches_separate_calls() {
@@ -4543,4 +4747,232 @@ fn delete_and_part_single_lww_call_returns_two() {
     writer.flush().unwrap();
     let n_s3 = writer.ingest_spans_lww(vec![d, p]).unwrap();
     assert_eq!(n_s3, 2, "S3: single ingest_spans_lww([D, P]) must return 2");
+}
+
+
+#[test]
+fn partial_span_preserves_delete_mark_across_plain_lww_follower_and_reopen() {
+    let assert_empty_fields_ok = |db: &TrajectDb, tid: &str, sid: &str, label: &str| {
+        let rows = db
+            .query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {rows:?}");
+        assert_eq!(rows[0][0].as_str(), Some(""), "{label}: name must stay empty");
+        assert_eq!(
+            rows[0][1].as_str(),
+            Some(""),
+            "{label}: output_text must stay empty"
+        );
+        assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: status must be OK");
+    };
+
+    // 1. Trigger A (crash/reopen without flush): V1, FLUSH, D, V3 partial -> '', '', OK
+    //    (both separate plain requests and one plain request carrying D and V3).
+    for (tag, single_batch) in [("trigger_a_separate", false), ("trigger_a_batched", true)] {
+        let tid = if single_batch {
+            "d1111111111111111111111111111112"
+        } else {
+            "d1111111111111111111111111111111"
+        };
+        let sid = "d111111111111111";
+        let v1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+        );
+        let d = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        );
+        let v3 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+        );
+
+        run_with_and_without_restart(
+            tag,
+            |db| {
+                let (st1, b1) = post_spans_http(db, "", &v1);
+                assert_eq!(st1, 201, "{tag} V1 failed: {b1}");
+                db.flush().unwrap();
+                if single_batch {
+                    let (st2, b2) = post_spans_http(db, "", &format!("[{d},{v3}]"));
+                    assert_eq!(st2, 201, "{tag} [D,V3] failed: {b2}");
+                } else {
+                    let (st2, b2) = post_spans_http(db, "", &d);
+                    assert_eq!(st2, 201, "{tag} D failed: {b2}");
+                    let (st3, b3) = post_spans_http(db, "", &v3);
+                    assert_eq!(st3, 201, "{tag} V3 failed: {b3}");
+                }
+            },
+            |db, phase| {
+                assert_empty_fields_ok(db, tid, sid, &format!("{tag}/{phase}"));
+            },
+        );
+    }
+
+    // 2. Trigger B (late retry): V1, D, V3 with ?dedup_span_id=1, then late V1 without -> '', '', OK
+    //    live and reopened without a flush.
+    {
+        let tid = "d2222222222222222222222222222222";
+        let sid = "d222222222222222";
+        let v1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+        );
+        let d = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        );
+        let v3 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+        );
+
+        run_with_and_without_restart(
+            "trigger_b_dedup_then_late_plain_v1",
+            |db| {
+                let (st1, b1) = post_spans_http(db, "dedup_span_id=1", &v1);
+                assert_eq!(st1, 201, "V1 dedup failed: {b1}");
+                let (st2, b2) = post_spans_http(db, "dedup_span_id=1", &d);
+                assert_eq!(st2, 201, "D dedup failed: {b2}");
+                let (st3, b3) = post_spans_http(db, "dedup_span_id=1", &v3);
+                assert_eq!(st3, 201, "V3 dedup failed: {b3}");
+                let (st4, b4) = post_spans_http(db, "", &v1);
+                assert_eq!(st4, 201, "late plain V1 failed: {b4}");
+            },
+            |db, phase| {
+                assert_empty_fields_ok(db, tid, sid, &format!("trigger_b/{phase}"));
+            },
+        );
+    }
+
+    // 2b. WAL log follower: V1, D, V3 partial replicated to follower, then late V1 -> '', '', OK
+    //     both live and reopened without a flush.
+    {
+        let leader_dir = TempDirGuard::new("partial_del_mark_wal_leader");
+        let follower_dir = TempDirGuard::new("partial_del_mark_wal_follower");
+        let tid = "d2333333333333333333333333333333";
+        let sid = "d233333333333333";
+        let v1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+        );
+        let d = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        );
+        let v3 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+        );
+
+        {
+            let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+            let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+            let (st1, _) = post_spans_http(&leader, "", &v1);
+            assert_eq!(st1, 201);
+            let (st2, _) = post_spans_http(&leader, "", &d);
+            assert_eq!(st2, 201);
+            let (st3, _) = post_spans_http(&leader, "", &v3);
+            assert_eq!(st3, 201);
+            let (st4, _) = post_spans_http(&leader, "", &v1);
+            assert_eq!(st4, 201);
+
+            let entries = leader.wal_entries_since(0, 10_000).unwrap();
+            follower.apply_replicated_wal_entries(entries).unwrap();
+            assert_empty_fields_ok(&follower, tid, sid, "wal_follower/live");
+        }
+        {
+            let reopened = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+            assert_empty_fields_ok(&reopened, tid, sid, "wal_follower/reopen");
+        }
+    }
+
+    // 3. One plain request with D and V3, PURGE TRACE, V1 -> no row (live and reopened without flush).
+    for (tag, d_first) in [("one_plain_d_v3_purge", true), ("one_plain_v3_d_purge", false)] {
+        let tid = if d_first {
+            "d3333333333333333333333333333331"
+        } else {
+            "d3333333333333333333333333333332"
+        };
+        let sid = "d333333333333333";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let d = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        );
+        let v3 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+        );
+        let batch = if d_first {
+            format!("[{d},{v3}]")
+        } else {
+            format!("[{v3},{d}]")
+        };
+
+        run_with_and_without_restart(
+            tag,
+            |db| {
+                let (st, body) = post_spans_http(db, "", &batch);
+                assert_eq!(st, 201, "{tag} batch failed: {body}");
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v1 = format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+                );
+                let (st, body) = post_spans_http(db, "", &v1);
+                assert_eq!(st, 201, "{tag}/{phase} V1 failed: {body}");
+                assert!(
+                    db.query(&q).unwrap().rows.is_empty(),
+                    "{tag}/{phase}: late V1 must stay hidden behind delete mark from single plain [D, V3] request"
+                );
+            },
+        );
+    }
+
+    // 4. Guard: D, a complete version 3, PURGE TRACE, V1 -> one row (live and reopened without flush,
+    //    both separate calls and single plain request).
+    for (tag, single_batch) in [
+        ("guard_complete_v3_separate", false),
+        ("guard_complete_v3_batched", true),
+    ] {
+        let tid = if single_batch {
+            "d4444444444444444444444444444442"
+        } else {
+            "d4444444444444444444444444444441"
+        };
+        let sid = "d444444444444444";
+        let q = format!(
+            "SELECT name, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let d = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        ));
+        let full_v3 = make_full_span(tid, sid, "complete_v3", "", 3);
+        assert!(!full_v3.has_incomplete_partial_mask());
+
+        run_with_and_without_restart(
+            tag,
+            |db| {
+                if single_batch {
+                    db.ingest_spans(vec![d.clone(), full_v3.clone()]).unwrap();
+                } else {
+                    db.ingest_spans(vec![d.clone()]).unwrap();
+                    db.ingest_spans(vec![full_v3.clone()]).unwrap();
+                }
+                db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+            },
+            |db, phase| {
+                let v1 = format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+                );
+                let (st, body) = post_spans_http(db, "", &v1);
+                assert_eq!(st, 201, "{tag}/{phase} V1 failed: {body}");
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "{tag}/{phase}: complete version 3 must clear delete mark so late V1 returns one row"
+                );
+                assert_eq!(rows[0][0].as_str(), Some("chat"));
+                assert_eq!(rows[0][1].as_str(), Some("old"));
+            },
+        );
+    }
 }

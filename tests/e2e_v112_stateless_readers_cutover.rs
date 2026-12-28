@@ -1074,7 +1074,11 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
         assert_eq!(cnt, 2, "{label} must receive broadcast-replicated end_users rows: {sb}");
     }
 
-    // Querying `end_users` through Coordinator MUST return 2 (single-shard read, NOT duplicated 4!)
+    // Querying `end_users` through Coordinator MUST return 2 (single-shard read, NOT duplicated 4!).
+    // Because a coordinator reads a table on `--broadcast-dimension-tables` from one shard only,
+    // an export of an already-listed table must NOT go through the coordinator (which would drop
+    // rows present only on other shards); take the rows from their source (such as phase 1 staging
+    // files) or from every shard directly before TRUNCATE.
     let (cc, cb) = http_req(
         &coord.addr,
         "POST",
@@ -1812,8 +1816,14 @@ class MockChHandler(http.server.BaseHTTPRequestHandler):
         seen_ch_sql.append(sql)
         if "FROM system.columns" in sql:
             resp = '{"name":"id"}\n{"name":"end_user_id"}\n{"name":"first_seen"}\n'
+        elif "FROM system.tables" in sql:
+            resp = '{"sorting_key":"id"}\n'
         elif "FROM system.parts" in sql:
             resp = '{"partition_key":"all","total_rows":2}\n'
+        elif "COUNT(DISTINCT" in sql:
+            resp = '{"total_rows":2,"non_null_rows":2,"distinct_rows":2}\n'
+        elif "SELECT count()" in sql:
+            resp = '{"total_rows":2}\n'
         elif "id > 'eu_2'" in sql:
             resp = ""
         else:

@@ -984,7 +984,7 @@ fn e2e_restart_view_catchup_honors_persisted_shard_apply_level_2() {
     //    `apply_level.state = 2` vs `3`!
     let span_dir = make_temp_dir("restart_span_wal_l2");
     {
-        use trajectdb::model::ids::{SpanId, TraceId};
+        use trajectdb::model::ids::TraceId;
         use trajectdb::model::span::{Span, SpanKind, SpanStatus};
         use trajectdb::storage::materialized_views::{
             MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec,
@@ -2032,5 +2032,1162 @@ fn e2e_apply_level_3_sum_avg_stored_bool_custom_tables() {
         n.stop();
     }
     drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_eu_spans(count: usize) -> Vec<trajectdb::model::span::Span> {
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+    (0..count)
+        .map(|i| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "llm".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                model: "gpt-4".into(),
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000_000,
+                end_ns: 1_700_000_001_000_000_000 + (i as u64) * 1_000_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("region".into(), JsonValue::String("eu".into()));
+            sp
+        })
+        .collect()
+}
+
+#[test]
+fn e2e_replay_apply_level_ignores_leftover_shard_dir_for_spans() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+    use trajectdb::storage::materialized_views::{
+        MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec,
+        MvGroupKey, MvSourceTable,
+    };
+
+    // Case 1: raft_apply_level.state and multi_raft/shard_1/apply_level.state at level 3,
+    // leftover multi_raft/shard_0/apply_level.state at level 2.
+    let dir = make_temp_dir("replay_leftover_s0_spans");
+    fs::write(dir.join("raft_apply_level.state"), encode_apply_level_state(3))
+        .expect("write raft_apply_level.state = 3");
+    let shard0 = dir.join("multi_raft").join("shard_0");
+    let shard1 = dir.join("multi_raft").join("shard_1");
+    fs::create_dir_all(&shard0).expect("create shard_0");
+    fs::create_dir_all(&shard1).expect("create shard_1");
+    fs::write(shard0.join("apply_level.state"), encode_apply_level_state(2))
+        .expect("write leftover shard_0 = 2");
+    fs::write(shard1.join("apply_level.state"), encode_apply_level_state(3))
+        .expect("write shard_1 = 3");
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        db.query(
+            "CREATE MATERIALIZED VIEW by_region ENGINE = AggregatingMergeTree ORDER BY r AS              SELECT coalesce(attributes['region'], 'none') AS r, countState() AS c              FROM spans GROUP BY r",
+        )
+        .expect("create by_region");
+        db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+        let before = db
+            .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+            .expect("query by_region before drop");
+        assert_eq!(
+            before.rows,
+            vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+            "before drop: expected eu 3, got {:?}",
+            before.rows
+        );
+        // Drop without flushing so open-time WAL replay re-feeds the three spans into by_region.
+    }
+    assert!(
+        !dir.join("mv_watermark.lsn").exists(),
+        "without flush, mv_watermark.lsn must remain absent so reopen replays the WAL"
+    );
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).expect("reopen db");
+    let after = reopened
+        .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+        .expect("query by_region after reopen");
+    assert_eq!(
+        after.rows,
+        vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+        "reopen with raft_apply_level.state=3 and leftover shard_0=2 must keep eu 3: got {:?}",
+        after.rows
+    );
+    assert!(
+        dir.join("raft_apply_level.state").is_file(),
+        "raft_apply_level.state must not be deleted on reopen"
+    );
+    drop(reopened);
+
+    // Case 2: corrupt / unreadable raft_apply_level.state must fall back to level 1 even when
+    // multi_raft/shard_1/apply_level.state is at level 3.
+    for as_dir in [false, true] {
+        let cdir = make_temp_dir(if as_dir {
+            "replay_unreadable_state_file"
+        } else {
+            "replay_corrupt_state_file"
+        });
+        let cs1 = cdir.join("multi_raft").join("shard_1");
+        fs::create_dir_all(&cs1).expect("create shard_1");
+        fs::write(cs1.join("apply_level.state"), encode_apply_level_state(3))
+            .expect("write shard_1 = 3");
+        fs::write(
+            cdir.join("raft_apply_level.state"),
+            encode_apply_level_state(3),
+        )
+        .expect("write raft_apply_level.state = 3");
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&cdir)).expect("open cdir db");
+            db.query(
+                "CREATE MATERIALIZED VIEW by_region ENGINE = AggregatingMergeTree ORDER BY r AS                  SELECT coalesce(attributes['region'], 'none') AS r, countState() AS c                  FROM spans GROUP BY r",
+            )
+            .expect("create by_region");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+        }
+
+        // Register a second MV after drop so it has not seen the 3 spans yet, while `by_region`
+        // already saw them at equal version. At level 1:
+        // - `by_region_unseen` evaluates under level-1 rules (`none 3`, proving level < 3),
+        // - `by_region` skips equal-version replacement (`eu 3`, proving level 1 rather than 2).
+        {
+            let cat = MaterializedViewCatalog::open(&cdir).expect("open mv catalog");
+            let def = MaterializedViewDef::new(
+                "by_region_unseen",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Expr {
+                    expr: "coalesce(attributes['region'], 'none')".into(),
+                    alias: "r".into(),
+                }],
+                None,
+                vec![MvAggregateSpec {
+                    alias: "c".into(),
+                    func: MvAggregateFunc::Count,
+                    expr: "*".into(),
+                    condition: None,
+                }],
+            );
+            cat.create_mv(def, false).expect("create by_region_unseen");
+            cat.flush().expect("flush mv catalog");
+        }
+
+        let state_path = cdir.join("raft_apply_level.state");
+        if as_dir {
+            fs::remove_file(&state_path).expect("remove state file");
+            fs::create_dir(&state_path).expect("replace state file with dir");
+        } else {
+            fs::write(&state_path, b"corrupt_level_state").expect("corrupt state file");
+        }
+
+        let reopened = TrajectDb::open(DbConfig::new(&cdir)).expect("reopen cdir db");
+        let unseen_qr = reopened
+            .query("SELECT r, countMerge(c) AS c FROM by_region_unseen GROUP BY r")
+            .expect("query by_region_unseen");
+        assert_eq!(
+            unseen_qr.rows,
+            vec![vec![JsonValue::String("none".into()), JsonValue::Int(3)]],
+            "as_dir={as_dir}: corrupt/unreadable raft_apply_level.state must fall back to level 1 (not shard_1=3): got {:?}",
+            unseen_qr.rows
+        );
+        let seen_qr = reopened
+            .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+            .expect("query by_region");
+        assert_eq!(
+            seen_qr.rows,
+            vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+            "as_dir={as_dir}: level-1 fallback disables equal-version MV replace on already-seen spans (distinct from level 2): got {:?}",
+            seen_qr.rows
+        );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&cdir);
+    }
+
+    // Case 3: absent raft_apply_level.state still scans multi_raft/shard_* directories and picks
+    // the minimum (level 2 from shard_0 over level 3 from shard_1).
+    let adir = make_temp_dir("replay_absent_state_file");
+    {
+        let db = TrajectDb::open(DbConfig::new(&adir)).expect("open adir db");
+        db.query(
+            "CREATE MATERIALIZED VIEW by_region ENGINE = AggregatingMergeTree ORDER BY r AS              SELECT coalesce(attributes['region'], 'none') AS r, countState() AS c              FROM spans GROUP BY r",
+        )
+        .expect("create by_region");
+        db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+    }
+    assert!(!adir.join("raft_apply_level.state").exists());
+    let as0 = adir.join("multi_raft").join("shard_0");
+    let as1 = adir.join("multi_raft").join("shard_1");
+    fs::create_dir_all(&as0).expect("create shard_0");
+    fs::create_dir_all(&as1).expect("create shard_1");
+    fs::write(as0.join("apply_level.state"), encode_apply_level_state(2)).expect("write s0 = 2");
+    fs::write(as1.join("apply_level.state"), encode_apply_level_state(3)).expect("write s1 = 3");
+
+    let reopened_absent = TrajectDb::open(DbConfig::new(&adir)).expect("reopen adir db");
+    let absent_qr = reopened_absent
+        .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+        .expect("query by_region when state file absent");
+    assert_eq!(
+        absent_qr.rows,
+        vec![vec![JsonValue::String("none".into()), JsonValue::Int(3)]],
+        "absent raft_apply_level.state must still scan multi_raft/shard_* and replay at min level 2: got {:?}",
+        absent_qr.rows
+    );
+    drop(reopened_absent);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&adir);
+}
+
+#[test]
+fn e2e_replay_apply_level_ignores_leftover_shard_dir_for_custom_table_mv() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+
+    let dir = make_temp_dir("replay_leftover_s0_custom_mv");
+    let addrs = [(1u64, free_addr())];
+    let (node, db) = spawn_replica(&dir, 1, &addrs[0].1, &addrs, Some(2));
+    let nodes = [Some(node)];
+
+    // Create the custom table through the cluster helper so it records shard 0 in its owning
+    // shard list (a replicated write under shard 0 records shard 0 in applied_raft_indices).
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+    commit_sql(
+        &nodes,
+        "CREATE TABLE ev_leftover_s0 (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+    );
+    let idx = commit_sql(
+        &nodes,
+        r#"INSERT INTO ev_leftover_s0 VALUES (0, '{"region":"seed"}')"#,
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    assert_eq!(
+        db.custom_tables().owning_shard_ids("ev_leftover_s0"),
+        vec![0],
+        "table created and written through shard-0 cluster helper must list shard 0"
+    );
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    drop(db);
+
+    // Server now hosts shard 1 at level 3 with raft_apply_level.state=3, while leftover
+    // multi_raft/shard_0 remains at level 2.
+    let db_dir = dir.join("db_n1_s0");
+    fs::write(
+        db_dir.join("raft_apply_level.state"),
+        encode_apply_level_state(3),
+    )
+    .expect("write raft_apply_level.state = 3");
+    let shard0 = db_dir.join("multi_raft").join("shard_0");
+    let shard1 = db_dir.join("multi_raft").join("shard_1");
+    fs::create_dir_all(&shard0).expect("create shard_0");
+    fs::create_dir_all(&shard1).expect("create shard_1");
+    fs::write(shard0.join("apply_level.state"), encode_apply_level_state(2))
+        .expect("write leftover shard_0 = 2");
+    fs::write(shard1.join("apply_level.state"), encode_apply_level_state(3))
+        .expect("write shard_1 = 3");
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&db_dir)).expect("open db at level 3");
+        assert_eq!(
+            db.custom_tables().owning_shard_ids("ev_leftover_s0"),
+            vec![0],
+            "owning_shard_ids must persist shard 0 across reopen"
+        );
+        db.query(
+            "CREATE MATERIALIZED VIEW by_region_ct ENGINE = AggregatingMergeTree() ORDER BY r AS              SELECT coalesce(metadata['region'], 'none') AS r, countState() AS c              FROM ev_leftover_s0 GROUP BY r",
+        )
+        .expect("create by_region_ct");
+
+        // Insert three eu rows directly into the base table without feeding the MV (same as
+        // `e2e_restart_view_catchup_honors_persisted_shard_apply_level_2`), then drop without
+        // flushing so open-time custom-table MV catch-up must reconcile them.
+        let mut rows = Vec::with_capacity(3);
+        for id in 1..=3i64 {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("region".into(), JsonValue::String("eu".into()));
+            row.insert("metadata".into(), JsonValue::Object(meta));
+            rows.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("ev_leftover_s0", rows)
+            .expect("insert 3 eu rows directly");
+
+        let before = db
+            .query("SELECT r, countMerge(c) AS c FROM by_region_ct GROUP BY r")
+            .expect("query lagging by_region_ct before drop");
+        assert!(
+            before.rows.is_empty(),
+            "custom-table MV must lag before reopen, got {:?}",
+            before.rows
+        );
+    }
+
+    let reopened = TrajectDb::open(DbConfig::new(&db_dir)).expect("reopen db for catch-up");
+    assert_eq!(
+        reopened.custom_tables().owning_shard_ids("ev_leftover_s0"),
+        vec![0]
+    );
+    let after = reopened
+        .query("SELECT r, countMerge(c) AS c FROM by_region_ct GROUP BY r")
+        .expect("query by_region_ct after reopen");
+    assert_eq!(
+        after.rows,
+        vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+        "custom-table MV catch-up must ignore leftover shard_0=2 below raft_apply_level.state=3 and evaluate eu 3: got {:?}",
+        after.rows
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_replay_apply_level_control_level_2_file_without_shard_dirs() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+
+    let dir = make_temp_dir("replay_control_l2_no_shards");
+    fs::write(dir.join("raft_apply_level.state"), encode_apply_level_state(2))
+        .expect("write raft_apply_level.state = 2");
+    assert!(
+        !dir.join("multi_raft").exists(),
+        "control test must have no shard directories"
+    );
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open level-2 control db");
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            db.query(
+                "CREATE MATERIALIZED VIEW by_region_eu_where ENGINE = AggregatingMergeTree ORDER BY name AS                  SELECT name, countState() AS c FROM spans                  WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY name",
+            )
+            .expect("create WHERE view at level 2");
+            db.ingest_spans(make_eu_spans(3))
+                .expect("ingest 3 eu spans at level 2");
+        }
+        let before = db
+            .query("SELECT name, countMerge(c) AS c FROM by_region_eu_where GROUP BY name")
+            .expect("query WHERE view before drop");
+        assert!(
+            before.rows.is_empty(),
+            "at level 2, WHERE coalesce(attributes['region'], 'none') = 'eu' must count 0 before drop, got {:?}",
+            before.rows
+        );
+        // Drop without flushing so open-time WAL replay re-evaluates the three spans.
+    }
+    assert!(!dir.join("multi_raft").exists());
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).expect("reopen level-2 control db");
+    let span_cnt = reopened
+        .query("SELECT count() FROM spans")
+        .expect("count spans");
+    assert_eq!(span_cnt.rows, vec![vec![JsonValue::Int(3)]]);
+    let after = reopened
+        .query("SELECT name, countMerge(c) AS c FROM by_region_eu_where GROUP BY name")
+        .expect("query WHERE view after reopen");
+    assert!(
+        after.rows.is_empty(),
+        "control: raft_apply_level.state=2 without shard dirs must keep WHERE view at 0 after reopen, got {:?}",
+        after.rows
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+fn open_single_server_cfg(dir: &std::path::Path, single_server: bool) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.single_server = single_server;
+    cfg
+}
+
+const SINGLE_SERVER_BY_REGION_DDL: &str = "CREATE MATERIALIZED VIEW by_region \
+    ENGINE = AggregatingMergeTree ORDER BY r AS \
+    SELECT coalesce(attributes['region'], 'none') AS r, countState() AS c \
+    FROM spans GROUP BY r";
+
+const SINGLE_SERVER_W_DDL: &str = "CREATE MATERIALIZED VIEW w \
+    ENGINE = AggregatingMergeTree ORDER BY name AS \
+    SELECT name, countState() AS c FROM spans \
+    WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY name";
+
+#[test]
+fn e2e_single_server_span_mv_replay_levels_1_2_3_case2_case11_and_offline_guard() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+
+    // Case 1: member folder at levels 1, 2, and 3 opened with `single_server: true`,
+    // crashed before flush, and restarted twice keeps `eu 3` in `by_region` and `3` in `w`.
+    for level in [1u32, 2, 3] {
+        let dir = make_temp_dir(&format!("single_server_case1_l{level}"));
+        let saved_state = encode_apply_level_state(level);
+        fs::write(dir.join("raft_apply_level.state"), &saved_state)
+            .expect("write raft_apply_level.state");
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(s0.join("apply_level.state"), &saved_state)
+            .expect("write shard_0/apply_level.state");
+
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("open db");
+            db.query(SINGLE_SERVER_BY_REGION_DDL)
+                .expect("create by_region");
+            db.query(SINGLE_SERVER_W_DDL).expect("create w");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+            assert_eq!(
+                db.query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+                    .expect("query by_region before crash")
+                    .rows,
+                vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]]
+            );
+            assert_eq!(
+                db.query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+                    .expect("query w before crash")
+                    .rows,
+                vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]]
+            );
+        }
+        assert!(
+            !dir.join("mv_watermark.lsn").exists(),
+            "level {level}: without flush, mv_watermark.lsn must remain absent before restart 1"
+        );
+
+        for restart in 1..=2 {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("reopen db");
+            let by_region = db
+                .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+                .expect("query by_region after restart");
+            assert_eq!(
+                by_region.rows,
+                vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+                "level {level} restart {restart}: single_server=true must keep eu 3, got {:?}",
+                by_region.rows
+            );
+            let w = db
+                .query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+                .expect("query w after restart");
+            assert_eq!(
+                w.rows,
+                vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]],
+                "level {level} restart {restart}: single_server=true must keep w=3, got {:?}",
+                w.rows
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("raft_apply_level.state"))
+                    .expect("read raft_apply_level.state"),
+                saved_state,
+                "level {level} restart {restart}: single_server=true must not modify raft_apply_level.state"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Case 1 offline-command guard: reopening with `single_server: false` at level 2 keeps
+    // level-2 replay semantics (`none 3` and empty `w`).
+    {
+        let dir = make_temp_dir("single_server_false_guard_l2");
+        let saved_state = encode_apply_level_state(2);
+        fs::write(dir.join("raft_apply_level.state"), &saved_state)
+            .expect("write raft_apply_level.state = 2");
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(s0.join("apply_level.state"), &saved_state)
+            .expect("write shard_0/apply_level.state = 2");
+
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("open initial");
+            db.query(SINGLE_SERVER_BY_REGION_DDL)
+                .expect("create by_region");
+            db.query(SINGLE_SERVER_W_DDL).expect("create w");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        let db = TrajectDb::open(open_single_server_cfg(&dir, false))
+            .expect("reopen with single_server=false");
+        let by_region = db
+            .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+            .expect("query by_region");
+        assert_eq!(
+            by_region.rows,
+            vec![vec![JsonValue::String("none".into()), JsonValue::Int(3)]],
+            "single_server=false guard at level 2 must keep level-2 replay answer (none 3), got {:?}",
+            by_region.rows
+        );
+        let w = db
+            .query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+            .expect("query w");
+        assert!(
+            w.rows.is_empty(),
+            "single_server=false guard at level 2 must keep w empty, got {:?}",
+            w.rows
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Case 2: only `multi_raft/shard_0/apply_level.state` at level 2, no `raft_apply_level.state`.
+    {
+        let dir = make_temp_dir("single_server_case2_shard_dir_only");
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(s0.join("apply_level.state"), encode_apply_level_state(2))
+            .expect("write shard_0 = 2");
+        assert!(!dir.join("raft_apply_level.state").exists());
+
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("open case 2");
+            db.query(SINGLE_SERVER_BY_REGION_DDL)
+                .expect("create by_region");
+            db.query(SINGLE_SERVER_W_DDL).expect("create w");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        for restart in 1..=2 {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("reopen case 2");
+            assert_eq!(
+                db.query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+                    .expect("query by_region")
+                    .rows,
+                vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+                "case 2 restart {restart}: expected eu 3"
+            );
+            assert_eq!(
+                db.query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+                    .expect("query w")
+                    .rows,
+                vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]],
+                "case 2 restart {restart}: expected w=3"
+            );
+            assert!(
+                !dir.join("raft_apply_level.state").exists(),
+                "case 2 restart {restart}: must not create raft_apply_level.state"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Case 11: folder that never belonged to a cluster behaves unchanged with `single_server: true`.
+    {
+        let dir = make_temp_dir("single_server_case11_never_cluster");
+        assert!(!dir.join("raft_apply_level.state").exists());
+        assert!(!dir.join("multi_raft").exists());
+
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("open case 11");
+            db.query(SINGLE_SERVER_BY_REGION_DDL)
+                .expect("create by_region");
+            db.query(SINGLE_SERVER_W_DDL).expect("create w");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        for restart in 1..=2 {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("reopen case 11");
+            assert_eq!(
+                db.query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+                    .expect("query by_region")
+                    .rows,
+                vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+                "case 11 restart {restart}: expected eu 3"
+            );
+            assert_eq!(
+                db.query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+                    .expect("query w")
+                    .rows,
+                vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]],
+                "case 11 restart {restart}: expected w=3"
+            );
+            assert!(!dir.join("raft_apply_level.state").exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn e2e_single_server_split_span_parts_views_levels_1_2_3_and_offline_guard() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::Span;
+    use trajectdb::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+    let by_model_ddl = "CREATE MATERIALIZED VIEW by_model         ENGINE = AggregatingMergeTree ORDER BY model AS         SELECT model, countState() AS c FROM spans GROUP BY model";
+    let by_model_pop_ddl = "CREATE MATERIALIZED VIEW by_model_pop         ENGINE = AggregatingMergeTree ORDER BY model POPULATE AS         SELECT model, countState() AS c FROM spans GROUP BY model";
+    let parse_span = |raw: &str| {
+        Span::from_json(&trajectdb::codec::json::parse(raw).expect("parse span json"))
+            .expect("span from_json")
+    };
+    let make_split_parts = |tid: &str, sid: &str| {
+        let part1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","user_id":"u_keep","start_ns":1700000001000000000,"end_ns":1700000002000000000}}"#
+        ));
+        let part2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output_tokens":42}}"#
+        ));
+        (part1, part2)
+    };
+    let make_other_user_span = || {
+        parse_span(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"other","model":"other-model","user_id":"u_other","start_ns":1700000003000000000,"end_ns":1700000004000000000}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        ))
+    };
+    let assert_only_gpt4o = |rows: &[Vec<JsonValue>], label: &str| {
+        assert_eq!(
+            rows,
+            &[vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]],
+            "{label}: expected only gpt-4o -> 1 and no empty model, got {rows:?}"
+        );
+    };
+    let check_rollup_only_gpt4o = |db: &TrajectDb, view_name: &str, label: &str| {
+        let def = RollupViewDef {
+            name: view_name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::Count {
+                alias: "c".into(),
+            }],
+            max_groups_per_view: 128,
+            created_ns: 1,
+        };
+        db.create_rollup_view(def).expect("create rollup view");
+        let res = db
+            .query_rollup_view(view_name, "", None, None)
+            .expect("query rollup view");
+        let model_idx = res
+            .columns
+            .iter()
+            .position(|col| col == "model")
+            .unwrap_or_else(|| panic!("{label}: missing model column in {:?}", res.columns));
+        let c_idx = res
+            .columns
+            .iter()
+            .position(|col| col == "c")
+            .unwrap_or_else(|| panic!("{label}: missing c column in {:?}", res.columns));
+        let pairs: Vec<(String, i64)> = res
+            .rows
+            .iter()
+            .map(|r| {
+                let m = r[model_idx].as_str().unwrap_or_default().to_string();
+                let c = r[c_idx].as_i64().unwrap_or_else(|| {
+                    panic!("{label}: non-integer rollup count {:?}", r[c_idx])
+                });
+                (m, c)
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("gpt-4o".to_string(), 1)],
+            "{label}: rollup must report gpt-4o -> 1 and no empty model, got {pairs:?}"
+        );
+    };
+
+    for level in [1u32, 2, 3] {
+        let dir = make_temp_dir(&format!("single_server_split_parts_l{level}"));
+        let saved_state = encode_apply_level_state(level);
+        fs::write(dir.join("raft_apply_level.state"), &saved_state).unwrap();
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).unwrap();
+        fs::write(s0.join("apply_level.state"), &saved_state).unwrap();
+
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let (part1, part2) = make_split_parts(&tid, &sid);
+
+        // Live: two calls for one span -> gpt-4o 1, no empty model.
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.query(by_model_ddl).unwrap();
+            db.ingest_spans(vec![part1.clone()]).unwrap();
+            db.ingest_spans(vec![part2.clone()]).unwrap();
+            let live = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&live, &format!("level {level} live"));
+            // Drop without FLUSH.
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        // Two restarts without FLUSH: gpt-4o 1, no empty model.
+        for restart in 1..=2 {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            let rows = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&rows, &format!("level {level} restart {restart}"));
+        }
+
+        // After DELETE USER of another user, with POPULATE, and with a new rollup.
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.ingest_spans(vec![make_other_user_span()]).unwrap();
+            db.flush().unwrap();
+            db.query("DELETE USER 'u_other'").unwrap();
+
+            let after_del = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&after_del, &format!("level {level} after DELETE USER"));
+
+            db.query(by_model_pop_ddl).unwrap();
+            let pop_rows = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model_pop GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&pop_rows, &format!("level {level} POPULATE"));
+
+            check_rollup_only_gpt4o(&db, "rollup_by_model", &format!("level {level} rollup"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Guard: the same folder at level 2 with `single_server = false` gives the level-2 answer
+    // (empty model "" -> 1 instead of joining the two v0 parts).
+    {
+        let dir = make_temp_dir("single_server_split_parts_guard_l2_false");
+        let saved_l2 = encode_apply_level_state(2);
+        fs::write(dir.join("raft_apply_level.state"), &saved_l2).unwrap();
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).unwrap();
+        fs::write(s0.join("apply_level.state"), &saved_l2).unwrap();
+
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let (part1, part2) = make_split_parts(&tid, &sid);
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.query(by_model_ddl).unwrap();
+            db.ingest_spans(vec![part1]).unwrap();
+            db.ingest_spans(vec![part2]).unwrap();
+            // Drop without FLUSH.
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        let db = TrajectDb::open(open_single_server_cfg(&dir, false)).unwrap();
+        let replay_rows = db
+            .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            replay_rows,
+            vec![vec![JsonValue::String(String::new()), JsonValue::Int(1)]],
+            "level-2 single_server=false replay must give level-2 answer (empty model -> 1), got {replay_rows:?}"
+        );
+
+        db.query(by_model_pop_ddl).unwrap();
+        let pop_rows = db
+            .query("SELECT model, countMerge(c) AS c FROM by_model_pop GROUP BY model ORDER BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            pop_rows,
+            vec![vec![JsonValue::String(String::new()), JsonValue::Int(1)]],
+            "level-2 single_server=false POPULATE must give level-2 answer (empty model -> 1), got {pop_rows:?}"
+        );
+        let rdef = RollupViewDef {
+            name: "rollup_l2_guard".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::Count {
+                alias: "c".into(),
+            }],
+            max_groups_per_view: 128,
+            created_ns: 1,
+        };
+        db.create_rollup_view(rdef).expect("create guard rollup");
+        let rres = db
+            .query_rollup_view("rollup_l2_guard", "", None, None)
+            .expect("query guard rollup");
+        let model_idx = rres
+            .columns
+            .iter()
+            .position(|col| col == "model")
+            .unwrap_or_else(|| panic!("guard rollup missing model column in {:?}", rres.columns));
+        let c_idx = rres
+            .columns
+            .iter()
+            .position(|col| col == "c")
+            .unwrap_or_else(|| panic!("guard rollup missing c column in {:?}", rres.columns));
+        let rpairs: Vec<(String, i64)> = rres
+            .rows
+            .iter()
+            .map(|r| {
+                let m = r[model_idx].as_str().unwrap_or_default().to_string();
+                let c = r[c_idx].as_i64().unwrap_or_else(|| {
+                    panic!("guard rollup non-integer count {:?}", r[c_idx])
+                });
+                (m, c)
+            })
+            .collect();
+        assert_eq!(
+            rpairs,
+            vec![(String::new(), 1)],
+            "level-2 single_server=false rollup must give level-2 answer (empty model -> 1), got {rpairs:?}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn e2e_single_server_custom_table_mv_catchup_case5_level_2() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+
+    let dir = make_temp_dir("single_server_case5_custom_mv");
+    let addrs = [(1u64, free_addr())];
+    let (node, db) = spawn_replica(&dir, 1, &addrs[0].1, &addrs, Some(2));
+    let nodes = [Some(node)];
+
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+    commit_sql(
+        &nodes,
+        "CREATE TABLE ev_single_s0 (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+    );
+    let idx = commit_sql(
+        &nodes,
+        r#"INSERT INTO ev_single_s0 VALUES (0, '{"region":"seed"}')"#,
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    assert_eq!(
+        db.custom_tables().owning_shard_ids("ev_single_s0"),
+        vec![0],
+        "table created via cluster helper must list shard 0"
+    );
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    drop(db);
+
+    let db_dir = dir.join("db_n1_s0");
+    let saved_l2 = encode_apply_level_state(2);
+    fs::write(db_dir.join("raft_apply_level.state"), &saved_l2)
+        .expect("write raft_apply_level.state = 2");
+    let s0 = db_dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&s0).expect("create shard_0");
+    fs::write(s0.join("apply_level.state"), &saved_l2).expect("write shard_0 = 2");
+
+    {
+        let db = TrajectDb::open(open_single_server_cfg(&db_dir, true))
+            .expect("open single server on level-2 shard folder");
+        assert_eq!(db.custom_tables().owning_shard_ids("ev_single_s0"), vec![0]);
+        db.query(
+            "CREATE MATERIALIZED VIEW by_region_ct ENGINE = AggregatingMergeTree() ORDER BY r AS \
+             SELECT coalesce(metadata['region'], 'none') AS r, countState() AS c \
+             FROM ev_single_s0 GROUP BY r",
+        )
+        .expect("create by_region_ct");
+
+        // Insert eu and us rows directly into the base table without feeding the MV so open-time
+        // catch-up must reconcile them after restart.
+        let mut rows = Vec::with_capacity(2);
+        for (id, region) in [(1i64, "eu"), (2i64, "us")] {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("region".into(), JsonValue::String(region.into()));
+            row.insert("metadata".into(), JsonValue::Object(meta));
+            rows.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("ev_single_s0", rows)
+            .expect("insert eu and us rows directly");
+
+        let before = db
+            .query("SELECT r, countMerge(c) AS c FROM by_region_ct GROUP BY r")
+            .expect("query lagging by_region_ct");
+        assert!(
+            before.rows.is_empty(),
+            "custom-table MV must lag before reopen, got {:?}",
+            before.rows
+        );
+    }
+
+    let reopened = TrajectDb::open(open_single_server_cfg(&db_dir, true))
+        .expect("reopen single server for custom-table MV catch-up");
+    assert_eq!(
+        reopened.custom_tables().owning_shard_ids("ev_single_s0"),
+        vec![0]
+    );
+    let after = reopened
+        .query("SELECT r, countMerge(c) AS c FROM by_region_ct GROUP BY r ORDER BY r ASC")
+        .expect("query by_region_ct after reopen");
+    assert_eq!(
+        after.rows,
+        vec![
+            vec![JsonValue::String("eu".into()), JsonValue::Int(1)],
+            vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+        ],
+        "case 5: single_server=true must catch up custom-table MV under newest rules (eu 1, us 1), got {:?}",
+        after.rows
+    );
+    assert_eq!(
+        fs::read_to_string(db_dir.join("raft_apply_level.state")).expect("read state file"),
+        saved_l2
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_single_server_pending_span_view_rebuild_case6_levels_1_and_2() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+
+    for level in [1u32, 2] {
+        let dir = make_temp_dir(&format!("single_server_case6_rebuild_l{level}"));
+        let saved_state = encode_apply_level_state(level);
+        fs::write(dir.join("raft_apply_level.state"), &saved_state)
+            .expect("write raft_apply_level.state");
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).expect("create shard_0");
+        fs::write(s0.join("apply_level.state"), &saved_state)
+            .expect("write shard_0/apply_level.state");
+
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).expect("open db");
+            db.query(SINGLE_SERVER_BY_REGION_DDL)
+                .expect("create by_region");
+            db.query(SINGLE_SERVER_W_DDL).expect("create w");
+            db.ingest_spans(make_eu_spans(3)).expect("ingest 3 eu spans");
+            db.flush().expect("flush spans before pending rebuild");
+        }
+
+        // Plant the durable rebuild marker so open takes the rebuild_views path.
+        fs::write(dir.join("span_views.pending"), b"1").expect("write span_views.pending");
+
+        let reopened = TrajectDb::open(open_single_server_cfg(&dir, true))
+            .expect("reopen for pending rebuild");
+        assert!(
+            !dir.join("span_views.pending").exists(),
+            "level {level}: span_views.pending must be cleared after rebuild"
+        );
+        let by_region = reopened
+            .query("SELECT r, countMerge(c) AS c FROM by_region GROUP BY r")
+            .expect("query by_region after rebuild");
+        assert_eq!(
+            by_region.rows,
+            vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+            "case 6 level {level}: pending rebuild under single_server=true must produce eu 3, got {:?}",
+            by_region.rows
+        );
+        let w = reopened
+            .query("SELECT name, countMerge(c) AS c FROM w GROUP BY name")
+            .expect("query w after rebuild");
+        assert_eq!(
+            w.rows,
+            vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]],
+            "case 6 level {level}: pending rebuild under single_server=true must produce w=3, got {:?}",
+            w.rows
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("raft_apply_level.state")).expect("read state file"),
+            saved_state
+        );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn e2e_single_server_trajectdb_serve_sigkill_reopen_level_2() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Child, Command, Stdio};
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+    use trajectdb::codec::json;
+    use trajectdb::model::ids::TraceId;
+
+    struct ServeGuard(Option<Child>);
+    impl ServeGuard {
+        fn kill_abruptly(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    impl Drop for ServeGuard {
+        fn drop(&mut self) {
+            self.kill_abruptly();
+        }
+    }
+
+    fn http_json(port: u16, method: &str, path: &str, body: &str) -> std::io::Result<(u16, String)> {
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw)?;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        Ok((status, resp_body))
+    }
+
+    fn spawn_single_serve(data_dir: &std::path::Path) -> (ServeGuard, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let port = listener.local_addr().expect("local_addr").port();
+        drop(listener);
+
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("TRAJECTDB_API_KEYS")
+            .env_remove("TRAJECTDB_API_KEYS_FILE")
+            .env_remove("TRAJECTDB_OIDC_ISSUER")
+            .env_remove("TRAJECTDB_OIDC_AUDIENCE")
+            .env_remove("TRAJECTDB_OIDC_HS256_SECRET")
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().expect("utf8 data_dir"),
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--workers",
+                "2",
+                "--scrub-interval-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut guard = ServeGuard(Some(cmd.spawn().expect("spawn trajectdb serve")));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(ref mut c) = guard.0
+                && let Ok(Some(st)) = c.try_wait()
+            {
+                let mut err_buf = String::new();
+                if let Some(ref mut stderr) = c.stderr {
+                    let _ = stderr.read_to_string(&mut err_buf);
+                }
+                panic!("trajectdb serve exited early with {st}: {err_buf}");
+            }
+            if let Ok((200, _)) = http_json(port, "GET", "/healthz", "") {
+                return (guard, port);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for trajectdb serve /healthz on port {port}");
+    }
+
+    fn sql_rows(port: u16, sql: &str, cols: &[&str]) -> Vec<Vec<JsonValue>> {
+        let mut obj = std::collections::BTreeMap::new();
+        obj.insert("query".into(), JsonValue::String(sql.into()));
+        let body = JsonValue::Object(obj).to_canonical_string();
+        let (st, resp) = http_json(port, "POST", "/api/v1/query", &body).expect("POST /api/v1/query");
+        assert_eq!(st, 200, "SQL failed ({st}) for `{sql}`: {resp}");
+        let parsed = json::parse(&resp).expect("parse query json");
+        parsed
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        if let Some(arr) = r.as_array() {
+                            arr.to_vec()
+                        } else if let Some(map) = r.as_object() {
+                            cols.iter()
+                                .map(|c| map.get(*c).cloned().unwrap_or(JsonValue::Null))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    let dir = make_temp_dir("single_server_serve_sigkill_l2");
+    let saved_l2 = encode_apply_level_state(2);
+    fs::write(dir.join("raft_apply_level.state"), &saved_l2)
+        .expect("write raft_apply_level.state = 2");
+    let s0 = dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&s0).expect("create shard_0");
+    fs::write(s0.join("apply_level.state"), &saved_l2).expect("write shard_0 = 2");
+
+    // First boot: create views, ingest 3 eu spans, verify live answers, then SIGKILL before flush.
+    {
+        let (mut srv, port) = spawn_single_serve(&dir);
+        let _ = sql_rows(port, SINGLE_SERVER_BY_REGION_DDL, &[]);
+        let _ = sql_rows(port, SINGLE_SERVER_W_DDL, &[]);
+
+        for i in 0..3i64 {
+            let mut attrs = std::collections::BTreeMap::new();
+            attrs.insert("region".into(), JsonValue::String("eu".into()));
+            let mut span = std::collections::BTreeMap::new();
+            span.insert("trace_id".into(), JsonValue::String(TraceId::new_random().to_hex()));
+            span.insert("span_id".into(), JsonValue::String(SpanId::new_random().to_hex()));
+            span.insert("name".into(), JsonValue::String("llm".into()));
+            span.insert("kind".into(), JsonValue::String("LLM".into()));
+            span.insert("model".into(), JsonValue::String("gpt-4".into()));
+            span.insert("start_ns".into(), JsonValue::Int(1_700_000_000_000_000_000 + i * 1_000_000));
+            span.insert("end_ns".into(), JsonValue::Int(1_700_000_001_000_000_000 + i * 1_000_000));
+            span.insert("attributes".into(), JsonValue::Object(attrs));
+            let body = JsonValue::Object(span).to_canonical_string();
+            let (st, resp) = http_json(port, "POST", "/api/v1/spans", &body).expect("POST /api/v1/spans");
+            assert!(st == 200 || st == 201, "ingest span failed ({st}): {resp}");
+        }
+
+        assert_eq!(
+            sql_rows(port, "SELECT r, countMerge(c) AS c FROM by_region GROUP BY r", &["r", "c"]),
+            vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]]
+        );
+        assert_eq!(
+            sql_rows(port, "SELECT name, countMerge(c) AS c FROM w GROUP BY name", &["name", "c"]),
+            vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]]
+        );
+        assert!(
+            !dir.join("mv_watermark.lsn").exists(),
+            "before SIGKILL, mv_watermark.lsn must remain absent so next boot replays WAL"
+        );
+        srv.kill_abruptly();
+    }
+
+    // Two abrupt kill + restart cycles through real `trajectdb serve`.
+    for restart in 1..=2 {
+        let (mut srv, port) = spawn_single_serve(&dir);
+        let by_region = sql_rows(port, "SELECT r, countMerge(c) AS c FROM by_region GROUP BY r", &["r", "c"]);
+        assert_eq!(
+            by_region,
+            vec![vec![JsonValue::String("eu".into()), JsonValue::Int(3)]],
+            "trajectdb serve restart {restart}: expected by_region eu 3, got {by_region:?}"
+        );
+        let w = sql_rows(port, "SELECT name, countMerge(c) AS c FROM w GROUP BY name", &["name", "c"]);
+        assert_eq!(
+            w,
+            vec![vec![JsonValue::String("llm".into()), JsonValue::Int(3)]],
+            "trajectdb serve restart {restart}: expected w=3, got {w:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("raft_apply_level.state")).expect("read state file"),
+            saved_l2,
+            "trajectdb serve restart {restart}: must not modify raft_apply_level.state"
+        );
+        srv.kill_abruptly();
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

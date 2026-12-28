@@ -15,6 +15,8 @@ type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 /// `(engine instance, (signal "cut released", wait for "resume"))`.
 static PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
+/// `(engine instance, (signal "bg flush before rollup save", wait for "resume"))`.
+static BG_FLUSH_PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
 /// `(storage root, WAL bound in bytes)`.
 static WAL_BOUNDS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 /// `(engine instance, most per-span records a filling view held in memory after a batch)`.
@@ -91,6 +93,32 @@ fn set_wal_bound(storage_root: &Path, bound: Option<u64>) {
     if let Some(b) = bound {
         bounds.push((storage_root.to_path_buf(), b));
     }
+}
+
+/// Called by the background flush thread after `target_lsn` is captured and before saving rollups.
+pub(super) fn pause_bg_flush_before_rollup_save(instance_id: u64) {
+    let pause = {
+        let mut pauses = BG_FLUSH_PAUSES.lock().unwrap_or_else(|p| p.into_inner());
+        pauses
+            .iter()
+            .position(|(id, _)| *id == instance_id)
+            .map(|i| pauses.swap_remove(i).1)
+    };
+    if let Some((reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.recv_timeout(Duration::from_secs(120));
+    }
+}
+
+/// Returns `(paused, resume)` for the next background auto-flush on `db`.
+pub(super) fn pause_next_bg_flush(db: &TrajectDb) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    BG_FLUSH_PAUSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((db.instance_id, (reached_tx, resume_rx)));
+    (reached_rx, resume_tx)
 }
 
 /// Returns `(cut released, resume)` for the next `CREATE ROLLUP VIEW` on `db`.
@@ -1591,4 +1619,441 @@ fn backup_does_not_deadlock_with_paused_rollup_saves_and_view_snapshot() {
         .expect("backup_to failed");
 
     TrajectDb::verify_backup(&backup).unwrap();
+}
+
+fn two_part_hll_span(span_hex: &str, end_ns: u64, user_id: &str, cost_usd: f64) -> Span {
+    Span {
+        trace_id: TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+        span_id: SpanId::from_hex(span_hex).unwrap(),
+        name: "chat".into(),
+        user_id: user_id.into(),
+        start_ns: BASE_NS,
+        end_ns,
+        cost_usd,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn rollup_two_part_span_during_paused_bg_flush_survives_reopen() {
+    let dir = Directory::new("two_part_bg_flush");
+    {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.span_memtable_flush_rows = 1_024;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .unwrap();
+        let (paused, resume) = pause_next_bg_flush(&db);
+        // Trigger background auto-flush with 1,024 spans without user_id.
+        let batch: Vec<Span> = (0..1_024u64)
+            .map(|i| two_part_hll_span(&format!("{:016x}", 0x10_000 + i), 0, "", 0.0))
+            .collect();
+        db.ingest_spans(batch).unwrap();
+        paused
+            .recv_timeout(Duration::from_secs(60))
+            .expect("background flush paused after reading target_lsn");
+
+        // Both parts arrive while the background flush is paused before saving rollups.
+        db.ingest_spans(vec![two_part_hll_span("00f067aa0ba902b7", 0, "", 0.0)])
+            .unwrap();
+        db.ingest_spans(vec![two_part_hll_span(
+            "00f067aa0ba902b7",
+            BASE_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        )])
+        .unwrap();
+
+        resume.send(()).unwrap();
+        db.wait_bg_flush_done().unwrap();
+
+        let qr = db.query("SELECT count, uniq_user_id FROM rollup('v')").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1_025));
+        assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+        // Drop without another flush (WAL still holds both parts above target_lsn).
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count, uniq_user_id FROM rollup('v')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1_025));
+    assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+}
+
+#[test]
+fn rollup_two_part_span_while_another_view_is_filling_survives_reopen() {
+    let dir = Directory::new("two_part_other_filling");
+    {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .unwrap();
+        let (cut_released, resume) = pause_next_create(&db);
+        let db_bg = Arc::clone(&db);
+        let creator = std::thread::spawn(move || {
+            db_bg
+                .query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+                .unwrap();
+        });
+        cut_released
+            .recv_timeout(Duration::from_secs(60))
+            .expect("other view paused mid-fill");
+
+        db.ingest_spans(vec![two_part_hll_span("00f067aa0ba902b7", 0, "", 0.0)])
+            .unwrap();
+        db.ingest_spans(vec![two_part_hll_span(
+            "00f067aa0ba902b7",
+            BASE_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        )])
+        .unwrap();
+
+        resume.send(()).unwrap();
+        creator.join().unwrap();
+
+        let qr = db.query("SELECT count, uniq_user_id FROM rollup('v')").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+        assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count, uniq_user_id FROM rollup('v')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+}
+
+#[test]
+fn rollup_live_part_during_fill_keeps_newer_sum_after_crash() {
+    let dir = Directory::new("live_part_during_fill");
+    {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+        // Stored part with cost_usd = 1.0 (no `_version`).
+        db.ingest_spans(vec![two_part_hll_span("00f067aa0ba902b7", 0, "", 1.0)])
+            .unwrap();
+        let (cut_released, resume) = pause_next_create(&db);
+        let db_bg = Arc::clone(&db);
+        let creator = std::thread::spawn(move || {
+            db_bg
+                .query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, SUM(cost_usd)")
+                .unwrap();
+        });
+        cut_released
+            .recv_timeout(Duration::from_secs(60))
+            .expect("v paused mid-fill");
+
+        // Newer live part with cost_usd = 5.0 arrives while `v` is being filled.
+        db.ingest_spans(vec![two_part_hll_span(
+            "00f067aa0ba902b7",
+            BASE_NS + 2_000_000_000,
+            "",
+            5.0,
+        )])
+        .unwrap();
+
+        resume.send(()).unwrap();
+        creator.join().unwrap();
+        // Drop without flush (crash).
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count, sum_cost_usd FROM rollup('v')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert!((qr.rows[0][1].as_f64().unwrap() - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn rollup_two_part_span_with_records_in_run_files_survives_reopen() {
+    let dir = Directory::new("two_part_run_files_db");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .unwrap();
+        db.ingest_spans(vec![two_part_hll_span("00f067aa0ba902b7", 0, "", 0.0)])
+            .unwrap();
+        db.ingest_spans(vec![two_part_hll_span(
+            "00f067aa0ba902b7",
+            BASE_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        )])
+        .unwrap();
+        // Force per-span LWW records into on-disk run files (inline budget = 0).
+        db.rollup_engine
+            .save_snapshot_with_caps(
+                &db.rollup_snapshot_path(),
+                None,
+                crate::streaming::incremental_mv::MAX_SNAPSHOT_PAYLOAD_BYTES,
+                0,
+            )
+            .unwrap();
+        let runs_dir = dir.0.join("streaming").join("incremental_mvs.runs");
+        let run_count = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".rrun")))
+            .count();
+        assert!(run_count >= 1, "expected per-span records in .rrun run files");
+        // Drop without flush.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count, uniq_user_id FROM rollup('v')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+}
+
+
+static LWW_DELETE_FEED_PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
+static PLAIN_WRITE_FEED_PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
+
+fn pause_on_hook(table: &Mutex<Vec<(u64, Pause)>>, instance_id: u64) {
+    let pause = {
+        let mut pauses = table.lock().unwrap_or_else(|p| p.into_inner());
+        pauses
+            .iter()
+            .position(|(id, _)| *id == instance_id)
+            .map(|i| pauses.swap_remove(i).1)
+    };
+    if let Some((reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.recv_timeout(Duration::from_secs(120));
+    }
+}
+
+fn arm_pause_hook(
+    table: &Mutex<Vec<(u64, Pause)>>,
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    table
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((db.instance_id, (reached_tx, resume_rx)));
+    (reached_rx, resume_tx)
+}
+
+pub(super) fn pause_lww_delete_before_rollup_feed(instance_id: u64) {
+    pause_on_hook(&LWW_DELETE_FEED_PAUSES, instance_id);
+}
+
+pub(super) fn pause_plain_write_before_rollup_feed(instance_id: u64) {
+    pause_on_hook(&PLAIN_WRITE_FEED_PAUSES, instance_id);
+}
+
+pub(crate) fn pause_next_lww_delete_before_rollup_feed(
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    arm_pause_hook(&LWW_DELETE_FEED_PAUSES, db)
+}
+
+pub(crate) fn pause_next_plain_write_before_rollup_feed(
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    arm_pause_hook(&PLAIN_WRITE_FEED_PAUSES, db)
+}
+
+#[test]
+fn create_rollup_where_excludes_version_zero_span_updated_during_fill() {
+    let dir = Directory::new("open_calls_fill_keeps_live");
+    let parse_span = |raw: &str| {
+        Span::from_json(&crate::codec::json::parse(raw).unwrap()).expect("valid span json")
+    };
+    let s1_unset = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","start_ns":1760000000000000000,"status":"UNSET"}"#,
+    );
+    let s2_unset = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"chat","start_ns":1760000000000000000,"status":"UNSET"}"#,
+    );
+    let s1_ok = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK"}"#,
+    );
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.ingest_spans(vec![s1_unset, s2_unset]).unwrap();
+        let (cut_released, resume) = pause_next_create(&db);
+        std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                db.query(
+                    "CREATE ROLLUP VIEW open_calls BUCKET 60s WHERE status = 'UNSET' METRICS COUNT",
+                )
+            });
+            cut_released
+                .recv_timeout(Duration::from_secs(60))
+                .expect("open_calls fill paused after cut");
+            db.ingest_spans(vec![s1_ok]).unwrap();
+            resume.send(()).unwrap();
+            creator.join().unwrap().unwrap();
+        });
+        let qr = db.query("SELECT count FROM rollup('open_calls')").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count FROM rollup('open_calls')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+}
+
+#[test]
+fn two_part_span_during_fill_keeps_first_part_model_across_modes() {
+    let parse_span = |raw: &str| {
+        Span::from_json(&crate::codec::json::parse(raw).unwrap()).expect("valid span json")
+    };
+    let make_part1 = |ver: Option<i64>| {
+        let mut sp = parse_span(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","start_ns":1760000000000000000}"#,
+        );
+        if let Some(v) = ver {
+            sp.attributes.insert("_version".into(), JsonValue::Int(v));
+        }
+        sp
+    };
+    let make_part2 = |ver: Option<i64>| {
+        let mut sp = parse_span(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK"}"#,
+        );
+        if let Some(v) = ver {
+            sp.attributes.insert("_version".into(), JsonValue::Int(v));
+        }
+        sp
+    };
+
+    for (label, stateless, ver) in [
+        ("local_v0", false, None),
+        ("local_v1", false, Some(1)),
+        ("stateless_s3_v0", true, None),
+    ] {
+        for (view_kind, ddl) in [
+            (
+                "where_model",
+                "CREATE ROLLUP VIEW v_where BUCKET 60s WHERE model = 'gpt-4o' METRICS COUNT",
+            ),
+            (
+                "group_by_model",
+                "CREATE ROLLUP VIEW v_group BUCKET 60s GROUP BY model METRICS COUNT",
+            ),
+        ] {
+            let dir = Directory::new(&format!("two_part_model_{label}_{view_kind}"));
+            let db = if stateless {
+                let store: Arc<dyn ObjectStore> =
+                    Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+                TrajectDb::open_stateless_s3(
+                    store,
+                    crate::storage::stateless_ingest::StatelessS3Config::new(
+                        format!("two-part-{label}-{view_kind}"),
+                        &dir.0,
+                    )
+                    .with_manifest_poll_ttl_ms(0),
+                    None,
+                )
+                .unwrap()
+            } else {
+                TrajectDb::open(DbConfig::new(&dir.0)).unwrap()
+            };
+
+            db.ingest_spans(vec![make_part1(ver)]).unwrap();
+            let (cut_released, resume) = pause_next_create(&db);
+            std::thread::scope(|scope| {
+                let creator = scope.spawn(|| db.query(ddl));
+                cut_released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("fill paused after cut");
+                db.ingest_spans(vec![make_part2(ver)]).unwrap();
+                resume.send(()).unwrap();
+                creator.join().unwrap().unwrap();
+            });
+
+            if view_kind == "where_model" {
+                let qr = db.query("SELECT count FROM rollup('v_where')").unwrap();
+                assert_eq!(qr.rows.len(), 1, "{label}/{view_kind}: expected 1 row");
+                assert_eq!(
+                    qr.rows[0][0].as_i64(),
+                    Some(1),
+                    "{label}/{view_kind}: expected count 1"
+                );
+            } else {
+                let qr = db.query("SELECT model, count FROM rollup('v_group')").unwrap();
+                assert_eq!(qr.rows.len(), 1, "{label}/{view_kind}: expected 1 group");
+                assert_eq!(
+                    qr.rows[0][0].as_str(),
+                    Some("gpt-4o"),
+                    "{label}/{view_kind}: expected model gpt-4o"
+                );
+                assert_eq!(
+                    qr.rows[0][1].as_i64(),
+                    Some(1),
+                    "{label}/{view_kind}: expected count 1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rollup_rebuild_marker_with_truncated_wal_keeps_view_matching_table() {
+    let dir = Directory::new("rebuild_marker_truncated_wal");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("CREATE ROLLUP VIEW v1 BUCKET 60s METRICS COUNT")
+            .unwrap();
+        let initial: Vec<Span> = (1..=10u64)
+            .map(|i| two_part_hll_span(&format!("{:016x}", 0x20_000 + i), BASE_NS + 1_000, "u1", 0.0))
+            .collect();
+        db.ingest_spans(initial).unwrap();
+        db.query("CREATE ROLLUP VIEW v2 BUCKET 60s METRICS COUNT")
+            .unwrap();
+        // Hard stop (drop without flushing).
+    }
+    // Place the rebuild marker and truncate the WAL files to 0 bytes.
+    std::fs::write(dir.0.join("span_views.pending"), b"1").unwrap();
+    let wal_dir = dir.0.join("wal");
+    if wal_dir.is_dir() {
+        for entry in std::fs::read_dir(&wal_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
+                    .unwrap();
+            }
+        }
+    }
+
+    // Open (rebuilds views), hard stop.
+    {
+        let _db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    }
+    // Open, ingest 5 spans, hard stop.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let more: Vec<Span> = (1..=5u64)
+            .map(|i| two_part_hll_span(&format!("{:016x}", 0x30_000 + i), BASE_NS + 1_000, "u2", 0.0))
+            .collect();
+        db.ingest_spans(more).unwrap();
+    }
+    // Open again: both rollup views must match the table count (5).
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let table_count = db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(table_count, 5, "table must contain the 5 spans ingested after rebuild");
+    for view in ["v1", "v2"] {
+        let qr = db
+            .query(&format!("SELECT count FROM rollup('{view}')"))
+            .unwrap();
+        let view_count: i64 = qr
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_i64())
+            .sum();
+        assert_eq!(
+            view_count, table_count,
+            "rollup view {view} count must equal table count after rebuild + truncated WAL"
+        );
+    }
 }

@@ -588,6 +588,7 @@ class TestGateFFailClosed(unittest.TestCase):
                     worker_join_timeout_secs=worker_join_timeout_secs,
                     rss_sample_interval_secs=rss_sample_interval_secs,
                     maintenance_interval_secs=maintenance_interval_secs,
+                    skip_native_tcp=True,
                 )
         finally:
             sandbox.cleanup()

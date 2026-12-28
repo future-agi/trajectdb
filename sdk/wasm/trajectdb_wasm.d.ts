@@ -3,7 +3,7 @@
  *
  * Zero-dependency ES module wrapper around `trajectdb.wasm` supporting:
  * - Universal 6-modality content-addressed deduplication (BLAKE3 + FastCDC + LZ4)
- * - Crash-safe CRC32C-framed micro-WAL (`TEDW\x01`) for OPFS / IndexedDB
+ * - Crash-safe CRC32C-framed micro-WAL (`TEDW\x01`) for OPFS and snapshot persistence for IndexedDB
  * - Bidirectional BLAKE3 Merkle-hash delta sync (`Edge <-> Cloud`)
  * - Compact SQ8 + 1-bit sign sketch vector search, BM25, and RRF hybrid search
  * - Bi-temporal cognitive agent memory with 1-hop knowledge graph
@@ -387,6 +387,22 @@ export interface OpenSnapshotOptions {
   autoFlushOnPageHide?: boolean;
 }
 
+export interface OpenOpfsWithWalOptions extends OpenSnapshotOptions {
+  onFlushError?: ((error: unknown) => void) | null;
+}
+
+export type IndexedDbLockErrorCode = "IDB_LOCK_HELD" | "IDB_CONCURRENT_WRITE";
+
+export class IndexedDbLockError extends Error {
+  readonly code: IndexedDbLockErrorCode;
+  readonly target: string;
+  constructor(
+    target: string,
+    message: string,
+    opts?: { code?: IndexedDbLockErrorCode; cause?: unknown }
+  );
+}
+
 export type EdgeCompactionMode = "exact_llm" | "full_lossless" | `at_turn:${number}`;
 
 export interface EdgeCompactionTurnRequest {
@@ -676,21 +692,21 @@ export class TrajectEdgeWasm {
   readonly version: string;
 
   seedEntropy(entropyBytes?: Uint8Array | ArrayBuffer | null): void;
-  open(): TrajectEdgeInstance;
+  open(options?: OpenSnapshotOptions | null): TrajectEdgeInstance;
   openBytes(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
   fromSnapshot(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
   /**
    * Open a `.tedge` snapshot from Browser OPFS (or fresh if missing), acquiring an exclusive
    * filename lock until `close()` / `free()`. Plaintext handles opt into edge format level 2
    * (pairing metadata + `TEDW\x02` WAL headers), which older v1.12.0 bundles reject fail-closed.
    */
-  openFromOpfs(filename?: string, options?: OpenSnapshotOptions): Promise<TrajectEdgeInstance>;
+  openFromOpfs(filename?: string, options?: OpenSnapshotOptions | null): Promise<TrajectEdgeInstance>;
   /**
    * Open a `.tedge` snapshot and replay its sibling `<filename>.wal` from Browser OPFS, acquiring
    * an exclusive filename lock until `close()` / `free()`. Plaintext handles opt into edge format
@@ -698,19 +714,26 @@ export class TrajectEdgeWasm {
    */
   openFromOpfsWithWal(
     filename?: string,
-    options?: OpenSnapshotOptions
+    options?: OpenOpfsWithWalOptions | null
   ): Promise<TrajectEdgeInstance>;
+  /**
+   * Load a `.tedge` snapshot from Browser IndexedDB (or open fresh if missing), acquiring an
+   * exclusive in-page and cross-tab Web Lock for `(dbName, key)` until `close()`, `closeAsync()`,
+   * or `free()` is called. A second tab, worker, or handle opening the same `(dbName, key)`
+   * rejects with `IndexedDbLockError` (`IDB_LOCK_HELD`); close the active handle first, coordinate
+   * handoff over `BroadcastChannel`, show a retry prompt, or use distinct keys per tab.
+   */
   openFromIndexedDb(
     dbName?: string,
     key?: string,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): Promise<TrajectEdgeInstance>;
 }
 
 export class TrajectEdgeInstance {
   static fromSnapshot(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
 
   exec<T = Record<string, unknown>>(opObj: Record<string, unknown>): T;
@@ -818,8 +841,10 @@ export class TrajectEdgeInstance {
   flightFlushClips(): { ok: boolean; flushed_clips: number };
   flightStats(): EdgeFlightRecorderStats;
 
+  readonly lastFlushError: unknown;
   stats(): EdgeStats;
   close(): void;
+  closeAsync(): Promise<void>;
   free(): void;
 }
 

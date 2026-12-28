@@ -1274,6 +1274,257 @@ fn incremental_mv_custom_table_array_element_map_columns_and_aliases() {
     );
 }
 
+fn has_seen_sst(data_dir: &std::path::Path, mv_name: &str) -> bool {
+    let states_dir = data_dir.join("mv_states");
+    let prefix = format!("{mv_name}.seen.");
+    fs::read_dir(&states_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".sst"))
+        })
+}
+
+#[test]
+fn one_value_array_join_mv_reopen_without_flush_does_not_double_count() {
+    let base_ns = 1_765_533_600_000_000_000u64;
+
+    // Trigger 1: POPULATE + 1 span + drop without flush + reopen -> 1 (control ['x', 'y'] stays 1).
+    {
+        let dir = TempDirGuard::new("mv_aj1_pop_reopen");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.ingest_spans(vec![make_span(1, "gpt-4o", "core", base_ns)])
+                .expect("ingest span");
+            db.query(
+                "CREATE MATERIALIZED VIEW one TO one_t POPULATE AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+            )
+            .expect("create one-value ARRAY JOIN MV with POPULATE");
+            db.query(
+                "CREATE MATERIALIZED VIEW two TO two_t POPULATE AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY k",
+            )
+            .expect("create control two-value ARRAY JOIN MV with POPULATE");
+
+            assert!(has_seen_sst(&dir.0, "one"), "POPULATE must spill seen SST for `one`");
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                    .expect("query one_t")
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]]
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                    .expect("query two_t")
+                    .rows,
+                vec![
+                    vec![JsonValue::String("x".into()), JsonValue::Int(1)],
+                    vec![JsonValue::String("y".into()), JsonValue::Int(1)],
+                ]
+            );
+            // Drop without calling db.flush() to simulate crash recovery replay.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                .expect("query one_t after reopen")
+                .rows,
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+            "POPULATE one-value ARRAY JOIN MV must stay 1 after reopen without flush"
+        );
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                .expect("query two_t after reopen")
+                .rows,
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("y".into()), JsonValue::Int(1)],
+            ],
+            "control two-value ARRAY JOIN MV must stay 1 per value after reopen"
+        );
+    }
+
+    // Trigger 2: without POPULATE + 64 single-span inserts + drop without flush + reopen -> 64.
+    {
+        let dir = TempDirGuard::new("mv_aj1_64_reopen");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.query(
+                "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+            )
+            .expect("create one-value ARRAY JOIN MV");
+            db.query(
+                "CREATE MATERIALIZED VIEW two TO two_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY k",
+            )
+            .expect("create control two-value ARRAY JOIN MV");
+
+            for i in 1..=64u64 {
+                db.ingest_spans(vec![make_span(
+                    i,
+                    "gpt-4o",
+                    "core",
+                    base_ns + i * 1_000_000,
+                )])
+                .expect("ingest single span");
+            }
+            assert!(
+                has_seen_sst(&dir.0, "one"),
+                "64 single-span batches must auto-checkpoint seen SST for `one`"
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                    .expect("query one_t before reopen")
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(64)]]
+            );
+            assert_eq!(
+                db.query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                    .expect("query two_t before reopen")
+                    .rows,
+                vec![
+                    vec![JsonValue::String("x".into()), JsonValue::Int(64)],
+                    vec![JsonValue::String("y".into()), JsonValue::Int(64)],
+                ]
+            );
+            // Drop without calling db.flush() to simulate crash recovery replay.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                .expect("query one_t after reopen")
+                .rows,
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(64)]],
+            "64-batch one-value ARRAY JOIN MV must stay 64 after reopen without flush"
+        );
+        assert_eq!(
+            reopened
+                .query("SELECT k, countMerge(c) FROM two_t GROUP BY k ORDER BY k")
+                .expect("query two_t after reopen")
+                .rows,
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(64)],
+                vec![JsonValue::String("y".into()), JsonValue::Int(64)],
+            ],
+            "control two-value ARRAY JOIN MV must stay 64 per value after reopen"
+        );
+    }
+}
+
+#[test]
+fn one_value_array_join_mv_updates_and_deletes_after_flush() {
+    let base_ns = 1_765_533_600_000_000_000u64;
+    let dir = TempDirGuard::new("mv_aj1_updates_deletes");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k",
+    )
+    .expect("create one-list MV");
+    db.query(
+        "CREATE MATERIALIZED VIEW two_lists TO two_lists_t AS SELECT k1, k2, countState() AS c FROM spans ARRAY JOIN ['x'] AS k1 ARRAY JOIN ['y'] AS k2 GROUP BY k1, k2",
+    )
+    .expect("create two-one-value-lists MV");
+    db.query(
+        "CREATE MATERIALIZED VIEW two_lists_comma TO two_lists_comma_t AS SELECT k1, k2, countState() AS c FROM spans ARRAY JOIN ['x'] AS k1, ['y'] AS k2 GROUP BY k1, k2",
+    )
+    .expect("create comma two-one-value-lists MV");
+
+    let make_ver_span = |ver: i64, deleted: bool| {
+        let mut sp = make_span(42, "gpt-4o", "core", base_ns);
+        sp.cost_usd = ver as f64;
+        sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+        if deleted {
+            sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+        }
+        sp
+    };
+
+    // _version 1 -> count 1
+    db.ingest_spans(vec![make_ver_span(1, false)])
+        .expect("ingest v1");
+    assert_eq!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v1 one_t")
+            .rows,
+        vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]]
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert_eq!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v1 two_lists")
+            .rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Int(1),
+            ]]
+        );
+    }
+
+    // flush, _version 2 -> count stays 1
+    db.flush().expect("flush after v1");
+    assert!(has_seen_sst(&dir.0, "one"));
+    assert!(has_seen_sst(&dir.0, "two_lists"));
+    assert!(has_seen_sst(&dir.0, "two_lists_comma"));
+
+    db.ingest_spans(vec![make_ver_span(2, false)])
+        .expect("ingest v2");
+    assert_eq!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v2 one_t")
+            .rows,
+        vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+        "v2 after flush must keep count 1 for single one-value list"
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert_eq!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v2 two_lists")
+            .rows,
+            vec![vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Int(1),
+            ]],
+            "v2 after flush must keep count 1 for {target}"
+        );
+    }
+
+    // flush, delete with _version 3 -> no 'x'
+    db.flush().expect("flush after v2");
+    db.ingest_spans(vec![make_ver_span(3, true)])
+        .expect("ingest v3 delete");
+    assert!(
+        db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .expect("v3 one_t")
+            .rows
+            .is_empty(),
+        "delete with _version 3 after flush must remove 'x' from one_t"
+    );
+    for target in ["two_lists_t", "two_lists_comma_t"] {
+        assert!(
+            db.query(&format!(
+                "SELECT k1, k2, countMerge(c) FROM {target} GROUP BY k1, k2 ORDER BY k1, k2"
+            ))
+            .expect("v3 two_lists")
+            .rows
+            .is_empty(),
+            "delete with _version 3 after flush must remove ('x','y') from {target}"
+        );
+    }
+}
+
 #[test]
 fn incremental_mv_reads_attribute_keys_with_spaces_and_punctuation() {
     let dir = TempDirGuard::new("tdb_mv_attr_keys_punct");

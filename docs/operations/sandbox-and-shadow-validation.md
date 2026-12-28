@@ -39,7 +39,7 @@ flowchart TB
         SoakJob --> TDBCoord
     end
 
-    ShadowCron --> Prom["Monitoring Namespace\nPrometheus :8081 / :9108"]
+    ShadowCron --> Prom["Monitoring Namespace\nPrometheus :8081 / :9108 / :9091"]
     TDBShards --> S3Sand["Dedicated Sandbox S3 Bucket\ns3://my-sandbox-bucket"]
 ```
 
@@ -48,7 +48,7 @@ flowchart TB
 | Guardrail | Mechanism | What It Prevents |
 | :--- | :--- | :--- |
 | **Dedicated Namespace** | `trajectdb-sandbox` (`namespace.yaml`) | Shared secrets, PVCs, or accidental service-DNS collisions with production |
-| **Default-Deny Cross-NS Egress** | `NetworkPolicy/sandbox-isolate-egress-block-prod` | Blocks pod-to-pod egress to all other namespaces and blocks RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) cluster-internal production CIDRs; permits only intra-namespace traffic, CoreDNS (`kube-system:53`), and external HTTPS `:443` |
+| **Default-Deny Cross-NS Egress** | `NetworkPolicy/sandbox-isolate-egress-block-prod` | Blocks pod-to-pod egress to all other namespaces and blocks RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) cluster-internal production CIDRs; permits only intra-namespace traffic, CoreDNS (`kube-system:53`), Prometheus Pushgateway egress to `monitoring:9091` (plus scrape ingress from `monitoring` on `:8081`, `:9108`, `:9091`), and external HTTPS `:443` |
 | **Namespace ResourceQuota** | `ResourceQuota/trajectdb-sandbox-quota` | Caps total sandbox usage (`24` CPU req / `32` CPU limit, `48Gi` mem req / `64Gi` mem limit, `16` PVCs, `30` pods) so soak tests cannot starve a shared staging cluster |
 | **Zero Job K8s API Permissions** | `automountServiceAccountToken: false` on both sandbox Jobs (zero RBAC `Role` / `ClusterRole` bindings) | Prevents sandbox validation and shadow-diff Jobs from authenticating to the Kubernetes API or modifying pods in any namespace |
 | **Isolated Sandbox Bucket** | `objectStore.uri` in the sandbox overlay set to a dedicated bucket you own, for example `s3://my-sandbox-bucket` (`prefixRoot: sandbox-replay`) | Guarantees zero writes or GC sweeps against production S3 buckets |
@@ -89,6 +89,7 @@ uv run --with clickhouse-driver \
 | `--soak-writers N` | `4` | Number of concurrent writer workers during Gate F |
 | `--soak-readers N` | `4` | Number of concurrent SQL/`SEARCH_TEXT` reader workers during Gate F |
 | `--max-rss-growth-mb N` | `256` | Maximum permitted RSS growth ceiling during Gate F before failing |
+| `--skip-native-tcp` | `false` | Explicitly allow skipping Native TCP `:9000` checks in Gate C and Gate F when `clickhouse-driver` / `uv` are unavailable (without this flag, missing Native TCP drivers fail closed; set via `SOAK_SKIP_NATIVE_TCP="true"` in `deploy/k8s-sandbox/sandbox-soak-job.yaml` on `python:3.12-slim`) |
 | `--report PATH` | Auto-generated temp prefix | Base path for `.json` and `.md` readiness reports |
 | `--cluster-url URL` | *(embedded mode)* | Optional target URL for running cluster-mode soak against a live Kubernetes staging cluster |
 | `--cluster-health-url URL` | — | Plaintext `:8081` health/metrics URL polled unauthenticated on `/metrics` for cluster-mode RSS (required when `--cluster-url` is set) |

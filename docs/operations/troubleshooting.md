@@ -202,7 +202,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 **Immediate Mitigation:**
 1. **Do NOT run `OPTIMIZE TABLE` or `VACUUM` on a corrupted node** — quarantine the node from read/write traffic first (cordon pod or eject from load balancer).
 2. **In a 3-Replica Multi-Raft Cluster (1 node corrupted):**
-   - Stop the affected pod and preserve its PVC (copy corrupted files to forensics storage if desired). Do not wipe the volume: it also holds the member's durable Raft term and vote. Restart the member with its original identity, volume and peer list so Multi-Raft catches it up from the healthy quorum leader by log or snapshot. See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
+   - Stop the affected pod and preserve its PVC (copy corrupted files to forensics storage if desired). Do not wipe the volume: it also holds the member's durable Raft term and vote. Follow [one cluster server with a lost or damaged file](#one-member-lost-file). See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
 3. **In a Single-Node NVMe Deployment:**
    - Stop `trajectdb`, verify the latest off-box backup (`trajectdb verify-backup --backup ...`), and restore cleanly into a new directory (`trajectdb restore --backup ... --data-dir /var/lib/trajectdb-restored`). `RESTORE PITR` is a separate path that replays the complete main WAL from LSN 1 into its own target; it does not apply on top of a restored backup (see [Backup, Restore & PITR](backup-restore-pitr.md)).
 4. **If corruption is KMS-related (`encrypted chunk encountered without KMS KeyRing` or `AEAD error`):**
@@ -281,7 +281,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 **Immediate Mitigation:**
 - **Scenario A — Single Replica Down (2 of 3 Healthy, Quorum Intact):**
   - Cluster remains available for reads and writes. Investigate why the 1 failed pod crashed (OOM, disk full, node drain), resolve, and let it rejoin via Multi-Raft log or snapshot catch-up.
-  - Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list. Compare reads to the leader and verify applied indexes before returning it to service.
+  - Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list; if a bucket object or local file is lost or damaged, follow [one cluster server with a lost or damaged file](#one-member-lost-file). Compare reads to the leader and verify applied indexes before returning it to service.
 - **Scenario B — 2 of 3 Replicas Down (Quorum Lost):**
   - Writes pause safely (CP guarantee, no split-brain). Do **not** blindly delete PVCs of stopped replicas while the last healthy replica is running.
   - Restore at least one crashed replica back onto its existing PVC so 2 of 3 nodes form quorum cleanly. Pause client writes and fence disconnected processes first. Verify a single leader and reconcile accepted writes. Do not start a competing group using the same object prefixes.
@@ -296,6 +296,15 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 2. Start a new, isolated group with fresh volumes, separate object prefixes, new peer identities, complete replica groups and provisioned keys. Never clone a single survivor's Raft metadata onto all members. Wait for a leader and verify that the destination starts empty.
 3. Recreate schemas and replay the authoritative upstream data through the new coordinator, preserving identifiers, order and erasures. Use the same ingestion APIs as the application. Check transport errors and OTLP partial rejections. A local backup alone is not a quorum bootstrap command.
 4. Verify applied indexes have caught up with the committed index. Compare known rows and counts on each member and through the coordinator to the cutoff. Exercise a test write and read. Reconcile the buffered tail before switching clients. Keep the old group fenced.
+
+### One cluster server with a lost or damaged file {#one-member-lost-file}
+
+A restart brings back only what this server missed since its last confirmed log position. It does not repair a lost or damaged file.
+
+- Keep the server stopped, with its data directory and prefix. Never start it on an empty directory or an older copy: it would forget votes, and confirmed rows of the shard can be lost.
+- Lost bucket object: [put the same object back](#missing-manifest-segment) under the same key, soon. The leader shortens its log after at most 4,096 entries or 128 MiB. Then this server gets a snapshot, which lacks spans from `/api/v1/edge/sync`, branches, the Iceberg catalog and media bytes.
+- No copy of the object, or a damaged local file without `--object-store-primary`: this release cannot refill the server. Two of three servers go on, but one more failure stops writes. Plan a [new group](#reseed-after-permanent-majority-loss).
+- Until then the shard stays at its apply level, and a reader that lists a prefix with a missing object does not start again.
 
 ---
 
@@ -312,6 +321,79 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 - **Excessive `412` CAS Retries (`DEFAULT_MAX_CAS_RETRIES = 32`):** Too many concurrent writer pods committing tiny 1-row batches simultaneously against the same prefix. Sync writers in one pod can share a commit, but pods still compete for the next version on the same prefix. Batch writes (`>= 500–2000` spans per request), use `--stateless-s3-durability async` with tuned `TRAJECTDB_STATELESS_FLUSH_INTERVAL_MS`, or shard writes across distinct prefixes. Tune `--stateless-s3-max-cas-retries` or `TRAJECTDB_STATELESS_MAX_CAS_RETRIES` (32 attempts by default). The upload deadline still applies. A writer that loses every attempt to a verified competing nonce tries to remove its own upload. Ambiguous outcomes wait for grace-period cleanup by `trajectdb gc` or `VACUUM`.
 - **HTTP `429` Backpressure in `async` mode:** Buffered + in-flight retry RAM reached `DEFAULT_MAX_RETRY_BYTES` (`32 MiB`, override with `TRAJECTDB_STATELESS_MAX_RETRY_BYTES`), usually because S3 PUTs are stalling: the incoming batch plus estimated buffered and in-flight span bytes would exceed the limit. Check event payloads such as exception stack traces, tags and embeddings. Split oversized batches or reduce individual spans that exceed the limit on their own. For transient upload delays, check object-store latency and retry with exponential backoff.
 - **Stale Reader Visibility:** Default `DEFAULT_MANIFEST_POLL_TTL_MS` is `250 ms` on stateless-S3 servers (`--manifest-poll-ms` defaults to `500 ms` on `trajectdb reader`). `trajectdb reader` auto-detects `stateless_manifests/` when classic manifests are absent (including activating automatically on refresh if started before the stateless writer's first commit); `--stateless-s3` (`TRAJECTDB_STATELESS_S3=1`) can also be passed explicitly. On a read-only `trajectdb reader`, `SYSTEM SYNC REPLICA` is rejected (read-only); check `/readyz` (`manifest_epoch`) and let the manifest poller refresh, or run `SYSTEM SYNC REPLICA` on writable replicas.
+
+---
+
+### Missing manifest segment {#missing-manifest-segment}
+
+**Symptoms:** Startup or manifest refresh in `--object-store-primary` mode (or on a read-only `trajectdb reader`) fails with `NotFound` naming a missing remote segment key and prefix (`missing remote segment '<key>' listed in manifest for prefix '<prefix>'`).
+
+On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server could remove an expired segment from the local `segments/MANIFEST` and delete its object from the bucket while leaving the object listed in the remote object-store manifest.
+
+**First, keep the local data directory intact.** Do not wipe or replace the node's volume: spans kept by retention rules (such as `never_expire` or longer rule TTLs) can exist only in the local data directory until they are published.
+
+**Use the same store flags, environment, and credentials as the server** when running the `trajectdb gc` commands below — including `--s3-endpoint`, `--s3-region`, `--s3-ca-cert`, `--s3-creds-file`, or a `gs://` address (with its `--gcs-*` flags). When the prefix is encrypted, pass the server's key flags: either `--kms-key-file` / `--kms-key-env`, or the server's `--kms-provider` flags (such as `--kms-provider`, `--kms-key-id`, `--kms-endpoint`, `--kms-ca-cert`, `--kms-client-cert`, `--kms-client-key`, `--kms-local-secret`) together with `--data <dir>` pointing to the server's data directory containing `kms/envelopes.json`.
+
+**On a cluster:** Each server has its own object-store prefix, its own encryption key (and `kms/envelopes.json` when using `--kms-provider`), and its own local `segments/MANIFEST`.
+- After a `v1.13.2` retention run that damaged multiple servers, inspect and repair each affected server against its own prefix and data directory.
+- For any other loss of an object on **one** server, do not use `--drop-missing-segment` and do not empty its data directory: the server would miss rows for good, or acknowledged rows of the whole shard could be lost. Restore the object from a bucket version or a backup. Until then leave this server stopped and keep its directory and its prefix; the other servers hold all rows and go on as long as a majority runs, so do not restart them without need. See [one cluster server with a lost or damaged file](#one-member-lost-file).
+
+#### Step 1: List missing segments without changing the manifest
+
+Inspect every missing listed segment (object key, row count, `first_start_ns`, and `last_start_ns`) first with `--list-missing-segments`. This changes nothing and exits `0`:
+
+<!-- illustrative -->
+```bash
+trajectdb gc \
+  --object-store s3://<bucket>/<prefix> \
+  --object-store-prefix <prefix> \
+  --list-missing-segments
+```
+
+#### Step 2: Classify each missing key before changing the manifest
+
+Determine which case applies to each missing key before running `--drop-missing-segment`:
+
+1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest while a copy can be recovered. When no bucket version and no backup exists, `trajectdb gc --drop-missing-segment` is the last way out here too, and gives those rows up. Dropping the missing segment does not always bring the server back: if startup then reports `WAL LSN reuse detected ... without a covering segment`, rows of the dropped file are still in this server's WAL — keep the data directory as-is and restore the object or a backup.
+2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns` from Step 1) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment`:
+   <!-- illustrative -->
+   ```bash
+   trajectdb gc \
+     --object-store s3://<bucket>/<prefix> \
+     --object-store-prefix <prefix> \
+     --drop-missing-segment <object_key>
+   ```
+   Pass a comma-separated list (`KEY1,KEY2`) or repeat `--drop-missing-segment` to drop multiple confirmed-missing keys in one manifest commit. The command accepts exactly one prefix, prints every missing listed segment with its row count and first/last start timestamps (`first_start_ns`, `last_start_ns`), drops only the named missing keys, and performs no other garbage collection or manifest pruning. Dropping an entry cannot be undone: any object restored under that key later is deleted by the next `gc`.
+3. **Otherwise:** Restore the object from bucket versioning or backup if you can. Running `trajectdb gc --drop-missing-segment` removes the entry from the remote manifest and gives up the rows stored in that segment.
+
+---
+
+### Waiting erasure refused on startup {#waiting-erasure-on-mount}
+
+**Symptoms:** Starting a server in `--object-store-primary` mode while `segments/deferred_gdpr_purges.ledger` holds one or more waiting erasures fails with one of these errors:
+
+- **Mixed segment spans rows from both before and after a waiting erasure:** `waiting erasure cannot be applied safely to remote segment '<key>' (LSN range <min>..=<max>) because the segment spans rows from both before and after the erasure; stop the server, move segments/deferred_gdpr_purges.ledger aside, start the server, and repeat each waiting erasure at once ...`
+- **Different `--node-id` while an erasure waits:** `cannot apply waiting erasures on object-store prefix '<prefix>' owned by '<owner>' while starting as node '<node_id>'; start the server once with --node-id '<owner>' ...`
+- **Missing `--object-store-primary` or wrong `--object-store-prefix`:** `waiting erasure cannot reconcile cold segment '<key>' against object-store manifest prefix '<prefix>' without primary mode and the matching prefix; restart with --object-store-primary and --object-store-prefix '<prefix>' ...`
+
+#### Recovery for a mixed segment
+
+A remote segment that holds rows from both before and after a waiting erasure (for example after restoring an older data directory whose bucket already compacted newer writes into the same segment) is left unchanged so newer rows are never erased silently. To recover:
+
+1. Stop the server.
+2. Move `segments/deferred_gdpr_purges.ledger` aside (keep a record of the waiting erasures you need to repeat).
+3. Start the server.
+4. Repeat each waiting erasure (`DELETE USER` or `PURGE TRACE`) at once.
+
+> **Important:** Until the repeated erasures run, the previously erased rows are readable. Repeating a `DELETE USER` or `PURGE TRACE` also erases any newer rows written for that user or trace since the original erasure.
+
+#### Recovery for a different `--node-id` (including `trajectdb scrub`)
+
+Starting with another `--node-id` while a waiting erasure exists is refused so another node does not alter the owning node's manifest. Because `trajectdb scrub` opens the directory using the default node ID, start the server once with its own `--node-id` to finish the waiting erasure, then run `scrub`. While an erasure waits in a data directory, do not start an empty directory with the same `--node-id` on the same prefix: when the old directory starts again, rows of the erased user that the new one wrote at lower log positions are removed too.
+
+#### Recovery for wrong flags or prefix
+
+Restart with `--object-store-primary` and the matching `--object-store-prefix` reported in the error message so the waiting erasure runs against the current manifest.
 
 ---
 

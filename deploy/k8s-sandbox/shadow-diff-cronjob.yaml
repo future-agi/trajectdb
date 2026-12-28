@@ -137,13 +137,27 @@ spec:
                   if os.path.exists(report_path):
                       with open(report_path, "r", encoding="utf-8") as fh:
                           data = json.load(fh)
-                      checks = data.get("checks", [])
-                      if isinstance(checks, list) and checks:
+                      checks = data.get("checks")
+                      if isinstance(checks, dict) and checks:
                           checked = len(checks)
-                          passed = sum(1 for c in checks if c.get("passed") is True or c.get("status") == "pass")
+                          passed = sum(
+                              1
+                              for c in checks.values()
+                              if isinstance(c, dict)
+                              and (c.get("ok") is True or c.get("passed") is True or c.get("status") == "pass")
+                          )
+                          mismatches = checked - passed
+                      elif isinstance(checks, list) and checks:
+                          checked = len(checks)
+                          passed = sum(
+                              1
+                              for c in checks
+                              if isinstance(c, dict)
+                              and (c.get("ok") is True or c.get("passed") is True or c.get("status") == "pass")
+                          )
                           mismatches = checked - passed
                       else:
-                          ok = bool(data.get("passed", data.get("all_passed", exit_code == 0)))
+                          ok = bool(data.get("parity_ok", data.get("passed", data.get("all_passed", exit_code == 0))))
                           checked = 1
                           passed = 1 if ok else 0
                           mismatches = 0 if ok else 1
@@ -182,8 +196,15 @@ spec:
                           method="PUT",
                           headers={"Content-Type": "text/plain; version=0.0.4"},
                       )
-                      with urllib.request.urlopen(req, timeout=10) as resp:
-                          print(f"Pushed shadow-diff metrics: HTTP {resp.status}", flush=True)
+                      try:
+                          with urllib.request.urlopen(req, timeout=10) as resp:
+                              print(f"Pushed shadow-diff metrics: HTTP {resp.status}", flush=True)
+                      except Exception as push_exc:
+                          print(
+                              f"WARNING: failed to push shadow-diff metrics to {push_url}: {push_exc}",
+                              file=sys.stderr,
+                              flush=True,
+                          )
                   PY
 
                   exit "${DIFF_EXIT}"

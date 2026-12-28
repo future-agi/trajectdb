@@ -878,6 +878,313 @@ fn edge_sync_repair_preserves_newer_server_version_and_non_empty_content() {
     assert_eq!(s3_after.output_text, "server v1 update");
 }
 
+const EDGE_SYNC_ABC_HASH: &str =
+    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+
+fn open_default_edge_db(dir: &std::path::Path) -> TrajectDb {
+    let mut cfg = DbConfig::new(dir);
+    cfg.async_secondary_indexing = false;
+    TrajectDb::open(cfg).expect("open db")
+}
+
+#[test]
+fn edge_sync_versioned_clear_keeps_emptied_output_and_removed_attr_across_compaction_and_reopen() {
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let span_id = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(trace_id).unwrap();
+    let dir = make_temp_dir("edge_versioned_clear_and_attr_removal");
+
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{EDGE_SYNC_ABC_HASH}","data_b64":"YWJj"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"output_blob":"{EDGE_SYNC_ABC_HASH}","attributes":{{"k":"v"}}}}]}}"#
+    );
+    let clear_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"output":"","_version":1,"attributes":{{"k":null}}}}"#
+    );
+
+    let assert_cleared = |db: &TrajectDb, stage: &str| {
+        let qr = db
+            .query(&format!(
+                "SELECT output, attributes->'k' FROM spans \
+                 WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+            ))
+            .expect("query cleared span");
+        assert_eq!(qr.rows.len(), 1, "{stage}: expected 1 row, got {:?}", qr.rows);
+        assert_eq!(
+            qr.rows[0][0].as_str(),
+            Some(""),
+            "{stage}: output must stay empty"
+        );
+        assert!(
+            matches!(qr.rows[0][1], JsonValue::Null),
+            "{stage}: removed attribute k must stay missing, got {:?}",
+            qr.rows[0][1]
+        );
+        let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+        assert_eq!(spans.len(), 1, "{stage}: expected 1 hydrated span");
+        assert_eq!(spans[0].output_text, "", "{stage}: hydrated output");
+        assert!(
+            !spans[0].attributes.contains_key("k"),
+            "{stage}: hydrated attribute k must be absent"
+        );
+        assert_eq!(spans[0].lww_version(), 1, "{stage}: _version must stay 1");
+    };
+
+    {
+        let db = open_default_edge_db(&dir);
+        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+        let (st1, r1) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+        assert_eq!(st1, 200, "step 1 edge push failed: {r1}");
+        let qr1 = db
+            .query(&format!(
+                "SELECT output, attributes->'k' FROM spans \
+                 WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+            ))
+            .expect("query initial span");
+        assert_eq!(qr1.rows.len(), 1);
+        assert_eq!(qr1.rows[0][0].as_str(), Some("abc"));
+        assert_eq!(qr1.rows[0][1].as_str(), Some("v"));
+
+        let (st2, r2) = http_post_json(&http.addr, "/api/v1/spans?dedup_span_id=1", &clear_body);
+        assert_eq!(st2, 201, "step 2 versioned clear failed: {r2}");
+
+        let (st3, r3) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+        assert_eq!(st3, 200, "step 3 edge resync failed: {r3}");
+        assert_cleared(&db, "after resync");
+
+        http.stop();
+
+        db.flush().expect("flush");
+        assert_cleared(&db, "after flush");
+
+        // Flush an unrelated span so compaction merges multiple segments.
+        let filler = Span::from_json(
+            &json::parse(
+                r#"{"trace_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","span_id":"eeeeeeeeeeeeee01","name":"filler","start_ns":1760000001000000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans(vec![filler]).expect("ingest filler");
+        db.flush().expect("flush filler");
+        db.compact().expect("compact");
+        assert_cleared(&db, "after compaction");
+    }
+
+    {
+        let reopened = open_default_edge_db(&dir);
+        assert_cleared(&reopened, "after reopen");
+
+        let http = spawn_server(reopened.clone(), "127.0.0.1:0", 2).expect("spawn reopened http");
+        let (st4, r4) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+        assert_eq!(st4, 200, "resync after reopen failed: {r4}");
+        assert_cleared(&reopened, "after reopen and another push");
+        http.stop();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_sync_soft_delete_hides_pushed_span_across_resync_and_reopen() {
+    let trace_a = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let span_a = "00f067aa0ba902b7";
+    let trace_b = "5bf92f3577b34da6a3ce929d0e0e4737";
+    let span_b = "00f067aa0ba902b8";
+    let tid_a = TraceId::parse_flexible(trace_a).unwrap();
+    let tid_b = TraceId::parse_flexible(trace_b).unwrap();
+    let dir = make_temp_dir("edge_soft_delete_resync_reopen");
+
+    let push_a = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{EDGE_SYNC_ABC_HASH}","data_b64":"YWJj"}}],"spans":[{{"trace_id":"{trace_a}","span_id":"{span_a}","name":"chat","start_ns":1760000000000000000,"output_blob":"{EDGE_SYNC_ABC_HASH}"}}]}}"#
+    );
+    let delete_a = format!(r#"{{"trace_id":"{trace_a}","span_id":"{span_a}","is_deleted":1}}"#);
+
+    let push_b = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{EDGE_SYNC_ABC_HASH}","data_b64":"YWJj"}}],"spans":[{{"trace_id":"{trace_b}","span_id":"{span_b}","name":"chat","start_ns":1760000000000000000,"output_blob":"{EDGE_SYNC_ABC_HASH}"}}]}}"#
+    );
+    let update_b = format!(
+        r#"{{"trace_id":"{trace_b}","span_id":"{span_b}","name":"chat","start_ns":1760000000000000000,"output":"","_version":1}}"#
+    );
+    let delete_b = format!(
+        r#"{{"trace_id":"{trace_b}","span_id":"{span_b}","is_deleted":1,"_version":1}}"#
+    );
+
+    let assert_no_row = |db: &TrajectDb, trace_id: &str, tid: &TraceId, stage: &str| {
+        let qr = db
+            .query(&format!(
+                "SELECT output FROM spans WHERE trace_id = '{trace_id}'"
+            ))
+            .expect("query deleted span");
+        assert!(
+            qr.rows.is_empty(),
+            "{stage}: expected 0 rows, got {:?}",
+            qr.rows
+        );
+        let spans = db.get_trace_spans_hydrated(tid).unwrap();
+        assert!(
+            spans.is_empty(),
+            "{stage}: expected 0 hydrated spans, got {}",
+            spans.len()
+        );
+    };
+
+    {
+        let db = open_default_edge_db(&dir);
+        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+        // Unversioned push -> soft delete -> resync: row stays hidden.
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_a);
+        assert_eq!(st, 200, "case A push failed: {r}");
+        let qr_a0 = db
+            .query(&format!(
+                "SELECT output FROM spans WHERE trace_id = '{trace_a}'"
+            ))
+            .expect("query case A initial");
+        assert_eq!(qr_a0.rows.len(), 1);
+        assert_eq!(qr_a0.rows[0][0].as_str(), Some("abc"));
+        let (st, r) = http_post_json(&http.addr, "/api/v1/spans?dedup_span_id=1", &delete_a);
+        assert_eq!(st, 201, "case A soft delete failed: {r}");
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_a);
+        assert_eq!(st, 200, "case A resync failed: {r}");
+        assert_no_row(&db, trace_a, &tid_a, "case A live");
+
+        // Unversioned push -> _version=1 update -> _version=1 soft delete -> resync: row stays hidden.
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_b);
+        assert_eq!(st, 200, "case B push failed: {r}");
+        let (st, r) = http_post_json(&http.addr, "/api/v1/spans?dedup_span_id=1", &update_b);
+        assert_eq!(st, 201, "case B v1 update failed: {r}");
+        let qr_b1 = db
+            .query(&format!(
+                "SELECT output FROM spans WHERE trace_id = '{trace_b}'"
+            ))
+            .expect("query case B after v1 update");
+        assert_eq!(qr_b1.rows.len(), 1);
+        assert_eq!(qr_b1.rows[0][0].as_str(), Some(""));
+        let (st, r) = http_post_json(&http.addr, "/api/v1/spans?dedup_span_id=1", &delete_b);
+        assert_eq!(st, 201, "case B v1 soft delete failed: {r}");
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_b);
+        assert_eq!(st, 200, "case B resync failed: {r}");
+        assert_no_row(&db, trace_b, &tid_b, "case B live");
+
+        http.stop();
+    }
+
+    {
+        let reopened = open_default_edge_db(&dir);
+        assert_no_row(&reopened, trace_a, &tid_a, "case A after reopen");
+        assert_no_row(&reopened, trace_b, &tid_b, "case B after reopen");
+
+        let http = spawn_server(reopened.clone(), "127.0.0.1:0", 2).expect("spawn reopened http");
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_a);
+        assert_eq!(st, 200, "case A resync after reopen failed: {r}");
+        let (st, r) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_b);
+        assert_eq!(st, 200, "case B resync after reopen failed: {r}");
+        assert_no_row(&reopened, trace_a, &tid_a, "case A after reopen and resync");
+        assert_no_row(&reopened, trace_b, &tid_b, "case B after reopen and resync");
+        http.stop();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_sync_error_blob_fills_empty_status_message_from_earlier_span_post() {
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let span_id = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(trace_id).unwrap();
+    let tdb = TempDb::open("edge_error_blob_fills_empty_status_message");
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let initial_post = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"status_message":""}}"#
+    );
+    let (st1, r1) = http_post_json(&http.addr, "/api/v1/spans", &initial_post);
+    assert_eq!(st1, 201, "initial span post failed: {r1}");
+
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{EDGE_SYNC_ABC_HASH}","data_b64":"YWJj"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"error_blob":"{EDGE_SYNC_ABC_HASH}"}}]}}"#
+    );
+    let (st2, r2) = http_post_json(&http.addr, "/api/v1/edge/sync", &push_body);
+    http.stop();
+    assert_eq!(st2, 200, "edge error_blob push failed: {r2}");
+
+    let qr = tdb
+        .db
+        .query(&format!(
+            "SELECT status_message FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+        ))
+        .expect("query status_message");
+    assert_eq!(qr.rows.len(), 1, "expected 1 row, got {:?}", qr.rows);
+    assert_eq!(qr.rows[0][0].as_str(), Some("abc"));
+
+    let spans = tdb.db.get_trace_spans_hydrated(&tid).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].status_message, "abc");
+}
+
+#[test]
+fn edge_sync_superuser_lww_scope_versioned_clear_keeps_rls_pushed_output_empty() {
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let span_id = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(trace_id).unwrap();
+    let dir = make_temp_dir("edge_lww_scope_versioned_clear");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin_key".into()];
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    for q in [
+        "CREATE ROLE tenant_a API_KEY 'key_a'",
+        "GRANT WRITE ON spans TO tenant_a",
+        "GRANT WRITE ON blobs TO tenant_a",
+        "CREATE POLICY pa ON spans FOR tenant_a USING (user_id = 'alice')",
+        "CREATE ROLE tenant_b API_KEY 'key_b'",
+        "GRANT WRITE ON spans TO tenant_b",
+        "GRANT WRITE ON blobs TO tenant_b",
+        "CREATE POLICY pb ON spans FOR tenant_b USING (user_id = 'bob')",
+    ] {
+        db.query(q).expect(q);
+    }
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{EDGE_SYNC_ABC_HASH}","data_b64":"YWJj"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"output_blob":"{EDGE_SYNC_ABC_HASH}"}}]}}"#
+    );
+    let clear_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"output":"","_version":1}}"#
+    );
+
+    let (st1, r1) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &push_body, "key_a");
+    assert_eq!(st1, 200, "step 1 tenant_a edge push failed: {r1}");
+    let qr1 = db.query("SELECT output FROM spans").expect("query initial rls span");
+    assert_eq!(qr1.rows.len(), 1);
+    assert_eq!(qr1.rows[0][0].as_str(), Some("abc"));
+
+    let (st2, r2) = http_post_json_auth(
+        &http.addr,
+        "/api/v1/spans?dedup_span_id=1&lww_scope=user_id%3Dalice",
+        &clear_body,
+        "admin_key",
+    );
+    assert_eq!(st2, 201, "step 2 superuser lww_scope clear failed: {r2}");
+
+    let (st3, r3) = http_post_json_auth(&http.addr, "/api/v1/edge/sync", &push_body, "key_a");
+    http.stop();
+    assert_eq!(st3, 200, "step 3 tenant_a resync failed: {r3}");
+
+    let qr = db.query("SELECT output FROM spans").expect("query spans");
+    assert_eq!(qr.rows.len(), 1, "expected 1 row, got {:?}", qr.rows);
+    assert_eq!(qr.rows[0][0].as_str(), Some(""));
+
+    let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].output_text, "");
+    assert_eq!(spans[0].lww_version(), 1);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn edge_sync_sharded_coordinator_resolves_cross_shard_blobs_atomically_and_repairs() {
     let s0 = TempDb::open("coord_edge_s0");

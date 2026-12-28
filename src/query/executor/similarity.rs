@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     BuiltinColumnExtension, EvalContext, FastHashMap, QueryExecutionContext, RlsPolicy, RowMap,
     VecPred, collect_col_refs_deep_expr, collect_vec_pred_col_mask, compile_vec_pred, eval_bool,
-    eval_vec_pred_bitmask, eval_vec_pred_span, row_satisfies_rls, seg_attr_unindexed,
+    eval_vec_pred_bitmask, eval_vec_pred_span_for_ctx, row_satisfies_rls, seg_attr_unindexed,
     span_to_row_with_exts, vec_pred_has_unindexed_attr,
 };
 use crate::codec::json::JsonValue;
@@ -568,10 +568,13 @@ impl Ranking {
         };
         let mut attrs = Vec::new();
         let pred = match &p.filter {
-            Some(filter) => match compile_vec_pred(filter, &mut attrs, Some(&*ctx)) {
-                Some(pred) => pred,
-                None => return Ok(false),
-            },
+            Some(filter) => {
+                let rewritten = super::where_with_defaults(filter, ctx);
+                match compile_vec_pred(&rewritten, &mut attrs, Some(&*ctx)) {
+                    Some(pred) => pred,
+                    None => return Ok(false),
+                }
+            }
             None => VecPred::AlwaysTrue,
         };
         if segments
@@ -634,7 +637,7 @@ impl Ranking {
             qctx.check()?;
             selected.clear();
             for (i, sp) in batch.iter().enumerate() {
-                if !eval_vec_pred_span(&pred, sp) {
+                if !eval_vec_pred_span_for_ctx(&pred, sp, ctx) {
                     continue;
                 }
                 if let Some(v) = &sp.embedding {

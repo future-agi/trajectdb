@@ -2189,6 +2189,7 @@ struct RetentionHookStore {
     on_put: Mutex<Option<KeyHook>>,
     on_before_manifest_cas: Mutex<Option<KeyHook>>,
     on_after_manifest_cas_ok: Mutex<Option<KeyHook>>,
+    on_failing_manifest_get: Mutex<Option<KeyHook>>,
     on_get_range: Mutex<Option<KeyHook>>,
     fail_delete_perm: AtomicBool,
     fail_put_io: AtomicBool,
@@ -2198,6 +2199,15 @@ struct RetentionHookStore {
     /// or `Ok(false)` (`mode = 2`).
     ambiguous_manifest_cas_mode: AtomicU64,
     fail_next_manifest_get_once: AtomicBool,
+    fail_manifest_get_forever_key: Mutex<Option<String>>,
+    fail_all_manifest_gets: AtomicBool,
+    /// Mode-2 slow PUT simulation: stashes round 1's manifest PUT without writing yet, returns
+    /// `Ok(false)`, and materializes it only after round 2 has looked (`delayed_put_seen_gets >= 2`).
+    delay_next_manifest_put_mode2: AtomicBool,
+    pending_delayed_manifest_put: Mutex<Option<(String, Vec<u8>)>>,
+    delayed_put_seen_gets: AtomicU64,
+    delayed_put_landed: AtomicBool,
+    deleted_keys: Mutex<Vec<String>>,
 }
 
 impl RetentionHookStore {
@@ -2207,12 +2217,20 @@ impl RetentionHookStore {
             on_put: Mutex::new(None),
             on_before_manifest_cas: Mutex::new(None),
             on_after_manifest_cas_ok: Mutex::new(None),
+            on_failing_manifest_get: Mutex::new(None),
             on_get_range: Mutex::new(None),
             fail_delete_perm: AtomicBool::new(false),
             fail_put_io: AtomicBool::new(false),
             fail_get_io: AtomicBool::new(false),
             ambiguous_manifest_cas_mode: AtomicU64::new(0),
             fail_next_manifest_get_once: AtomicBool::new(false),
+            fail_manifest_get_forever_key: Mutex::new(None),
+            fail_all_manifest_gets: AtomicBool::new(false),
+            delay_next_manifest_put_mode2: AtomicBool::new(false),
+            pending_delayed_manifest_put: Mutex::new(None),
+            delayed_put_seen_gets: AtomicU64::new(0),
+            delayed_put_landed: AtomicBool::new(false),
+            deleted_keys: Mutex::new(Vec::new()),
         }
     }
 
@@ -2247,6 +2265,23 @@ impl ObjectStore for RetentionHookStore {
             if let Some(h) = hook {
                 h(key);
             }
+            if self.delayed_put_seen_gets.load(Ordering::Acquire) >= 2 {
+                let pending = self.pending_delayed_manifest_put.lock().unwrap().take();
+                if let Some((stashed_key, stashed_bytes)) = pending {
+                    let _ = self.inner.put_if_none_match(&stashed_key, &stashed_bytes)?;
+                    self.delayed_put_landed.store(true, Ordering::Release);
+                }
+            }
+            if self
+                .delay_next_manifest_put_mode2
+                .swap(false, Ordering::AcqRel)
+            {
+                *self.pending_delayed_manifest_put.lock().unwrap() =
+                    Some((key.to_string(), bytes.to_vec()));
+                self.delayed_put_seen_gets.store(0, Ordering::Release);
+                self.delayed_put_landed.store(false, Ordering::Release);
+                return Ok(false);
+            }
             let mode = self.ambiguous_manifest_cas_mode.swap(0, Ordering::AcqRel);
             if mode == 1 {
                 let _ = self.inner.put_if_none_match(key, bytes)?;
@@ -2277,14 +2312,35 @@ impl ObjectStore for RetentionHookStore {
         if self.fail_get_io.load(Ordering::Acquire) {
             return Err(DbError::Io(std::io::Error::other("simulated get io error")));
         }
-        if Self::is_manifest_version_key(key)
-            && self
+        if Self::is_manifest_version_key(key) {
+            let matches_pending = self
+                .pending_delayed_manifest_put
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(k, _)| k == key);
+            if matches_pending {
+                self.delayed_put_seen_gets.fetch_add(1, Ordering::AcqRel);
+            }
+            let fail_once = self
                 .fail_next_manifest_get_once
-                .swap(false, Ordering::AcqRel)
-        {
-            return Err(DbError::Io(std::io::Error::other(
-                "simulated manifest readback error",
-            )));
+                .swap(false, Ordering::AcqRel);
+            let fail_forever = self.fail_all_manifest_gets.load(Ordering::Acquire)
+                || self
+                    .fail_manifest_get_forever_key
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    == Some(key);
+            if fail_once || fail_forever {
+                let hook = self.on_failing_manifest_get.lock().unwrap().clone();
+                if let Some(h) = hook {
+                    h(key);
+                }
+                return Err(DbError::Io(std::io::Error::other(
+                    "simulated manifest readback error",
+                )));
+            }
         }
         self.inner.get(key)
     }
@@ -2320,6 +2376,7 @@ impl ObjectStore for RetentionHookStore {
                 "simulated 403 delete refusal for {key}"
             )));
         }
+        self.deleted_keys.lock().unwrap().push(key.to_string());
         self.inner.delete(key)
     }
 
@@ -6543,49 +6600,106 @@ fn apply_retention_pinned_manifest_case16_old_run_then_longer_policy_and_delete_
 
     let now = now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let prefix = "ret-pinned-mixed/case16";
-    let writer_dir = TempDir::new("ret-pm-c16-writer");
-    let reader_dir = TempDir::new("ret-pm-c16-reader");
 
-    let (writer, old_key) =
-        seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "branch-dropped"
+        } else {
+            "branch-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-pinned-mixed/case16-{label}");
+        let writer_dir = TempDir::new(&format!("ret-pm-c16-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-pm-c16-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-pm-c16-r-{label}"));
+        let reader_after_reopen_dir = TempDir::new(&format!("ret-pm-c16-rr-{label}"));
 
-    {
-        let _scope = ApplyLevelScope::enter(2);
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run in case16");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        let mut ten_day_policy = retention_keep_policy_1d(now);
+        ten_day_policy.policy_id = "expire_10d_keep".into();
+        ten_day_policy.expire_after_secs = Some(10 * 86_400);
         writer
+            .set_retention_policy(ten_day_policy)
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice in case16");
+
+        // Apply level 2 preserves legacy behavior: object remains and reader still sees 5.
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("level-2 run with 10d policy");
+        }
+        assert!(
+            store.exists(&old_key).unwrap(),
+            "case16 {label}: level-2 run must leave object in bucket"
+        );
+        let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_l2, 5, 5, &format!("case16 {label} level-2 reader"));
+        drop(reader_l2);
+
+        // Direct (level 3) run honors the purge ledger at >= max_lsn and replaces the segment.
+        let rep = writer
             .apply_retention(None, None, Some(now))
-            .expect("old run in case16");
+            .expect("direct run with 10d policy");
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(0),
+            "case16 {label}: silent manifest cleanup must report expired=0: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(0),
+            "case16 {label}: silent manifest cleanup must report expired_spans=0: {rep:?}"
+        );
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case16 {label}: old shared-manifest object must be gone"
+        );
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case16 {label} server"));
+        if !drop_branch_first {
+            assert_eq!(
+                count_rows_on_branch(
+                    &writer,
+                    "b",
+                    "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+                ),
+                5,
+                "case16 {label}: branch must still show 5 keep spans"
+            );
+        }
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case16 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case16 {label} reopen"));
+        let reader_after_reopen =
+            open_primary_reader(reader_after_reopen_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(
+            &reader_after_reopen,
+            5,
+            0,
+            &format!("case16 {label} reader after reopen"),
+        );
     }
-    writer.flush().expect("flush after old run");
-
-    let mut ten_day_policy = retention_keep_policy_1d(now);
-    ten_day_policy.policy_id = "expire_10d_keep".into();
-    ten_day_policy.expire_after_secs = Some(10 * 86_400);
-    writer
-        .set_retention_policy(ten_day_policy)
-        .expect("set 10d policy");
-    writer
-        .query("DELETE USER 'alice'")
-        .expect("DELETE USER alice in case16");
-
-    writer
-        .apply_retention(None, None, Some(now))
-        .expect("direct run with 10d policy");
-
-    assert!(
-        store.exists(&old_key).unwrap(),
-        "case16: object must remain in bucket under 10-day policy"
-    );
-    assert_keep_and_alice_counts(&writer, 5, 0, "case16 server");
-
-    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
-    assert_keep_and_alice_counts(&reader, 5, 5, "case16 reader");
-    drop(reader);
-    drop(writer);
-
-    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
-    assert_keep_and_alice_counts(&reopened, 5, 0, "case16 reopen");
 }
 
 #[test]
@@ -6717,5 +6831,2713 @@ fn apply_retention_pinned_manifest_case19_single_server_migration_keeps_v1132_be
             expected_server_alice,
             &format!("case19 {label} reopen"),
         );
+    }
+}
+
+
+fn retention_keep_policy_10d(now: u64) -> trajectdb::storage::tiering::RetentionPolicy {
+    let mut p = retention_keep_policy_1d(now);
+    p.policy_id = "expire_10d_keep".into();
+    p.expire_after_secs = Some(10 * 86_400);
+    p
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case2_only_alice_purge_trace_and_integer_user42() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    // 2a: Only alice in the file (branch kept and branch dropped).
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "only-alice-dropped"
+        } else {
+            "only-alice-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-om-c2-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, false);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run on alice-only segment");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice");
+
+        if !drop_branch_first {
+            {
+                let _scope = ApplyLevelScope::enter(2);
+                writer
+                    .apply_retention(None, None, Some(now))
+                    .expect("level-2 run on pinned alice-only");
+            }
+            assert!(
+                store.exists(&old_key).unwrap(),
+                "case2 {label}: level-2 run must keep pinned alice-only object"
+            );
+            let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+            assert_eq!(
+                count_rows(&reader_l2, "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+                5,
+                "case2 {label}: level-2 reader must still see 5"
+            );
+            drop(reader_l2);
+        }
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run on alice-only under 10d policy");
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: expired must be 0: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: expired_spans must be 0: {rep:?}"
+        );
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old alice-only object must be gone"
+        );
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 0);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 0);
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 0);
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans"), 0);
+    }
+
+    // 2b: PURGE TRACE for each hidden trace of alice (branch kept and branch dropped).
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "purge-trace-dropped"
+        } else {
+            "purge-trace-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_partial_dir = TempDir::new(&format!("ret-om-c2-rp-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        let alice_traces: Vec<String> = writer
+            .query("SELECT DISTINCT trace_id FROM spans WHERE user_id = 'alice' ORDER BY trace_id")
+            .expect("query alice trace_ids")
+            .rows
+            .into_iter()
+            .map(|row| row[0].as_str().expect("trace_id str").to_string())
+            .collect();
+        assert_eq!(alice_traces.len(), 5);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run in purge-trace case");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+
+        // Purging only 4 of the 5 hidden traces must keep the bucket object intact.
+        for tid in &alice_traces[..4] {
+            writer
+                .query(&format!("PURGE TRACE '{tid}'"))
+                .expect("PURGE TRACE");
+        }
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("retention after 4/5 trace purges");
+        assert!(
+            store.exists(&old_key).unwrap(),
+            "case2 {label}: object must stay while 1 hidden trace is not purged"
+        );
+        let reader_partial = open_primary_reader(reader_partial_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_partial, 5, 5, &format!("case2 {label} partial"));
+        drop(reader_partial);
+
+        // Purging the 5th hidden trace lets APPLY RETENTION replace the bucket object.
+        writer
+            .query(&format!("PURGE TRACE '{}'", alice_traces[4]))
+            .expect("PURGE 5th TRACE");
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("retention after all 5 trace purges");
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+        assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old object must be gone after all hidden traces purged"
+        );
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case2 {label} server"));
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case2 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case2 {label} reopen"));
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_rr, 5, 0, &format!("case2 {label} reader reopen"));
+    }
+
+    // 2c: DELETE USER '42' on spans with empty user_id and integer attribute user.id = 42.
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "int42-dropped"
+        } else {
+            "int42-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-om-c2-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        let mut spans = make_user_spans(1, 5, old_ns, "keep");
+        for idx in 0..5u64 {
+            let mut sp = Span {
+                trace_id: TraceId::parse_flexible(&format!("{:032x}", 42_000 + idx))
+                    .expect("trace id"),
+                span_id: SpanId::parse_flexible(&format!("{:016x}", 42_000 + idx))
+                    .expect("span id"),
+                name: format!("int42-{idx}"),
+                user_id: String::new(),
+                start_ns: old_ns + 10_000 + idx * 1_000,
+                end_ns: old_ns + 10_500 + idx * 1_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("user.id".into(), JsonValue::Int(42));
+            spans.push(sp);
+        }
+        writer.ingest_spans(spans).expect("ingest keep + int42");
+        writer.flush().expect("flush into one file");
+        assert_eq!(
+            count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = ''"),
+            5,
+            "case2 {label}: integer user.id spans must keep empty user_id column"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let old_key = segs[0].object_key.clone();
+
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set 1d policy");
+        writer.query("CREATE BRANCH b").expect("create branch b");
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run hides int42 spans");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER '42'")
+            .expect("DELETE USER 42");
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("level-2 run in int42");
+        }
+        assert!(store.exists(&old_key).unwrap());
+        let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader_l2, "SELECT COUNT(*) FROM spans WHERE user_id = ''"),
+            5,
+            "case2 {label}: level-2 reader must still see 5 int42 spans"
+        );
+        drop(reader_l2);
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run in int42");
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+        assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old object must be gone after DELETE USER '42' + retention"
+        );
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 5);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 5);
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+    }
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case3_with_bob_waits_until_bob_also_erased() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case3-with-bob";
+    let writer_dir = TempDir::new("ret-om-c3-writer");
+    let reader1_dir = TempDir::new("ret-om-c3-reader1");
+    let reader2_dir = TempDir::new("ret-om-c3-reader2");
+    let reader3_dir = TempDir::new("ret-om-c3-reader3");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    let mut spans = make_user_spans(1, 5, old_ns, "keep");
+    spans.extend(make_user_spans(2, 5, old_ns + 10_000, "alice"));
+    spans.extend(make_user_spans(3, 5, old_ns + 20_000, "bob"));
+    writer.ingest_spans(spans).expect("ingest keep+alice+bob");
+    writer.flush().expect("flush into one file");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    let old_key = segs[0].object_key.clone();
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run hides alice and bob");
+    }
+    writer.flush().expect("flush after old run");
+
+    writer
+        .set_retention_policy(retention_keep_policy_10d(now))
+        .expect("set 10d policy");
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice");
+
+    let rep1 = writer
+        .apply_retention(None, None, Some(now))
+        .expect("retention while bob is still hidden and unerased");
+    assert_eq!(rep1.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        store.exists(&old_key).unwrap(),
+        "case3: bucket object must stay unchanged while bob is hidden and not erased"
+    );
+
+    let reader1 = open_primary_reader(reader1_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader1, 5, 5, "case3 reader before bob delete");
+    assert_eq!(count_rows(&reader1, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 5);
+    drop(reader1);
+
+    // Reopen before bob erasure to verify persistence of state.
+    drop(writer);
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&writer, 5, 0, "case3 reopen server before bob delete");
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+
+    // Now erase bob and run APPLY RETENTION again -> both alice and bob become 0 on readers!
+    writer
+        .query("DELETE USER 'bob'")
+        .expect("DELETE USER bob");
+    let rep2 = writer
+        .apply_retention(None, None, Some(now))
+        .expect("retention after both alice and bob erased");
+    assert_eq!(rep2.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(rep2.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        !store.exists(&old_key).unwrap(),
+        "case3: bucket object must be gone once bob is also erased"
+    );
+    assert_keep_and_alice_counts(&writer, 5, 0, "case3 server after bob delete");
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+
+    let reader2 = open_primary_reader(reader2_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader2, 5, 0, "case3 reader after bob delete");
+    assert_eq!(count_rows(&reader2, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+    drop(reader2);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case3 final reopen");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+    let reader3 = open_primary_reader(reader3_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader3, 5, 0, "case3 final reader");
+    assert_eq!(count_rows(&reader3, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case4_new_span_without_user_in_alice_trace() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case4-new-span-nouser";
+    let writer_dir = TempDir::new("ret-om-c4-writer");
+    let reader_dir = TempDir::new("ret-om-c4-reader");
+    let reader_reopen_dir = TempDir::new("ret-om-c4-reader-reopen");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    let mut spans = make_user_spans(1, 5, old_ns, "keep");
+    spans.extend(make_user_spans(2, 5, old_ns + 10_000, "alice"));
+    spans.extend(make_user_spans(3, 5, old_ns + 20_000, "bob"));
+    writer.ingest_spans(spans).expect("ingest keep+alice+bob");
+    writer.flush().expect("flush initial file");
+
+    let alice_trace_hex = writer
+        .query("SELECT trace_id FROM spans WHERE user_id = 'alice' LIMIT 1")
+        .expect("query alice trace")
+        .rows[0][0]
+        .as_str()
+        .expect("trace_id str")
+        .to_string();
+    let alice_trace = TraceId::parse_flexible(&alice_trace_hex).expect("parse alice trace");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    let old_key = segs[0].object_key.clone();
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run in case4");
+    }
+    writer.flush().expect("flush after old run");
+
+    // Write a new span of today WITHOUT a user into one of alice's traces.
+    writer
+        .ingest_spans(vec![Span {
+            trace_id: alice_trace,
+            span_id: SpanId::parse_flexible(&format!("{:016x}", 0x7777u64)).expect("span id"),
+            name: "today-nouser-in-alice-trace".into(),
+            user_id: String::new(),
+            start_ns: now,
+            end_ns: now + 500_000,
+            ..Default::default()
+        }])
+        .expect("ingest new span without user");
+    writer.flush().expect("flush new span without user");
+
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice");
+
+    let rep = writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct run in case4");
+    assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        !store.exists(&old_key).unwrap(),
+        "case4: old file must be replaced (alice erased by ledger, bob due by 1d policy)"
+    );
+
+    let assert_case4 = |db: &TrajectDb, stage: &str| {
+        assert_keep_and_alice_counts(db, 5, 0, stage);
+        assert_eq!(
+            count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"),
+            0,
+            "{stage}: bob count mismatch"
+        );
+        assert_eq!(
+            count_rows(
+                db,
+                &format!(
+                    "SELECT COUNT(*) FROM spans WHERE trace_id = '{alice_trace_hex}' AND user_id = ''"
+                )
+            ),
+            1,
+            "{stage}: new span without user in alice's trace must remain present"
+        );
+    };
+
+    assert_case4(&writer, "case4 server");
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_case4(&reader, "case4 reader");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_case4(&reopened, "case4 reopen");
+    let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, prefix);
+    assert_case4(&reader_rr, "case4 reader after reopen");
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case5_alice_rewritten_after_delete_same_file_kept() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::columnar_seg::ColumnarSegment;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case5-alice-after-delete";
+    let writer_dir = TempDir::new("ret-om-c5-writer");
+    let reader_dir = TempDir::new("ret-om-c5-reader");
+    let reader_reopen_dir = TempDir::new("ret-om-c5-reader-reopen");
+    let inspect_dir = TempDir::new("ret-om-c5-inspect");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    // Ingest keep (LSN before DELETE USER), run DELETE USER 'alice', then ingest 1 span of alice
+    // into the SAME memtable before FLUSH so min_lsn < erasure_lsn < max_lsn in one single file!
+    writer
+        .ingest_spans(make_user_spans(1, 5, old_ns, "keep"))
+        .expect("ingest keep before delete");
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice before alice rewrite");
+    writer
+        .ingest_spans(make_user_spans(2, 1, old_ns + 10_000, "alice"))
+        .expect("ingest 1 alice span after DELETE USER");
+    writer.flush().expect("flush into one file");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(
+        segs.len(),
+        1,
+        "case5: keep + rewritten alice must land in one single shared-manifest file"
+    );
+    let old_key = segs[0].object_key.clone();
+    let inspect_path = inspect_dir.path().join("inspect_case5.tseg");
+    fs::write(&inspect_path, store.get(&old_key).expect("read seg bytes")).expect("write inspect");
+    let inspected_seg = ColumnarSegment::open(&inspect_path).expect("open inspect seg");
+    assert!(
+        inspected_seg.zonemap.min_lsn < inspected_seg.zonemap.max_lsn,
+        "case5: segment must span min_lsn ({}) < erasure_lsn < max_lsn ({})",
+        inspected_seg.zonemap.min_lsn,
+        inspected_seg.zonemap.max_lsn
+    );
+    drop(inspected_seg);
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run hides rewritten alice span");
+    }
+    writer.flush().expect("flush after old run");
+
+    writer
+        .set_retention_policy(retention_keep_policy_10d(now))
+        .expect("set 10d policy");
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct run under 10d policy");
+
+    // Because max_lsn > erasure_lsn, the older DELETE USER 'alice' must NOT clear the newer span.
+    assert!(
+        store.exists(&old_key).unwrap(),
+        "case5: bucket object must remain because max_lsn exceeds the earlier DELETE USER LSN"
+    );
+    assert_keep_and_alice_counts(&writer, 5, 0, "case5 server");
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader, 5, 1, "case5 reader");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case5 reopen");
+    let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader_rr, 5, 1, "case5 reader after reopen");
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case6_case12_with_hidden_alice_in_child_file_two_runs() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let young_ns = now.saturating_sub(3_600 * 1_000_000_000);
+
+    for use_young_instead_of_rule in [false, true] {
+        let label = if use_young_instead_of_rule {
+            "young-root"
+        } else {
+            "rule-root"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case6-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c6-w-{label}"));
+        let reader1_dir = TempDir::new(&format!("ret-om-c6-r1-{label}"));
+        let reader2_dir = TempDir::new(&format!("ret-om-c6-r2-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c6-rr-{label}"));
+
+        let trace1 = TraceId::parse_flexible(&format!("{:032x}", 1u64)).expect("trace 1");
+        let trace1_hex = trace1.to_hex();
+
+        let (file1_entry, file2_key) = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let root_span = if use_young_instead_of_rule {
+                make_trace_span(1, 10, "", young_ns)
+            } else {
+                make_trace_span(1, 10, "keep", old_ns)
+            };
+            let sibling_ts = if use_young_instead_of_rule {
+                young_ns + 1_000
+            } else {
+                old_ns + 1_000
+            };
+            writer
+                .ingest_spans(vec![root_span, make_trace_span(2, 20, "keep", sibling_ts)])
+                .expect("ingest file1");
+            writer.flush().expect("flush file1");
+
+            // File 2 (child's file): child span of trace 1 (no user, 2 days old) + 5 alice spans.
+            let mut file2_spans = vec![make_trace_span(1, 11, "", old_ns + 2_000)];
+            file2_spans.extend(make_user_spans(50, 5, old_ns + 10_000, "alice"));
+            writer.ingest_spans(file2_spans).expect("ingest file2");
+            writer.flush().expect("flush file2");
+
+            writer
+                .set_retention_policy(retention_keep_policy_1d(now))
+                .expect("set 1d keep policy");
+            writer.query("CREATE BRANCH b").expect("create branch b");
+
+            // Old run while trace 1's root is still live: hides only alice's 5 rows in file2,
+            // keeping trace 1's child span live in file2!
+            {
+                let _scope = ApplyLevelScope::enter(2);
+                writer
+                    .apply_retention(None, None, Some(now))
+                    .expect("old run hides alice in child file");
+            }
+            writer.flush().expect("flush after old run");
+
+            assert_eq!(
+                count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+                0,
+                "case6 {label}: old run must hide alice in child file"
+            );
+            assert_eq!(
+                count_rows(
+                    &writer,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+                ),
+                2,
+                "case6 {label}: trace 1 must have 2 live spans before wrong mark on file1"
+            );
+
+            let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(store.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 2, "case6 {label}: expected 2 manifest segments");
+            (segs[0].clone(), segs[1].object_key.clone())
+        };
+
+        // Write wrong mark hiding trace 1's root span in file1 (as in Case 12).
+        write_wrong_mark_on_manifest_segment(writer_dir.path(), &store, &file1_entry, trace1);
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice");
+
+        // Run 1: living child of trace 1 fails the second-map test -> file2 stays in bucket and
+        // trace 1's child is soft-deleted locally.
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run 1 in case6");
+        assert!(
+            store.exists(&file1_entry.object_key).unwrap(),
+            "case6 {label} run 1: file1 must stay"
+        );
+        assert!(
+            store.exists(&file2_key).unwrap(),
+            "case6 {label} run 1: file2 must stay"
+        );
+        assert_eq!(
+            count_rows(
+                &writer,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            0,
+            "case6 {label} run 1 server: trace 1 child soft-deleted locally"
+        );
+        let reader1 = open_primary_reader(reader1_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader1,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} run 1 reader: trace 1 must keep 2 spans"
+        );
+        drop(reader1);
+
+        // Run 2: file2 now has 0 live rows (5 erased alice + 1 hidden child of trace 1 protected
+        // by file1's hidden root) -> file2 MUST STILL stay in bucket!
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run 2 in case6");
+        assert!(
+            store.exists(&file1_entry.object_key).unwrap(),
+            "case6 {label} run 2: file1 must still stay"
+        );
+        assert!(
+            store.exists(&file2_key).unwrap(),
+            "case6 {label} run 2: file2 must still stay"
+        );
+
+        let reader2 = open_primary_reader(reader2_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader2,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} run 2 reader: trace 1 must still keep 2 spans"
+        );
+        drop(reader2);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(
+            count_rows(
+                &reopened,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            0,
+            "case6 {label} reopen: trace 1 stays 0 on server"
+        );
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader_rr,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} reader after reopen: trace 1 must keep 2 spans"
+        );
+    }
+}
+
+#[test]
+fn compactor_preserves_listed_segments_after_ambiguous_manifest_commit() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/compact-ambig-already-exists";
+    let writer_dir = TempDir::new("compact-ambig-w");
+    let reader_dir = TempDir::new("compact-ambig-r");
+    let comp_dir = TempDir::new("compact-ambig-c");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    writer
+        .ingest_spans(make_spans(1, 5, base_ns))
+        .expect("ingest batch 1");
+    writer.flush().expect("flush batch 1");
+    writer
+        .ingest_spans(make_spans(2, 5, base_ns + 10_000))
+        .expect("ingest batch 2");
+    writer.flush().expect("flush batch 2");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let before = catalog
+        .load_latest()
+        .expect("load manifest before compaction")
+        .expect("manifest must exist");
+    assert_eq!(
+        before
+            .all_segments(store.as_ref())
+            .expect("all_segments")
+            .len(),
+        2,
+        "expected 2 segments before compaction"
+    );
+
+    // Mode 2: bucket writes the new manifest, answers Ok(false) ("already exists"),
+    // and fails the next manifest readback once.
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(2, Ordering::Release);
+    let compactor = StatelessCompactor::new(
+        "compactor-ambig-mode2",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor
+        .compact_once(8, 100_000)
+        .expect("compact_once must not fail on ambiguous Ok(false)");
+    assert!(
+        rep.cas_conflict && !rep.committed,
+        "ambiguous Ok(false) with failed readback should report cas_conflict without deleting artifacts"
+    );
+    assert_eq!(
+        hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+        0,
+        "mode 2 hook must have fired"
+    );
+    assert!(
+        !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+        "single failed manifest readback must have fired"
+    );
+
+    let gc_deleted = compactor
+        .gc_retired_segments(0)
+        .expect("gc_retired_segments(0)");
+    assert_eq!(
+        gc_deleted.len(),
+        2,
+        "both replaced input segments should be retired and deleted by GC"
+    );
+
+    let latest = catalog
+        .load_latest()
+        .expect("load manifest after GC")
+        .expect("manifest must exist after GC");
+    let live_segs = latest
+        .all_segments(store.as_ref())
+        .expect("load live segments");
+    assert_eq!(live_segs.len(), 1, "expected 1 compacted live segment");
+    assert!(
+        store
+            .exists(&live_segs[0].object_key)
+            .expect("exists live segment"),
+        "compacted segment listed on manifest must not be deleted"
+    );
+    let cat_root = latest
+        .catalog_v3_root_key
+        .as_deref()
+        .expect("compacted manifest must reference catalog_v3 root");
+    CatalogV3::open(Arc::clone(&store), cat_root, None, DEFAULT_MAX_CACHED_LEAVES)
+        .expect("catalog_v3 root listed on manifest must remain intact");
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+        10,
+        "reader must see all 10 compacted spans"
+    );
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+        10,
+        "restarted writer must see all 10 compacted spans"
+    );
+    drop(reopened);
+}
+
+#[test]
+fn flush_preserves_catalog_after_ambiguous_manifest_commit() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+
+    // Subcase A: 5 spans, mode 2 on first flush, two flushes, restart -> 5 spans, no error.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/flush-ambig-initial";
+        let writer_dir = TempDir::new("flush-ambig-a-w");
+        let reader_dir = TempDir::new("flush-ambig-a-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 5, base_ns))
+            .expect("ingest 5 spans");
+
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        writer
+            .flush()
+            .expect("first flush under mode 2 must preserve catalog_v3 and succeed");
+        assert_eq!(
+            hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+            0,
+            "mode 2 hook must have fired"
+        );
+        assert!(
+            !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+            "single failed manifest readback must have fired"
+        );
+        writer
+            .flush()
+            .expect("second flush after mode 2 must succeed");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let latest = catalog
+            .load_latest()
+            .expect("load latest")
+            .expect("manifest exists");
+        let cat_root = latest
+            .catalog_v3_root_key
+            .as_deref()
+            .expect("manifest must reference catalog_v3 root");
+        CatalogV3::open(Arc::clone(&store), cat_root, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("catalog_v3 root must open cleanly");
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+            5,
+            "reader must see 5 spans"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "restarted writer must see 5 spans"
+        );
+        drop(reopened);
+    }
+
+    // Subcase B: incremental CatalogV3 update (2 spans + 3 spans across two flushes with mode 2),
+    // followed by restart -> 5 spans, no error.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/flush-ambig-incremental";
+        let writer_dir = TempDir::new("flush-ambig-b-w");
+        let reader_dir = TempDir::new("flush-ambig-b-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 2, base_ns))
+            .expect("ingest 2 spans");
+        writer.flush().expect("seed flush");
+
+        writer
+            .ingest_spans(make_spans(2, 3, base_ns + 10_000))
+            .expect("ingest 3 spans");
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        writer
+            .flush()
+            .expect("incremental flush under mode 2 must preserve catalog_v3 and succeed");
+        assert_eq!(
+            hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+            0,
+            "mode 2 hook must have fired"
+        );
+        assert!(
+            !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+            "single failed manifest readback must have fired"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+            5,
+            "reader must see all 5 spans"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "restarted writer must see all 5 spans"
+        );
+        reopened
+            .flush()
+            .expect("post-restart flush must also succeed");
+        drop(reopened);
+    }
+}
+
+#[test]
+fn flush_retries_when_manifest_race_and_readback_fails_once() {
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/flush-race-readback-fail";
+    let writer_dir = TempDir::new("flush-race-w");
+    let reader_dir = TempDir::new("flush-race-r");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    writer
+        .ingest_spans(make_spans(1, 5, base_ns))
+        .expect("ingest seed batch");
+    writer.flush().expect("seed flush");
+
+    writer
+        .ingest_spans(make_spans(2, 5, base_ns + 10_000))
+        .expect("ingest second batch");
+
+    let raced = Arc::new(AtomicBool::new(false));
+    {
+        let raced_ref = Arc::clone(&raced);
+        let mem_ref = Arc::clone(&mem);
+        let hook_ref = Arc::clone(&hook_store);
+        let pfx = prefix.to_string();
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_key| {
+            if raced_ref.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+            let cat = ManifestCatalog::new(raw_store, &pfx);
+            let mut competing = cat
+                .load_latest()
+                .expect("load latest in race hook")
+                .expect("seed manifest must exist");
+            let next_ep = competing.epoch + 1;
+            competing.parent_epoch = competing.epoch;
+            competing.epoch = next_ep;
+            competing.writer_id = "other-writer".to_string();
+            competing.commit_nonce = "other-writer-nonce".to_string();
+            let wrote = mem_ref
+                .put_if_none_match(&cat.manifest_key(next_ep), &competing.to_json_bytes())
+                .expect("other writer takes epoch");
+            assert!(wrote, "competing writer must take the next epoch");
+            hook_ref
+                .fail_next_manifest_get_once
+                .store(true, Ordering::Release);
+        }));
+    }
+
+    writer
+        .flush()
+        .expect("flush must retry and succeed after lost race with single failed readback");
+    *hook_store.on_before_manifest_cas.lock().unwrap() = None;
+    assert!(raced.load(Ordering::Acquire), "race hook must have fired");
+    assert!(
+        !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+        "single failed readback must have been consumed"
+    );
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let latest = catalog
+        .load_latest()
+        .expect("load latest")
+        .expect("manifest exists");
+    assert!(
+        latest.epoch >= 3,
+        "expected manifest epoch >= 3 after competing epoch 2, got {}",
+        latest.epoch
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+        10,
+        "reader must see all 10 spans"
+    );
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+        10,
+        "restarted writer must see all 10 spans"
+    );
+    drop(reopened);
+}
+
+#[test]
+fn retention_preserves_listed_files_when_compactor_runs_during_ambiguous_check_read() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    // Align into two distinct hour buckets older than the 1-day default TTL.
+    let hour1_ns =
+        ((now.saturating_sub(2 * 86_400 * 1_000_000_000)) / hour_ns) * hour_ns + 1_000_000;
+    let hour2_ns = hour1_ns + hour_ns;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/ret-ambig-compact-in-check";
+    let writer_dir = TempDir::new("ret-ambig-comp-w");
+    let reader_dir = TempDir::new("ret-ambig-comp-r");
+    let comp_dir = TempDir::new("ret-ambig-comp-c");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+
+    // File 1 (hour 1): mixed keep + old (rewritten by retention -> S1').
+    let mut s1 = make_user_spans(1, 5, hour1_ns, "keep");
+    s1.extend(make_user_spans(2, 5, hour1_ns + 10_000, "old"));
+    writer.ingest_spans(s1).expect("ingest file 1");
+    writer.flush().expect("flush file 1");
+
+    // File 2 (hour 1): small keep-only file in the same hour as file 1 (untouched by retention)
+    // flushed contiguously so write-order-preserving compaction merges exactly S1' and S3.
+    let s3 = make_user_spans(5, 3, hour1_ns + 60_000_000_000, "keep");
+    writer.ingest_spans(s3).expect("ingest file 3");
+    writer.flush().expect("flush file 3");
+
+    // File 3 (hour 2): mixed keep + old (rewritten by retention -> S2').
+    let mut s2 = make_user_spans(3, 5, hour2_ns, "keep");
+    s2.extend(make_user_spans(4, 5, hour2_ns + 10_000, "old"));
+    writer.ingest_spans(s2).expect("ingest file 2");
+    writer.flush().expect("flush file 2");
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set retention policy");
+
+    // Mode 2 on retention's manifest CAS, and invoke `compact_once` from inside the failing
+    // check read so S1' + S3 (hour 1) merge into S_merged while S2' (hour 2) remains listed on v5.
+    let compacted_epoch = Arc::new(AtomicU64::new(0));
+    let compacted_retired = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let mem_ref = Arc::clone(&mem);
+        let pfx = prefix.to_string();
+        let cdir = comp_dir.path().to_path_buf();
+        let ep_ref = Arc::clone(&compacted_epoch);
+        let ret_ref = Arc::clone(&compacted_retired);
+        *hook_store.on_failing_manifest_get.lock().unwrap() = Some(Arc::new(move |_key| {
+            if ep_ref.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+            let compactor = StatelessCompactor::new(
+                "compactor-in-ret-check",
+                raw_store,
+                &pfx,
+                &cdir,
+                None,
+            )
+            .expect("create compactor");
+            let rep = compactor
+                .compact_once(8, 100_000)
+                .expect("compact_once inside failing check read");
+            assert!(
+                rep.committed,
+                "compactor must merge S1' and S3 inside failing check read: {rep:?}"
+            );
+            assert_eq!(
+                rep.input_segments, 2,
+                "expected compactor to merge exactly the 2 hour-1 files (S1' and S3)"
+            );
+            ep_ref.store(rep.new_epoch.expect("new_epoch"), Ordering::Release);
+            *ret_ref.lock().unwrap() = rep.retired_keys;
+        }));
+    }
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(2, Ordering::Release);
+
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("retention must recognize its landed manifest and preserve S2'");
+    *hook_store.on_failing_manifest_get.lock().unwrap() = None;
+
+    let comp_ep = compacted_epoch.load(Ordering::Acquire);
+    assert!(
+        comp_ep >= 5,
+        "compactor should have committed epoch >= 5 inside failing check read, got {comp_ep}"
+    );
+    assert_eq!(
+        compacted_retired.lock().unwrap().len(),
+        2,
+        "compactor should have retired S1' and S3"
+    );
+
+    // Every file of the newest manifest exists, and neither hint regressed behind comp_ep.
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let latest = catalog
+        .load_latest()
+        .expect("load latest manifest")
+        .expect("manifest must exist");
+    assert_eq!(
+        latest.epoch, comp_ep,
+        "newest list must remain at the compactor epoch without extra commits"
+    );
+    let latest_segs = latest.all_segments(store.as_ref()).expect("all_segments");
+    assert_eq!(
+        latest_segs.len(),
+        2,
+        "newest list should contain merged hour-1 file and kept hour-2 replacement S2'"
+    );
+    for seg in &latest_segs {
+        assert!(
+            mem.exists(&seg.object_key).expect("exists"),
+            "listed segment '{}' must exist in bucket",
+            seg.object_key
+        );
+    }
+    let root_key = latest
+        .catalog_v3_root_key
+        .as_deref()
+        .expect("newest manifest catalog_v3 root");
+    let cat_v3 = CatalogV3::open(Arc::clone(&store), root_key, None, DEFAULT_MAX_CACHED_LEAVES)
+        .expect("newest CatalogV3 must open cleanly");
+    assert_eq!(cat_v3.root().total_segments, 2);
+    let latest_hint: u64 = std::str::from_utf8(&mem.get(&catalog.latest_hint_key()).unwrap())
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        latest_hint >= comp_ep,
+        "_latest hint must never go back (got {latest_hint}, comp_ep {comp_ep})"
+    );
+    let cat_hint_raw = std::str::from_utf8(&mem.get(&CatalogV3::latest_hint_key(prefix)).unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        CatalogV3::parse_root_epoch_from_key(&cat_hint_raw),
+        Some(comp_ep),
+        "catalog_v3/_latest hint must never go back (got {cat_hint_raw})"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+        13
+    );
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+        0
+    );
+    drop(reader);
+    drop(writer);
+
+    // Restart must mount the newest list cleanly and show all 13 kept spans.
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+        13
+    );
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+        0
+    );
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 13);
+    drop(reopened);
+}
+
+#[test]
+fn flush_does_not_duplicate_spans_when_compactor_runs_during_ambiguous_check_read() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/flush-ambig-compact-in-check";
+    let writer_dir = TempDir::new("flush-ambig-comp-w");
+    let reader_dir = TempDir::new("flush-ambig-comp-r");
+    let comp_dir = TempDir::new("flush-ambig-comp-c");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    writer
+        .ingest_spans(make_spans(1, 5, base_ns))
+        .expect("ingest batch 1");
+    writer.flush().expect("flush batch 1");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let m1 = catalog.load_latest().unwrap().unwrap();
+    let s1_key = m1.all_segments(store.as_ref()).unwrap()[0]
+        .object_key
+        .clone();
+
+    writer
+        .ingest_spans(make_spans(2, 5, base_ns + 10_000))
+        .expect("ingest batch 2");
+
+    let compacted_epoch = Arc::new(AtomicU64::new(0));
+    let merged_input_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let mem_ref = Arc::clone(&mem);
+        let pfx = prefix.to_string();
+        let cdir = comp_dir.path().to_path_buf();
+        let ep_ref = Arc::clone(&compacted_epoch);
+        let keys_ref = Arc::clone(&merged_input_keys);
+        *hook_store.on_failing_manifest_get.lock().unwrap() = Some(Arc::new(move |_key| {
+            if ep_ref.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+            let compactor = StatelessCompactor::new(
+                "compactor-in-flush-check",
+                raw_store,
+                &pfx,
+                &cdir,
+                None,
+            )
+            .expect("create compactor");
+            let rep = compactor
+                .compact_once(8, 100_000)
+                .expect("compact_once inside failing check read");
+            assert!(rep.committed, "compactor must commit merged segment: {rep:?}");
+            assert_eq!(rep.input_segments, 2);
+            ep_ref.store(rep.new_epoch.expect("new_epoch"), Ordering::Release);
+            *keys_ref.lock().unwrap() = rep.retired_keys;
+        }));
+    }
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(2, Ordering::Release);
+
+    writer
+        .flush()
+        .expect("flush must recognize landed manifest instead of duplicating merged file");
+    *hook_store.on_failing_manifest_get.lock().unwrap() = None;
+
+    let comp_ep = compacted_epoch.load(Ordering::Acquire);
+    assert_eq!(comp_ep, 3, "compactor should commit epoch 3");
+    assert!(
+        !mem.exists(&catalog.manifest_key(4)).unwrap(),
+        "no redundant epoch 4 manifest should be created"
+    );
+
+    let retired = merged_input_keys.lock().unwrap().clone();
+    assert_eq!(retired.len(), 2);
+    let flushed_merged_key = retired
+        .iter()
+        .find(|k| **k != s1_key)
+        .expect("second flush segment key must be among compacted inputs")
+        .clone();
+
+    let latest = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(latest.epoch, 3);
+    let listed_keys: Vec<String> = latest
+        .all_segments(store.as_ref())
+        .unwrap()
+        .into_iter()
+        .map(|s| s.object_key)
+        .collect();
+    assert_eq!(listed_keys.len(), 1, "only the merged file should be listed");
+    assert!(
+        !listed_keys.contains(&flushed_merged_key),
+        "merged flush file '{flushed_merged_key}' must not be listed on newest manifest"
+    );
+    assert!(
+        mem.exists(&listed_keys[0]).unwrap(),
+        "merged segment must exist in bucket"
+    );
+    let root3 = latest.catalog_v3_root_key.as_deref().expect("v3 root");
+    let cat_v3 = CatalogV3::open(Arc::clone(&store), root3, None, DEFAULT_MAX_CACHED_LEAVES)
+        .expect("v3 CatalogV3 must open cleanly");
+    assert_eq!(cat_v3.root().total_segments, 1);
+
+    // count() on writer, reader, and after restart must equal total rows sent (10).
+    assert_eq!(
+        count_rows(&writer, "SELECT COUNT(*) FROM spans"),
+        10,
+        "writer count must equal rows sent"
+    );
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+        10,
+        "reader count must equal rows sent"
+    );
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+        10,
+        "restarted writer count must equal rows sent"
+    );
+    drop(reopened);
+}
+
+#[test]
+fn slow_manifest_put_from_round1_lands_after_round2_check_produces_single_list() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    // Subcase 1: Flush (append) where round 1's slow PUT lands only after round 2 has looked.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/slow-put-flush";
+        let writer_dir = TempDir::new("slow-put-flush-w");
+        let reader_dir = TempDir::new("slow-put-flush-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 5, old_ns))
+            .expect("ingest batch 1");
+        writer.flush().expect("flush batch 1");
+
+        writer
+            .ingest_spans(make_spans(2, 5, old_ns + 10_000))
+            .expect("ingest batch 2");
+        hook_store
+            .delay_next_manifest_put_mode2
+            .store(true, Ordering::Release);
+
+        writer
+            .flush()
+            .expect("flush must converge on round 1's delayed PUT");
+        assert!(
+            hook_store.delayed_put_landed.load(Ordering::Acquire),
+            "delayed round 1 PUT must have materialized"
+        );
+        assert!(
+            hook_store.delayed_put_seen_gets.load(Ordering::Acquire) >= 2,
+            "round 2 must have checked v2.json while still NotFound before slow PUT landed"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let latest = catalog.load_latest().unwrap().unwrap();
+        assert_eq!(latest.epoch, 2, "must produce strictly one new list (v2)");
+        assert!(
+            !mem.exists(&catalog.manifest_key(3)).unwrap(),
+            "must not write a second list v3"
+        );
+        for seg in latest.all_segments(store.as_ref()).unwrap() {
+            assert!(
+                mem.exists(&seg.object_key).unwrap(),
+                "listed segment '{}' must exist",
+                seg.object_key
+            );
+        }
+        let root2 = latest.catalog_v3_root_key.as_deref().expect("v2 catv3 root");
+        assert!(mem.exists(root2).unwrap(), "round 1 catalog_v3 root must exist");
+        let cat_v3 = CatalogV3::open(Arc::clone(&store), root2, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("round 1 CatalogV3 must open cleanly");
+        assert_eq!(cat_v3.root().total_segments, 2);
+        // Round 2's own epoch-2 CatalogV3 root must have been deleted on Taken, leaving only round 1's.
+        let epoch2_roots: Vec<String> = mem
+            .list(&format!("{prefix}/catalog_v3/"))
+            .unwrap()
+            .into_iter()
+            .filter(|k| CatalogV3::parse_root_epoch_from_key(k) == Some(2))
+            .collect();
+        assert_eq!(
+            epoch2_roots,
+            vec![root2.to_string()],
+            "round 2 must delete only its own epoch-2 catalog root, keeping round 1's"
+        );
+        let latest_hint = std::str::from_utf8(&mem.get(&catalog.latest_hint_key()).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(latest_hint, "2");
+        let cat_hint = std::str::from_utf8(&mem.get(&CatalogV3::latest_hint_key(prefix)).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(cat_hint, root2);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 10);
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 10);
+        drop(reopened);
+    }
+
+    // Subcase 2: Retention (replace) where round 1's slow PUT lands only after round 2 has looked.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/slow-put-retention";
+        let writer_dir = TempDir::new("slow-put-ret-w");
+        let reader_dir = TempDir::new("slow-put-ret-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut spans = make_user_spans(1, 5, old_ns, "keep");
+        spans.extend(make_user_spans(2, 5, old_ns + 10_000, "old"));
+        writer.ingest_spans(spans).expect("ingest");
+        writer.flush().expect("flush");
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set retention policy");
+
+        hook_store
+            .delay_next_manifest_put_mode2
+            .store(true, Ordering::Release);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("retention must converge on round 1's delayed PUT");
+        assert!(hook_store.delayed_put_landed.load(Ordering::Acquire));
+        assert!(hook_store.delayed_put_seen_gets.load(Ordering::Acquire) >= 2);
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let latest = catalog.load_latest().unwrap().unwrap();
+        assert_eq!(latest.epoch, 2, "retention must produce strictly one new list (v2)");
+        assert!(
+            !mem.exists(&catalog.manifest_key(3)).unwrap(),
+            "retention must not write a second list v3"
+        );
+        let segs = latest.all_segments(store.as_ref()).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert!(mem.exists(&segs[0].object_key).unwrap());
+        let root2 = latest.catalog_v3_root_key.as_deref().expect("v2 catv3 root");
+        CatalogV3::open(Arc::clone(&store), root2, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("round 1 CatalogV3 must open cleanly");
+        let epoch2_roots: Vec<String> = mem
+            .list(&format!("{prefix}/catalog_v3/"))
+            .unwrap()
+            .into_iter()
+            .filter(|k| CatalogV3::parse_root_epoch_from_key(k) == Some(2))
+            .collect();
+        assert_eq!(epoch2_roots, vec![root2.to_string()]);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reopened);
+    }
+}
+
+#[test]
+fn ambiguous_check_read_fails_forever_returns_error_and_deletes_nothing() {
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let hour1_ns =
+        ((now.saturating_sub(2 * 86_400 * 1_000_000_000)) / hour_ns) * hour_ns + 1_000_000;
+    let hour2_ns = hour1_ns + hour_ns;
+
+    // Subcase A: Retention with 2 hour-separated files + 3rd small file + mode 2 + compactor
+    // during check read, where v4.json check read fails FOREVER -> must return Storage error
+    // (never ListChanged!) and delete NOTHING.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/check-read-forever-ret-compact";
+        let writer_dir = TempDir::new("forever-ret-comp-w");
+        let reader_dir = TempDir::new("forever-ret-comp-r");
+        let comp_dir = TempDir::new("forever-ret-comp-c");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut s1 = make_user_spans(1, 5, hour1_ns, "keep");
+        s1.extend(make_user_spans(2, 5, hour1_ns + 10_000, "old"));
+        writer.ingest_spans(s1).expect("ingest file 1");
+        writer.flush().expect("flush file 1");
+
+        let mut s2 = make_user_spans(3, 5, hour2_ns, "keep");
+        s2.extend(make_user_spans(4, 5, hour2_ns + 10_000, "old"));
+        writer.ingest_spans(s2).expect("ingest file 2");
+        writer.flush().expect("flush file 2");
+
+        let s3 = make_user_spans(5, 3, hour1_ns + 60_000_000_000, "keep");
+        writer.ingest_spans(s3).expect("ingest file 3");
+        writer.flush().expect("flush file 3");
+
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set retention policy");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let target_v4 = catalog.manifest_key(4);
+        let compacted = Arc::new(AtomicBool::new(false));
+        {
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            let cdir = comp_dir.path().to_path_buf();
+            let comp_ref = Arc::clone(&compacted);
+            *hook_store.on_failing_manifest_get.lock().unwrap() = Some(Arc::new(move |_key| {
+                if comp_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+                let compactor = StatelessCompactor::new(
+                    "compactor-forever-err",
+                    raw_store,
+                    &pfx,
+                    &cdir,
+                    None,
+                )
+                .expect("create compactor");
+                let rep = compactor
+                    .compact_once(8, 100_000)
+                    .expect("compact_once on v4");
+                assert!(rep.committed, "compactor must advance list to v5");
+            }));
+        }
+        hook_store.deleted_keys.lock().unwrap().clear();
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = Some(target_v4);
+
+        let err = writer
+            .apply_retention(None, None, Some(now))
+            .expect_err("persistent check-read failure must return an error");
+        *hook_store.on_failing_manifest_get.lock().unwrap() = None;
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = None;
+
+        assert!(compacted.load(Ordering::Acquire));
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "expected Storage error, got {err:?}"
+        );
+        assert!(
+            hook_store.deleted_keys.lock().unwrap().is_empty(),
+            "nothing may be deleted when check read fails forever: {:?}",
+            hook_store.deleted_keys.lock().unwrap()
+        );
+
+        // Newest list (v5) is completely intact and readable once read failure clears.
+        let latest = catalog.load_latest().unwrap().unwrap();
+        assert_eq!(latest.epoch, 5);
+        for seg in latest.all_segments(store.as_ref()).unwrap() {
+            assert!(
+                mem.exists(&seg.object_key).unwrap(),
+                "listed segment '{}' must still exist",
+                seg.object_key
+            );
+        }
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            13
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reader);
+        drop(writer);
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            13
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reopened);
+    }
+
+    // Subcase B: Persistent check-read failure across all manifest reads (no compactor) for both
+    // flush and retention -> returns error and deletes NOTHING in the bucket.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/check-read-forever-flush-and-ret";
+        let writer_dir = TempDir::new("forever-basic-w");
+        let reader_dir = TempDir::new("forever-basic-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut s1 = make_user_spans(1, 5, hour1_ns, "keep");
+        s1.extend(make_user_spans(2, 5, hour1_ns + 10_000, "old"));
+        writer.ingest_spans(s1).expect("ingest seed");
+        writer.flush().expect("seed flush");
+
+        // Flush with mode 2 + check reads failing forever.
+        writer
+            .ingest_spans(make_user_spans(3, 4, hour1_ns + 20_000, "keep"))
+            .expect("ingest second batch");
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        hook_store.deleted_keys.lock().unwrap().clear();
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = Some(catalog.manifest_key(2));
+
+        let flush_err = writer
+            .flush()
+            .expect_err("flush with check read failing forever must return error");
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = None;
+        let _ = flush_err;
+        assert!(
+            hook_store.deleted_keys.lock().unwrap().is_empty(),
+            "flush must delete nothing when check read fails forever: {:?}",
+            hook_store.deleted_keys.lock().unwrap()
+        );
+
+        // Verify v2 and every listed segment + CatalogV3 remain intact and readable.
+        let m2 = catalog.load_latest().unwrap().unwrap();
+        assert_eq!(m2.epoch, 2);
+        for seg in m2.all_segments(store.as_ref()).unwrap() {
+            assert!(mem.exists(&seg.object_key).unwrap());
+        }
+        let flush_reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&flush_reader, "SELECT COUNT(*) FROM spans"),
+            14,
+            "reader must see all 14 spans from landed v2 after persistent flush check-read error"
+        );
+        drop(flush_reader);
+        drop(writer);
+    }
+
+    // Subcase C: Retention with check read failing forever (no compactor) -> returns Storage error
+    // and deletes NOTHING in the bucket; once check reads recover, reader and restart see kept spans.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/check-read-forever-ret-only";
+        let writer_dir = TempDir::new("forever-ret-only-w");
+        let reader_dir = TempDir::new("forever-ret-only-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut s1 = make_user_spans(1, 5, hour1_ns, "keep");
+        s1.extend(make_user_spans(2, 5, hour1_ns + 10_000, "old"));
+        writer.ingest_spans(s1).expect("ingest seed");
+        writer.flush().expect("seed flush");
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set retention policy");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        hook_store.deleted_keys.lock().unwrap().clear();
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = Some(catalog.manifest_key(2));
+
+        let ret_err = writer
+            .apply_retention(None, None, Some(now))
+            .expect_err("retention with check read failing forever must return error");
+        *hook_store.fail_manifest_get_forever_key.lock().unwrap() = None;
+        assert!(
+            matches!(ret_err, DbError::Storage(_)),
+            "expected Storage error from retention, got {ret_err:?}"
+        );
+        assert!(
+            hook_store.deleted_keys.lock().unwrap().is_empty(),
+            "retention must delete nothing when check read fails forever: {:?}",
+            hook_store.deleted_keys.lock().unwrap()
+        );
+
+        let m2 = catalog.load_latest().unwrap().unwrap();
+        assert_eq!(m2.epoch, 2);
+        for seg in m2.all_segments(store.as_ref()).unwrap() {
+            assert!(mem.exists(&seg.object_key).unwrap());
+        }
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reader);
+        drop(writer);
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"),
+            5
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            0
+        );
+        drop(reopened);
+    }
+}
+
+
+fn encode_waiting_gdpr_user_payload(ver: u64, user_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + 8 + user_id.len());
+    out.extend_from_slice(b"V2\0");
+    out.extend_from_slice(&ver.to_le_bytes());
+    out.extend_from_slice(user_id.as_bytes());
+    out
+}
+
+/// Test 4 of lost-answer-deletes-listed-files.md on an `--object-store-primary` start:
+/// mode 1 (manifest written, write returns error, next readback fails once) must delete nothing
+/// in the bucket, preserve the replacement file with `b`'s 5 spans, and on the next start yield
+/// `a` = 0, `b` = 5 with the retired old file (and its `.tidx`) deleted.
+#[test]
+fn waiting_erasure_osp_mode1_preserves_uploaded_file_and_recovers() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test4-mode1";
+    let writer_dir = TempDir::new("we-osp-t4-w");
+    let reader_dir = TempDir::new("we-osp-t4-r");
+
+    // 1. One file holds 5 spans of `a` and 5 spans of `b`.
+    let old_key = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut spans = make_user_spans(1, 5, base_ns, "a");
+        spans.extend(make_user_spans(2, 5, base_ns + 10_000, "b"));
+        writer.ingest_spans(spans).expect("ingest a + b");
+        writer.flush().expect("flush initial segment");
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        segs[0].object_key.clone()
+    };
+
+    // 2. Detached open notes the waiting erasure of `a` (as in e2e_v110_gdpr_cold_attach_lww:388).
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        drop(detached);
+    }
+
+    // 3. Start with --object-store-primary under mode 1 (written, error, one failed check):
+    //    returns Err, deletes NOTHING in the bucket, keeps the uploaded file with `b` and note.
+    hook_store.deleted_keys.lock().unwrap().clear();
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(1, Ordering::Release);
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    let first_err = TrajectDb::open(primary_cfg.clone())
+        .err()
+        .expect("mode 1 start must return an error");
+    assert!(
+        matches!(first_err, DbError::Io(_) | DbError::Storage(_)),
+        "expected Io/Storage error on mode 1, got {first_err:?}"
+    );
+    assert!(
+        hook_store.deleted_keys.lock().unwrap().is_empty(),
+        "mode 1 list-write error must delete nothing in the bucket: {:?}",
+        hook_store.deleted_keys.lock().unwrap()
+    );
+    assert!(
+        writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "note must remain after mode 1 error"
+    );
+
+    // 4. Start again cleanly: recovers with `a` = 0, `b` = 5, old file gone, note gone!
+    let reopened = TrajectDb::open(primary_cfg.clone()).expect("second start must succeed");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "note must be removed after recovery"
+    );
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 5);
+    assert!(
+        !mem.exists(&old_key).unwrap(),
+        "retired old file '{old_key}' must be deleted before removing the note"
+    );
+    assert!(
+        !mem.exists(&tidx_key_for_segment_key(&old_key)).unwrap(),
+        "retired old .tidx must be deleted"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reader);
+    drop(reopened);
+
+    let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+    assert_eq!(count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(third);
+}
+
+/// Test 5 of lost-answer-deletes-listed-files.md on an `--object-store-primary` start:
+/// when a hook runs `compact_once` before the list write, `apply_waiting_erasures` retries
+/// `ListChanged` cleanly with NO error, leaving `a` = 0 and `b` = 5 (each once) with old files gone.
+#[test]
+fn waiting_erasure_osp_compactor_before_list_write_succeeds() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test5-compact-hook";
+    let writer_dir = TempDir::new("we-osp-t5-w");
+    let reader_dir = TempDir::new("we-osp-t5-r");
+    let comp_dir = TempDir::new("we-osp-t5-c");
+
+    // Seed two files in the same hour totaling 5 spans of `a` and 5 spans of `b`.
+    let old_keys = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+        batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+        writer.ingest_spans(batch1).expect("ingest batch 1");
+        writer.flush().expect("flush batch 1");
+
+        let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+        batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+        writer.ingest_spans(batch2).expect("ingest batch 2");
+        writer.flush().expect("flush batch 2");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 2);
+        segs.into_iter().map(|s| s.object_key).collect::<Vec<_>>()
+    };
+
+    // Detached open notes the waiting erasure of `a`.
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        drop(detached);
+    }
+
+    // Hook runs `compact_once` before the first list write.
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    {
+        let fired = Arc::clone(&hook_fired);
+        let mem_ref = Arc::clone(&mem);
+        let pfx = prefix.to_string();
+        let cdir = comp_dir.path().to_path_buf();
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+            if !fired.swap(true, Ordering::AcqRel) {
+                let raw: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+                let comp =
+                    StatelessCompactor::new("comp-t5", raw, &pfx, &cdir, None).expect("compactor");
+                let rep = comp
+                    .compact_once(8, 250_000)
+                    .expect("compact_once before list write");
+                assert!(rep.committed, "compactor merge must commit");
+            }
+        }));
+    }
+
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    // On `--object-store-primary`, the merge by the compactor gives NO error!
+    let db = TrajectDb::open(primary_cfg.clone())
+        .expect("compactor merge before list write must succeed without error");
+    *hook_store.on_before_manifest_cas.lock().unwrap() = None;
+    assert!(hook_fired.load(Ordering::Acquire), "compact_once hook must have fired");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists()
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(
+        count_rows(&db, "SELECT COUNT(DISTINCT span_id) FROM spans WHERE user_id = 'b'"),
+        5
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans"), 5);
+    for old_k in &old_keys {
+        assert!(!mem.exists(old_k).unwrap(), "old retired key '{old_k}' must be deleted");
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+            "old retired .tidx for '{old_k}' must be deleted"
+        );
+    }
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reader);
+    drop(db);
+
+    let reopened = TrajectDb::open(primary_cfg).expect("reopen must stay clean");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reopened);
+}
+
+/// Test 6 of lost-answer-deletes-listed-files.md:
+/// compactor merges the old files (leaving old files in `retired_segments` without GC), and a
+/// detached start without the bucket notes the waiting erasure and flushes a span so the WAL
+/// purge record is skipped; starting with `--object-store-primary` yields `a` = 0, `b` = 5
+/// (plus the flushed span), and deletes both the merged file and the retired old files.
+#[test]
+fn waiting_erasure_osp_compacted_and_detached_flush_skips_wal_record() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test6-compacted-skip-wal";
+    let writer_dir = TempDir::new("we-osp-t6-w");
+    let reader_dir = TempDir::new("we-osp-t6-r");
+    let comp_dir = TempDir::new("we-osp-t6-c");
+
+    // 1. Flush two files totaling 5 spans of `a` and 5 spans of `b`, then fail reads and run
+    //    `delete_user_data("a")` so the purge is logged in WAL before failing.
+    let old_keys = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+        batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+        writer.ingest_spans(batch1).expect("ingest batch 1");
+        writer.flush().expect("flush batch 1");
+
+        let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+        batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+        writer.ingest_spans(batch2).expect("ingest batch 2");
+        writer.flush().expect("flush batch 2");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let keys: Vec<String> = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(keys.len(), 2);
+
+        hook_store.fail_get_io.store(true, Ordering::Release);
+        assert!(
+            writer.delete_user_data("a").is_err(),
+            "delete_user_data must fail when cold reads fail"
+        );
+        keys
+    };
+
+    // 2. Start without the bucket: persists waiting erasure note and flushes a span so
+    //    local MANIFEST flushed_lsn moves past the WAL purge record (skipping it on next replay).
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        detached
+            .ingest_spans(make_user_spans(9, 1, base_ns + 90_000, "c"))
+            .expect("ingest post-purge span");
+        detached.flush().expect("flush post-purge span");
+        drop(detached);
+    }
+
+    // 3. Compactor merges the two old files into M (without GC, so old files stay in bucket
+    //    and are named in `retired_segments`).
+    hook_store.fail_get_io.store(false, Ordering::Release);
+    let raw_comp_store: Arc<dyn ObjectStore> = Arc::clone(&mem) as Arc<dyn ObjectStore>;
+    let comp = StatelessCompactor::new("comp-t6", raw_comp_store, prefix, comp_dir.path(), None)
+        .expect("compactor");
+    let rep = comp.compact_once(8, 250_000).expect("compact_once");
+    assert!(rep.committed, "compactor must commit merged file");
+    let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+    let merged_key = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(mem.as_ref())
+        .unwrap()[0]
+        .object_key
+        .clone();
+    for k in &old_keys {
+        assert!(mem.exists(k).unwrap(), "old retired key '{k}' still exists before start");
+    }
+
+    // 4. Start with --object-store-primary: cleans M, deletes M AND the retired old files!
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    let db = TrajectDb::open(primary_cfg.clone()).expect("primary open must succeed");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists()
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    assert!(
+        !mem.exists(&merged_key).unwrap(),
+        "unpurged merged file '{merged_key}' must be deleted"
+    );
+    for old_k in &old_keys {
+        assert!(
+            !mem.exists(old_k).unwrap(),
+            "old retired file '{old_k}' must be deleted before removing the note"
+        );
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+            "old retired .tidx for '{old_k}' must be deleted"
+        );
+    }
+
+    db.flush().expect("publish post-purge span");
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    drop(reader);
+    drop(db);
+
+    let reopened = TrajectDb::open(primary_cfg).expect("second start must stay clean");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    drop(reopened);
+}
+
+/// Non-primary cold-store attach (both startup with `--object-store` without
+/// `--object-store-primary` and runtime `attach_cold_object_store`) under an ambiguous
+/// manifest commit error (mode 1: manifest written, write returns error, next readback fails
+/// once) must preserve uploaded bucket objects and clean up only local staging files, so the
+/// subsequent `--object-store-primary` start recovers cleanly with `a` = 0 and `b` = 5.
+#[test]
+fn cold_attach_mode1_preserves_uploaded_file_and_recovers_on_primary_start() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    for (label, use_runtime_attach) in [
+        ("open_cold_store", false),
+        ("attach_cold_object_store", true),
+    ] {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = format!("cold-attach-lost-answer/test4-{label}");
+        let writer_dir = TempDir::new(&format!("ca-t4-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ca-t4-r-{label}"));
+
+        // 1. One file holds 5 spans of `a` and 5 spans of `b`.
+        let old_key = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let mut spans = make_user_spans(1, 5, base_ns, "a");
+            spans.extend(make_user_spans(2, 5, base_ns + 10_000, "b"));
+            writer.ingest_spans(spans).expect("ingest a + b");
+            writer.flush().expect("flush initial segment");
+            let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(mem.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 1);
+            segs[0].object_key.clone()
+        };
+
+        // 2. Detached open records the waiting erasure of `a`.
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+
+        // 3. First attach/start WITHOUT `--object-store-primary` under mode 1 (manifest written,
+        //    write returns error, next readback fails once): returns Err, deletes NOTHING in the
+        //    bucket, removes local temp staging files, and preserves the uploaded file with `b`.
+        hook_store.deleted_keys.lock().unwrap().clear();
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(1, Ordering::Release);
+        let first_err = if use_runtime_attach {
+            let err = detached
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("mode 1 attach_cold_object_store must return an error");
+            drop(detached);
+            err
+        } else {
+            drop(detached);
+            let mut cold_cfg = DbConfig::new(writer_dir.path());
+            cold_cfg.cold_store = Some(Arc::clone(&store));
+            cold_cfg.object_store_primary = false;
+            cold_cfg.auto_sketch_embeddings = false;
+            cold_cfg.auto_tenant_compaction.enabled = false;
+            TrajectDb::open(cold_cfg)
+                .err()
+                .expect("mode 1 cold-store start must return an error")
+        };
+
+        assert!(
+            matches!(first_err, DbError::Io(_) | DbError::Storage(_)),
+            "{label}: expected Io/Storage error on mode 1, got {first_err:?}"
+        );
+        assert!(
+            hook_store.deleted_keys.lock().unwrap().is_empty(),
+            "{label}: mode 1 manifest commit error must delete nothing in bucket: {:?}",
+            hook_store.deleted_keys.lock().unwrap()
+        );
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must remain after mode 1 error"
+        );
+        let stray_local_tseg: Vec<_> = std::fs::read_dir(writer_dir.path().join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+            .collect();
+        assert!(
+            stray_local_tseg.is_empty(),
+            "{label}: local staging .tseg files must be removed on mode 1 error: {stray_local_tseg:?}"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+        let m2 = catalog
+            .load_latest()
+            .unwrap()
+            .expect("v2 manifest must have landed in bucket");
+        assert_eq!(m2.epoch, 2, "{label}: mode 1 write must have landed at epoch 2");
+        let m2_segs = m2.all_segments(mem.as_ref()).unwrap();
+        assert_eq!(m2_segs.len(), 1);
+        let new_key = &m2_segs[0].object_key;
+        assert_ne!(new_key, &old_key);
+        assert!(
+            mem.exists(new_key).unwrap(),
+            "{label}: listed replacement '{new_key}' must remain in bucket"
+        );
+        assert!(
+            mem.exists(&tidx_key_for_segment_key(new_key)).unwrap(),
+            "{label}: listed replacement .tidx must remain in bucket"
+        );
+
+        // 4. Second start WITH `--object-store-primary`: recovers with `a` = 0, `b` = 5,
+        //    no NotFound error, old retired file deleted, and ledger removed.
+        let mut primary_cfg =
+            DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        primary_cfg.cold_store = Some(Arc::clone(&store));
+        primary_cfg.object_store_primary = true;
+        primary_cfg.object_store_prefix = prefix.clone();
+        primary_cfg.auto_sketch_embeddings = false;
+        primary_cfg.auto_tenant_compaction.enabled = false;
+
+        let reopened = TrajectDb::open(primary_cfg.clone())
+            .expect("second start with --object-store-primary must succeed");
+        assert!(
+            !writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must be removed after primary recovery"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0,
+            "{label}: user a must have 0 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5,
+            "{label}: user b must have 5 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "{label}: total spans must be 5"
+        );
+        assert!(
+            !mem.exists(&old_key).unwrap(),
+            "{label}: retired old file '{old_key}' must be deleted"
+        );
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(&old_key)).unwrap(),
+            "{label}: retired old .tidx must be deleted"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(reader);
+        drop(reopened);
+
+        let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(third);
+    }
+}
+
+/// Non-primary cold-store attach (both startup with `--object-store` without
+/// `--object-store-primary` and runtime `attach_cold_object_store`) when a concurrent
+/// `compact_once` replaces the segment before the manifest CAS write must see `ListChanged`
+/// (`require_listed = true`), delete its own unreferenced uploads, and return an error without
+/// double-counting `b`; the subsequent `--object-store-primary` start finishes with `a` = 0 and
+/// `b` = 5.
+#[test]
+fn cold_attach_compactor_before_list_write_cleans_upload_and_recovers_on_primary_start() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    for (label, use_runtime_attach) in [
+        ("open_cold_store", false),
+        ("attach_cold_object_store", true),
+    ] {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = format!("cold-attach-lost-answer/test5-{label}");
+        let writer_dir = TempDir::new(&format!("ca-t5-w-{label}"));
+        let reader_dir = TempDir::new(&format!("ca-t5-r-{label}"));
+        let comp_dir = TempDir::new(&format!("ca-t5-c-{label}"));
+
+        // 1. Seed two files in the same hour totaling 5 spans of `a` and 5 spans of `b`.
+        let old_keys = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+            batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+            writer.ingest_spans(batch1).expect("ingest batch 1");
+            writer.flush().expect("flush batch 1");
+
+            let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+            batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+            writer.ingest_spans(batch2).expect("ingest batch 2");
+            writer.flush().expect("flush batch 2");
+
+            let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(mem.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 2);
+            segs.into_iter().map(|s| s.object_key).collect::<Vec<_>>()
+        };
+
+        // 2. Detached open records the waiting erasure of `a`.
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+
+        // 3. Hook runs `compact_once` before the first manifest CAS write.
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        {
+            let fired = Arc::clone(&hook_fired);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.clone();
+            let cdir = comp_dir.path().to_path_buf();
+            *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+                if !fired.swap(true, Ordering::AcqRel) {
+                    let raw: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+                    let comp = StatelessCompactor::new("comp-ca-t5", raw, &pfx, &cdir, None)
+                        .expect("compactor");
+                    let rep = comp
+                        .compact_once(8, 250_000)
+                        .expect("compact_once before list write");
+                    assert!(rep.committed, "compactor merge must commit");
+                }
+            }));
+        }
+        hook_store.deleted_keys.lock().unwrap().clear();
+
+        // 4. First attach/start WITHOUT `--object-store-primary`: must detect ListChanged,
+        //    delete its own unreferenced uploads, and return an error.
+        let first_err = if use_runtime_attach {
+            let err = detached
+                .attach_cold_object_store(Arc::clone(&store))
+                .expect_err("list-changed attach_cold_object_store must return an error");
+            drop(detached);
+            err
+        } else {
+            drop(detached);
+            let mut cold_cfg = DbConfig::new(writer_dir.path());
+            cold_cfg.cold_store = Some(Arc::clone(&store));
+            cold_cfg.object_store_primary = false;
+            cold_cfg.auto_sketch_embeddings = false;
+            cold_cfg.auto_tenant_compaction.enabled = false;
+            TrajectDb::open(cold_cfg)
+                .err()
+                .expect("list-changed cold-store start must return an error")
+        };
+        *hook_store.on_before_manifest_cas.lock().unwrap() = None;
+
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "{label}: compact_once hook must have fired"
+        );
+        assert!(
+            matches!(first_err, DbError::Storage(_)),
+            "{label}: expected Storage error on list change, got {first_err:?}"
+        );
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{label}: waiting erasure ledger must remain after list-changed error"
+        );
+        let stray_local_tseg: Vec<_> = std::fs::read_dir(writer_dir.path().join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tseg"))
+            .collect();
+        assert!(
+            stray_local_tseg.is_empty(),
+            "{label}: local staging .tseg files must be removed on list change: {stray_local_tseg:?}"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, &prefix);
+        let m3 = catalog
+            .load_latest()
+            .unwrap()
+            .expect("compactor manifest v3 must exist");
+        assert_eq!(
+            m3.epoch, 3,
+            "{label}: failed cold attach must not commit a fourth manifest epoch"
+        );
+        let m3_segs = m3.all_segments(mem.as_ref()).unwrap();
+        assert_eq!(m3_segs.len(), 1);
+        let merged_key = m3_segs[0].object_key.clone();
+
+        // Confirm the failed attempt deleted its own uploaded `.tseg` and `.tidx` on ListChanged
+        // and left no orphaned uploads under `{prefix}/segments/`.
+        let seg_prefix = format!("{prefix}/segments/");
+        let deleted_snapshot = hook_store.deleted_keys.lock().unwrap().clone();
+        let deleted_attempt_tsegs: Vec<&String> = deleted_snapshot
+            .iter()
+            .filter(|k| {
+                k.starts_with(&seg_prefix)
+                    && k.ends_with(".tseg")
+                    && !old_keys.contains(k)
+                    && *k != &merged_key
+            })
+            .collect();
+        assert_eq!(
+            deleted_attempt_tsegs.len(),
+            1,
+            "{label}: expected exactly one unreferenced upload .tseg deleted on ListChanged, deleted={deleted_snapshot:?}"
+        );
+        let deleted_tseg = deleted_attempt_tsegs[0];
+        let deleted_tidx = tidx_key_for_segment_key(deleted_tseg);
+        assert!(
+            deleted_snapshot.contains(&deleted_tidx),
+            "{label}: expected matching upload .tidx '{deleted_tidx}' deleted on ListChanged, deleted={deleted_snapshot:?}"
+        );
+        assert!(!mem.exists(deleted_tseg).unwrap());
+        assert!(!mem.exists(&deleted_tidx).unwrap());
+        let remaining_tsegs: Vec<String> = mem
+            .list(&seg_prefix)
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.ends_with(".tseg"))
+            .collect();
+        assert_eq!(
+            remaining_tsegs.len(),
+            3,
+            "{label}: only old_keys (2) + merged_key (1) should remain under {seg_prefix}: {remaining_tsegs:?}"
+        );
+
+        // 5. Second start WITH `--object-store-primary`: cleans the compacted segment with
+        //    `a` = 0 and `b` = 5 (each once, no double count), and deletes old/merged files.
+        let mut primary_cfg =
+            DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        primary_cfg.cold_store = Some(Arc::clone(&store));
+        primary_cfg.object_store_primary = true;
+        primary_cfg.object_store_prefix = prefix.clone();
+        primary_cfg.auto_sketch_embeddings = false;
+        primary_cfg.auto_tenant_compaction.enabled = false;
+
+        let reopened = TrajectDb::open(primary_cfg.clone())
+            .expect("second start with --object-store-primary must succeed");
+        assert!(
+            !writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0,
+            "{label}: user a must have 0 spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5,
+            "{label}: user b must have 5 spans"
+        );
+        assert_eq!(
+            count_rows(
+                &reopened,
+                "SELECT COUNT(DISTINCT span_id) FROM spans WHERE user_id = 'b'"
+            ),
+            5,
+            "{label}: user b must have 5 distinct spans"
+        );
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "{label}: total spans must be 5"
+        );
+        assert!(
+            !mem.exists(&merged_key).unwrap(),
+            "{label}: unpurged merged file '{merged_key}' must be deleted"
+        );
+        for old_k in &old_keys {
+            assert!(
+                !mem.exists(old_k).unwrap(),
+                "{label}: retired old file '{old_k}' must be deleted"
+            );
+            assert!(
+                !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+                "{label}: retired old .tidx for '{old_k}' must be deleted"
+            );
+        }
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(reader);
+        drop(reopened);
+
+        let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"),
+            0
+        );
+        assert_eq!(
+            count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"),
+            5
+        );
+        drop(third);
     }
 }

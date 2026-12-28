@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::coordinator::{
-    parse_api_keys_file_for_coordinator, parse_shard_spec, spawn_coordinator_with_config,
-    CoordinatorConfig, ReadRoutingPolicy,
+    coordinator_api_key_scope_warnings, parse_api_keys_file_for_coordinator, parse_shard_spec,
+    spawn_coordinator_with_config, CoordinatorConfig, ReadRoutingPolicy,
 };
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
@@ -40,8 +40,8 @@ use trajectdb::query::executor::QueryResult;
 use trajectdb::robotics::{PlanGraph, PlanStep, SensorFrame};
 use trajectdb::security::compliance::{verify_compliance_bundle_strict, ComplianceEvidenceBundle};
 use trajectdb::security::{
-    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsProvider, LocalKmsProvider, OidcConfig,
-    OidcVerifier, VaultTransitKmsProvider,
+    AwsKmsProvider, GcpKmsProvider, JwkKey, KmsEnvelopeManager, KmsProvider, LocalKmsProvider,
+    OidcConfig, OidcVerifier, VaultTransitKmsProvider,
 };
 use trajectdb::server::clickhouse_tcp::{
     spawn_clickhouse_tcp_server_with_config, spawn_clickhouse_tcp_server_with_handler, ChType,
@@ -284,6 +284,7 @@ fn usage_text() -> String {
                                  [--target-url URL | --data DIR] [--compat-columns peerdb|native]\n\
                                  [--checkpoint PATH] [--metrics-bind ADDR] [--verify-parity]\n\
            trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest]\n\
+                                 [--list-missing-segments | --drop-missing-segment KEY[,KEY]] [--data DIR --kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
            trajectdb healthcheck --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--timeout-secs N]\n\
            trajectdb flush       --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--api-key-file PATH] [--timeout-secs N]\n\
            trajectdb migrate     <plan|up|status|validate> --dir DIR [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -560,9 +561,14 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
     Ok(policy)
 }
 
-fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
+fn open_local_sql(
+    parsed: &ParsedArgs,
+    data_dir: &Path,
+    single_server: bool,
+) -> Result<TrajectDb> {
     let mut cfg = DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?);
     cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    cfg.single_server = single_server;
     let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
     // replica's directory, custom-table compaction therefore compacts layout only (no TTL, delete
@@ -4507,6 +4513,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     };
 
     cfg.multi_raft_member = multi_raft_setup.is_some();
+    cfg.single_server = multi_raft_setup.is_none();
     let db = match TrajectDb::open_with_canonical_mv_non_finite(
         cfg,
         canonical_mv_non_finite_on_open,
@@ -5894,6 +5901,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         }
         cfg = cfg.with_api_key_policies(combined);
     }
+    for warning in coordinator_api_key_scope_warnings(&cfg.api_key_policies) {
+        eprintln!("[SECURITY WARNING] {warning}");
+    }
 
     let startup_oidc = load_oidc_config(&parsed)?;
     let had_startup_oidc = startup_oidc.is_some();
@@ -7054,12 +7064,27 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "--gcs-endpoint",
             "--gcs-ca-cert",
             "--gcs-access-token",
+            "--data",
+            "--data-dir",
             "--kms-key-file",
             "--kms-key-env",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
             "--gc-grace-secs",
             "--keep-manifests",
+            "--drop-missing-segment",
         ],
-        &["--gcs-use-gcloud-auth", "--finalize-stateless-manifest"],
+        &[
+            "--gcs-use-gcloud-auth",
+            "--finalize-stateless-manifest",
+            "--list-missing-segments",
+        ],
     )?;
     if !parsed.positionals.is_empty() {
         return Err(DbError::InvalidArgument(format!(
@@ -7072,11 +7097,6 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "gc requires --object-store (gs://..., s3://..., or file:///...) or --s3-bucket".into(),
         )
     })?;
-    let prefixes =
-        with_stateless_env_prefix(resolve_object_store_prefixes(&parsed, default_prefix)?)?;
-    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
-    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
-    let keyring = load_keyring(&parsed)?;
     let gc_grace_secs = parsed
         .val_or_env("--gc-grace-secs", "TRAJECTDB_GC_GRACE_SECS")
         .and_then(|s| s.parse::<u64>().ok())
@@ -7088,6 +7108,235 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     // One-way switch of each stateless manifest to the format with the retired-segment queue.
     // Releases that predate the format cannot read the prefix afterwards.
     let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
+    let list_missing = parsed.bools.contains("--list-missing-segments");
+    let drop_missing_raw = parsed.vals("--drop-missing-segment");
+    let missing_segment_mode = list_missing || !drop_missing_raw.is_empty();
+    let prefixes = resolve_object_store_prefixes(&parsed, default_prefix)?;
+    let prefixes = if missing_segment_mode {
+        prefixes
+    } else {
+        with_stateless_env_prefix(prefixes)?
+    };
+    if !missing_segment_mode {
+        for flag in [
+            "--data",
+            "--data-dir",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--kms-cache-ttl-secs",
+        ] {
+            if parsed.val(flag).is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "{flag} is only supported with --list-missing-segments or --drop-missing-segment"
+                )));
+            }
+        }
+    }
+    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
+    // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
+    let mut keyring = load_keyring(&parsed)?;
+    if missing_segment_mode {
+        if list_missing && !drop_missing_raw.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "--list-missing-segments cannot be combined with --drop-missing-segment".into(),
+            ));
+        }
+        let mode_flag = if list_missing {
+            "--list-missing-segments"
+        } else {
+            "--drop-missing-segment"
+        };
+        if finalize_stateless {
+            return Err(DbError::InvalidArgument(format!(
+                "{mode_flag} cannot be combined with --finalize-stateless-manifest"
+            )));
+        }
+        let mut drop_keys: Vec<String> = Vec::new();
+        for raw in &drop_missing_raw {
+            for part in raw.split(',') {
+                let key = part.trim();
+                if key.is_empty() {
+                    return Err(DbError::InvalidArgument(
+                        "--drop-missing-segment requires non-empty segment object keys".into(),
+                    ));
+                }
+                if !drop_keys.iter().any(|k| k == key) {
+                    drop_keys.push(key.to_string());
+                }
+            }
+        }
+        if prefixes.len() != 1 {
+            return Err(DbError::InvalidArgument(format!(
+                "{mode_flag} requires exactly one object-store prefix, got {} ({prefixes:?})",
+                prefixes.len()
+            )));
+        }
+        if let Some((provider, key_id)) = load_kms_provider(&parsed)? {
+            let data_dir = resolve_cli_data_dir(&parsed)
+                .or_else(|| {
+                    env::var("TRAJECTDB_DATA_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .ok_or_else(|| {
+                    DbError::InvalidArgument(
+                        "--kms-provider requires --data <DIR> (or --data-dir / TRAJECTDB_DATA_DIR)"
+                            .into(),
+                    )
+                })?;
+            let cache_ttl_secs = parsed
+                .val_or_env("--kms-cache-ttl-secs", "TRAJECTDB_KMS_CACHE_TTL_SECS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300)
+                .max(1);
+            let env_path = data_dir.join("kms").join("envelopes.json");
+            let mgr = KmsEnvelopeManager::open_existing(
+                provider,
+                key_id,
+                &env_path,
+                Duration::from_secs(cache_ttl_secs),
+            )?;
+            if keyring.is_none() {
+                keyring = Some(mgr.bootstrap_keyring()?);
+            }
+        }
+        let prefix = &prefixes[0];
+        let catalog = ManifestCatalog::new(store.clone(), prefix.clone()).with_key_ring(keyring);
+        let Some(manifest) = catalog.load_latest()? else {
+            return Err(DbError::NotFound(format!(
+                "no object-store manifest found under prefix '{prefix}'"
+            )));
+        };
+        let all_segments = manifest.all_segments(store.as_ref())?;
+        let listed_keys: HashSet<&str> = all_segments
+            .iter()
+            .map(|entry| entry.object_key.as_str())
+            .collect();
+        let mut missing_entries = Vec::new();
+        let mut missing_keys: HashSet<&str> = HashSet::new();
+        if !all_segments.is_empty() {
+            let workers = all_segments.len().min(16);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let exists_results: Vec<std::sync::Mutex<Option<bool>>> = (0..all_segments.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let first_exists_err: std::sync::Mutex<Option<DbError>> = std::sync::Mutex::new(None);
+            let store_ref = &store;
+            let segs_ref = &all_segments;
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    let results_ref = &exists_results;
+                    let err_ref = &first_exists_err;
+                    handles.push(s.spawn(move || loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= segs_ref.len() {
+                            break;
+                        }
+                        let key = &segs_ref[idx].object_key;
+                        let probe: std::result::Result<bool, DbError> = (|| {
+                            Ok(!store_ref.exists(key)? && store_ref.head_size(key)?.is_none())
+                        })();
+                        match probe {
+                            Ok(missing) => {
+                                if let Ok(mut slot) = results_ref[idx].lock() {
+                                    *slot = Some(!missing);
+                                }
+                            }
+                            Err(e) => {
+                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut eg) = err_ref.lock()
+                                    && eg.is_none()
+                                {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    if h.join().is_err() {
+                        cancel.store(true, Ordering::Release);
+                        if let Ok(mut eg) = first_exists_err.lock()
+                            && eg.is_none()
+                        {
+                            *eg = Some(DbError::Io(io::Error::other(
+                                "missing-segment probe worker panicked",
+                            )));
+                        }
+                    }
+                }
+            });
+            if let Some(e) = first_exists_err.into_inner().ok().flatten() {
+                return Err(e);
+            }
+            for (idx, slot) in exists_results.into_iter().enumerate() {
+                if matches!(slot.into_inner().ok().flatten(), Some(false)) {
+                    let entry = &all_segments[idx];
+                    missing_keys.insert(entry.object_key.as_str());
+                    missing_entries.push(entry);
+                }
+            }
+        }
+        if missing_entries.is_empty() {
+            println!("TrajectDB GC prefix='{prefix}': no missing listed segments found");
+        } else {
+            println!(
+                "TrajectDB GC prefix='{prefix}': missing listed segments ({}):",
+                missing_entries.len()
+            );
+            for entry in &missing_entries {
+                println!(
+                    "  key={} rows={} first_start_ns={} last_start_ns={}",
+                    entry.object_key, entry.row_count, entry.min_start_ns, entry.max_start_ns
+                );
+            }
+        }
+        if list_missing {
+            return Ok(());
+        }
+        for key in &drop_keys {
+            if !listed_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment key '{key}' is not listed in the manifest for prefix '{prefix}'"
+                )));
+            }
+            if !missing_keys.contains(key.as_str()) {
+                return Err(DbError::InvalidArgument(format!(
+                    "segment object '{key}' is present in object store for prefix '{prefix}'; refusing to drop"
+                )));
+            }
+        }
+        let dropped = catalog.drop_missing_segments(&drop_keys)?;
+        if dropped.len() != drop_keys.len() {
+            return Err(DbError::Storage(format!(
+                "expected to drop {} missing segment(s) under prefix '{prefix}', dropped {}",
+                drop_keys.len(),
+                dropped.len()
+            )));
+        }
+        println!(
+            "TrajectDB GC prefix='{prefix}': dropped {} missing segment(s) from manifest",
+            dropped.len()
+        );
+        println!(
+            "this cannot be undone; an object that is restored under this key later is deleted by the next gc"
+        );
+        return Ok(());
+    }
 
     let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
     let mut total_deleted = 0usize;
@@ -8809,11 +9058,19 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         mig.version,
                         short_checksum(&mig.checksum, 12)
                     );
+                    if let Ok(resp_json) = trajectdb::codec::json::parse(&resp_body)
+                        && let Some(warnings) =
+                            resp_json.get("warnings").and_then(|v| v.as_array())
+                    {
+                        for warning in warnings.iter().filter_map(|v| v.as_str()) {
+                            println!("  [WARNING] {}: {warning}", mig.version);
+                        }
+                    }
                 }
                 println!("Applied {applied_count} migration(s) cleanly against {url}.");
                 Ok(())
             } else {
-                let db = open_local_sql(&parsed, &data_dir)?;
+                let db = open_local_sql(&parsed, &data_dir, false)?;
                 let applied_now = db.apply_migrations_dir(&dir, None)?;
                 db.flush()?;
                 if applied_now.is_empty() {
@@ -9623,7 +9880,7 @@ fn cmd_query(args: &[String]) -> Result<()> {
         }
         Ok(())
     } else {
-        let db = open_local_sql(&parsed, &data_dir)?;
+        let db = open_local_sql(&parsed, &data_dir, false)?;
         for stmt in &statements {
             let qres = db.query(stmt)?;
             let res = CliTableResult {
@@ -10802,7 +11059,7 @@ fn cmd_shell(args: &[String]) -> Result<()> {
     let (url_opt, data_dir) = resolve_cli_target_url_or_dir(&parsed)?;
     let http = CliHttpOpts::from_parsed(&parsed, 60)?;
     let local_db = if url_opt.is_none() {
-        Some(open_local_sql(&parsed, &data_dir)?)
+        Some(open_local_sql(&parsed, &data_dir, false)?)
     } else {
         None
     };
@@ -11704,7 +11961,7 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         ));
     }
 
-    let db = open_local_sql(&parsed, &data_dir)?;
+    let db = open_local_sql(&parsed, &data_dir, true)?;
     if parsed.bool_or_env(
         "--allow-private-stream-brokers",
         "TRAJECTDB_ALLOW_PRIVATE_STREAM_BROKERS",
@@ -12681,6 +12938,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
         {
             let mut db_cfg = DbConfig::new(&data_dir);
             db_cfg.key_ring = keyring_opt;
+            db_cfg.single_server = true;
             Arc::new(LocalTrajectDbSink::new(Arc::new(TrajectDb::open(db_cfg)?)))
         } else {
             return Err(DbError::InvalidArgument(
@@ -13178,7 +13436,7 @@ mod tests {
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>`.
             let sql_left = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
-                let db = open_local_sql(&parsed, &dir)?;
+                let db = open_local_sql(&parsed, &dir, false)?;
                 db.query(&format!("INSERT INTO ev VALUES (3, {old_ts})"))?;
                 db.query("OPTIMIZE TABLE ev FINAL")?;
                 db.query("SELECT id FROM ev")?.rows.len()
@@ -13222,7 +13480,7 @@ mod tests {
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>` running `OPTIMIZE TABLE`.
             let (sql_stored, final_after_neg) = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
-                let db = open_local_sql(&parsed, &dir)?;
+                let db = open_local_sql(&parsed, &dir, false)?;
                 let res = db.query("OPTIMIZE TABLE cmt FINAL")?;
                 let extra_flag = res
                     .extra_json

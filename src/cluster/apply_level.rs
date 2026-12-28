@@ -327,11 +327,13 @@ pub const LEVEL_NESTED_MIGRATION_COMMENTS: u32 = 2;
 /// vectors (and durable `SpanDelete` WAL records) inside branch-pinned segments and reclaims
 /// unpinned zero-live cold-remote segments during `APPLY RETENTION`. At apply level 3 and on
 /// direct single-node retention runs ([`LEVEL_EXPIRY_BY_FILE`]), Phase 3 replaces or retires a
-/// branch-pinned or `.tdv`-marked shared-manifest segment through the shared object-store manifest
-/// only when every due living row and every locally hidden row is also due with hidden rows
-/// included (otherwise pinned files keep local `.tdv` marks while the bucket object stays,
-/// unpinned files with due living rows keep the apply-level-3 shared-manifest rules, and
-/// single-server migrations do not expire rows of pinned files as in `v1.13.2`). Below level 2,
+/// branch-pinned or `.tdv`-marked shared-manifest segment (of any age when `.tdv`-marked) through
+/// the shared object-store manifest when every due living row is also due with hidden rows included
+/// and every locally hidden row is either due with hidden rows included (for files past policy
+/// expiry) or recorded in the purge ledger at or above the file's `max_lsn` (otherwise pinned files
+/// keep local `.tdv` marks while the bucket object stays, unpinned files with due living rows keep
+/// the apply-level-3 shared-manifest rules, and single-server migrations do not expire rows of
+/// pinned files as in `v1.13.2`). Below level 2,
 /// replicated `APPLY RETENTION` keeps the earlier behaviour of skipping branch-pinned expired
 /// segments so mixed-version replicas converge on identical retention outcomes.
 pub const LEVEL_BRANCH_PINNED_RETENTION_EXPIRY: u32 = 2;
@@ -719,6 +721,16 @@ pub const LEVEL_JSON_TYPE_CHANGE: u32 = 3;
 /// identically to plain `Nullable(...)`. Below it (including level 2 clusters running `v1.13.2`),
 /// replicated apply preserves outer-only `Nullable(_)` matching so rolling upgrades never diverge.
 pub const LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT: u32 = 3;
+
+/// First level at which hot-segment merges on Multi-Raft shards check active LWW delete marks:
+/// full merges keep matched late rows on disk (so replicated `DELETE` statements evaluate
+/// identical stored rows across replicas), keep read-time LWW dedup enabled, and log affected
+/// trace and span IDs, while partial merges (including `compact_tenant_partitioned` and the
+/// background compactor) push lower delete marks as backfill barriers below open partial spans
+/// that have older rows below them; adopting or opening a shard at this level also durably
+/// restores read-time LWW dedup when active delete marks exist. Below this level (levels 1 and 2),
+/// Multi-Raft compaction preserves `v1.13.2` behaviour.
+pub const LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP: u32 = 3;
 /// First level at which Multi-Raft apply checks tenant ownership against every live matching voice
 /// session for a `session_id` rather than only the first live match in LSM key order
 /// (`trace_hex:session_id`). Below it (levels 1 and 2), replicated apply keeps `v1.13.2`
@@ -760,6 +772,13 @@ pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
 /// level 3.
 pub const LEVEL_SUM_AVG_STORED_BOOL: u32 = 3;
 
+/// First level at which replicated `RESTORE FROM TAPE` log entries restore `.ttape` archives
+/// containing an entry above 256 MiB (`268,435,456` bytes), whether encoded as chunked version 2
+/// or legacy single-block version 1 (up to 4 GiB per entry). Below it (levels 1 and 2),
+/// replicated `RESTORE FROM TAPE` returns `DbError::Codec` matching `v1.13.2` before writing any
+/// file; `ARCHIVE TO TAPE` and `APPLY RETENTION` may write version 2 at every level.
+pub const LEVEL_TAPE_LARGE_ENTRY_RESTORE: u32 = 3;
+
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
 /// it (levels 1 and 2), replicated apply keeps `v1.13.2` truthiness rules.
@@ -777,12 +796,22 @@ pub const LEVEL_STRICT_ENUM_VALUES: u32 = 3;
 /// `v1.13.2` columnar block views.
 pub const LEVEL_DECIMAL_STRING_ROW_FALLBACK: u32 = 3;
 
+/// First level at which general `DELETE FROM spans` and `ALTER TABLE spans DELETE WHERE`
+/// predicates and policy-scoped deletes evaluate each span's visible merged row inside replicated
+/// Multi-Raft entries (without reading each replica's local `lww_read_dedup_needed` flag, and
+/// treating client evaluation errors on rows shadowed by an active delete mark as non-matches).
+/// Below this level (levels 1 and 2), replicated apply keeps the pre-change per-row delete loop.
+pub const LEVEL_DELETE_BY_VISIBLE_SPAN: u32 = 3;
+
 /// First level at which Multi-Raft apply treats only written SQL ordinals (`Expr::Ordinal`) as
-/// 1-based projection positions in `ORDER BY`/`GROUP BY` and clears derived-table `ORDER BY`
-/// column names when substituted with expressions (matching direct queries and standalone
-/// migrations). Below it (levels 1 and 2, matching `v1.13.2`), replicated apply treats positive
-/// integer literals as 1-based positions and leaves derived-table `ORDER BY` column names
-/// untouched so rolling upgrades never diverge.
+/// 1-based projection positions in `ORDER BY`/`GROUP BY`, clears derived-table `ORDER BY` column
+/// names when substituted with expressions, and resolves computed `GROUP BY` keys (that reference
+/// a column sharing an output name) from the group's input row in `SELECT`, `HAVING`, and
+/// `ORDER BY` during in-memory aggregation so memory and spilled-to-disk execution agree
+/// (matching direct queries and standalone migrations). Below it (levels 1 and 2, matching
+/// `v1.13.2`), replicated apply treats positive integer literals as 1-based positions, leaves
+/// derived-table `ORDER BY` column names untouched, and keeps in-memory output-name resolution
+/// before computed group keys so rolling upgrades remain deterministic with `v1.13.2`.
 pub const LEVEL_SQL_ORDINAL_AND_ALIAS_RULES: u32 = 3;
 
 /// First level at which Multi-Raft apply uses unified numeric Iceberg metadata selection across
@@ -830,6 +859,22 @@ pub const LEVEL_VOICE_TELEMETRY_NULLS: u32 = 3;
 /// `v1.13.2` rollup registration and group-count-only eviction semantics.
 pub const LEVEL_ROLLUP_BUDGET_AND_VALIDATION: u32 = 3;
 
+/// First level at which a filling or rebuilding rollup view on local storage keeps newer live
+/// spans without `_version` (including ones not counted on arrival because of `WHERE`,
+/// `retained_from`, or a full view) ahead of older stored rows read from the pinned snapshot,
+/// and tracks lost changed non-retractable fill rows until the fill finishes. Below this level
+/// (levels 1 and 2) and in stateless S3 mode, filling views keep the earlier behavior.
+pub const LEVEL_ROLLUP_FILL_KEEPS_LIVE: u32 = 3;
+
+/// First level at which a filling or rebuilding rollup view with a non-retractable metric
+/// (`MIN`, `MAX`, `DDSKETCH`, or `HLL`) marks itself stale (`stale_non_retractable`) when a
+/// stored live row from the pinned snapshot loses to a newer view record (including a live row
+/// hidden by an LWW delete mark whose delete reached the view) and would have matched `WHERE`,
+/// fallen in a retained bucket, and contributed a value to a non-retractable metric. Below this
+/// level (levels 1 and 2) and on standalone servers without a shard apply level, filling views
+/// preserve the earlier behavior.
+pub const LEVEL_ROLLUP_FILL_REFUSAL: u32 = 3;
+
 /// First level at which Multi-Raft apply treats PCM16 codec aliases (`pcm_s16le`, `s16le`, `l16`,
 /// `pcm`) as PCM16 audio during media chunk append. Below it, replicated apply matches only exact
 /// `"pcm16"` at append (storing aliases as `RawLz4`, identical to `v1.13.2`), while read-only WAV
@@ -847,6 +892,13 @@ pub const LEVEL_AUDIO_CEIL_END_MS: u32 = 3;
 /// such as `INSERT ... SELECT`. Below it, replicated apply preserves `v1.13.2` ranking semantics
 /// during rolling upgrades.
 pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
+
+/// First level at which rollup views and incremental materialized views receive joined version-0
+/// span parts across live ingest, open-time WAL replay, and full-scan view rebuilds, fills, and
+/// `POPULATE` whenever all stored rows for the span are live with `_version == 0` and no delete
+/// mark exists. Below this level (levels 1 and 2), replicated apply feeds each span part as sent
+/// so rolling upgrades stay deterministic with `v1.13.2`.
+pub const LEVEL_VIEW_FEED_JOINED_PARTS: u32 = 3;
 
 /// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and
 /// trace-matching branch tombstones within the caller's authorized branch tenant namespaces during
@@ -869,6 +921,19 @@ pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 /// context). Below it (including level 1 and level 2 clusters running `v1.13.2`), replicated apply
 /// keeps `v1.13.2` pre-filter evaluation order so rolling upgrades never diverge.
 pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
+
+/// First level at which `SELECT` filters and segment/plan pushdown hints over `spans` honor
+/// added `spans` columns: non-`NULL`, non-volatile `DEFAULT` values on promoted added `spans`
+/// columns (and `is_deleted`) across vectorized, row-prefilter, join, last-write-wins aggregate,
+/// and `SIMILAR_TO` paths when no active row policy names the column, and plan-hint reduction for
+/// renamed, cleared, and defaulted added columns across standard, join, `EXPLAIN`, hybrid, and
+/// vector top-K planning when no persisted built-in `ALTER TABLE` step already covers the current
+/// log-entry step (inside a replicated log entry, plan hints stay unchanged when the `WHERE`
+/// names a column cleared at level 1 or with a volatile `DEFAULT`). Below it (levels 1 and 2,
+/// plus unstamped Multi-Raft entries), replicated apply keeps the `v1.13.2` filter and hint
+/// semantics so rolling upgrades never diverge. Direct queries and standalone single-node
+/// migrations always use level-3 behaviour.
+pub const LEVEL_SPAN_SELECT_ADDED_COLUMNS: u32 = 3;
 
 /// First level at which Multi-Raft apply slices matching source rows by `LIMIT`/`OFFSET` before
 /// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
@@ -911,6 +976,14 @@ pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
 /// Multi-Raft apply scope, dynamic defaults on added columns continue to use wall-clock time or
 /// fresh randomness.
 pub const LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS: u32 = 3;
+
+/// First level at which Multi-Raft shards rank equal-version span copies by write order
+/// `(max_lsn, replaces_segment_id or segment_id, segment_id)` across reads, flushes, affinity
+/// bucket splits, local merges, single-file rewrites, and manifest-backed read-only servers
+/// (invalidating cached query results when a database's apply level changes). Below it (levels 1
+/// and 2), shard members and read-only servers keep `v1.13.2` `segment_id` order and `start_ns`
+/// flush order.
+pub const LEVEL_SPAN_WRITE_ORDER: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
@@ -968,6 +1041,13 @@ pub const LEVEL_MIGRATION_STATEMENT_ERRORS: u32 = APPLY_LEVEL_MIN;
 /// materialized-view evaluator behaviour.
 pub const LEVEL_MV_MAP_CUSTOM_ROW_ACCESS: u32 = 3;
 
+/// First level at which incremental materialized views over `spans` with a one-value constant
+/// `ARRAY JOIN` look up their suffixed seen keys (`0xFE` plus index `0`) in spilled seen-span
+/// files (matching direct statements and standalone opens). Below this level (levels 1 and 2,
+/// including open-time WAL replay on shards saved below level 3), lookup keeps the `v1.13.2`
+/// plain-key lookup so mixed-version rolling upgrades stay deterministic across replicas.
+pub const LEVEL_MV_ONE_VALUE_ARRAY_JOIN: u32 = 3;
+
 /// First level at which a Multi-Raft leader stamps referenced OIDC-scoped role and optional
 /// row-policy values into the log envelope and replicas ensure those pairs exist before applying
 /// the entry (skipping re-creation while resuming a checkpointed migration from
@@ -988,7 +1068,8 @@ pub const LEVEL_MV_FILTER_OPERAND_CHECKS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 
-/// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules:
+/// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules and
+/// qualified `LIMIT BY` key resolution:
 /// A derived subquery is not merged when an outer clause has a JSON path or dotted reference that
 /// cannot be rewritten. Lookups on a plain column of the derived subquery are rewritten to that
 /// column, and dotted attribute names are rewritten only when the innermost `FROM` is `spans` with
@@ -999,20 +1080,29 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 /// clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases to internal
 /// output names and restores the visible column names afterwards (except for queries with window
 /// functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified `LIMIT BY`
-/// columns that do not equal a select item check the full written name in the source row first. A statement that needed one of these rewrites reads the spans, not a materialized
-/// view.
-/// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
+/// columns check the full written name first: in ungrouped queries, dotted attribute names, paths
+/// whose prefix before any dot is a row column, and join table aliases never fall back to the last
+/// segment alone (missing values evaluate to `NULL`), span queries with dotted attribute `LIMIT BY`
+/// keys load full rows and register table qualifiers, and `LIMIT BY` keys referencing text columns
+/// or stored-apart attributes hydrate span payloads; in grouped queries, keys that match a
+/// group-row full name or `SELECT` expression use it and otherwise fall back to the short name. A
+/// statement that needed one of these rewrites reads the spans, not a materialized view.
+/// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
 /// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
 /// segments by exact file path rather than numeric `segment_id`, replaces or retires
 /// branch-pinned and `.tdv`-marked shared-manifest segments in Phase 3 through the shared
 /// object-store manifest only when every due living row and every locally hidden row is also due
-/// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
-/// and pinned zero-live shared-manifest files past expiry, without emitting a WAL delete record or
-/// incrementing expiry counts; when the check fails, pinned files keep local `.tdv` marks while
-/// the bucket object stays, unpinned files with due living rows keep the apply-level-3 shared-manifest rules, and a
-/// warning naming the file and hidden row count is logged), updates a `segment_id` tier record to
+/// with hidden rows included, or the hidden row is erased in the purge ledger (including
+/// `.tdv`-marked shared-manifest files with no due living row
+/// and `.tdv`-marked or pinned zero-live shared-manifest files of any age whose hidden rows all
+/// pass the due-or-erased test — where a hidden row passes via the purge ledger at or above the
+/// file's `max_lsn`, and for files younger than policy expiry only the purge ledger counts —
+/// without emitting a WAL delete record or incrementing expiry counts; when the check fails, pinned
+/// files keep local `.tdv` marks while the bucket object stays, unpinned files with due living rows
+/// keep the apply-level-3 shared-manifest rules, and a warning naming the file and hidden row count
+/// is logged as `hidden on this server only, neither due nor erased`), updates a `segment_id` tier record to
 /// `Expired` only when every mounted file with that number is empty, expiring, or rewritten as
 /// mixed in the run, and logs Phase 0 zero-live cold remote delete errors without aborting the
 /// run. Phase 0 retires only unpinned zero-live shared-manifest segments. Single-server migrations
@@ -1058,6 +1148,20 @@ pub const LEVEL_SPAN_DELETE_ADDED_COLUMNS: u32 = 3;
 /// flush when the deleted span is still in the memtable. Below this level (levels 1 and 2),
 /// replicated apply keeps the v1.13.2 single-pass batch fold.
 pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
+
+/// First level at which Multi-Raft apply keeps an active durable LWW delete mark intact when a
+/// higher-version partial span (`has_incomplete_partial_mask()`) arrives across plain writes,
+/// merged LWW writes, WAL log followers, and open-time WAL replay: only a complete higher-version
+/// row clears the delete mark. Single servers, direct writes, and standalone migrations apply this
+/// unconditionally; below level 3 (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
+pub const LEVEL_PARTIAL_KEEP_DELETE_MARK: u32 = 3;
+
+/// First level at which Multi-Raft apply uses the log entry's leader timestamp (`purge_floor_ns`,
+/// when positive) as the default `start_ns` when parsing spans pushed through
+/// `POST /api/v1/edge/sync` without a start time and when replacing a zero `start_ns` during span
+/// ingestion. Below this level (levels 1 and 2, plus unstamped entries), replicated apply keeps
+/// the `v1.13.2` local-clock default so mixed-version rolling upgrades stay deterministic.
+pub const LEVEL_SPAN_ENTRY_TIME: u32 = 3;
 
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
 /// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
@@ -1173,20 +1277,7 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    built from those attributes), skips transparent materialized view auto-rewrite for dotted
 ///    attribute column paths (such as `attrs_string.<key>`, `attrs_number.<key>`,
 ///    `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those queries scan spans
-///    instead of matching built-in column views, takes the first attribute map prefix in
-///    `extract_dotted_attr_col` (so e.g. `attrs_string.http.attributes.method` resolves to key
-///    `http.attributes.method` instead of matching `.attributes.` first as `method`), retains
-///    spans refused by compiled dotted attribute map scan predicates (`attrs_string.<key>`,
-///    `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`)
-///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` (only spans refused by the scan
-///    predicate are kept, so `DELETE ... WHERE attrs_string.region = 'eu'` still removes
-///    nothing until whole-row evaluation is added), and evaluates rewritten `WHERE` copies for
-///    `metadata`, `resource_attrs`, and `attributes_extra` (dotted, arrow, subscript,
-///    `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and `JSONExtract*` forms, targeting a
-///    stored added column of the same name when present on the span and `attributes` otherwise)
-///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so missing-key predicates keep
-///    spans that hold the value (`metadata.region = 'eu'` still removes nothing;
-///    `attributes.region` works).
+///    instead of matching built-in column views.
 /// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) as unindexed during
 ///    flushed-segment columnar prefiltering when both the path's first segment (`attr_path_root`)
 ///    is in `unindexed_attr_val_keys` and some shorter prefix is stored whole in the segment
@@ -1195,16 +1286,51 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    segments yet (keeping unfiltered streaming array aggregates on the fast path). Flat scalar
 ///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
 ///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
-///
-/// 3. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
+/// 3. Takes the first attribute map prefix in `extract_dotted_attr_col` (so e.g.
+///    `attrs_string.http.attributes.method` resolves to key `http.attributes.method` instead of
+///    matching `.attributes.` first as `method`), evaluates dotted attribute map names
+///    (`attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`, and qualified
+///    `<table>.attributes.<key>`) consistently across span `DELETE`, `ALTER TABLE ... DELETE
+///    WHERE`, and whole-row `SELECT` / `UPDATE` / aggregation / window / top-N sorting paths
+///    (reading `span_attr_value` of `attributes` first before any added `attrs_*` column,
+///    deciding single-row comparisons via compiled scan predicates while keeping array paths out
+///    of single-row compilation, returning `NULL` without error on non-numeric range/text `CAST`
+///    over those names, matching `= true` for bare text truthiness, answering grouped key
+///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
+///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
+///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+/// 4. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
+///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
+///    span and `attributes` otherwise) during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so
+///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
+///    removes nothing; `attributes.region` works).
+/// 5. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
+///    column whose name or `attr_key` is `attrs_string` and `WHERE` reads `attributes` or
+///    `attrs_string` in any form: whenever the primary decision would delete a span whose stored
+///    `attr_key` value holds keys missing from `attributes` (and the span is not cleared by epoch),
+///    re-evaluates on a temporary copy augmented with those missing keys using fresh error slots
+///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
+/// 6. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
 ///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
 ///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column.
+/// 7. Keeps a leading `$` that starts a key name (`$name`, `$items[0]`, `$a.b`) in
+///    [`crate::codec::json::strip_json_path_root`] across `JsonValue::json_path`,
+///    `resolve_json_nested_path`, and `eval_span_top_key_path`, stripping `$` only when it is
+///    the entire path or followed by `.` or `[`. This applies to span attributes, custom `JSON`
+///    columns, JSON extraction functions, `ORDER BY ... LIMIT` paths (`attributes.$x`,
+///    `tool_args.$x`), and row-policy columns (`$tenant`, `$a.b`). Leader-materialized built-in
+///    `INSERT` values follow `mat_level < LEVEL_DOTTED_ATTR_ROW_PATH` via
+///    [`with_worker_legacy_dotted_attr_row_path`], coordinator-computed `INSERT` values use the
+///    new rule immediately across all shard levels, and stored custom-table `TTL ... DELETE
+///    WHERE` rules keep reading `'$name'` as `name` at every level (use `'$.$name'` in TTL
+///    predicates to match literal `$name` under both rules).
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, fast-path, segment-prefilter, materialized view rewrite,
-/// prefix-priority dotted attribute extraction, row-only span `DELETE`, and HTTP span extension
-/// pruning behaviour so entries committed under earlier builds produce identical results across
-/// mixed-version replicas.
+/// prefix-priority dotted attribute extraction, leading-`$` path stripping, whole-row span
+/// evaluation / `DELETE`, and HTTP span extension pruning behaviour so entries committed under
+/// earlier builds produce identical results across mixed-version replicas.
 /// Standalone single-node migrations use level-3 behaviour.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
@@ -1236,6 +1362,22 @@ pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
 /// threads keep the `v1.13.2` uncapped fulltext operand check and `BM25_SCORE` behavior so
 /// committed entries apply identically across rolling upgrades.
 pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
+
+/// First level at which retention expiry, `VACUUM`, snapshot-install trace purges, and
+/// secondary-index rebuilds preserve bucket-backed HNSW vector entries when bucket-only or pending
+/// cold segments exist: open replay cleans expired retention span IDs by ID, `APPLY RETENTION`
+/// cleans expired IDs by ID when bucket-only or pending cold segments exist (and persists rebuilt
+/// local secondary indexes when only local files are mounted), `VACUUM` preserves existing
+/// secondary indexes, sweeps leftover HNSW IDs across mounted files, leaves a remote `.tivf`
+/// attached and masked, and repairs loaded HNSW graphs in place first when the multimodal
+/// synthetic-ID stamp is missing, snapshot-install trace purges prune by trace ID while restoring
+/// the prior unpersisted-erasure flag, and secondary-index rebuilds (`DELETE USER`, WAL follower
+/// apply, and open-time or explicit `rebuild_secondary_indexes`) repair loaded HNSW vector graphs
+/// in place without reading bucket files (falling back to the local-only rebuild while deferred
+/// GDPR purges exist or, in `DELETE USER` and WAL follower apply, while a bucket file has an
+/// unverified legacy CRC). Below this level (levels 1 and 2), replicated apply, direct shard calls,
+/// and shard open replay preserve the `v1.13.2` behavior.
+pub const LEVEL_INDEX_CLEANUP_BY_ID: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
@@ -1871,8 +2013,9 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
 /// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
 /// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
-/// dotted attribute extraction, span `DELETE` / `ALTER TABLE ... DELETE WHERE` row-only, and
-/// extension pruning behaviour on this thread or on a scoped worker executing on its behalf.
+/// dotted attribute extraction, whole-row evaluation / comparison / sorting / aggregation / span
+/// `DELETE` / `ALTER TABLE ... DELETE WHERE`, and extension pruning behaviour on this thread or
+/// on a scoped worker executing on its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
@@ -1927,10 +2070,11 @@ pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
         || WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ.with(Cell::get)
 }
 
-/// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal and derived-table alias rewriting must
-/// preserve `v1.13.2` (level 1/2) behavior inside a Multi-Raft apply entry below
-/// [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`] or on a scoped worker executing on its behalf. Direct
-/// statements, standalone migrations, and Multi-Raft apply at or above level 3 return `false`.
+/// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal, derived-table alias rewriting, and
+/// in-memory computed group-key lookup must preserve `v1.13.2` (level 1/2) behavior inside a
+/// Multi-Raft apply entry below [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`] or on a scoped worker
+/// executing on its behalf. Direct statements, standalone migrations, and Multi-Raft apply at or
+/// above level 3 return `false`.
 #[inline]
 pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES)
@@ -1963,6 +2107,22 @@ pub(crate) fn with_legacy_chat_input<R>(legacy: bool, f: impl FnOnce() -> R) -> 
         }
     }
     let _restore = Restore(LEGACY_CHAT_INPUT.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Run `f` with this thread's [`legacy_dotted_attr_row_path_active`] worker flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_dotted_attr_row_path<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.replace(legacy)));
     f()
 }
 
@@ -4474,6 +4634,20 @@ mod tests {
     }
 
     #[test]
+    fn partial_keep_delete_mark_gate_uses_level_3() {
+        assert_eq!(LEVEL_PARTIAL_KEEP_DELETE_MARK, 3);
+        assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        for legacy_lvl in [1u32, LEVEL_PARTIAL_KEEP_DELETE_MARK - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_PARTIAL_KEEP_DELETE_MARK);
+            assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
+    }
+
+    #[test]
     fn gdpr_trace_linked_media_byte_erasure_gate_uses_level_3() {
         assert_eq!(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE, 3);
         assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
@@ -4625,6 +4799,46 @@ mod tests {
             });
         }
         assert!(helper_checked_mig.load(Ordering::SeqCst));
+
+        // Explicit worker override toggles the gate and restores on return and unwind.
+        assert!(!legacy_dotted_attr_row_path_active());
+        with_worker_legacy_dotted_attr_row_path(true, || {
+            assert!(legacy_dotted_attr_row_path_active());
+            with_worker_legacy_dotted_attr_row_path(false, || {
+                assert!(!legacy_dotted_attr_row_path_active());
+            });
+            assert!(legacy_dotted_attr_row_path_active());
+        });
+        assert!(!legacy_dotted_attr_row_path_active());
+        let unwound = std::panic::catch_unwind(|| {
+            with_worker_legacy_dotted_attr_row_path(true, || {
+                assert!(legacy_dotted_attr_row_path_active());
+                panic!("unwind restore check");
+            });
+        });
+        assert!(unwound.is_err());
+        assert!(!legacy_dotted_attr_row_path_active());
+    }
+
+    #[test]
+    fn mv_one_value_array_join_gate_uses_level_3() {
+        assert_eq!(LEVEL_MV_ONE_VALUE_ARRAY_JOIN, 3);
+        assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+            assert!(!apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            for lvl in [1u32, 2u32] {
+                let _scope = ApplyLevelScope::enter(lvl);
+                assert!(!apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            }
+            {
+                let _scope = ApplyLevelScope::enter(LEVEL_MV_ONE_VALUE_ARRAY_JOIN);
+                assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            }
+        });
     }
 
     /// Names of the `LEVEL_*` constants with the value 3. Real constants start at column 0.
@@ -4749,6 +4963,11 @@ mod tests {
     }
 
     #[test]
+    fn lww_tombstone_full_merge_dedup_uses_level_3() {
+        assert_eq!(LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP, 3);
+    }
+
+    #[test]
     fn level_3_constants_match_upgrades_doc_list() {
         let mut code = level_3_constants(include_str!("apply_level.rs"));
         let docs = level_3_rules_in_docs(include_str!("../../docs/operations/upgrades.md"));
@@ -4771,6 +4990,21 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
             assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
+    }
+
+    #[test]
+    fn index_cleanup_by_id_gate_uses_level_3() {
+        assert_eq!(LEVEL_INDEX_CLEANUP_BY_ID, 3);
+        const { assert!(LEVEL_INDEX_CLEANUP_BY_ID <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
+        for legacy_lvl in [1u32, LEVEL_INDEX_CLEANUP_BY_ID - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_INDEX_CLEANUP_BY_ID);
+            assert!(apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
         }
     }
 
@@ -4966,5 +5200,62 @@ mod tests {
             });
         }
         assert!(helper_checked_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tape_large_entry_restore_gate_uses_level_3() {
+        assert_eq!(LEVEL_TAPE_LARGE_ENTRY_RESTORE, 3);
+        assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        for legacy_lvl in [1u32, LEVEL_TAPE_LARGE_ENTRY_RESTORE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_TAPE_LARGE_ENTRY_RESTORE);
+            assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
+    }
+
+    #[test]
+    fn span_entry_time_gate_uses_level_3() {
+        const ENTRY_TIME: u64 = 1_760_000_000_000_000_000;
+        assert_eq!(LEVEL_SPAN_ENTRY_TIME, 3);
+        const {
+            assert!(LEVEL_SPAN_ENTRY_TIME <= APPLY_LEVEL_MAX);
+        }
+        // Outside replicated apply: None.
+        assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        // Replicated purge floor without a Multi-Raft apply scope: None.
+        {
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Unstamped Raft entry (counts as level 1): None.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        });
+        // Explicit levels 1 and 2: None.
+        for legacy_lvl in [1u32, 2u32] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Level 3 without floor (e.g. direct IngestSpanBatch) or with floor 0: None.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_SPAN_ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+            let _zero = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Level 3 with positive floor: Some(ENTRY_TIME).
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_SPAN_ENTRY_TIME);
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(
+                crate::engine::replicated_span_entry_time_ns(),
+                Some(ENTRY_TIME)
+            );
+        }
     }
 }

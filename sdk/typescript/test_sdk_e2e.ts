@@ -10,6 +10,7 @@ import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
 // Synchronous and evaluated first: it swaps TMPDIR while it runs.
 import "./test_embedded_limits.ts";
 import { runRetryAndBatchSafetyTests } from "./test_retry_and_batch_safety.ts";
+import { runSdkHardeningTests } from "./test_sdk_hardening.ts";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -191,6 +192,7 @@ async function main(): Promise<void> {
 
     await checkLostReplyRetry(port, client);
     await runRetryAndBatchSafetyTests();
+    await runSdkHardeningTests();
 
     // Exact 64-bit integer write, read, and re-filter round-trip (ns timestamps + Int64/UInt64 extremes)
     const exactNs = 1766000000123456789n;
