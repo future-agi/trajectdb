@@ -1269,22 +1269,37 @@
     const catalogSeq = ++state.catalogSeq;
     const targetProf = Object.assign({}, activeProfile());
     const isStaleCatalog = () => catalogSeq !== state.catalogSeq || activeProfile().id !== targetProf.id;
+    const askedDb = state.activeDb;
     try {
-      // 1. Databases
-      let databasesLoaded = false;
-      let nextDatabases = state.databases.length ? state.databases.slice() : ['default'];
+      // 1. Databases. A key without admin rights only sees the database that the call names.
+      const loadDatabases = async (db) => {
+        const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', db, targetProf);
+        return (dbs.rows || []).map((r) => String(r[0])).filter(Boolean);
+      };
+      let nextDatabases = [];
       try {
-        const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', 'default', targetProf);
+        nextDatabases = await loadDatabases(askedDb);
+      } catch (e) {
         if (isStaleCatalog()) return;
-        const list = (dbs.rows || []).map((r) => String(r[0])).filter(Boolean);
-        nextDatabases = list.length ? list : ['default'];
-        databasesLoaded = true;
-      } catch {
-        if (isStaleCatalog()) return;
+        // A profile can also name a database that the server never accepts.
+        const message = String(e?.message ?? e).toLowerCase();
+        const gone = [`database '${askedDb}' does not exist`, `invalid database name '${askedDb}'`];
+        if (askedDb !== 'default' && gone.some((text) => message.includes(text.toLowerCase()))) {
+          try {
+            nextDatabases = await loadDatabases('default');
+          } catch { /* keep the list and the database */ }
+        }
       }
-      if (databasesLoaded) {
+      if (isStaleCatalog()) return;
+      if (nextDatabases.length) {
         state.databases = nextDatabases;
-        if (!state.databases.includes(state.activeDb)) state.activeDb = state.databases[0] || 'default';
+        // The user may have picked another database while the list was loading.
+        if (state.activeDb === askedDb && !nextDatabases.includes(askedDb)) {
+          // The server does not tell capitals apart in database names.
+          const sameName = nextDatabases.find((d) => d.toLowerCase() === askedDb.toLowerCase());
+          state.activeDb = sameName ?? (nextDatabases.includes('default') ? 'default' : nextDatabases[0]);
+          if (!sameName) toast(`Database "${askedDb}" is gone, now using "${state.activeDb}"`, 'err');
+        }
       }
       const dbOptions = state.databases.includes(state.activeDb)
         ? state.databases

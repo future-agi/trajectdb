@@ -1563,6 +1563,98 @@ async function runAsyncChecks() {
   assert.deepEqual(state.databases, ['default', 'prod']);
   assert.equal(state.activeDb, 'default');
 
+  // 6c. A key without admin rights sees the active database only when the call names it
+  const databaseCalls = [];
+  const fakeServer = (listDatabases) => async (sql, db) => {
+    if (sql.includes('system.databases')) {
+      databaseCalls.push(db);
+      return { columns: ['name'], rows: (await listDatabases(db)).map((name) => [name]) };
+    }
+    if (sql.includes('system.tables')) return { columns: ['name'], rows: [['events']] };
+    if (sql.includes('system.columns')) return { columns: ['table', 'name', 'type'], rows: [] };
+    throw new Error('unexpected query: ' + sql);
+  };
+  const startWith = (activeDb) => {
+    state.databases = ['default', 'analytics', 'prod'];
+    state.activeDb = activeDb;
+    databaseCalls.length = 0;
+    toasts.length = 0;
+  };
+  startWith('analytics');
+  globalThis.runQueryRaw = fakeServer((db) => (db === 'analytics' ? ['analytics', 'default', 'system'] : ['default', 'system']));
+  await realRefreshCatalog();
+  assert.equal(state.activeDb, 'analytics');
+  assert.deepEqual(state.databases, ['analytics', 'default', 'system']);
+  assert.match($('db-select').innerHTML, /value="analytics" selected/);
+  assert.deepEqual(databaseCalls, ['analytics']);
+  assert.deepEqual(toasts, []);
+
+  // 6d. A dropped database: ask once more without it, switch, and say so once
+  startWith('analytics');
+  globalThis.runQueryRaw = fakeServer((db) => {
+    if (db === 'analytics') throw new Error("HTTP 502: shard 2 answered: DATABASE 'Analytics' does not exist");
+    return ['default', 'prod', 'system'];
+  });
+  await realRefreshCatalog();
+  assert.equal(state.activeDb, 'default');
+  assert.deepEqual(state.databases, ['default', 'prod', 'system']);
+  assert.match($('db-select').innerHTML, /value="default" selected/);
+  assert.deepEqual(databaseCalls, ['analytics', 'default']);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].m, /analytics/);
+  assert.match(toasts[0].m, /default/);
+
+  // 6d-1. A name that the server never accepts, as a saved profile can hold it
+  startWith('my db');
+  globalThis.runQueryRaw = fakeServer((db) => {
+    if (db !== 'default') throw new Error("HTTP 400: Invalid database name 'my db' (allowed: letters)");
+    return ['default', 'system'];
+  });
+  await realRefreshCatalog();
+  assert.equal(state.activeDb, 'default');
+  assert.deepEqual(databaseCalls, ['my db', 'default']);
+  assert.equal(toasts.length, 1);
+
+  // 6d-2. When the second call fails too, or another database is missing, nothing changes
+  for (const message of ["Database 'analytics' does not exist", "Database 'prod' does not exist", 'HTTP 404']) {
+    startWith('analytics');
+    globalThis.runQueryRaw = fakeServer(() => { throw new Error(message); });
+    await realRefreshCatalog();
+    assert.equal(state.activeDb, 'analytics', message);
+    assert.deepEqual(state.databases, ['default', 'analytics', 'prod'], message);
+    assert.equal(databaseCalls.length, message.includes("'analytics'") ? 2 : 1, message);
+    assert.deepEqual(toasts, [], message);
+  }
+
+  // 6e. A list that arrives late does not undo the choice of another database
+  for (const listed of [['default', 'prod'], ['default']]) {
+    startWith('analytics');
+    let sendList;
+    globalThis.runQueryRaw = fakeServer(() => new Promise((resolve) => { sendList = resolve; }));
+    const pLate = realRefreshCatalog();
+    for (let i = 0; i < 10 && !sendList; i++) await Promise.resolve();
+    assert.ok(sendList, 'expected system.databases to be in-flight');
+    state.activeDb = 'prod';
+    sendList(listed);
+    await pLate;
+    assert.equal(state.activeDb, 'prod');
+    assert.match($('db-select').innerHTML, /value="prod" selected/);
+    assert.deepEqual(toasts, []);
+  }
+
+  // 6f. Capitals: take the spelling of the server without a message. An empty list changes nothing
+  startWith('Analytics');
+  globalThis.runQueryRaw = fakeServer(() => ['analytics', 'default']);
+  await realRefreshCatalog();
+  assert.equal(state.activeDb, 'analytics');
+  assert.deepEqual(toasts, []);
+  startWith('analytics');
+  globalThis.runQueryRaw = fakeServer(() => []);
+  await realRefreshCatalog();
+  assert.equal(state.activeDb, 'analytics');
+  assert.deepEqual(state.databases, ['default', 'analytics', 'prod']);
+  assert.deepEqual(toasts, []);
+
   // 7. Stale columns query from Server A must NOT mix columns into Server B (success & inner/outer catches)
   let resolveColsA, rejectColsA;
   state.activeId = 'srv-a';
