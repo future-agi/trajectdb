@@ -20845,6 +20845,29 @@ impl ShardRaftGroup {
             }
             _ => {}
         }
+        // Views and dictionaries exist in `default` only. Apply binds their names to the active
+        // database first, so a bare name in another database does not mean the one in `default`.
+        let if_exists = match target {
+            Statement::DropMaterializedView { if_exists, .. }
+            | Statement::DropDictionary { if_exists, .. } => Some(*if_exists),
+            Statement::RefreshMaterializedView { .. } => Some(false),
+            _ => None,
+        };
+        if let Some(if_exists) = if_exists {
+            let database = active_database.unwrap_or("default");
+            let mut bound = target.clone();
+            match crate::query::namespace::bind_statement(&self.db, &mut bound, database, false) {
+                // Apply reports success without a change.
+                Err(DbError::NotFound(_)) if if_exists => return Ok(analyze_prechecked),
+                // An `ExecuteDdl` entry takes this as the repeat of an applied drop. The arm below
+                // still refuses a name that no view has.
+                Err(DbError::NotFound(_))
+                    if request.is_none()
+                        && std::ptr::eq(target, stmt)
+                        && matches!(target, Statement::DropMaterializedView { .. }) => {}
+                bound => bound?,
+            }
+        }
         // Check the statement that runs, so `EXECUTE` and `EXPLAIN ANALYZE` are refused before the
         // append wherever the direct form is.
         match target {
@@ -96538,8 +96561,8 @@ mod tests {
 
     /// Every form of a change to another role's table or view is refused before the append:
     /// wrapped and prepared statements, and ClickHouse `INSERT ... FORMAT`. So is DML that names a
-    /// table in a spelling the executor does not find. The forms that apply accepts commit on
-    /// every replica.
+    /// table in a spelling the executor does not find, and a view or dictionary name in a database
+    /// other than `default`. The forms that apply accepts commit on every replica.
     #[test]
     fn mutation_targets_are_checked_before_append_across_levels() {
         use crate::server::ch_http_format::{
@@ -96652,6 +96675,7 @@ mod tests {
                 ("CREATE ROLE other_writer WRITE API_KEY 'other_writer_key'", None),
                 ("GRANT WRITE ON * TO table_owner", None),
                 ("GRANT WRITE ON * TO other_writer", None),
+                ("CREATE DATABASE analytics", None),
                 ("CREATE TABLE shared_items (id Int64, n Int64) ENGINE = MergeTree ORDER BY id", None),
                 (mixed, None),
                 (
@@ -96665,6 +96689,10 @@ mod tests {
                 ),
                 (
                     "CREATE MATERIALIZED VIEW owned_rows AS SELECT id FROM owned_items",
+                    Some("table_owner"),
+                ),
+                (
+                    "CREATE DICTIONARY owned_dict (k String, v String DEFAULT '') PRIMARY KEY k LAYOUT(HASHED())",
                     Some("table_owner"),
                 ),
             ] {
@@ -96706,6 +96734,48 @@ mod tests {
                         );
                     }
                 }
+            }
+            let in_analytics = |path: &str, sql: &str| {
+                let mut cmd = match path {
+                    "/" => admin_http_post("other_writer_key", path, sql),
+                    _ => sql_http("other_writer_key", sql),
+                };
+                if let MultiRaftCmd::ApplyLocalHttpWrite { query, .. } = &mut cmd {
+                    *query = "database=analytics".into();
+                }
+                cmd
+            };
+            for path in ["/", "/api/v1/query"] {
+                for sql in [
+                    "DROP VIEW IF EXISTS owned_counts",
+                    "DROP VIEW IF EXISTS owned_rows",
+                    "DROP DICTIONARY IF EXISTS owned_dict",
+                ] {
+                    commits(in_analytics(path, sql), sql);
+                }
+                for (sql, name) in [
+                    ("DROP VIEW owned_counts", "owned_counts"),
+                    ("EXECUTE p_drop_rows", "owned_rows"),
+                    ("REFRESH MATERIALIZED VIEW owned_rows", "owned_rows"),
+                    ("DROP DICTIONARY owned_dict", "owned_dict"),
+                ] {
+                    let err = refused(in_analytics(path, sql), sql);
+                    let expected = format!("object 'analytics.{name}' not found");
+                    assert!(
+                        matches!(&err, DbError::NotFound(m) if *m == expected),
+                        "{sql} at level {level}: {err:?}"
+                    );
+                }
+            }
+            // An `ExecuteDdl` entry reports this drop as done and keeps the view of `default`.
+            commits(ddl("DROP VIEW analytics.owned_counts", Some("table_owner")), "qualified drop");
+            for db in &dbs {
+                assert!(db.mv_catalog().get_mv("owned_counts").unwrap().is_some(), "level {level}");
+                assert_eq!(db.list_materialized_views().unwrap().len(), 1, "level {level}");
+                assert!(
+                    db.dictionaries().get_dictionary("owned_dict").unwrap().is_some(),
+                    "level {level}"
+                );
             }
             let text = |target: &str, format: &str, rows: &[u8]| {
                 let mut body = format!("INSERT INTO {target} FORMAT {format}\n").into_bytes();
