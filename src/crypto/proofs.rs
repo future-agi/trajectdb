@@ -692,17 +692,13 @@ impl TraceLeafEntry {
 /// Compute the deterministic `(span_count, content_hash, sealed_at_ns)` leaf commitment over a
 /// trace's surviving live spans for one tenant.
 ///
-/// Sorts `spans` by `(start_ns, span_id, step_index)` so the commitment is independent of physical
-/// segment/memtable order and preserves deterministic `step_index` tiebreaking.
+/// Sorts `spans` by `(start_ns, span_id, step_index)` and uses a content digest to break ties,
+/// so the commitment is independent of physical segment/memtable order.
 #[cfg(feature = "full")]
 pub(crate) fn compute_trace_leaf_commitment(
     spans: &mut [&crate::model::span::Span],
 ) -> (u64, [u8; 32], u64) {
     spans.sort_by_key(|s| (s.start_ns, s.span_id.0, s.step_index));
-    let mut hasher = Blake3Hasher::new();
-    hasher.update(b"tdb-trace-content-v2\0");
-    hasher.update(&(spans.len() as u64).to_le_bytes());
-    let mut sealed_at_ns = 0u64;
     let update_str = |h: &mut Blake3Hasher, s: &str| {
         h.update(&(s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
@@ -715,17 +711,18 @@ pub(crate) fn compute_trace_leaf_commitment(
             h.update(&[0u8]);
         }
     };
-    for sp in spans.iter() {
-        sealed_at_ns = sealed_at_ns.max(sp.end_ns.max(sp.start_ns));
+    // Keep this byte sequence stable. It is used both for the final commitment and as the
+    // deterministic tie-break digest below.
+    let hash_span = |hasher: &mut Blake3Hasher, sp: &crate::model::span::Span| {
         hasher.update(&sp.span_id.0);
         hasher.update(&sp.start_ns.to_le_bytes());
         hasher.update(&sp.end_ns.to_le_bytes());
-        update_str(&mut hasher, &sp.name);
-        update_str(&mut hasher, &sp.operation_name);
+        update_str(hasher, &sp.name);
+        update_str(hasher, &sp.operation_name);
         hasher.update(&[sp.kind as u8]);
         hasher.update(&[sp.status as u8]);
-        update_str(&mut hasher, &sp.status_message);
-        update_str(&mut hasher, &sp.finish_reason);
+        update_str(hasher, &sp.status_message);
+        update_str(hasher, &sp.finish_reason);
         hasher.update(&sp.input_tokens.to_le_bytes());
         hasher.update(&sp.output_tokens.to_le_bytes());
         hasher.update(&sp.cache_read_tokens.to_le_bytes());
@@ -734,43 +731,68 @@ pub(crate) fn compute_trace_leaf_commitment(
         let norm_cost = if sp.cost_usd == 0.0 { 0.0 } else { sp.cost_usd };
         hasher.update(&norm_cost.to_bits().to_le_bytes());
         hasher.update(&sp.step_index.to_le_bytes());
-        update_str(&mut hasher, &sp.provider);
-        update_str(&mut hasher, &sp.model);
-        update_str(&mut hasher, &sp.user_id);
-        update_str(&mut hasher, &sp.agent_name);
-        update_str(&mut hasher, &sp.tool_name);
-        update_str(&mut hasher, &sp.mcp_method);
-        update_str(&mut hasher, &sp.mcp_resource_uri);
-        // Commit content-addressed blob refs AND inline output/tool payloads
+        update_str(hasher, &sp.provider);
+        update_str(hasher, &sp.model);
+        update_str(hasher, &sp.user_id);
+        update_str(hasher, &sp.agent_name);
+        update_str(hasher, &sp.tool_name);
+        update_str(hasher, &sp.mcp_method);
+        update_str(hasher, &sp.mcp_resource_uri);
         let effective_dag_head = sp.context_dag_head.or_else(|| {
             crate::storage::merkle_dag::DagNode::inline_head(&sp.input_messages)
         });
-        update_opt_hash(&mut hasher, effective_dag_head);
-        update_opt_hash(&mut hasher, sp.output_blob_ref);
-        update_opt_hash(&mut hasher, sp.tool_args_ref);
-        update_opt_hash(&mut hasher, sp.tool_result_ref);
-        update_str(&mut hasher, &sp.output_text);
-        update_str(&mut hasher, &sp.tool_args);
-        update_str(&mut hasher, &sp.tool_result);
-        // Deterministic BLAKE3 commitment over sorted span attributes (BTreeMap)
+        update_opt_hash(hasher, effective_dag_head);
+        update_opt_hash(hasher, sp.output_blob_ref);
+        update_opt_hash(hasher, sp.tool_args_ref);
+        update_opt_hash(hasher, sp.tool_result_ref);
+        update_str(hasher, &sp.output_text);
+        update_str(hasher, &sp.tool_args);
+        update_str(hasher, &sp.tool_result);
         hasher.update(&(sp.attributes.len() as u64).to_le_bytes());
         for (ak, av) in &sp.attributes {
-            update_str(&mut hasher, ak);
+            update_str(hasher, ak);
             let canon = av.to_canonical_string();
-            update_str(&mut hasher, &canon);
+            update_str(hasher, &canon);
         }
-        // Deterministic commitment over span events
         hasher.update(&(sp.events.len() as u64).to_le_bytes());
         for ev in &sp.events {
             hasher.update(&ev.timestamp_ns.to_le_bytes());
-            update_str(&mut hasher, &ev.name);
+            update_str(hasher, &ev.name);
             hasher.update(&(ev.attributes.len() as u64).to_le_bytes());
             for (ek, ev_val) in &ev.attributes {
-                update_str(&mut hasher, ek);
+                update_str(hasher, ek);
                 let canon = ev_val.to_canonical_string();
-                update_str(&mut hasher, &canon);
+                update_str(hasher, &canon);
             }
         }
+    };
+
+    let mut i = 0;
+    while i < spans.len() {
+        let key = (spans[i].start_ns, spans[i].span_id.0, spans[i].step_index);
+        let mut end = i + 1;
+        while end < spans.len()
+            && (spans[end].start_ns, spans[end].span_id.0, spans[end].step_index) == key
+        {
+            end += 1;
+        }
+        if end - i > 1 {
+            spans[i..end].sort_by_cached_key(|sp| {
+                let mut digest = Blake3Hasher::new();
+                hash_span(&mut digest, sp);
+                digest.finalize()
+            });
+        }
+        i = end;
+    }
+
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(b"tdb-trace-content-v2\0");
+    hasher.update(&(spans.len() as u64).to_le_bytes());
+    let mut sealed_at_ns = 0u64;
+    for sp in spans.iter() {
+        sealed_at_ns = sealed_at_ns.max(sp.end_ns.max(sp.start_ns));
+        hash_span(&mut hasher, sp);
     }
     (spans.len() as u64, hasher.finalize(), sealed_at_ns)
 }
