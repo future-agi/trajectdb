@@ -101386,12 +101386,14 @@ mod tests {
         assert_eq!(stored_stamp.lsn, 0);
 
         // `identical_live_retry_indices_for_views` must recognise the repeat in memtable.
-        let (skip_mem, _) = db
+        let skip_mem = db
             .identical_live_retry_indices_for_views(
                 std::slice::from_ref(&local_part),
                 SpanWriteSource::Append,
+                false,
             )
-            .unwrap();
+            .unwrap()
+            .skip;
         assert!(
             skip_mem.contains_key(&0),
             "identical repeat of stamped local part must be returned in memtable"
@@ -101413,12 +101415,14 @@ mod tests {
 
         // Flush to a columnar segment and verify the repeat check still matches on disk.
         db.flush().unwrap();
-        let (skip_seg, _) = db
+        let skip_seg = db
             .identical_live_retry_indices_for_views(
                 std::slice::from_ref(&local_part),
                 SpanWriteSource::Append,
+                false,
             )
-            .unwrap();
+            .unwrap()
+            .skip;
         assert!(
             skip_seg.contains_key(&0),
             "identical repeat of stamped local part must be returned after flush"
@@ -101428,9 +101432,10 @@ mod tests {
         let changed_part = parse_sp(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"changed","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme"}},"_version":{ver}}}"#
         ));
-        let (skip_changed, _) = db
-            .identical_live_retry_indices_for_views(&[changed_part], SpanWriteSource::Append)
-            .unwrap();
+        let skip_changed = db
+            .identical_live_retry_indices_for_views(&[changed_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
         assert!(
             skip_changed.is_empty(),
             "changed payload at equal version must not be skipped"
@@ -101445,13 +101450,19 @@ mod tests {
             r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"c_out","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":43}},"_version":{ver}}}"#
         ));
         db.ingest_spans(vec![client_part.clone()]).unwrap();
-        let (skip_client_same, _) = db
-            .identical_live_retry_indices_for_views(&[client_part], SpanWriteSource::Append)
-            .unwrap();
+        let skip_client_same = db
+            .identical_live_retry_indices_for_views(&[client_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
         assert!(skip_client_same.contains_key(&0));
-        let (skip_client_diff, _) = db
-            .identical_live_retry_indices_for_views(&[client_part_diff_lsn], SpanWriteSource::Append)
-            .unwrap();
+        let skip_client_diff = db
+            .identical_live_retry_indices_for_views(
+                &[client_part_diff_lsn],
+                SpanWriteSource::Append,
+                false,
+            )
+            .unwrap()
+            .skip;
         assert!(
             skip_client_diff.is_empty(),
             "client-sent _geo_* attribute difference must not be ignored"
@@ -101460,9 +101471,10 @@ mod tests {
         // Once WAN feeding is disabled, stored `_geo_*` attributes are no longer ignored.
         db.detach_wan_mesh();
         drop(mesh);
-        let (skip_nowan, _) = db
-            .identical_live_retry_indices_for_views(&[local_part], SpanWriteSource::Append)
-            .unwrap();
+        let skip_nowan = db
+            .identical_live_retry_indices_for_views(&[local_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
         assert!(
             skip_nowan.is_empty(),
             "without WAN feed enabled, stored _geo_* stamp must not be ignored"

@@ -85100,8 +85100,8 @@ fn eval_agg_expr(
                     let first_row = group.first().copied();
                     let suppress_range_err = !is_eq
                         && ctx.attr_maps.is_some()
-                        && (expr_reads_attr_map(left, first_row)
-                            || expr_reads_attr_map(right, first_row));
+                        && (expr_reads_attr_map(left, first_row, ctx.attr_maps.as_deref())
+                            || expr_reads_attr_map(right, first_row, ctx.attr_maps.as_deref()));
                     let Some(cmp) = compare_sql_pred_exprs_in_row_inner(
                         &lv,
                         &rv,
@@ -137066,6 +137066,7 @@ fn compact_span_row_for_join_cols(
                             None,
                             sp.start_ns.max(sp.end_ns) as i64,
                             sp.write_epoch(),
+                            &row_key,
                         )
                     } else {
                         JsonValue::Null
@@ -159129,8 +159130,6 @@ mod tests {
             });
         }
     }
-
-    #[test]
 
     #[test]
     fn attr_map_join_follow_apply_level() {
