@@ -3828,6 +3828,19 @@ fn resolve_physical_table_name(from_raw_name: Option<&str>, from: &TableRef) -> 
         })
 }
 
+/// Only a bare name can refer to a CTE, as in [`crate::query::namespace::references_cte`]:
+/// `default.orders` reads the stored table although the statement defines `WITH orders AS`.
+fn referenced_cte_hints<'a>(
+    raw_name: Option<&str>,
+    name: &str,
+    ctes: &'a HashMap<String, SqlColumnTypeHints>,
+) -> Option<&'a SqlColumnTypeHints> {
+    if raw_name.is_some_and(|raw| raw.contains('.')) {
+        return None;
+    }
+    ctes.get(&name.to_ascii_lowercase())
+}
+
 fn extract_select_column_type_hints(
     sel: &SelectStmt,
     db: Option<&TrajectDb>,
@@ -3867,7 +3880,8 @@ fn extract_select_column_type_hints(
         } else {
             let th = resolve_physical_table_name(sel.from_raw_name.as_deref(), &sel.from);
             if let Some(ref name) = th
-                && let Some(cte_hints) = visible_ctes.get(&name.to_ascii_lowercase())
+                && let Some(cte_hints) =
+                    referenced_cte_hints(sel.from_raw_name.as_deref(), name, &visible_ctes)
             {
                 (None, ResolvedSourceSchema::from_hints(cte_hints))
             } else if let Some(ref name) = th {
@@ -3906,7 +3920,11 @@ fn extract_select_column_type_hints(
     if let Some(ref alias) = sel.from_alias {
         register_qual_map(alias, &source.map);
     }
-    if let Some(ref th) = table_hint {
+    // When a CTE has the same name, `name.col` belongs to the CTE if it is joined below.
+    // Otherwise it still finds this table's columns, which are searched first.
+    if let Some(ref th) = table_hint
+        && !visible_ctes.contains_key(&th.to_ascii_lowercase())
+    {
         register_qual_map(th, &source.map);
         if let Some((_, bare_th)) = th.rsplit_once('.') {
             register_qual_map(bare_th, &source.map);
@@ -3939,7 +3957,9 @@ fn extract_select_column_type_hints(
             }
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
             let jlow = jtbl.to_ascii_lowercase();
-            if let Some(cte_hints) = visible_ctes.get(&jlow) {
+            if let Some(cte_hints) =
+                referenced_cte_hints(j.table_raw_name.as_deref(), &jtbl, &visible_ctes)
+            {
                 let cte_hints =
                     ResolvedSourceSchema::from_hints(cte_hints).renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
@@ -3961,9 +3981,12 @@ fn extract_select_column_type_hints(
                 if let Some(ref alias) = j.alias {
                     register_qual_map(alias, &jschema.map);
                 }
-                register_qual_map(&jtbl, &jschema.map);
-                if let Some((_, bare_jtbl)) = jtbl.rsplit_once('.') {
-                    register_qual_map(bare_jtbl, &jschema.map);
+                // Under an alias, the table's own name can only mean a CTE that has the same name.
+                if j.alias.is_none() || !visible_ctes.contains_key(&jlow) {
+                    register_qual_map(&jtbl, &jschema.map);
+                    if let Some((_, bare_jtbl)) = jtbl.rsplit_once('.') {
+                        register_qual_map(bare_jtbl, &jschema.map);
+                    }
                 }
                 for (k, v) in jschema.map {
                     join_map.entry(k).or_insert(v);

@@ -1906,3 +1906,91 @@ mod wire_types_of_renamed_columns {
         });
     }
 }
+
+mod wire_types_of_qualified_tables {
+    use trajectdb::codec::json::JsonValue::Float;
+    use trajectdb::query::executor::QueryResult;
+    use trajectdb::{DbConfig, SpanId, TrajectDb};
+
+    const CTE: &str = "WITH orders AS (SELECT count(*) AS amount FROM t)";
+
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir = std::env::temp_dir().join(format!("sql-edge-qualified-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE t (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
+            "CREATE TABLE orders (id Int64, amount Float64) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO orders VALUES (1, 2.75), (2, 3.5)",
+            "CREATE VIEW totals AS SELECT amount FROM orders",
+        ] {
+            db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn check(db: &TrajectDb, sql: &str, expected: &[&str]) -> QueryResult {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(res.clickhouse_column_types_with_db(db, Some(sql)), expected, "{sql}");
+        res
+    }
+
+    #[test]
+    fn qualified_table_keeps_its_types_next_to_a_cte_of_the_same_name() {
+        with_db(|db| {
+            // `UInt64`, the type of the CTE's count, would write 2 for 2.75.
+            let sql = format!("{CTE} SELECT amount FROM default.orders ORDER BY amount");
+            let res = check(db, &sql, &["Float64"]);
+            assert_eq!(res.rows, vec![vec![Float(2.75)], vec![Float(3.5)]]);
+            assert_eq!(
+                res.declared_arrow_type_hints_with_db(db, Some(&sql)),
+                [Some("Float64".to_owned())]
+            );
+            // The coordinator reads the table's types from a shard.
+            let schema: Vec<(String, String)> = [("id", "Int64"), ("amount", "Float64")]
+                .map(|(name, ty)| (name.to_owned(), ty.to_owned()))
+                .to_vec();
+            assert_eq!(
+                res.clickhouse_column_types_with_table_schema(Some(&sql), "orders", &schema),
+                ["Float64"]
+            );
+
+            check(db, &format!("{CTE} SELECT * FROM default.orders"), &["Int64", "Float64"]);
+            check(db, &format!("{CTE} SELECT orders.amount AS x FROM default.orders"), &["Float64"]);
+            // A stored view has the same rule as a table.
+            check(
+                db,
+                "WITH totals AS (SELECT count(*) AS amount FROM t) SELECT amount FROM default.totals",
+                &["Float64"],
+            );
+            // A bare name still reads the CTE.
+            check(db, &format!("{CTE} SELECT amount FROM orders"), &["UInt64"]);
+        });
+    }
+
+    #[test]
+    fn joined_table_and_cte_of_the_same_name_keep_their_own_types() {
+        with_db(|db| {
+            for from in [
+                "SELECT d.amount AS stored, c.amount AS counted \
+                 FROM orders AS c JOIN default.orders AS d ON 1 = 1",
+                "SELECT d.amount AS stored, orders.amount AS counted \
+                 FROM orders JOIN default.orders AS d ON 1 = 1",
+                "SELECT d.amount AS stored, orders.amount AS counted \
+                 FROM default.orders AS d JOIN orders ON 1 = 1",
+            ] {
+                check(db, &format!("{CTE} {from}"), &["Float64", "UInt64"]);
+            }
+            // With no alias on either side the joined relation answers to the shared name.
+            for (from, expected) in [
+                ("default.orders JOIN orders", "UInt64"),
+                ("orders JOIN default.orders", "Float64"),
+            ] {
+                let sql = format!("{CTE} SELECT orders.amount AS x FROM {from} ON 1 = 1");
+                check(db, &sql, &[expected]);
+            }
+        });
+    }
+}
