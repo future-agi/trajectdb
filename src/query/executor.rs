@@ -26328,9 +26328,68 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::Mod => "%",
                 BinOp::Concat => "||",
             };
-            format!("({} {sym} {})", expr_to_sql(left), expr_to_sql(right))
+            format!("({} {sym} {})", operand_to_sql(left), operand_to_sql(right))
         }
+        // `default_expr_name` makes a column label, not SQL: it prints `expr` for a list or a
+        // lambda and leaves out the parentheses of a negated condition. Every replica has to store
+        // the same text, so replicated apply keeps the label.
+        other if keeps_replicated_rules() => default_expr_name(other),
+        Expr::Not(e) => format!("(NOT {})", expr_to_sql(e)),
+        Expr::InList { expr: e, list } => in_list_to_sql(e, "IN", list),
+        Expr::NotInList { expr: e, list } => in_list_to_sql(e, "NOT IN", list),
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => format!(
+            "({} {} {} AND {})",
+            operand_to_sql(e),
+            if *negated { "NOT BETWEEN" } else { "BETWEEN" },
+            operand_to_sql(low),
+            operand_to_sql(high)
+        ),
+        // A view evaluates `column IS NULL` from this text and expects the bare column name that
+        // the label has.
+        Expr::IsNull { expr: e, negated }
+            if !matches!(**e, Expr::Column(_) | Expr::JsonExtract { .. }) =>
+        {
+            format!(
+                "({} IS {})",
+                operand_to_sql(e),
+                if *negated { "NOT NULL" } else { "NULL" }
+            )
+        }
+        Expr::Lambda { params, body } => match params.as_slice() {
+            [p] => format!("{p} -> {}", expr_to_sql(body)),
+            many => format!("({}) -> {}", many.join(", "), expr_to_sql(body)),
+        },
         other => default_expr_name(other),
+    }
+}
+
+/// `(expr IN (a, b))`. An empty list is written `[]`, because `IN ()` does not parse.
+fn in_list_to_sql(expr: &Expr, op: &str, list: &[Literal]) -> String {
+    let items: Vec<String> = list
+        .iter()
+        .map(|l| expr_to_sql(&Expr::Literal(l.clone())))
+        .collect();
+    let (open, close) = if items.is_empty() { ('[', ']') } else { ('(', ')') };
+    format!("({} {op} {open}{}{close})", operand_to_sql(expr), items.join(", "))
+}
+
+/// [`expr_to_sql`] for one side of an operator. A NULL test on a column is written without
+/// parentheses, so next to an operator it needs them: `a + b IS NULL` reads as `(a + b) IS NULL`.
+fn operand_to_sql(expr: &Expr) -> String {
+    let sql = expr_to_sql(expr);
+    match expr {
+        Expr::IsNull { expr: e, .. }
+            if matches!(**e, Expr::Column(_) | Expr::JsonExtract { .. })
+                && !keeps_replicated_rules() =>
+        {
+            format!("({sql})")
+        }
+        _ => sql,
     }
 }
 

@@ -523,3 +523,61 @@ fn explain_needs_the_same_grant_as_select() {
         );
     });
 }
+
+#[test]
+fn show_create_table_prints_column_expressions_that_parse_back() {
+    with_db(|db| {
+        let cols = "id Int64, level String, \
+            m UInt8 MATERIALIZED if(level LIKE 'err%', 1, 0), \
+            a UInt8 ALIAS if(level IN ('a','it''s'), 1, 0), \
+            b UInt8 ALIAS if(NOT (level = 'a' OR level = 'b'), 1, 0), \
+            c UInt8 ALIAS if(level NOT IN ('x','y'), 1, 0), \
+            d UInt8 ALIAS if(id NOT BETWEEN 1 AND 3, 1, 0), \
+            e UInt8 ALIAS if((id + 1) IS NOT NULL, 1, 0), \
+            f UInt8 ALIAS if(level IS NULL, 1, 0), \
+            g Array(Int64) ALIAS arrayMap(x -> x + id, [1,2]), \
+            h Array(Int64) ALIAS arrayMap((x, y) -> x * y, [1,2], [3,4]), \
+            i UInt8 ALIAS (level IS NULL) = (id IS NOT NULL), \
+            j UInt8 ALIAS (level IS NULL) IN (0, 1)";
+        run(db, &format!("CREATE TABLE logs ({cols}) ENGINE = MergeTree ORDER BY id"));
+        let ddl = |name: &str| match &rows(db, &format!("SHOW CREATE TABLE {name}"))[0][0] {
+            JsonValue::String(s) => s.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let first = ddl("logs");
+        for part in [
+            "if((level LIKE 'err%'), 1, 0)",
+            "if((level IN ('a', 'it''s')), 1, 0)",
+            "if((NOT ((level = 'a') OR (level = 'b'))), 1, 0)",
+            "if((level NOT IN ('x', 'y')), 1, 0)",
+            "if((id NOT BETWEEN 1 AND 3), 1, 0)",
+            "if(((id + 1) IS NOT NULL), 1, 0)",
+            "if(level IS NULL, 1, 0)",
+            "arraymap(x -> (x + id), array(1, 2))",
+            "arraymap((x, y) -> (x * y), array(1, 2), array(3, 4))",
+            "((level IS NULL) = (id IS NOT NULL))",
+            "((level IS NULL) IN (0, 1))",
+        ] {
+            assert!(first.contains(part), "missing `{part}` in:\n{first}");
+        }
+        // The printed statement creates the same table again.
+        run(db, &first.replacen("default.logs", "logs2", 1));
+        assert_eq!(ddl("logs2").replacen("default.logs2", "default.logs", 1), first);
+
+        // Every replica stores the same text, so replicated apply keeps the earlier one.
+        db.query_as_role_replicated_apply(
+            &format!("CREATE TABLE logs3 ({cols}) ENGINE = MergeTree ORDER BY id"),
+            None,
+        )
+        .unwrap();
+        assert!(ddl("logs3").contains("`a` UInt8 ALIAS if(expr, 1, 0)"), "{}", ddl("logs3"));
+        for level in 1..=3 {
+            let name = format!("level{level}");
+            {
+                let _level = ApplyLevelScope::enter(level);
+                run(db, &format!("CREATE TABLE {name} ({cols}) ENGINE = MergeTree ORDER BY id"));
+            }
+            assert!(ddl(&name).contains("`a` UInt8 ALIAS if(expr, 1, 0)"), "{}", ddl(&name));
+        }
+    });
+}
