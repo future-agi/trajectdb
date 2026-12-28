@@ -1769,3 +1769,130 @@ func TestQueryResponsePreservesAdditionalOutput(t *testing.T) {
 		t.Fatalf("stale query output: %+v, err=%v", q, err)
 	}
 }
+
+func TestServerReportedAmbiguousWriteReturnsAmbiguousWriteError(t *testing.T) {
+	// 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true returns AmbiguousWriteError.
+	t.Run("sqlstate_40003_500", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":"SQLSTATE 40003: propose outcome unknown","outcome_unknown":true,"retryable":false}`)
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, MaxRetries: 2, BackoffBase: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_, err = cli.Query(context.Background(), "UPDATE t SET x = 1")
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) || amb.Status != http.StatusInternalServerError {
+			t.Fatalf("expected AmbiguousWriteError(500), got %T: %v", err, err)
+		}
+	})
+
+	// 2. Nested shard error containing SQLSTATE 40003 returns AmbiguousWriteError.
+	t.Run("nested_shard_40003", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":"shard_insert_failure","shards":[{"shard":1,"error":"SQLSTATE 40003: leader lost"}]}`)
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, DisableRetries: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_, err = cli.Query(context.Background(), "INSERT INTO t VALUES (1)")
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) || amb.Status != http.StatusInternalServerError {
+			t.Fatalf("expected AmbiguousWriteError(500) for nested shard error, got %T: %v", err, err)
+		}
+	})
+
+	// 3. First 503 with ambiguous=true followed by 503 with ambiguous=false retains AmbiguousWriteError.
+	t.Run("503_ambiguous_retained_across_retries", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"error":"wal fsync failed","ambiguous":true}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"error":"wal latched","ambiguous":false}`)
+		}))
+		defer srv.Close()
+		cli, err := NewClient(ClientConfig{BaseURL: srv.URL, MaxRetries: 2, BackoffBase: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_, err = cli.IngestSpans(context.Background(), []map[string]any{{"name": "s1"}})
+		var amb *AmbiguousWriteError
+		if !errors.As(err, &amb) || amb.Status != http.StatusServiceUnavailable {
+			t.Fatalf("expected AmbiguousWriteError(503) after ambiguous first reply, got %T: %v", err, err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 attempts, got %d", calls.Load())
+		}
+	})
+}
+
+func TestRetriedDeleteReturning404AfterLostReplyIsAmbiguous(t *testing.T) {
+	// Attempt 1 drops connection after receiving DELETE; attempt 2 returns 404 -> AmbiguousWriteError.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"not found"}`)
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(ClientConfig{BaseURL: srv.URL, MaxRetries: 2, BackoffBase: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	_, err = cli.doRaw(context.Background(), http.MethodDelete, "/api/v1/streaming/sources/src1", nil)
+	var amb *AmbiguousWriteError
+	if !errors.As(err, &amb) || amb.Status != http.StatusNotFound {
+		t.Fatalf("expected AmbiguousWriteError(404) on retried DELETE after lost reply, got %T: %v", err, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", calls.Load())
+	}
+
+	// Direct 404 on attempt 1 remains a definite HTTPError(404).
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"not found"}`)
+	}))
+	defer srv404.Close()
+	cli404, err := NewClient(ClientConfig{BaseURL: srv404.URL, MaxRetries: 2, BackoffBase: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli404.Close()
+	_, err = cli404.doRaw(context.Background(), http.MethodDelete, "/api/v1/streaming/sources/missing", nil)
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusNotFound {
+		t.Fatalf("expected definite HTTPError(404), got %T: %v", err, err)
+	}
+}

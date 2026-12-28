@@ -1720,6 +1720,49 @@ func resolveAllowedRedirect(currentRawURL string, status int, location string) (
 	return nextURL.String(), true
 }
 
+func jsonIndicatesAmbiguousWrite(v any, depth int) bool {
+	if depth > 6 || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.Contains(x, "SQLSTATE 40003")
+	case map[string]any:
+		if amb, ok := x["ambiguous"].(bool); ok && amb {
+			return true
+		}
+		if unk, ok := x["outcome_unknown"].(bool); ok && unk {
+			return true
+		}
+		for _, val := range x {
+			if jsonIndicatesAmbiguousWrite(val, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if jsonIndicatesAmbiguousWrite(item, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func responseIndicatesAmbiguousWrite(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if bytes.Contains(body, []byte("SQLSTATE 40003")) {
+		return true
+	}
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	return jsonIndicatesAmbiguousWrite(parsed, 0)
+}
+
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
 	return c.doRawWithIdempotencyKey(ctx, method, path, payload, "")
 }
@@ -1739,10 +1782,12 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 	}
 	var lastErr error
 	outcomeAmbiguous := false
+	serverReportedAmbiguous := false
+	deleteSentAmbiguous := false
 	const maxRedirects = 10
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: err}
 			}
 			return nil, err
@@ -1808,8 +1853,13 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			if sent && !mutating && errors.Is(reqErr, context.DeadlineExceeded) {
 				return nil, reqErr
 			}
-			if sent && mutating && idempKey != "" {
-				outcomeAmbiguous = true
+			if sent && mutating {
+				if idempKey != "" {
+					outcomeAmbiguous = true
+				} else if method == http.MethodDelete {
+					outcomeAmbiguous = true
+					deleteSentAmbiguous = true
+				}
 			}
 			mayRetry := ((!sent) || canRetryAfterSend) && isRetryableRequestTransportErr(reqErr)
 			if mayRetry && attempt < c.maxRetries && ctx.Err() == nil {
@@ -1817,7 +1867,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					continue
 				}
 			}
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: reqErr}
 			}
 			return nil, reqErr
@@ -1827,15 +1877,20 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			if !mutating && errors.Is(readErr, context.DeadlineExceeded) {
 				return nil, readErr
 			}
-			if mutating && idempKey != "" {
-				outcomeAmbiguous = true
+			if mutating {
+				if idempKey != "" {
+					outcomeAmbiguous = true
+				} else if method == http.MethodDelete {
+					outcomeAmbiguous = true
+					deleteSentAmbiguous = true
+				}
 			}
 			if canRetryAfterSend && isRetryableRequestTransportErr(readErr) && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
 				}
 			}
-			if outcomeAmbiguous && idempKey != "" {
+			if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 				return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: readErr}
 			}
 			return nil, readErr
@@ -1866,12 +1921,20 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 			}
 		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
+			if responseIndicatesAmbiguousWrite(data) {
+				outcomeAmbiguous = true
+				serverReportedAmbiguous = true
+			}
 			if c.sleepBackoff(ctx, attempt, retryAfter) {
 				continue
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			bodyStr := string(data)
+			if responseIndicatesAmbiguousWrite(data) {
+				outcomeAmbiguous = true
+				serverReportedAmbiguous = true
+			}
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
 					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, loc)
@@ -1882,7 +1945,15 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 					}
 				}
 			}
-			if isRetryableStatus && outcomeAmbiguous && idempKey != "" {
+			if method == http.MethodDelete && resp.StatusCode == http.StatusNotFound && deleteSentAmbiguous {
+				return nil, &AmbiguousWriteError{
+					IdempotencyKey: idempKey,
+					Path:           path,
+					Status:         resp.StatusCode,
+					Body:           bodyStr,
+				}
+			}
+			if serverReportedAmbiguous || (isRetryableStatus && outcomeAmbiguous && (idempKey != "" || deleteSentAmbiguous)) {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
@@ -1894,7 +1965,7 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		return data, nil
 	}
-	if outcomeAmbiguous && idempKey != "" {
+	if outcomeAmbiguous && (idempKey != "" || serverReportedAmbiguous || deleteSentAmbiguous) {
 		return nil, &AmbiguousWriteError{IdempotencyKey: idempKey, Path: path, Err: lastErr}
 	}
 	return nil, lastErr
