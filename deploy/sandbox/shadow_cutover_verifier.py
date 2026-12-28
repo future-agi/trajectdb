@@ -2009,6 +2009,28 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+# What a server started here inherits from the calling shell: the needs of the operating system, the
+# loader and the language runtime. Nothing else is passed on, because `trajectdb` also reads its
+# settings, object-store addresses and cloud credentials from its environment, and a shell that is set
+# up for a deployment must not connect a throwaway server to it.
+INHERITED_ENV_NAMES = frozenset(
+    ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "TZ")
+    + ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LLVM_PROFILE_FILE")
+)
+INHERITED_ENV_PREFIXES = ("LC_", "LD_", "DYLD_", "MALLOC_", "GLIBC_", "RUST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_")
+
+
+def clean_child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return the environment of a child server: the inherited basics plus `extra`."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in INHERITED_ENV_NAMES or key.upper().startswith(INHERITED_ENV_PREFIXES)
+    }
+    env.update(extra or {})
+    return env
+
+
 class EphemeralTrajectDbNode:
     def __init__(self, binary: Path, name: str) -> None:
         self.binary = binary
@@ -2041,6 +2063,7 @@ class EphemeralTrajectDbNode:
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=clean_child_env(),
             start_new_session=True,
         )
         deadline = time.monotonic() + startup_timeout_secs

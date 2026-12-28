@@ -6,7 +6,8 @@ Spins up 100% isolated temporary sandboxes using `./target/release/trajectdb`
 (never touching production data or clusters), runs all 7 production readiness
 gates live, writes structured JSON + Markdown reports, cleans up every child
 process group and temporary directory on exit or SIGINT/SIGTERM, and exits 0
-ONLY if EVERY gate passes:
+ONLY if EVERY gate passes. The servers do not inherit TrajectDB settings or cloud
+credentials from the calling shell:
 
   Gate A — Real ClickHouse Migrations (002..028) + CLI Ops
   Gate B — Live Python `clickhouse-driver` Native TCP :9000 + Schema Evolution
@@ -203,6 +204,28 @@ ALTER TABLE spans
 # ── Process & Sandbox Lifecycle Manager ───────────────────────────────────────
 
 
+# What a server started here inherits from the calling shell: the needs of the operating system, the
+# loader and the language runtime. Nothing else is passed on, because `trajectdb` also reads its
+# settings, object-store addresses and cloud credentials from its environment, and a shell that is set
+# up for a deployment must not connect a throwaway server to it.
+INHERITED_ENV_NAMES = frozenset(
+    ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "TZ")
+    + ("SYSTEMROOT", "WINDIR", "USERPROFILE", "LLVM_PROFILE_FILE")
+)
+INHERITED_ENV_PREFIXES = ("LC_", "LD_", "DYLD_", "MALLOC_", "GLIBC_", "RUST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_")
+
+
+def clean_child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return the environment of a child server: the inherited basics plus `extra`."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in INHERITED_ENV_NAMES or key.upper().startswith(INHERITED_ENV_PREFIXES)
+    }
+    env.update(extra or {})
+    return env
+
+
 class SandboxManager:
     """Tracks every spawned subprocess and temp directory so nothing ever leaks."""
 
@@ -226,15 +249,12 @@ class SandboxManager:
     ) -> Tuple[subprocess.Popen[bytes], Path]:
         log_dir = self.subdir("logs")
         log_path = log_dir / f"{label}.log"
-        full_env = os.environ.copy()
-        if env:
-            full_env.update(env)
         with open(log_path, "wb") as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                env=full_env,
+                env=clean_child_env(env),
                 start_new_session=(os.name == "posix"),
             )
         with self._lock:
@@ -344,15 +364,12 @@ def run_cli(
     timeout: float = 120.0,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
-    full_env = os.environ.copy()
-    if env:
-        full_env.update(env)
     return subprocess.run(
         [str(bin_path), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=full_env,
+        env=clean_child_env(env),
     )
 
 
