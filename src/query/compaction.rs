@@ -3791,4 +3791,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn flipped_positive_rule_is_dropped_by_server_analysis() {
+        for (summary, preserved) in [
+            ("Never encrypt backups before upload.", false),
+            ("Always encrypt backups before upload. Never log keys.", true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_compaction_flip_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let mut dag = MerkleDagStore::open(&dir).unwrap();
+            let system = ChatMessage::new("system", "You are a deployment agent.");
+            let rule = ChatMessage::new("user", "Always encrypt backups before upload.");
+            let (pre, _) = dag.intern_messages(&[system.clone(), rule]).unwrap();
+            let compacted = dag.node_chain(pre.unwrap()).unwrap()[1].node_hash.0;
+            let next = ChatMessage::new("user", "Continue.");
+            let (post, _) = dag
+                .intern_messages(&[system, ChatMessage::new("system", summary), next])
+                .unwrap();
+            let chain = dag.node_chain(post.unwrap()).unwrap();
+            let (summary_hash, head) = (chain[1].node_hash.0, chain[2].node_hash.0);
+            dag.record_compaction_edge(CompactionEdge::new(
+                "trace-flip",
+                "tenant-u",
+                1,
+                compacted,
+                vec![compacted],
+                summary_hash,
+                Some(head),
+                200,
+                50,
+                1_700_000_000,
+                "sliding_summary",
+                BTreeMap::new(),
+            ))
+            .unwrap();
+            dag.record_trace_head("trace-flip", "tenant-u", head).unwrap();
+
+            let analysis = analyze_compaction(&dag, "trace-flip", "tenant-u").unwrap();
+            let event = &analysis.events[0];
+            let has = |list: &[ExtractedEntity]| list.iter().any(|e| e.kind == EntityKind::Constraint);
+            assert_eq!(has(&event.dropped_entities), !preserved, "{summary}");
+            assert_eq!(has(&analysis.dropped_entities), !preserved, "{summary}");
+            assert_eq!(has(&event.preserved_entities), preserved, "{summary}");
+            assert_eq!(has(&analysis.preserved_entities), preserved, "{summary}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

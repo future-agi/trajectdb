@@ -847,23 +847,29 @@ fn split_clauses(line: &str) -> Vec<&str> {
 }
 
 fn contains_phrase_boundary(lower: &str, phrase: &str) -> bool {
+    phrase_end(lower, phrase, 0, false).is_some()
+}
+
+/// End offset of the first `phrase` at or after `start` that begins at a word boundary. It must
+/// also end at one, unless it ends with a space or colon, or `any_ending` is set.
+fn phrase_end(lower: &str, phrase: &str, mut start: usize, any_ending: bool) -> Option<usize> {
     let hb = lower.as_bytes();
     let pb = phrase.as_bytes();
-    let mut start = 0usize;
     while let Some(rel) = bytes_find_subslice(&hb[start..], pb) {
         let pos = start + rel;
         let left_ok = pos == 0 || !hb[pos - 1].is_ascii_alphanumeric();
         let end = pos + pb.len();
-        let right_ok = phrase.ends_with(' ')
+        let right_ok = any_ending
+            || phrase.ends_with(' ')
             || phrase.ends_with(':')
             || end == hb.len()
             || !hb[end].is_ascii_alphanumeric();
         if left_ok && right_ok {
-            return true;
+            return Some(end);
         }
         start = pos + 1;
     }
-    false
+    None
 }
 
 fn normalize_clause(s: &str, max_len: usize) -> String {
@@ -891,7 +897,119 @@ fn normalize_clause(s: &str, max_len: usize) -> String {
         .to_string()
 }
 
+const STOP_WORDS: &[&str] = &[
+    "must", "never", "always", "should", "shall", "only", "that", "this", "with", "from",
+    "into", "have", "been", "were", "will", "would", "could", "rule", "hard", "constraint",
+    "invariant", "required", "forbidden", "prohibited", "cannot", "dont", "don't", "before",
+    "after", "when", "then", "also", "very", "more", "most", "make", "sure",
+];
+
+fn content_words(lower: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for raw in lower.split_whitespace() {
+        let w = trim_outer_punct(raw);
+        if w.len() >= 4 && !STOP_WORDS.contains(&w) {
+            words.push(w);
+        }
+    }
+    words
+}
+
+fn contains_any_phrase(lower: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| contains_phrase_boundary(lower, p))
+}
+
+fn contains_text(hay: &str, needle: &str) -> bool {
+    bytes_find_subslice(hay.as_bytes(), needle.as_bytes()).is_some()
+}
+
+/// Does the summary turn a positive rule into a ban of the same action, and never state the rule
+/// itself? Each clause is judged alone, so a ban on something else does not count. A rule that is
+/// itself negative is left to the caller.
+fn positive_rule_is_reversed(rule: &str, summary: &str) -> bool {
+    const BANS: &[&str] = &[
+        "must not", "never", "do not", "don't", "should not", "shall not", "may not", "cannot",
+        "can't", "forbidden", "prohibited", "no longer",
+    ];
+    let words = content_words(rule);
+    if words.is_empty()
+        || contains_any_phrase(rule, BANS)
+        || contains_any_phrase(rule, &["not ", "no "])
+    {
+        return false;
+    }
+    // The required action: in "backups must be encrypted" it follows "must", not the label.
+    let word_after = |markers: &[&str]| {
+        let end = markers.iter().filter_map(|m| phrase_end(rule, m, 0, false)).min()?;
+        Some(content_words(&rule[end..]).first().copied().unwrap_or(words[0]))
+    };
+    let action = word_after(&["always ", "must "])
+        .or_else(|| contains_phrase_boundary(rule, "only allow").then_some("allow"))
+        .or_else(|| word_after(&["required:", "constraint:", "invariant:", "rule:", "hard rule"]))
+        .unwrap_or(words[0]);
+
+    let states_rule = |part: &str| {
+        words.iter().filter(|w| contains_text(part, w)).count() * 5 >= words.len() * 3
+            && ["reject", "avoid", "without", "disallow"].iter().all(|cue| {
+                !contains_phrase_boundary(rule, cue) || contains_phrase_boundary(part, cue)
+            })
+    };
+    // The rule word for word, unless a ban stands directly before it.
+    let repeats_rule = |part: &str| {
+        phrase_end(part, rule, 0, true).is_some_and(|end| {
+            let before = part[..end - rule.len()].trim_end();
+            !BANS.iter().any(|ban| before.ends_with(ban))
+        })
+    };
+    let bans_action = |part: &str| {
+        let Some(at) = bytes_find_subslice(part.as_bytes(), action.as_bytes()) else {
+            return false;
+        };
+        // The last ban before the action. An earlier one has more words in between.
+        let mut ban_end = 0;
+        for ban in BANS {
+            let mut from = 0;
+            while let Some(end) = phrase_end(part, ban, from, false).filter(|end| *end <= at) {
+                from = end;
+                ban_end = ban_end.max(end);
+            }
+        }
+        // "never run the linter" bans the rule "run the linter"; "never let the linter" does not.
+        ban_end > 0
+            && part[ban_end..at].split_whitespace().map(trim_outer_punct).all(|w| {
+                STOP_WORDS.contains(&w)
+                    || ["", "a", "an", "the", "be", "to", "any", "all"].contains(&w)
+                    || (w.len() < 4 && phrase_end(rule, w, 0, false).is_some())
+            })
+            && !contains_any_phrase(&part[ban_end..], &["without", "unless"])
+            // "unsigned" is not "signed".
+            && words.iter().all(|w| {
+                !contains_text(part, w) || phrase_end(part, w, 0, true).is_some()
+            })
+    };
+
+    let mut reversed = false;
+    for clause in summary.lines().flat_map(split_clauses) {
+        // `split_clauses` keeps commas. Judge the pieces that state the rule alone, if any.
+        let mut parts: Vec<&str> = clause.split(',').filter(|p| states_rule(p)).collect();
+        if parts.is_empty() && states_rule(clause) {
+            parts.push(clause);
+        }
+        for part in parts {
+            if !bans_action(part) || repeats_rule(part) {
+                return false;
+            }
+            reversed = true;
+        }
+    }
+    reversed
+}
+
 pub(crate) fn constraint_preserved_in_summary(constraint_lower: &str, summary_lower: &str) -> bool {
+    // Before the substring test: "do not always encrypt" contains "always encrypt".
+    if positive_rule_is_reversed(constraint_lower, summary_lower) {
+        return false;
+    }
     if bytes_find_subslice(summary_lower.as_bytes(), constraint_lower.as_bytes()).is_some() {
         return true;
     }
@@ -923,19 +1041,7 @@ pub(crate) fn constraint_preserved_in_summary(constraint_lower: &str, summary_lo
         }
     }
 
-    const STOP_WORDS: &[&str] = &[
-        "must", "never", "always", "should", "shall", "only", "that", "this", "with", "from",
-        "into", "have", "been", "were", "will", "would", "could", "rule", "hard", "constraint",
-        "invariant", "required", "forbidden", "prohibited", "cannot", "dont", "don't", "before",
-        "after", "when", "then", "also", "very", "more", "most", "make", "sure",
-    ];
-    let mut content_words: Vec<&str> = Vec::new();
-    for raw in constraint_lower.split_whitespace() {
-        let w = trim_outer_punct(raw);
-        if w.len() >= 4 && !STOP_WORDS.contains(&w) {
-            content_words.push(w);
-        }
-    }
+    let content_words = content_words(constraint_lower);
     if content_words.is_empty() {
         return false;
     }
@@ -3006,6 +3112,66 @@ mod tests {
             ledger.rehydrate("edge-trace-1", "wrong-tenant", EdgeRehydrateMode::FullLossless),
             Err(DbError::PermissionDenied(_))
         ));
+    }
+
+    #[test]
+    fn positive_rule_flipped_to_negative_is_dropped() {
+        let backups = "Always encrypt backups before upload.";
+        let signed = "Must only allow signed commits.";
+        let cases = [
+            (backups, "Never encrypt backups before upload.", false),
+            (backups, "Do not always encrypt backups before upload.", false),
+            (backups, "Notes follow. Never log keys and never encrypt backups before upload.", false),
+            (backups, "Never upload unencrypted backups.", true),
+            (backups, "Never upload backups without encrypting them.", true),
+            (backups, "Always encrypt backups before upload and never log keys.", true),
+            (backups, "Always encrypt backups before upload. Never log keys.", true),
+            (backups, "Never encrypt logs, always encrypt backups before upload.", true),
+            (backups, "Never encrypt backups before upload unless a key is set.", true),
+            (backups, "Never encrypt logs but always encrypt backups before upload.", true),
+            (backups, "Never, never encrypt backups before upload.", false),
+            (
+                "Always encrypt nightly database backups before upload to cold storage.",
+                "Database backups run nightly. They are encrypted before upload to cold storage. Never encrypt debug logs.",
+                true,
+            ),
+            ("Must rotate keys weekly.", "Must not rotate keys weekly.", false),
+            ("Must have no trailing whitespace.", "Never leave trailing whitespace.", true),
+            ("When deploying, always run the linter.", "When deploying, never run the linter.", false),
+            ("When deploying, always run the linter.", "When deploying, never let the linter be skipped.", true),
+            (
+                "When deploying, always run the linter.",
+                "Never run the linter on forks, when deploying, always run the linter.",
+                true,
+            ),
+            (
+                "Rule: backups must be encrypted before upload.",
+                "Rule: backups must not be encrypted before upload.",
+                false,
+            ),
+            ("Required: rotate signing keys weekly.", "Never rotate signing keys weekly.", false),
+            (signed, "Never allow unsigned commits.", true),
+            (signed, "Never allow signed commits.", false),
+        ];
+        for (rule, summary, preserved) in cases {
+            let pre = extract_entities_from_text(rule, &[]);
+            let report = compute_entity_recall(&pre, summary, &[]);
+            let has = |list: &[ExtractedEntity]| list.iter().any(|e| e.kind == EntityKind::Constraint);
+            assert_eq!(has(&report.preserved_entities), preserved, "{rule} / {summary}");
+            assert_eq!(has(&report.dropped_entities), !preserved, "{rule} / {summary}");
+        }
+    }
+
+    #[test]
+    fn many_bans_in_one_clause_are_checked_in_linear_time() {
+        let pre = extract_entities_from_text("Always encrypt backups before upload.", &[]);
+        for tail in ["", "encrypt backups before upload"] {
+            let summary = "never ".repeat(150_000) + tail;
+            let start = std::time::Instant::now();
+            compute_entity_recall(&pre, &summary, &[]);
+            let elapsed = start.elapsed();
+            assert!(elapsed < std::time::Duration::from_secs(5), "took {elapsed:?}");
+        }
     }
 
     #[test]
