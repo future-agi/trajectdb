@@ -61177,12 +61177,10 @@ fn ctidx_query_implies_substr_disjunction(
             if term_matches_any(&p.to_ascii_lowercase()) {
                 return Ok(true);
             }
-            let expanded = reader.collect_query_terms(query)?;
-            Ok(expanded.iter().all(|(t, _)| term_matches_any(t)))
+            reader.all_expanded_terms_match(query, &term_matches_any)
         }
         CtTextQuery::TokenRegex(_) | CtTextQuery::Fuzzy { .. } => {
-            let expanded = reader.collect_query_terms(query)?;
-            Ok(expanded.iter().all(|(t, _)| term_matches_any(t)))
+            reader.all_expanded_terms_match(query, &term_matches_any)
         }
         CtTextQuery::And(sub) => {
             for sq in sub {
@@ -121770,32 +121768,48 @@ fn compute_bm25_corpus_stats_ctidx(
     let mut total_tokens: u64 = readers.iter().map(|r| r.total_tokens()).sum();
 
     let workers = ct_seg_io_workers(&non_empty_segs);
-    let per_seg_dfs: Vec<Vec<(String, u64)>> = if readers.len() >= 2 && workers >= 2 {
-        let r_slice = readers.as_slice();
-        let q_ref = &scoring_query;
-        let raw = run_scoped_map(workers, r_slice.len(), |i| {
-            r_slice[i].collect_query_terms(q_ref)
-        });
+    // Each term list keeps its own memory reservation until it is merged into `global_dfs`.
+    let term_entry_bytes = |term: &String| std::mem::size_of::<(String, u64)>() + term.capacity();
+    let collect_seg_dfs = |i: usize| -> Result<(Vec<(String, u64)>, CtMemGuard)> {
+        let seg_list = readers[i].collect_query_terms(&scoring_query)?;
+        let mut seg_mem = CtMemGuard::current();
+        seg_mem.reserve(seg_list.iter().map(|(term, _)| term_entry_bytes(term)).sum())?;
+        Ok((seg_list, seg_mem))
+    };
+    let per_seg_dfs: Vec<(Vec<(String, u64)>, CtMemGuard)> = if readers.len() >= 2 && workers >= 2 {
+        let raw = run_scoped_map(workers, readers.len(), collect_seg_dfs);
         let mut out = Vec::with_capacity(raw.len());
         for item in raw {
             out.push(item?);
         }
         out
     } else {
-            let mut out = Vec::with_capacity(readers.len());
-            for r in &readers {
-                out.push(r.collect_query_terms(&scoring_query)?);
-            }
-            out
-        };
+        let mut out = Vec::with_capacity(readers.len());
+        for i in 0..readers.len() {
+            out.push(collect_seg_dfs(i)?);
+        }
+        out
+    };
 
+    let mut dfs_mem = CtMemGuard::current();
     let mut global_dfs: HashMap<String, u64> = HashMap::new();
-    for seg_list in per_seg_dfs {
-        for (term, df) in seg_list {
+    for (seg_list, _seg_mem) in per_seg_dfs {
+        let mut mem_batch = 0usize;
+        for (idx, (term, df)) in seg_list.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                dfs_mem.reserve(mem_batch)?;
+                mem_batch = 0;
+            }
             if df > 0 {
-                *global_dfs.entry(term).or_insert(0) += df;
+                let new_bytes = term_entry_bytes(&term);
+                let slot = global_dfs.entry(term).or_insert_with(|| {
+                    mem_batch += new_bytes;
+                    0
+                });
+                *slot += df;
             }
         }
+        dfs_mem.reserve(mem_batch)?;
     }
 
     let mut scoring_term_set: HashSet<String> = HashSet::new();

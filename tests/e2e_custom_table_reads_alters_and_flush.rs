@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use trajectdb::codec::json::JsonValue;
+use trajectdb::error::DbError;
 use trajectdb::model::ids::SpanId;
+use trajectdb::storage::custom_tables::CustomRow;
 use trajectdb::{DbConfig, TrajectDb};
 
 /// Temporary database directory, removed when the test ends.
@@ -31,6 +33,14 @@ impl TestDir {
         let mut cfg = DbConfig::new(self.path());
         cfg.enable_query_cache = false;
         TrajectDb::open(cfg).expect("open database")
+    }
+
+    /// Open the same data with a given `max_query_memory_bytes`.
+    fn open_with_query_memory(&self, bytes: usize) -> TrajectDb {
+        let mut cfg = DbConfig::new(self.path());
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = bytes;
+        TrajectDb::open(cfg).expect("open database with a query memory limit")
     }
 }
 
@@ -789,4 +799,63 @@ fn uint64_text_form_and_float_column_compare_as_numbers() {
         assert_eq!(scanned_rows_greater(&db, "g", "a", "x"), 1, "{phase}");
         assert_eq!(scanned_rows_greater(&db, "d", "a", "b"), 300, "{phase}");
     }
+}
+
+/// A wildcard that matches 70,000 distinct tokens can be counted with little query memory, while a
+/// BM25 ranking over all of these tokens is refused above the query memory limit.
+#[test]
+fn wildcard_sql_counts_pass_and_bm25_wildcard_is_limited() {
+    const ROWS: i64 = 70_000;
+    let dir = TestDir::new("wildcard_terms");
+    {
+        let db = dir.open();
+        db.custom_tables().set_memtable_max_rows(100_000);
+        db.query(
+            "CREATE TABLE logs (
+                id Int64,
+                Body String,
+                INDEX idx_body(Body) TYPE text(tokenizer = 'splitByNonAlpha', preprocessor = lower(Body))
+            ) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let rows: Vec<CustomRow> = (0..ROWS)
+            .map(|i| {
+                let mut row = CustomRow::new();
+                row.insert("id".into(), JsonValue::Int(i));
+                row.insert("Body".into(), JsonValue::String(format!("common id{i:06}")));
+                row
+            })
+            .collect();
+        db.custom_tables().insert_rows("logs", rows).unwrap();
+        db.custom_tables().flush_table("logs").unwrap();
+    }
+
+    let db = dir.open_with_query_memory(4 << 20);
+    let stats = db.custom_tables().table_disk_stats("logs").unwrap();
+    assert_eq!(stats.segment_count, 1, "one dictionary must hold all tokens");
+
+    let any_token = "arrayExists(x -> match(x, '.*'), tokens(lower(Body)))";
+    for sql in [
+        format!("SELECT count() FROM logs WHERE {any_token}"),
+        format!("SELECT count() FROM logs WHERE {any_token} AND position(lower(Body), 'common') > 0"),
+    ] {
+        db.custom_tables().reset_table_ctidx_io_stats("logs").unwrap();
+        let rows = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+        assert_eq!(rows, [[JsonValue::Int(ROWS)]], "{sql}");
+        let io = db.custom_tables().table_ctidx_io_stats("logs").unwrap();
+        assert!(io.range_gets > 0, "{sql} must read the text index");
+    }
+
+    // Ten terms fit in the limit; equal scores are ranked by row.
+    let top_id = |query: &str| {
+        db.query(&format!(
+            "SELECT id, BM25_SCORE(Body, '{query}') AS s FROM logs ORDER BY s DESC LIMIT 1"
+        ))
+    };
+    let rows = top_id("id00000*").unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], JsonValue::Int(0));
+    // 70,000 terms take about 5 MB.
+    let err = top_id("id*").expect_err("the term list must not fit in the query memory limit");
+    assert!(matches!(err, DbError::ResourceExhausted(_)), "got {err:?}");
 }
