@@ -11901,6 +11901,9 @@ impl CtCompactStrKeySet {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.other.iter().fold(self.len().saturating_mul(40), |n, s| n.saturating_add(s.len()))
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.hex32_lower.len() + self.other.len()
@@ -32094,7 +32097,9 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let mem = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta| -> Result<Option<CtCompactStrKeySet>> {
+            mem.check()?;
             let mut file = seg.open_reader()?;
             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
             let mut keep_ids = HashSet::with_capacity(1);
@@ -32128,14 +32133,17 @@ impl CustomTableStore {
                 |k| match k {
                     CtStrKeyVisit::Bytes(b) => {
                         if !skip_empty || !b.is_empty() {
+                            if !local.contains_bytes(b) && !mem.reserve_ok(40usize.saturating_add(b.len())) { return; }
                             local.insert_bytes(b);
                         }
                     }
                     CtStrKeyVisit::Hex32(u) => {
+                        if !local.contains_u128(u) && !mem.reserve_ok(40) { return; }
                         local.insert_u128(u);
                     }
                 },
             )?;
+            mem.check()?;
             if !ok {
                 return Ok(None);
             }
@@ -32163,7 +32171,8 @@ impl CustomTableStore {
         }
 
         // Fold un-flushed memtable rows.
-        for mr in &state.memtable {
+        for (i, mr) in state.memtable.iter().enumerate() {
+            if i & 1023 == 0 { ct_query_check()?; }
             if !pred_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pred_plan) {
                 continue;
             }
@@ -32175,6 +32184,7 @@ impl CustomTableStore {
                 JsonValue::Null => {}
                 JsonValue::String(s) => {
                     if !skip_empty || !s.is_empty() {
+                        if !merged.contains_bytes(s.as_bytes()) { mem.reserve(40usize.saturating_add(s.len()))?; }
                         merged.insert_bytes(s.as_bytes());
                     }
                 }
@@ -32310,7 +32320,9 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let mem = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta| -> Result<Option<CtCompactStrKeySet>> {
+            mem.check()?;
             let mut file = seg.open_reader()?;
             let mut raw_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
             let mut keep_ids = HashSet::with_capacity(1);
@@ -32344,16 +32356,19 @@ impl CustomTableStore {
                 |k| match k {
                     CtStrKeyVisit::Bytes(b) => {
                         if (!skip_empty || !b.is_empty()) && probe_set.contains_bytes(b) {
+                            if !hits.contains_bytes(b) && !mem.reserve_ok(40usize.saturating_add(b.len())) { return; }
                             hits.insert_bytes(b);
                         }
                     }
                     CtStrKeyVisit::Hex32(u) => {
                         if probe_set.contains_u128(u) {
+                            if !hits.contains_u128(u) && !mem.reserve_ok(40) { return; }
                             hits.insert_u128(u);
                         }
                     }
                 },
             )?;
+            mem.check()?;
             if !ok {
                 return Ok(None);
             }
@@ -32380,7 +32395,8 @@ impl CustomTableStore {
             }
         }
 
-        for mr in &state.memtable {
+        for (i, mr) in state.memtable.iter().enumerate() {
+            if i & 1023 == 0 { ct_query_check()?; }
             if !pred_plan.is_empty() && !memtable_row_matches_plan(mr, &state.schema, &pred_plan) {
                 continue;
             }
@@ -32392,6 +32408,7 @@ impl CustomTableStore {
                 JsonValue::Null => {}
                 JsonValue::String(s) => {
                     if (!skip_empty || !s.is_empty()) && probe_set.contains_bytes(s.as_bytes()) {
+                        if !merged_hits.contains_bytes(s.as_bytes()) { mem.reserve(40usize.saturating_add(s.len()))?; }
                         merged_hits.insert_bytes(s.as_bytes());
                     }
                 }
@@ -32510,6 +32527,13 @@ impl CustomTableStore {
                 }
             }
 
+            fn retained_bytes(&self) -> usize {
+                let count = self.a_u128.iter().chain(&self.b_u128)
+                    .fold(0usize, |n, v| n.saturating_add(v.capacity().saturating_mul(16)));
+                self.a_other.iter().chain(&self.b_other).fold(count, |n, v| {
+                    v.iter().fold(n.saturating_add(v.capacity().saturating_mul(16)), |n, s| n.saturating_add(s.len()))
+                })
+            }
             #[inline]
             fn push_both(&mut self, bytes: &[u8]) {
                 if let Some(u) = parse_hex32_lower_u128(bytes) {
@@ -32646,8 +32670,10 @@ impl CustomTableStore {
         let kr_ref = kr.as_ref();
         let bc_ref = Some(self.block_cache.as_ref());
 
+        let retained = CtAtomicMemGuard::current();
         let eval_seg = |seg: &CtsegMeta, a_ok: bool, b_ok: bool| -> Result<Option<SegSelfJoinShards>> {
             let row_count = seg.row_count as usize;
+            retained.check()?;
             let empty_keep: HashSet<u32> = HashSet::new();
 
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
@@ -32664,9 +32690,11 @@ impl CustomTableStore {
                     let legacy_array_temporal =
                         crate::query::executor::array_temporal_norm_legacy_to_pin();
                     let qcheck_opt = crate::query::executor::active_query_check_to_pin();
+                    let budget_pin = current_ct_query_budget();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
+                                let _budget = enter_ct_query_budget(budget_pin);
                                 let _epoch_guard =
                                     crate::cluster::apply_level::LegacyEpochCompareScope::enter(
                                         legacy_epoch,
@@ -33019,6 +33047,7 @@ impl CustomTableStore {
             }
 
             shards.dedup_all();
+            retained.reserve(shards.retained_bytes())?;
             Ok(Some(shards))
         };
 
@@ -33086,7 +33115,8 @@ impl CustomTableStore {
         // Fold un-flushed memtable rows into the exact same 16 radix buckets.
         if !state.memtable.is_empty() {
             let mut mem_shards = SegSelfJoinShards::new();
-            for mr in &state.memtable {
+            for (i, mr) in state.memtable.iter().enumerate() {
+                if i & 1023 == 0 { ct_query_check()?; }
                 let match_a = a_plan.is_empty()
                     || memtable_row_matches_plan(mr, &state.schema, &a_plan);
                 let match_b = b_plan.is_empty()
@@ -33114,6 +33144,7 @@ impl CustomTableStore {
                     _ => return Ok(None),
                 }
             }
+            retained.reserve(mem_shards.retained_bytes())?;
             let SegSelfJoinShards {
                 a_u128,
                 a_other,
@@ -33150,7 +33181,8 @@ impl CustomTableStore {
         let b_u128_ref = &shard_b_u128;
         let a_other_ref = &shard_a_other;
         let b_other_ref = &shard_b_other;
-        let shard_counts: Vec<u64> = run_scoped_map(cpu_workers, SHARDS, |p| {
+        let shard_counts: Vec<Result<u64>> = run_scoped_map(cpu_workers, SHARDS, |p| {
+            let mut scratch = CtMemGuard::current();
             let mut count = 0u64;
 
             let a_u = &a_u128_ref[p];
@@ -33163,15 +33195,18 @@ impl CustomTableStore {
                 } else {
                     (b_u, a_u, total_b_u)
                 };
+                scratch.reserve(small_est.saturating_mul(40))?;
                 let mut set: CtFastHashSet<u128> =
                     HashSet::with_capacity_and_hasher(small_est, CtBuildHasher::default());
                 for chunk in small {
-                    for &k in chunk {
+                    for (i, &k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         set.insert(k);
                     }
                 }
                 'probe_u128: for chunk in big {
-                    for &k in chunk {
+                    for (i, &k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         if set.remove(&k) {
                             count += 1;
                             if set.is_empty() {
@@ -33192,15 +33227,18 @@ impl CustomTableStore {
                 } else {
                     (b_o, a_o, total_b_o)
                 };
+                scratch.reserve(small_est.saturating_mul(40))?;
                 let mut set: CtFastHashSet<&[u8]> =
                     HashSet::with_capacity_and_hasher(small_est, CtBuildHasher::default());
                 for chunk in small {
-                    for k in chunk {
+                    for (i, k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         set.insert(k.as_ref());
                     }
                 }
                 'probe_other: for chunk in big {
-                    for k in chunk {
+                    for (i, k) in chunk.iter().enumerate() {
+                        if i & 1023 == 0 { scratch.check()?; }
                         if set.remove(k.as_ref()) {
                             count += 1;
                             if set.is_empty() {
@@ -33211,10 +33249,10 @@ impl CustomTableStore {
                 }
             }
 
-            count
+            Ok(count)
         });
 
-        let total_distinct: u64 = shard_counts.into_iter().sum();
+        let total_distinct: u64 = shard_counts.into_iter().sum::<Result<_>>()?;
         Ok(Some(total_distinct))
     }
 
@@ -33328,6 +33366,19 @@ impl CustomTableStore {
         .map(|opt| opt.map(|(t, _)| t))
     }
 
+    pub(crate) fn load_typed_columns_filtered_for_segs_ctx(
+        &self,
+        table: &str,
+        apply_final: bool,
+        preds: &[CtColPred],
+        col_names: &[String],
+        seg_indices: &[usize],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<Option<(CtTypedColumnarTable, usize)>> {
+        self.load_typed_columns_filtered_impl(
+            table, apply_final, preds, col_names, Some(seg_indices), qctx,
+        )
+    }
     fn load_typed_columns_filtered_impl(
         &self,
         table: &str,
@@ -33620,6 +33671,7 @@ impl CustomTableStore {
             let next_ref = &next_seg;
             let pgm_ref = &pgm_skipped_atomic;
             let zm_ref = &zm_skipped_atomic;
+            let worker_charge = std::sync::Mutex::new(CtMemoryChargeGuard::new(qctx));
             let worker_parts: Vec<Vec<(usize, Option<CtTypedColumnarTable>)>> =
                 run_ct_workers(seg_workers, |_| {
                     let mut local = Vec::new();
@@ -33644,6 +33696,10 @@ impl CustomTableStore {
                             kr_ref,
                             bc_ref,
                         )?;
+                        if let (Some(_), Some(tbl)) = (qctx, &part) {
+                            worker_charge.lock().unwrap_or_else(|e| e.into_inner())
+                                .reserve(tbl.estimated_bytes())?;
+                        }
                         local.push((idx, part));
                     }
                     if local_skipped > 0 {
@@ -33654,6 +33710,8 @@ impl CustomTableStore {
                     }
                     Ok(local)
                 })?;
+            total_charge.absorb(worker_charge.into_inner()
+                .unwrap_or_else(|e| e.into_inner()).disarm());
             pgm_tiles_skipped = pgm_skipped_atomic.load(AtomicOrdering::Relaxed);
             zm_tiles_skipped = zm_skipped_atomic.load(AtomicOrdering::Relaxed);
             let mut ordered: Vec<Option<Option<CtTypedColumnarTable>>> =
@@ -33669,9 +33727,6 @@ impl CustomTableStore {
                 };
                 if part.row_count == 0 {
                     continue;
-                }
-                if qctx.is_some() {
-                    total_charge.reserve(part.estimated_bytes())?;
                 }
                 if let Some(ref mut dst) = combined {
                     if !dst.append_table(part) {
@@ -33723,8 +33778,9 @@ impl CustomTableStore {
                 .iter()
                 .map(|&ci| state.schema.columns[ci].name.as_str())
                 .collect();
-            let pre_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
+            let mut pre_bytes = combined.as_ref().map_or(0, CtTypedColumnarTable::estimated_bytes);
             for (mi, row) in state.memtable.iter().enumerate() {
+                if mi & 1023 == 0 { total_charge.check()?; }
                 if !pred_plan.is_empty()
                     && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                 {
@@ -33737,8 +33793,10 @@ impl CustomTableStore {
                 if !dst.append_memtable_row(row, &out_actual_names) {
                     return Ok(None);
                 }
-                if qctx.is_some() && (mi + 1).is_multiple_of(1024) {
-                    total_charge.check()?;
+                if qctx.is_some() && dst.row_count.is_multiple_of(256) {
+                    let now = dst.estimated_bytes();
+                    total_charge.reserve(now.saturating_sub(pre_bytes))?;
+                    pre_bytes = now;
                 }
             }
             if qctx.is_some() {
@@ -33997,6 +34055,8 @@ impl CustomTableStore {
             };
             mem_template.push(ec);
         }
+        let mut mem_charge = CtMemGuard::current();
+        mem_charge.check()?;
         let prepared_mem_tbl: Option<CtTypedColumnarTable> = if !state.memtable.is_empty() {
             let out_actual_names: Vec<&str> = out_col_indices
                 .iter()
@@ -34006,7 +34066,9 @@ impl CustomTableStore {
                 row_count: 0,
                 cols: mem_template,
             };
-            for row in &state.memtable {
+            let mut charged = 0;
+            for (i, row) in state.memtable.iter().enumerate() {
+                if i & 1023 == 0 { mem_charge.check()?; }
                 if !pred_plan.is_empty()
                     && !memtable_row_matches_plan(row, &state.schema, &pred_plan)
                 {
@@ -34015,8 +34077,14 @@ impl CustomTableStore {
                 if !mem_tbl.append_memtable_row(row, &out_actual_names) {
                     return Ok(false);
                 }
+                if mem_tbl.row_count.is_multiple_of(256) {
+                    let bytes = mem_tbl.estimated_bytes();
+                    mem_charge.reserve(bytes.saturating_sub(charged))?;
+                    charged = bytes;
+                }
             }
             if mem_tbl.row_count > 0 {
+                mem_charge.reserve(mem_tbl.estimated_bytes().saturating_sub(charged))?;
                 Some(mem_tbl)
             } else {
                 None
@@ -34174,6 +34242,8 @@ impl CustomTableStore {
         where
             F: Fn(CtJoinTileBatch<'_>) -> Result<()> + Sync,
         {
+            let mut tile_mem = CtMemGuard::current();
+            tile_mem.check()?;
             let start = t * CT_TILE_ROWS;
             let len = (row_count - start).min(CT_TILE_ROWS);
             let (dense_window, active_sel): (Option<(usize, usize)>, &[u16]) =
@@ -34230,6 +34300,9 @@ impl CustomTableStore {
                 None => active_sel.len(),
             };
             let bm_len = batch_rows.div_ceil(8);
+            // Values or offsets plus validity, excluding borrowed dictionaries.
+            tile_mem.reserve(batch_rows.saturating_mul(8).saturating_add(bm_len)
+                .saturating_mul(out_vidx_ref.len()))?;
             for (ci_out, &vidx) in out_vidx_ref.iter().enumerate() {
                 let view = &views_ref[vidx];
                 scratches[ci_out].ensure_for(view);
@@ -34556,7 +34629,10 @@ impl CustomTableStore {
                         if let Some((r_lo, r_hi)) = dense_window {
                             for (i, r) in (r_lo..r_hi).enumerate() {
                                 match cur.bytes_at(r)? {
-                                    Some(b) => data.extend_from_slice(b),
+                                    Some(b) => {
+                                        tile_mem.reserve(b.len())?;
+                                        data.extend_from_slice(b);
+                                    }
                                     None => {
                                         if nulls.len() < bm_len {
                                             nulls.resize(bm_len, 0u8);
@@ -34571,7 +34647,10 @@ impl CustomTableStore {
                             for (i, &off) in active_sel.iter().enumerate() {
                                 let r = start + (off as usize);
                                 match cur.bytes_at(r)? {
-                                    Some(b) => data.extend_from_slice(b),
+                                    Some(b) => {
+                                        tile_mem.reserve(b.len())?;
+                                        data.extend_from_slice(b);
+                                    }
                                     None => {
                                         if nulls.len() < bm_len {
                                             nulls.resize(bm_len, 0u8);
@@ -35853,9 +35932,11 @@ impl CustomTableStore {
             for col in &mem_tbl.cols {
                 match col {
                     CtTypedCol::DictStr { dict, .. } => {
+                        mem_charge.reserve(dict.len().saturating_mul(std::mem::size_of::<&[u8]>()))?;
                         dict_slice_owners.push(dict.iter().map(|s| s.as_bytes()).collect());
                     }
                     CtTypedCol::PlainStr { offsets, .. } => {
+                        mem_charge.reserve(offsets.len().saturating_mul(4))?;
                         bytes_off_owners.push(offsets.iter().map(|&o| o as u32).collect());
                     }
                     _ => {}
@@ -124682,6 +124763,7 @@ fn extract_segment_typed_table(
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<CtTypedColumnarTable>> {
+    ct_query_check()?;
     let row_count = seg.row_count as usize;
     if row_count == 0 {
         return Ok(Some(CtTypedColumnarTable {
@@ -124922,6 +125004,7 @@ fn extract_segment_typed_table(
                     if t >= tile_end {
                         break;
                     }
+                    ct_query_check()?;
                     if zm_alive_ref.is_some_and(|alive| !alive[t]) {
                         local.push((t, Vec::new()));
                         continue;
@@ -124969,6 +125052,7 @@ fn extract_segment_typed_table(
                 .take(tile_end)
                 .skip(tile_start)
             {
+                ct_query_check()?;
                 if zm_alive_ref.is_some_and(|alive| !alive[t]) {
                     // Dead zone-map tile: keep the empty selection.
                     continue;
@@ -125114,6 +125198,7 @@ fn extract_segment_typed_table(
             let views_ref = &all_views;
             let per_col_workers = (extract_workers / out_view_indices.len()).max(1);
             run_ct_tasks(out_view_indices.len(), extract_workers, |idx| {
+                ct_query_check()?;
                 let v = &views_ref[out_view_indices[idx]];
                 extract_typed_col_from_view(
                     v,
@@ -125127,6 +125212,7 @@ fn extract_segment_typed_table(
         } else {
             let mut out = Vec::with_capacity(out_view_indices.len());
             for &vidx in &out_view_indices {
+                ct_query_check()?;
                 out.push(extract_typed_col_from_view(
                     &all_views[vidx],
                     row_count,

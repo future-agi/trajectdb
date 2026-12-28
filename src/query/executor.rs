@@ -48267,11 +48267,13 @@ fn try_execute_copart_self_antimatch_agg(
     ctes: &CteMap,
     active_role: Option<&str>,
     caller_id: &CallerIdentity,
+    qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{
         CtColPred, CtJoinTileCol, ct_bitset_int_from_keys, ct_worker_count,
     };
+    let budget = VjBudget::new(qctx);
     if active_role.is_some()
         || !caller_id.is_admin
         || stmt.joins.is_empty()
@@ -48782,15 +48784,16 @@ fn try_execute_copart_self_antimatch_agg(
             return Ok(None);
         }
         let load_cols = vec![v_root_col.clone(), gb_col.clone()];
-        let Some(dtbl) = db
-            .custom_tables()
-            .load_typed_columns_filtered(da, *daf, &dpreds, &load_cols)?
+        let Some(dtbl) = budget
+            .load(db, da, *daf, &dpreds, &load_cols)?
         else {
             return Ok(None);
         };
         let mut gmap: HashMap<TypedGroupKey, u32, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher::new());
+        budget.reserve(dtbl.row_count.saturating_mul(32))?;
         for r in 0..dtbl.row_count {
+            if r & 1023 == 0 { budget.check()?; }
             let Some(vk) = dtbl.cols[0].int_at(r) else {
                 continue;
             };
@@ -48836,9 +48839,8 @@ fn try_execute_copart_self_antimatch_agg(
         } else {
             vec![leaf_join_col.clone()]
         };
-        let Some(ltbl) = db
-            .custom_tables()
-            .load_typed_columns_filtered(la, *laf, &lpreds, &leaf_cols)?
+        let Some(ltbl) = budget
+            .load(db, la, *laf, &lpreds, &leaf_cols)?
         else {
             return Ok(None);
         };
@@ -48855,7 +48857,9 @@ fn try_execute_copart_self_antimatch_agg(
         }
         let mut l_pairs: Vec<(i64, u32)> = Vec::with_capacity(ltbl.row_count);
         let mut l_keys: Vec<i64> = Vec::with_capacity(ltbl.row_count);
+        budget.reserve(ltbl.row_count.saturating_mul(32))?;
         for r in 0..ltbl.row_count {
+            if r & 1023 == 0 { budget.check()?; }
             if let Some(lk) = ltbl.cols[0].int_at(r) {
                 l_pairs.push((lk, r as u32));
                 l_keys.push(lk);
@@ -48883,15 +48887,16 @@ fn try_execute_copart_self_antimatch_agg(
         } else {
             vec![v_root_col.clone(), root_join_col.clone(), gb_col.clone()]
         };
-        let Some(rtbl) = db
-            .custom_tables()
-            .load_typed_columns_filtered(ra, *raf, &rpreds, &root_cols)?
+        let Some(rtbl) = budget
+            .load(db, ra, *raf, &rpreds, &root_cols)?
         else {
             return Ok(None);
         };
         let mut gmap: HashMap<TypedGroupKey, u32, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher::new());
+        budget.reserve(rtbl.row_count.saturating_mul(32))?;
         for r in 0..rtbl.row_count {
+            if r & 1023 == 0 { budget.check()?; }
             let (Some(vk), Some(fk)) = (rtbl.cols[0].int_at(r), rtbl.cols[1].int_at(r)) else {
                 continue;
             };
@@ -48956,21 +48961,27 @@ fn try_execute_copart_self_antimatch_agg(
     let shard_counts_res: Vec<Result<Option<Vec<u64>>>> =
         crate::query::morsel::run_scoped_map(workers, shards_ref.len(), |si| {
             let (f_seg, ref c_segs) = shards_ref[si];
-            let Some(c_tbl) = db.custom_tables().load_typed_columns_filtered_for_segs(
+            let mut shard_mem = QueryScratch::new_scan(qctx);
+            let Some((c_tbl, bytes)) = db.custom_tables().load_typed_columns_filtered_for_segs_ctx(
                 copart_actual,
                 *copart_apply_final,
                 copart_preds_ref,
                 copart_load_ref,
                 c_segs,
+                Some(qctx),
             )?
             else {
                 return Ok(None);
             };
+            shard_mem.absorb(bytes);
+            shard_mem.reserve(c_tbl.row_count.saturating_mul(16))?;
+            budget.reserve(n_groups.saturating_mul(8))?;
             if c_tbl.row_count == 0 {
                 return Ok(Some(vec![0u64; n_groups]));
             }
             let mut pk_keys: Vec<i64> = Vec::with_capacity(c_tbl.row_count);
             for r in 0..c_tbl.row_count {
+                if r & 1023 == 0 { budget.check()?; }
                 if let Some(k) = c_tbl.cols[0].int_at(r) {
                     pk_keys.push(k);
                 }
@@ -49076,6 +49087,7 @@ fn try_execute_copart_self_antimatch_agg(
                             let l_rank = dict_cache.4.as_slice();
                             let r_rank = dict_cache.5.as_slice();
                             for r in 0..tile.row_count {
+                                if r & 1023 == 0 { budget.check()?; }
                                 if kn.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
                                     || vn.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
                                 {
@@ -49099,6 +49111,7 @@ fn try_execute_copart_self_antimatch_agg(
                             &crate::storage::custom_tables::CtTypedColumnarTable,
                         >; 0] = [];
                         for r in 0..tile.row_count {
+                            if r & 1023 == 0 { budget.check()?; }
                             let (Some(k), Some(v)) =
                                 (tile.cols[0].i64_at(r), tile.cols[1].i64_at(r))
                             else {
@@ -49216,6 +49229,7 @@ fn try_execute_copart_self_antimatch_agg(
                             let l_rank = dict_cache.4.as_slice();
                             let r_rank = dict_cache.5.as_slice();
                             for r in 0..tile.row_count {
+                                if r & 1023 == 0 { budget.check()?; }
                                 if kn.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
                                     || vn.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
                                 {
@@ -49253,6 +49267,7 @@ fn try_execute_copart_self_antimatch_agg(
                             &crate::storage::custom_tables::CtTypedColumnarTable,
                         >; 0] = [];
                         for r in 0..tile.row_count {
+                            if r & 1023 == 0 { budget.check()?; }
                             let (Some(k), Some(v)) =
                                 (tile.cols[0].i64_at(r), tile.cols[1].i64_at(r))
                             else {
@@ -49406,6 +49421,7 @@ fn try_execute_copart_self_antimatch_agg(
                         let r_rank = dict_cache.5.as_slice();
                         let n = tile.row_count;
                         for r in 0..n {
+                            if r & 1023 == 0 { budget.check()?; }
                             if r + 8 < n {
                                 k_lkp.prefetch_int(ks[r + 8]);
                             }
@@ -49449,6 +49465,7 @@ fn try_execute_copart_self_antimatch_agg(
                     let empty_dims: [Option<&crate::storage::custom_tables::CtTypedColumnarTable>; 0] =
                         [];
                     for r in 0..tile.row_count {
+                        if r & 1023 == 0 { budget.check()?; }
                         let (Some(k), Some(v)) = (tile.cols[0].i64_at(r), tile.cols[1].i64_at(r))
                         else {
                             continue;
@@ -54641,6 +54658,7 @@ fn execute_select_leaf_inner(
                 ctes,
                 active_role,
                 &caller_id,
+                qctx,
                 start,
             )?
         {
@@ -61494,6 +61512,7 @@ fn execute_select_leaf_inner(
                         &rls_policies,
                         &span_rls_policies,
                         &ctx,
+                        qctx,
                         &mut guard_opt,
                         start,
                     )?
@@ -100956,6 +100975,79 @@ impl VjCompactSlotAssigner {
     }
 }
 
+/// All workers share one reservation for the typed dimensions, group state and
+/// retained output. A returned column charge is transferred here exactly once.
+struct VjBudget<'a> {
+    ctx: &'a QueryExecutionContext,
+    held: AtomicUsize,
+    exempt: bool,
+}
+
+impl<'a> VjBudget<'a> {
+    fn new(ctx: &'a QueryExecutionContext) -> Self {
+        Self {
+            ctx,
+            held: AtomicUsize::new(0),
+            exempt: QueryExecutionContext::scan_budget_exempt(),
+        }
+    }
+
+    #[inline]
+    fn check(&self) -> Result<()> {
+        if self.exempt { Ok(()) } else { self.ctx.check() }
+    }
+
+    #[inline]
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        if !self.exempt {
+            self.ctx.reserve_memory(bytes)?;
+            if self.ctx.max_memory_bytes > 0 {
+                self.held.fetch_add(bytes, AtomicOrdering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn load(
+        &self,
+        db: &TrajectDb,
+        table: &str,
+        apply_final: bool,
+        preds: &[crate::storage::custom_tables::CtColPred],
+        cols: &[String],
+    ) -> Result<Option<crate::storage::custom_tables::CtTypedColumnarTable>> {
+        let loaded = db.custom_tables().load_typed_columns_filtered_ctx(
+            table, apply_final, preds, cols, (!self.exempt).then_some(self.ctx),
+        )?;
+        Ok(loaded.map(|(table, bytes)| {
+            self.held.fetch_add(bytes, AtomicOrdering::Relaxed);
+            table
+        }))
+    }
+
+    fn reserve_group(&self, key: &[VjGroupKey], aggs: usize) -> Result<()> {
+        // Include hash slots at half occupancy plus the owned key and accumulator vectors.
+        let slots = 2 * std::mem::size_of::<(Vec<VjGroupKey>, Vec<VjAcc>)>();
+        let extra = key.iter().fold(slots, |n, k| {
+            let payload = if let VjGroupKey::Bytes(b) = k { b.len() } else { 0 };
+            n.saturating_add(std::mem::size_of::<VjGroupKey>()).saturating_add(payload)
+        });
+        self.reserve(extra.saturating_add(aggs.saturating_mul(std::mem::size_of::<VjAcc>())))
+    }
+
+    fn row(&self, row: Vec<JsonValue>) -> Result<Vec<JsonValue>> {
+        self.reserve(row.iter().fold(std::mem::size_of::<Vec<JsonValue>>(), |n, v| {
+            n.saturating_add(crate::query::spill::estimate_json_bytes(v))
+        }))?;
+        Ok(row)
+    }
+}
+
+impl Drop for VjBudget<'_> {
+    fn drop(&mut self) {
+        self.ctx.release_memory(*self.held.get_mut());
+    }
+}
 /// Late Dimension Materialization descriptor ( and general PK-FD Top-K queries!):
 /// defers loading heavy non-filter/non-sort payload columns (e.g. `c_name, c_address, c_phone,
 /// c_comment`) on a unique-PK dimension `dim_rel` until AFTER Top-K selects ONLY the K winning PKs!
@@ -100976,6 +101068,7 @@ impl<'a> DeferredDimFetch<'a> {
     fn fetch_for_pks(
         &self,
         db: &TrajectDb,
+        budget: &VjBudget<'_>,
         pks: &[i64],
     ) -> Result<Option<(crate::storage::custom_tables::CtTypedColumnarTable, FastHashMap<i64, usize>)>>
     {
@@ -101000,7 +101093,8 @@ impl<'a> DeferredDimFetch<'a> {
             self.pk_col_name.to_string(),
             pks.iter().copied().collect::<CtIntSet>(),
         ));
-        let Some(tbl) = db.custom_tables().load_typed_columns_filtered(
+        let Some(tbl) = budget.load(
+            db,
             self.table_name,
             self.apply_final,
             &all_preds,
@@ -101009,6 +101103,7 @@ impl<'a> DeferredDimFetch<'a> {
         else {
             return Ok(None);
         };
+        budget.reserve(tbl.row_count.saturating_mul(32))?;
         let mut pk_to_row: FastHashMap<i64, usize> =
             HashMap::with_capacity_and_hasher(tbl.row_count, FastBuildHasher::new());
         for r in 0..tbl.row_count {
@@ -101122,6 +101217,7 @@ fn vj_agg_uses_col(a: &VjAggSpec, rel: usize, col: usize) -> bool {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_execute_copart_ctseg_join_agg(
     db: &TrajectDb,
+    budget: &VjBudget<'_>,
     probe_table_name: &str,
     probe_apply_final: bool,
     global_probe_preds: &[crate::storage::custom_tables::CtColPred],
@@ -101268,6 +101364,7 @@ fn try_execute_copart_ctseg_join_agg(
             continue;
         }
         let root_tbl = global_dims[root_dim].unwrap();
+        budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
         let mut tuple_rows: Vec<u32> = Vec::with_capacity(active_rows[root_dim].len() * stride);
         let mut int_pairs: Vec<(i64, u32)> = Vec::new();
         let mut pair_int_keys: Vec<(i64, i64, u32)> = Vec::new();
@@ -101279,7 +101376,8 @@ fn try_execute_copart_ctseg_join_agg(
             VjJoinKey::PairInt(_, _) => false,
         };
         let mut cur_rows = vec![0usize; n_rels];
-        for &r_root in &active_rows[root_dim] {
+        for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+            if i & 1023 == 0 { budget.check()?; }
             let ru = r_root as usize;
             cur_rows[root_dim] = ru;
             let mut ok = true;
@@ -101405,16 +101503,20 @@ fn try_execute_copart_ctseg_join_agg(
         let shard_res: Vec<Result<Option<Vec<Vec<JsonValue>>>>> =
             crate::query::morsel::run_scoped_map(shard_workers, shards.len(), |si| {
                 let (p_seg, ref c_segs) = shards[si];
-                let Some(c_tbl) = db.custom_tables().load_typed_columns_filtered_for_segs(
+                let mut shard_mem = QueryScratch::new_scan(budget.ctx);
+                let Some((c_tbl, bytes)) = db.custom_tables().load_typed_columns_filtered_for_segs_ctx(
                     copart_table_name,
                     copart_apply_final,
                     copart_base_preds,
                     copart_needed_cols,
                     c_segs,
+                    Some(budget.ctx),
                 )?
                 else {
                     return Ok(None);
                 };
+                shard_mem.absorb(bytes);
+                shard_mem.reserve(c_tbl.row_count.saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
                 if c_tbl.row_count == 0 {
                     return Ok(Some(Vec::new()));
                 }
@@ -101428,6 +101530,7 @@ fn try_execute_copart_ctseg_join_agg(
                 let mut c_keys: Vec<i64> = Vec::with_capacity(c_tbl.row_count);
                 let mut cur_rows = vec![0usize; n_rels];
                 for ru in 0..c_tbl.row_count {
+                    if ru & 1023 == 0 { budget.check()?; }
                     let Some(pk_val) = c_tbl.cols[copart_dim_key.col].int_at(ru) else {
                         continue;
                     };
@@ -101514,6 +101617,7 @@ fn try_execute_copart_ctseg_join_agg(
                                 nulls: pnulls,
                             } => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     if r + 8 < tile.row_count {
                                         c_lkp.prefetch_int(pkeys[r + 8]);
                                     }
@@ -101549,6 +101653,7 @@ fn try_execute_copart_ctseg_join_agg(
                             }
                             other => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     let Some(k) = other.i64_at(r) else {
                                         continue;
                                     };
@@ -101589,6 +101694,7 @@ fn try_execute_copart_ctseg_join_agg(
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
                 for (w, &bits) in row_seen.iter().enumerate() {
+                    if w & 15 == 0 { budget.check()?; }
                     let mut m = bits;
                     let base = w << 6;
                     while m != 0 {
@@ -101612,6 +101718,7 @@ fn try_execute_copart_ctseg_join_agg(
                                 continue;
                             }
                         }
+                        budget.reserve(std::mem::size_of::<(usize, Option<f64>)>())?;
                         active_out.push((slot, v_opt));
                     }
                 }
@@ -101673,7 +101780,7 @@ fn try_execute_copart_ctseg_join_agg(
                     if !having_done && having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &aggs)) {
                         continue;
                     }
-                    rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect());
+                    rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect())?);
                 }
                 Ok(Some(rows))
             });
@@ -101712,16 +101819,20 @@ fn try_execute_copart_ctseg_join_agg(
         let shard_res: Vec<Result<Option<FlatSlotSumMap>>> =
             crate::query::morsel::run_scoped_map(shard_workers, shards.len(), |si| {
                 let (p_seg, ref c_segs) = shards[si];
-                let Some(c_tbl) = db.custom_tables().load_typed_columns_filtered_for_segs(
+                let mut shard_mem = QueryScratch::new_scan(budget.ctx);
+                let Some((c_tbl, bytes)) = db.custom_tables().load_typed_columns_filtered_for_segs_ctx(
                     copart_table_name,
                     copart_apply_final,
                     copart_base_preds,
                     copart_needed_cols,
                     c_segs,
+                    Some(budget.ctx),
                 )?
                 else {
                     return Ok(None);
                 };
+                shard_mem.absorb(bytes);
+                shard_mem.reserve(c_tbl.row_count.saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
                 if c_tbl.row_count == 0 {
                     return Ok(Some(FlatSlotSumMap::with_capacity(16)));
                 }
@@ -101733,6 +101844,7 @@ fn try_execute_copart_ctseg_join_agg(
                 let mut c_keys: Vec<i64> = Vec::with_capacity(c_tbl.row_count);
                 let mut cur_rows = vec![0usize; n_rels];
                 for ru in 0..c_tbl.row_count {
+                    if ru & 1023 == 0 { budget.check()?; }
                     let Some(pk_val) = c_tbl.cols[copart_dim_key.col].int_at(ru) else {
                         continue;
                     };
@@ -101810,6 +101922,7 @@ fn try_execute_copart_ctseg_join_agg(
                                 nulls: pnulls,
                             } => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     if r + 8 < tile.row_count {
                                         c_lkp.prefetch_int(pkeys[r + 8]);
                                     }
@@ -101841,6 +101954,7 @@ fn try_execute_copart_ctseg_join_agg(
                             }
                             other => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     let Some(k) = other.i64_at(r) else {
                                         continue;
                                     };
@@ -101880,6 +101994,7 @@ fn try_execute_copart_ctseg_join_agg(
             });
 
         let seen_words = num_slots.div_ceil(64);
+        budget.reserve(num_slots.saturating_mul(9))?;
         let mut merged_sums = vec![0.0f64; num_slots];
         let mut merged_seen = vec![0u64; seen_words];
         let mut merged_any = vec![0u64; seen_words];
@@ -101900,6 +102015,7 @@ fn try_execute_copart_ctseg_join_agg(
         }
         let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
         for (w, &bits) in merged_seen.iter().enumerate() {
+            if w & 15 == 0 { budget.check()?; }
             let mut m = bits;
             let base = w << 6;
             while m != 0 {
@@ -101923,6 +102039,7 @@ fn try_execute_copart_ctseg_join_agg(
                         continue;
                     }
                 }
+                budget.reserve(std::mem::size_of::<(usize, Option<f64>)>())?;
                 active_out.push((slot, v_opt));
             }
         }
@@ -102013,7 +102130,7 @@ fn try_execute_copart_ctseg_join_agg(
                             .int_at(d_row)
                     })
                     .collect();
-                let Some(pair) = def.fetch_for_pks(db, &pks)? else {
+                let Some(pair) = def.fetch_for_pks(db, budget, &pks)? else {
                     return Ok(None);
                 };
                 Some(pair)
@@ -102047,7 +102164,8 @@ fn try_execute_copart_ctseg_join_agg(
                     let aggs = vec![v_opt.map_or(JsonValue::Null, JsonValue::Float)];
                     out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect()
                 })
-                .collect();
+                .map(|row| budget.row(row))
+                .collect::<Result<_>>()?;
             return Ok(Some((rows, true)));
         }
         if deferred_dim.is_some() {
@@ -102067,7 +102185,7 @@ fn try_execute_copart_ctseg_join_agg(
             if !having_done && having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &aggs)) {
                 continue;
             }
-            rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect());
+            rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect())?);
         }
         return Ok(Some((rows, false)));
     }
@@ -102125,16 +102243,20 @@ fn try_execute_copart_ctseg_join_agg(
     let shard_res: Vec<Result<Option<ShardGroupedRows>>> =
         crate::query::morsel::run_scoped_map(shard_workers, shards.len(), |si| {
             let (p_seg, ref c_segs) = shards[si];
-            let Some(c_tbl) = db.custom_tables().load_typed_columns_filtered_for_segs(
+            let mut shard_mem = QueryScratch::new_scan(budget.ctx);
+            let Some((c_tbl, bytes)) = db.custom_tables().load_typed_columns_filtered_for_segs_ctx(
                 copart_table_name,
                 copart_apply_final,
                 copart_base_preds,
                 copart_needed_cols,
                 c_segs,
+                Some(budget.ctx),
             )?
             else {
                 return Ok(None);
             };
+            shard_mem.absorb(bytes);
+            shard_mem.reserve(c_tbl.row_count.saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
             if c_tbl.row_count == 0 {
                 return Ok(Some(Vec::new()));
             }
@@ -102225,6 +102347,7 @@ fn try_execute_copart_ctseg_join_agg(
             let mut c_keys: Vec<i64> = Vec::with_capacity(c_tbl.row_count);
             let mut cur_rows = vec![0usize; n_rels];
             for ru in 0..c_tbl.row_count {
+                if ru & 1023 == 0 { budget.check()?; }
                 let Some(pk_val) = c_tbl.cols[copart_dim_key.col].int_at(ru) else {
                     continue;
                 };
@@ -102539,6 +102662,7 @@ fn try_execute_copart_ctseg_join_agg(
             } else if flat_ok && all_aggs_sum {
                 let n_aggs = agg_specs.len();
                 let n_cells = total_flat_slots * n_aggs;
+                shard_mem.reserve(n_cells.saturating_mul(9))?;
                 ShardAccState::FlatSums {
                     sums: vec![0.0f64; n_cells],
                     row_seen: vec![0u64; total_flat_slots.div_ceil(64)],
@@ -102546,6 +102670,7 @@ fn try_execute_copart_ctseg_join_agg(
                     n_aggs,
                 }
             } else if flat_ok {
+                shard_mem.reserve(total_flat_slots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
                 ShardAccState::Flat((0..total_flat_slots).map(|_| None).collect())
             } else {
                 ShardAccState::Map(
@@ -102586,6 +102711,7 @@ fn try_execute_copart_ctseg_join_agg(
                     }
                     let mut single_c = [0u32; 1];
                     for r in 0..tile.row_count {
+                        if r & 1023 == 0 { budget.check()?; }
                         if r + 8 < tile.row_count {
                             if let CtJoinTileCol::Int64 { vals, .. } =
                                 &tile.cols[copart_probe_key.col]
@@ -102625,7 +102751,8 @@ fn try_execute_copart_ctseg_join_agg(
                         if c_matches.is_empty() {
                             continue;
                         }
-                        for &c_did_u32 in c_matches {
+                        for (idx, &c_did_u32) in c_matches.iter().enumerate() {
+                            if idx & 1023 == 0 { budget.check()?; }
                             let c_did = c_did_u32 as usize;
                             if c_tuple_rows.is_empty() {
                                 row_buf[copart_dim] = c_did;
@@ -102770,6 +102897,9 @@ fn try_execute_copart_ctseg_join_agg(
                                             }
                                         }
                                     }
+                                    if slots[slot].is_none() {
+                                        budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
+                                    }
                                     let accs = slots[slot].get_or_insert_with(|| {
                                         agg_specs
                                             .iter()
@@ -102842,6 +102972,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     let accs = if let Some(ex) = map.get_mut(key_buf) {
                                         ex
                                     } else {
+                                        budget.reserve_group(key_buf, agg_specs.len())?;
                                         map.entry(key_buf.clone()).or_insert_with(|| {
                                             agg_specs
                                                 .iter()
@@ -102932,6 +103063,7 @@ fn try_execute_copart_ctseg_join_agg(
                     n_aggs,
                 } => {
                     for (w, &bits) in row_seen.iter().enumerate() {
+                        if w & 15 == 0 { budget.check()?; }
                         let mut m = bits;
                         let base_slot = w << 6;
                         while m != 0 {
@@ -103016,6 +103148,7 @@ fn try_execute_copart_ctseg_join_agg(
                     d.merge(s);
                 }
             } else {
+                budget.reserve(128usize.saturating_add(tkey.len().saturating_mul(std::mem::size_of::<TypedGroupKey>())))?;
                 merged.insert(tkey, (gkeys, accs));
             }
         }
@@ -103030,7 +103163,8 @@ fn try_execute_copart_ctseg_join_agg(
             }
             Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
         })
-        .collect();
+        .map(|row| budget.row(row))
+        .collect::<Result<_>>()?;
     Ok(Some((rows, false)))
 }
 
@@ -103047,6 +103181,7 @@ fn try_execute_copart_ctseg_join_agg(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_stream_probe_ctseg_join_rows(
     db: &TrajectDb,
+    budget: &VjBudget<'_>,
     probe_table_name: &str,
     probe_apply_final: bool,
     probe_preds: &[crate::storage::custom_tables::CtColPred],
@@ -103169,6 +103304,7 @@ fn try_stream_probe_ctseg_join_rows(
                 }
             }
 
+            budget.reserve(active_rows[root_dim].len().saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
             let mut slot_rep_flat: Vec<u32> = Vec::new();
             let mut key_to_slot_pairs: Vec<(i64, u32)> =
                 Vec::with_capacity(active_rows[root_dim].len());
@@ -103209,7 +103345,8 @@ fn try_stream_probe_ctseg_join_rows(
                 };
 
             let mut cur_rows = vec![0usize; n_rels];
-            for &r_root in &active_rows[root_dim] {
+            for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+                if i & 1023 == 0 { budget.check()?; }
                 let ru = r_root as usize;
                 let Some(pk_val) = root_tbl.cols[dim_kcol.col].int_at(ru) else {
                     continue;
@@ -103324,6 +103461,7 @@ fn try_stream_probe_ctseg_join_rows(
             {
                 let seen_words = num_slots.div_ceil(64);
                 let fast_sum = fast_nums[0].as_ref().unwrap();
+                budget.reserve(num_slots.saturating_mul(9))?;
                 let mut merged_sums = vec![0.0f64; num_slots];
                 let mut merged_seen = vec![0u64; seen_words];
                 let mut merged_any = vec![0u64; seen_words];
@@ -103344,6 +103482,9 @@ fn try_stream_probe_ctseg_join_rows(
                                 let mut g = pool
                                     .lock()
                                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                if g.is_empty() {
+                                    budget.reserve(num_slots.saturating_mul(9))?;
+                                }
                                 g.pop().unwrap_or_else(|| {
                                     (
                                         vec![0.0f64; num_slots],
@@ -103363,6 +103504,7 @@ fn try_stream_probe_ctseg_join_rows(
                                     nulls: pnulls,
                                 } => {
                                     for r in 0..tile.row_count {
+                                        if r & 1023 == 0 { budget.check()?; }
                                         if r + 8 < tile.row_count {
                                             folded_lookup.prefetch_int(pkeys[r + 8]);
                                         }
@@ -103394,6 +103536,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 }
                                 other => {
                                     for r in 0..tile.row_count {
+                                        if r & 1023 == 0 { budget.check()?; }
                                         let Some(k) = other.i64_at(r) else {
                                             continue;
                                         };
@@ -103470,6 +103613,7 @@ fn try_stream_probe_ctseg_join_rows(
                                     nulls: pnulls,
                                 } => {
                                     for r in 0..tile.row_count {
+                                        if r & 1023 == 0 { budget.check()?; }
                                         if r + 8 < tile.row_count {
                                             folded_lookup.prefetch_int(pkeys[r + 8]);
                                         }
@@ -103497,6 +103641,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 }
                                 other => {
                                     for r in 0..tile.row_count {
+                                        if r & 1023 == 0 { budget.check()?; }
                                         let Some(k) = other.i64_at(r) else {
                                             continue;
                                         };
@@ -103548,6 +103693,7 @@ fn try_stream_probe_ctseg_join_rows(
                 let simple_having = having_pred.and_then(VjHavingPred::as_simple_agg0_f64_cmp);
                 let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
                 for (w, &bits) in merged_seen.iter().enumerate() {
+                    if w & 15 == 0 { budget.check()?; }
                     let mut m = bits;
                     let base = w << 6;
                     while m != 0 {
@@ -103571,6 +103717,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 continue;
                             }
                         }
+                        budget.reserve(std::mem::size_of::<(usize, Option<f64>)>())?;
                         active_out.push((slot, v_opt));
                     }
                 }
@@ -103597,6 +103744,7 @@ fn try_stream_probe_ctseg_join_rows(
                         stmt_limit,
                         stmt_offset,
                     ) {
+                        budget.reserve(num_slots.saturating_mul(order_col_indices.len()).saturating_mul(std::mem::size_of::<Option<u64>>()))?;
                         vj_order_slot_sort_keys(
                             order_col_indices,
                             out_exprs,
@@ -103674,7 +103822,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 dims[def.dim_rel].unwrap().cols[def.pk_col_idx].int_at(dr)
                             })
                             .collect();
-                        let Some(pair) = def.fetch_for_pks(db, &pks)? else {
+                        let Some(pair) = def.fetch_for_pks(db, budget, &pks)? else {
                             return Ok(None);
                         };
                         Some(pair)
@@ -103716,7 +103864,8 @@ fn try_stream_probe_ctseg_join_rows(
                             let aggs = vec![v_opt.map_or(JsonValue::Null, JsonValue::Float)];
                             out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect()
                         })
-                        .collect();
+                        .map(|row| budget.row(row))
+                        .collect::<Result<_>>()?;
                     return Ok(Some((rows, true)));
                 }
                 if deferred_dim.is_some() {
@@ -103740,7 +103889,7 @@ fn try_stream_probe_ctseg_join_rows(
                     if !having_done && having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &aggs)) {
                         continue;
                     }
-                    rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect());
+                    rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect())?);
                 }
                 return Ok(Some((rows, false)));
             }
@@ -103787,6 +103936,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 },
                             ) => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     if r + 8 < tile.row_count {
                                         folded_lookup.prefetch_int(pkeys[r + 8]);
                                     }
@@ -103811,12 +103961,14 @@ fn try_stream_probe_ctseg_join_rows(
                                     if !dnulls
                                         .is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
                                     {
+                                        budget.reserve(std::mem::size_of::<(u32, i64)>())?;
                                         pairs.push((slot as u32, dvals[r]));
                                     }
                                 }
                             }
                             (pk_c, dv_c) => {
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     let Some(k) = pk_c.i64_at(r) else {
                                         continue;
                                     };
@@ -103833,6 +103985,7 @@ fn try_stream_probe_ctseg_join_rows(
                                     }
                                     row_seen[slot >> 6] |= 1u64 << (slot & 63);
                                     if let Some(v) = dv_c.i64_at(r) {
+                                        budget.reserve(std::mem::size_of::<(u32, i64)>())?;
                                         pairs.push((slot as u32, v));
                                     }
                                 }
@@ -103852,6 +104005,7 @@ fn try_stream_probe_ctseg_join_rows(
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                budget.reserve(num_slots.saturating_mul(21))?;
                 let mut counts = vec![0u32; num_slots];
                 let mut merged_seen = vec![0u64; seen_words];
                 let mut total_pairs = 0usize;
@@ -103872,6 +104026,7 @@ fn try_stream_probe_ctseg_join_rows(
                 }
                 starts.push(acc);
                 let mut cursor = starts[..num_slots].to_vec();
+                budget.reserve(total_pairs.saturating_mul(8))?;
                 let mut vals_csr = vec![0i64; total_pairs];
                 for (pairs, _) in partials {
                     for (s, v) in pairs {
@@ -103885,10 +104040,12 @@ fn try_stream_probe_ctseg_join_rows(
                 let dedup_workers = crate::storage::custom_tables::ct_worker_count()
                     .min(seen_words.div_ceil(16))
                     .max(1);
+                budget.reserve(num_slots.saturating_mul(std::mem::size_of::<(usize, u64)>()))?;
                 let mut active_out: Vec<(usize, u64)> = if dedup_workers == 1 {
                     let mut out = Vec::new();
                     let mut scratch: Vec<i64> = Vec::new();
                     for (w, &bits) in merged_seen.iter().enumerate() {
+                        budget.check()?;
                         let mut m = bits;
                         let base = w << 6;
                         while m != 0 {
@@ -103913,6 +104070,7 @@ fn try_stream_probe_ctseg_join_rows(
                             let mut local = Vec::with_capacity((w_hi.saturating_sub(w_lo)) * 16);
                             let mut scratch: Vec<i64> = Vec::new();
                             for (w, &bits) in seen_ref.iter().enumerate().take(w_hi).skip(w_lo) {
+                                budget.check()?;
                                 let mut m = bits;
                                 let base = w << 6;
                                 while m != 0 {
@@ -103924,8 +104082,8 @@ fn try_stream_probe_ctseg_join_rows(
                                     local.push((slot, distinct));
                                 }
                             }
-                            local
-                        });
+                            Ok(local)
+                        }).into_iter().collect::<Result<_>>()?;
                     let total_active: usize = chunks.iter().map(Vec::len).sum();
                     let mut merged = Vec::with_capacity(total_active);
                     for c in chunks {
@@ -103953,6 +104111,7 @@ fn try_stream_probe_ctseg_join_rows(
                         stmt_limit,
                         stmt_offset,
                     ) {
+                        budget.reserve(num_slots.saturating_mul(order_col_indices.len()).saturating_mul(std::mem::size_of::<Option<u64>>()))?;
                         vj_order_slot_sort_keys(
                             order_col_indices,
                             out_exprs,
@@ -104043,7 +104202,8 @@ fn try_stream_probe_ctseg_join_rows(
                                 let aggs = [JsonValue::Int(cnt as i64)];
                                 out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect()
                             })
-                            .collect()
+                            .map(|row| budget.row(row))
+                            .collect::<Result<_>>()?
                     } else {
                         let chunk_sz = active_out.len().div_ceil(mat_workers);
                         let ao_ref = active_out.as_slice();
@@ -104068,13 +104228,13 @@ fn try_stream_probe_ctseg_join_rows(
                                         })
                                         .collect();
                                     let aggs = [JsonValue::Int(cnt as i64)];
-                                    local.push(
+                                    local.push(budget.row(
                                         out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect(),
-                                    );
+                                    )?);
                                 }
-                                local
+                                Ok(local)
                             },
-                        );
+                        ).into_iter().collect::<Result<_>>()?;
                         let mut out = Vec::with_capacity(active_out.len());
                         for c in chunks {
                             out.extend(c);
@@ -104100,7 +104260,7 @@ fn try_stream_probe_ctseg_join_rows(
                     if having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &aggs)) {
                         continue;
                     }
-                    rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect());
+                    rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect())?);
                 }
                 return Ok(Some((rows, false)));
             }
@@ -104139,10 +104299,14 @@ fn try_stream_probe_ctseg_join_rows(
                             let mut g = pool
                                 .lock()
                                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            if g.is_empty() {
+                                budget.reserve(num_slots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
+                            }
                             g.pop()
                                 .unwrap_or_else(|| ((0..num_slots).map(|_| None).collect(), vec![0usize; n_rels]))
                         };
                         for r in 0..tile.row_count {
+                            if r & 1023 == 0 { budget.check()?; }
                             let Some(slot) =
                                 folded_lookup.probe_unique_tile_col(&tile.cols[probe_kcol.col], r)
                             else {
@@ -104155,6 +104319,9 @@ fn try_stream_probe_ctseg_join_rows(
                                     .all(|p| p.is_true_streaming(probe_rel, &tile, dims, &cur_rows))
                             {
                                 continue;
+                            }
+                            if slots[slot].is_none() {
+                                budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
                             }
                             let accs = slots[slot].get_or_insert_with(|| {
                                 agg_specs
@@ -104194,6 +104361,7 @@ fn try_stream_probe_ctseg_join_rows(
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                budget.reserve(num_slots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
                 let mut merged: Vec<Option<Vec<VjAcc>>> = (0..num_slots).map(|_| None).collect();
                 for (part, _) in partials {
                     for (s, opt) in part.into_iter().enumerate() {
@@ -104230,7 +104398,8 @@ fn try_stream_probe_ctseg_join_rows(
                         }
                         Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
                     })
-                    .collect();
+                    .map(|row| budget.row(row))
+                    .collect::<Result<_>>()?;
                 return Ok(Some((rows, false)));
             }
         }
@@ -104302,6 +104471,7 @@ fn try_stream_probe_ctseg_join_rows(
             continue;
         }
         let root_tbl = dims[root_dim].as_ref().unwrap();
+        budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
         let mut tuple_rows: Vec<u32> = Vec::with_capacity(active_rows[root_dim].len() * stride);
         let mut int_pairs: Vec<(i64, u32)> = Vec::new();
         let mut pair_int_keys: Vec<(i64, i64, u32)> = Vec::new();
@@ -104314,7 +104484,8 @@ fn try_stream_probe_ctseg_join_rows(
         };
 
         let mut cur_rows = vec![0usize; n_rels];
-        for &r_root in &active_rows[root_dim] {
+        for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+            if i & 1023 == 0 { budget.check()?; }
             let ru = r_root as usize;
             cur_rows[root_dim] = ru;
             let mut ok = true;
@@ -104423,6 +104594,7 @@ fn try_stream_probe_ctseg_join_rows(
                     })
                 };
                 for r in 0..tile.row_count {
+                    if r & 1023 == 0 { budget.check()?; }
                     if r + 8 < tile.row_count {
                         for b in &branches {
                             b.lookup.as_ref().prefetch_tile_key(&tile, b.probe_key, r + 8);
@@ -104525,11 +104697,15 @@ fn try_stream_probe_ctseg_join_rows(
                     let mut g = pool
                         .lock()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if g.is_empty() {
+                        budget.reserve(nslots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
+                    }
                     g.pop().unwrap_or_else(|| {
                         ((0..nslots).map(|_| None).collect(), vec![0usize; n_rels])
                     })
                 };
                 for r in 0..tile.row_count {
+                    if r & 1023 == 0 { budget.check()?; }
                     if r + 8 < tile.row_count {
                         for b in &branches {
                             b.lookup.as_ref().prefetch_tile_key(&tile, b.probe_key, r + 8);
@@ -104568,6 +104744,9 @@ fn try_stream_probe_ctseg_join_rows(
                     } else {
                         code as usize
                     };
+                    if slots[slot].is_none() {
+                        budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
+                    }
                     let accs = slots[slot].get_or_insert_with(|| {
                         agg_specs
                             .iter()
@@ -104601,6 +104780,7 @@ fn try_stream_probe_ctseg_join_rows(
         let partials = pool
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        budget.reserve(nslots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
         let mut merged: Vec<Option<Vec<VjAcc>>> = (0..nslots).map(|_| None).collect();
         for (part, _) in partials {
             for (s, opt) in part.into_iter().enumerate() {
@@ -104632,7 +104812,8 @@ fn try_stream_probe_ctseg_join_rows(
                 }
                 Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
             })
-            .collect();
+            .map(|row| budget.row(row))
+            .collect::<Result<_>>()?;
         return Ok(Some((rows, false)));
     }
 
@@ -104785,6 +104966,9 @@ fn try_stream_probe_ctseg_join_rows(
                         let mut g = pool
                             .lock()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if g.is_empty() {
+                            budget.reserve(total_flat_slots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
+                        }
                         g.pop().unwrap_or_else(|| {
                             (
                                 (0..total_flat_slots).map(|_| None).collect(),
@@ -104793,6 +104977,7 @@ fn try_stream_probe_ctseg_join_rows(
                         })
                     };
                     for r in 0..tile.row_count {
+                        if r & 1023 == 0 { budget.check()?; }
                         if r + 8 < tile.row_count {
                             for b in &branches {
                                 b.lookup.as_ref().prefetch_tile_key(&tile, b.probe_key, r + 8);
@@ -104859,6 +105044,9 @@ fn try_stream_probe_ctseg_join_rows(
                                 }
                             }
                         }
+                        if slots[slot].is_none() {
+                            budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
+                        }
                         let accs = slots[slot].get_or_insert_with(|| {
                             agg_specs
                                 .iter()
@@ -104892,6 +105080,7 @@ fn try_stream_probe_ctseg_join_rows(
             let partials = pool
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            budget.reserve(total_flat_slots.saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
             let mut merged: Vec<Option<Vec<VjAcc>>> =
                 (0..total_flat_slots).map(|_| None).collect();
             for (part, _) in partials {
@@ -104952,7 +105141,8 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                     Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
                 })
-                .collect();
+                .map(|row| budget.row(row))
+                .collect::<Result<_>>()?;
             return Ok(Some((rows, false)));
         }
     }
@@ -105001,6 +105191,7 @@ fn try_stream_probe_ctseg_join_rows(
                         let (seg_idx, seg_min, seg_max) = ranges_ref[si];
                         let span = ((seg_max as i128) - (seg_min as i128) + 1) as usize;
                         let sw = span.div_ceil(64);
+                        budget.reserve(span.saturating_mul(9))?;
                         let st_cell = Mutex::new((
                             vec![0.0f64; span],
                             vec![0u64; sw],
@@ -105033,6 +105224,7 @@ fn try_stream_probe_ctseg_join_rows(
                                     ref mut cur_rows,
                                 ) = *g;
                                 for r in 0..tile.row_count {
+                                    if r & 1023 == 0 { budget.check()?; }
                                     if r + 8 < tile.row_count {
                                         for b in branches_ref {
                                             b.lookup.as_ref().prefetch_tile_key(
@@ -105173,6 +105365,7 @@ fn try_stream_probe_ctseg_join_rows(
                             let (seg_min, ref sums, ref row_seen, ref val_any) = shards_ref[si];
                             let mut hits = Vec::new();
                             for (w, &bits) in row_seen.iter().enumerate() {
+                                budget.check()?;
                                 let mut m = bits & val_any[w];
                                 let base = w << 6;
                                 while m != 0 {
@@ -105185,13 +105378,13 @@ fn try_stream_probe_ctseg_join_rows(
                                     }
                                     let gkeys = [JsonValue::Int(seg_min + slot as i64)];
                                     let avals = [JsonValue::Float(v)];
-                                    hits.push(
+                                    hits.push(budget.row(
                                         out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect(),
-                                    );
+                                    )?);
                                 }
                             }
-                            hits
-                        });
+                            Ok(hits)
+                        }).into_iter().collect::<Result<_>>()?;
                     let mut all_rows: Vec<Vec<JsonValue>> = Vec::new();
                     for h in per_shard_hits {
                         all_rows.extend(h);
@@ -105202,7 +105395,7 @@ fn try_stream_probe_ctseg_join_rows(
                     {
                         let gkeys = [JsonValue::Null];
                         let avals = [JsonValue::Float(global_null_sum)];
-                        all_rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                        all_rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                     }
                     return Ok(Some((all_rows, false)));
                 }
@@ -105212,6 +105405,7 @@ fn try_stream_probe_ctseg_join_rows(
                     let (seg_idx, seg_min, seg_max) = ranges_ref[si];
                     let span = ((seg_max as i128) - (seg_min as i128) + 1) as usize;
                     let sw = span.div_ceil(64);
+                    budget.reserve(span.saturating_mul(9))?;
                     let st_cell = Mutex::new((
                         vec![0.0f64; span],
                         vec![0u64; sw],
@@ -105244,6 +105438,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 ref mut cur_rows,
                             ) = *g;
                             for r in 0..tile.row_count {
+                                if r & 1023 == 0 { budget.check()?; }
                                 if r + 8 < tile.row_count {
                                     for b in branches_ref {
                                         b.lookup.as_ref().prefetch_tile_key(
@@ -105310,6 +105505,7 @@ fn try_stream_probe_ctseg_join_rows(
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     let mut rows = Vec::new();
                     for (w, &bits) in row_seen.iter().enumerate() {
+                        if w & 15 == 0 { budget.check()?; }
                         let mut m = bits;
                         let base = w << 6;
                         while m != 0 {
@@ -105333,7 +105529,7 @@ fn try_stream_probe_ctseg_join_rows(
                             {
                                 continue;
                             }
-                            rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                            rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                         }
                     }
                     // Do NOT emit `(NULL, partial_sum)` or apply `having_pred` per segment:
@@ -105370,7 +105566,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }];
                     let gkeys = vec![JsonValue::Null];
                     if !having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &avals)) {
-                        all_rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                        all_rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                     }
                 }
                     return Ok(Some((all_rows, false)));
@@ -105408,6 +105604,7 @@ fn try_stream_probe_ctseg_join_rows(
                             })
                         };
                         for r in 0..tile.row_count {
+                            if r & 1023 == 0 { budget.check()?; }
                             if r + 8 < tile.row_count {
                                 for b in branches_ref {
                                     b.lookup
@@ -105467,6 +105664,7 @@ fn try_stream_probe_ctseg_join_rows(
                         .into_inner()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     let sw = span_u.div_ceil(64);
+                    budget.reserve(span_u.saturating_mul(9))?;
                     let mut sums = vec![0.0f64; span_u];
                     let mut row_seen = vec![0u64; sw];
                     let mut val_any = vec![0u64; sw];
@@ -105518,6 +105716,7 @@ fn try_stream_probe_ctseg_join_rows(
                         let threshold = global_total * fspec.total_scale;
                         let mut rows = Vec::new();
                         for (w, &bits) in row_seen.iter().enumerate() {
+                            if w & 15 == 0 { budget.check()?; }
                             let mut m = bits & val_any[w];
                             let base = w << 6;
                             while m != 0 {
@@ -105530,7 +105729,7 @@ fn try_stream_probe_ctseg_join_rows(
                                 }
                                 let gkeys = [JsonValue::Int(g_min + slot as i64)];
                                 let avals = [JsonValue::Float(v)];
-                                rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                                rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                             }
                         }
                         if null_seen
@@ -105539,12 +105738,13 @@ fn try_stream_probe_ctseg_join_rows(
                         {
                             let gkeys = [JsonValue::Null];
                             let avals = [JsonValue::Float(null_sum)];
-                            rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                            rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                         }
                         return Ok(Some((rows, false)));
                     }
                     let mut rows = Vec::new();
                     for (w, &bits) in row_seen.iter().enumerate() {
+                        if w & 15 == 0 { budget.check()?; }
                         let mut m = bits;
                         let base = w << 6;
                         while m != 0 {
@@ -105568,7 +105768,7 @@ fn try_stream_probe_ctseg_join_rows(
                             {
                                 continue;
                             }
-                            rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                            rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                         }
                     }
                     if null_seen {
@@ -105579,7 +105779,7 @@ fn try_stream_probe_ctseg_join_rows(
                         }];
                         let gkeys = vec![JsonValue::Null];
                         if !having_pred.is_some_and(|hp| !hp.is_true(&gkeys, &avals)) {
-                            rows.push(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect());
+                            rows.push(budget.row(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())?);
                         }
                     }
                     return Ok(Some((rows, false)));
@@ -105653,6 +105853,7 @@ fn try_stream_probe_ctseg_join_rows(
                 }
             }
             for r in 0..tile.row_count {
+                if r & 1023 == 0 { budget.check()?; }
                 if r + 8 < tile.row_count {
                     for b in &branches {
                         b.lookup.as_ref().prefetch_tile_key(&tile, b.probe_key, r + 8);
@@ -105728,6 +105929,7 @@ fn try_stream_probe_ctseg_join_rows(
                 let accs = if let Some(ex) = map.get_mut(&key_buf) {
                     ex
                 } else {
+                    budget.reserve_group(&key_buf, agg_specs.len())?;
                     map.entry(key_buf.clone()).or_insert_with(|| {
                         agg_specs
                             .iter()
@@ -105767,7 +105969,8 @@ fn try_stream_probe_ctseg_join_rows(
         .next()
         .unwrap_or_else(|| HashMap::with_hasher(FastBuildHasher::new()));
     for m in it {
-        for (k, accs) in m {
+        for (i, (k, accs)) in m.into_iter().enumerate() {
+            if i & 1023 == 0 { budget.check()?; }
             if let Some(dst) = merged.get_mut(&k) {
                 for (d, x) in dst.iter_mut().zip(accs) {
                     d.merge(x);
@@ -105791,7 +105994,8 @@ fn try_stream_probe_ctseg_join_rows(
             }
             Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
         })
-        .collect();
+        .map(|row| budget.row(row))
+        .collect::<Result<_>>()?;
     Ok(Some((rows, false)))
 }
 
@@ -106308,6 +106512,8 @@ fn try_execute_ctseg_distinct_join_count(
             else {
                 return Ok(None);
             };
+            let mut held = crate::storage::custom_tables::CtMemGuard::current();
+            held.reserve(probe_set.retained_bytes())?;
             let Some(cnt) = db.custom_tables().count_distinct_filtered_str_keys_in_set(
                 from_actual,
                 a_apply_final,
@@ -106331,6 +106537,8 @@ fn try_execute_ctseg_distinct_join_count(
             else {
                 return Ok(None);
             };
+            let mut held = crate::storage::custom_tables::CtMemGuard::current();
+            held.reserve(probe_set.retained_bytes())?;
             let Some(cnt) = db.custom_tables().count_distinct_filtered_str_keys_in_set(
                 &b_actual,
                 b_apply_final,
@@ -106391,9 +106599,15 @@ fn try_execute_vectorized_ctseg_join_agg(
     from_rls_policies: &[RlsPolicy],
     span_rls_policies: &[RlsPolicy],
     ctx: &EvalContext,
+    qctx: &QueryExecutionContext,
     guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
+    let budget = VjBudget::new(qctx);
+    budget.check()?;
+    let _scope = crate::storage::custom_tables::enter_ct_query_budget(
+        (!budget.exempt).then(|| qctx.to_ct_query_budget()),
+    );
     let ctx_extras = ctx.extras.as_deref();
     use crate::storage::custom_tables::{
         CtColPred, CtStrSet, CtTypedCol, CtTypedColumnarTable, CustomTableEngine,
@@ -108393,7 +108607,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 push_semi_int_pred(col_name, keys, &mut p_preds);
             }
         }
-        let Some(p_tbl) = db.custom_tables().load_typed_columns_filtered(
+        let Some(p_tbl) = budget.load(
+            db,
             &rels[p].actual_name,
             rels[p].apply_final,
             &p_preds,
@@ -108419,10 +108634,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                     && let Some(cname) = needed_cols[p].get(pk.col)
                     && let Some(&(cid, 1)) = col_to_eq_class.get(&(p, cname.clone()))
                 {
+                    budget.reserve(p_tbl.row_count.saturating_mul(32))?;
                     let mut set: HashSet<i64, FastBuildHasher> =
                         HashSet::with_capacity_and_hasher(p_tbl.row_count, FastBuildHasher::new());
                     let mut keys = Vec::with_capacity(p_tbl.row_count);
                     for r in 0..p_tbl.row_count {
+                        if r & 1023 == 0 { budget.check()?; }
                         if let Some(v) = p_tbl.cols[pk.col].int_at(r)
                             && set.insert(v)
                         {
@@ -108677,7 +108894,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         if let Some(ref dp) = deferred_plan
             && dp.dim_rel == u
         {
-            let Some(loaded) = db.custom_tables().load_typed_columns_filtered(
+            let Some(loaded) = budget.load(
+                db,
                 &rels[u].actual_name,
                 rels[u].apply_final,
                 u_preds,
@@ -108701,7 +108919,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 cols: full_cols,
             }));
         }
-        db.custom_tables().load_typed_columns_filtered(
+        budget.load(
+            db,
             &rels[u].actual_name,
             rels[u].apply_final,
             u_preds,
@@ -108771,6 +108990,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
             let legacy_array_temporal = array_temporal_norm_legacy_to_pin();
             let join_legacy = join_exact_int_agg_legacy();
+            let parent_budget = crate::storage::custom_tables::current_ct_query_budget();
+            let parent_check = active_query_check_to_pin();
             let track_enc = crate::storage::custom_tables::current_named_encrypted_col_tracking();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>, bool)> =
                 std::thread::scope(|s| {
@@ -108778,7 +108999,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .into_iter()
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
+                            let budget_pin = parent_budget.clone();
+                            let check_pin = parent_check.clone();
                             s.spawn(move || {
+                                let _budget = crate::storage::custom_tables::enter_ct_query_budget(budget_pin);
                                 let _epoch_guard =
                                     crate::cluster::apply_level::LegacyEpochCompareScope::enter(
                                         legacy_epoch,
@@ -108796,6 +109020,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                                             }
                                         },
                                     )
+                                };
+                                let run_table_load = || match &check_pin {
+                                    Some(check) => with_pinned_active_query_check(check, run_table_load),
+                                    None => run_table_load(),
                                 };
                                 let (loaded, saw_enc) =
                                     crate::cluster::apply_level::with_apply_context(
@@ -108850,10 +109078,13 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|h| h.join().expect("parallel leaf dim loader panicked"))
                         .collect()
                 });
+            let loaded_res = loaded_res.into_iter()
+                .map(|(u, res, enc)| res.map(|tbl| (u, tbl, enc)))
+                .collect::<Result<Vec<_>>>()?;
             let mut any_saw_enc = false;
             for (u, res, saw_enc) in loaded_res {
                 any_saw_enc |= saw_enc;
-                let Some(tbl) = res? else {
+                let Some(tbl) = res else {
                     if any_saw_enc {
                         crate::storage::custom_tables::mark_named_encrypted_col_read();
                     }
@@ -108918,15 +109149,18 @@ fn try_execute_vectorized_ctseg_join_agg(
         let tbl_row_count = tbl.row_count;
         tables_opt[u] = Some(tbl);
         let tbl_ref = tables_opt[u].as_ref().unwrap();
+        budget.reserve(tbl_row_count.saturating_mul(4))?;
         let mut surviving: Vec<u32> = Vec::with_capacity(tbl_row_count);
         let u_res_preds = &per_rel_residual[u];
         let u_children = &children[u];
         if u_res_preds.is_empty() && u_children.is_empty() {
             for r in 0..tbl_row_count {
+                if r & 1023 == 0 { budget.check()?; }
                 surviving.push(r as u32);
             }
         } else {
             for r in 0..tbl_row_count {
+                if r & 1023 == 0 { budget.check()?; }
                 let mut ok = true;
                 for &c in u_children {
                     let pkey = parent_key_col[c].unwrap();
@@ -108963,6 +109197,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
 
         // Build `CtJoinLookup` on `u`'s parent-facing join key (single OR composite 2-int pair)!
+        budget.reserve(surviving.len().saturating_mul(48))?;
         let my_k = my_key_col[u].unwrap();
         let Some(lkp) = CtJoinLookup::build_from_key(tbl_ref, my_k, &surviving) else {
             return Ok(None);
@@ -108982,7 +109217,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                             && matches!(my_k, VjJoinKey::Single(cr) if cr.col == ci);
                         if is_unique_pk_col && !eq_int_sets.contains_key(&cid) {
                             let mut keys = Vec::with_capacity(surviving.len());
-                            for &r in &surviving {
+                            for (idx, &r) in surviving.iter().enumerate() {
+                                if idx & 1023 == 0 { budget.check()?; }
                                 if let Some(v) = tbl_ref.cols[ci].int_at(r as usize) {
                                     keys.push(v);
                                 }
@@ -109005,7 +109241,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                                     FastBuildHasher::new(),
                                 );
                             let mut keys = Vec::with_capacity(surviving.len().min(65_536));
-                            for &r in &surviving {
+                            for (idx, &r) in surviving.iter().enumerate() {
+                                if idx & 1023 == 0 { budget.check()?; }
                                 if let Some(v) = tbl_ref.cols[ci].int_at(r as usize)
                                     && set.insert(v)
                                 {
@@ -109047,10 +109284,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 FastBuildHasher::new(),
                             );
                         let mut keys = Vec::with_capacity(surviving.len());
-                        for &r in &surviving {
+                        for (idx, &r) in surviving.iter().enumerate() {
+                            if idx & 1023 == 0 { budget.check()?; }
                             if let Some(s) = tbl_ref.cols[ci].str_at(r as usize)
                                 && set.insert(s.to_string())
                             {
+                                budget.reserve(72usize.saturating_add(s.len().saturating_mul(2)))?;
                                 keys.push(s.to_string());
                             }
                         }
@@ -109185,8 +109424,10 @@ fn try_execute_vectorized_ctseg_join_agg(
         .collect();
 
     // Helper: sort, offset, limit, and return final `QueryResult` from `(group_keys, agg_vals)`.
-    let finish_rows = |mut rows: Vec<Vec<JsonValue>>| -> QueryResult {
+    let finish_rows = |mut rows: Vec<Vec<JsonValue>>| -> Result<QueryResult> {
+        budget.check()?;
         if !order_col_indices.is_empty() {
+            budget.reserve(rows.len().saturating_mul(std::mem::size_of::<Vec<JsonValue>>()))?;
             let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
                 for (&(idx, desc, nf), &wide_unsigned) in
                     order_col_indices.iter().zip(&order_col_wide)
@@ -109229,7 +109470,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         if let Some(lim) = stmt.limit {
             rows.truncate(lim);
         }
-        QueryResult {
+        budget.check()?;
+        Ok(QueryResult {
             columns: out_names.clone(),
             rows,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -109237,7 +109479,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             segments_pruned: 0,
             text_output: None,
             extra_json: None,
-        }
+        })
     };
 
     // Validate `deferred_plan` uniqueness & complete pushdown (if `d` turned out non-unique or
@@ -109264,7 +109506,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 push_semi_int_pred(col_name, keys, &mut d_preds);
             }
         }
-        let Some(full_tbl) = db.custom_tables().load_typed_columns_filtered(
+        let Some(full_tbl) = budget.load(
+            db,
             &rels[d].actual_name,
             rels[d].apply_final,
             &d_preds,
@@ -109367,6 +109610,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 tables_opt.iter().map(Option::as_ref).collect();
             if let Some((cp_rows, already_sorted_limited)) = try_execute_copart_ctseg_join_agg(
                 db,
+                &budget,
                 &rels[probe_rel].actual_name,
                 rels[probe_rel].apply_final,
                 &probe_preds,
@@ -109402,6 +109646,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 deferred_fetch_view.as_ref(),
                 guard_opt,
             )? {
+                budget.check()?;
                 drop(guard_opt.take());
                 if already_sorted_limited {
                     return Ok(Some(QueryResult {
@@ -109414,7 +109659,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         extra_json: None,
                     }));
                 }
-                return Ok(Some(finish_rows(cp_rows)));
+                return Ok(Some(finish_rows(cp_rows)?));
             }
         }
 
@@ -109440,7 +109685,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
             }
         }
-        let Some(c_tbl) = db.custom_tables().load_typed_columns_filtered(
+        let Some(c_tbl) = budget.load(
+            db,
             &rels[c].actual_name,
             rels[c].apply_final,
             &c_preds,
@@ -109462,8 +109708,10 @@ fn try_execute_vectorized_ctseg_join_agg(
         let c_rc = c_tbl.row_count;
         tables_opt[c] = Some(c_tbl);
         let c_ref = tables_opt[c].as_ref().unwrap();
+        budget.reserve(c_rc.saturating_mul(52))?;
         let mut c_surv: Vec<u32> = Vec::with_capacity(c_rc);
         for r in 0..c_rc {
+            if r & 1023 == 0 { budget.check()?; }
             let mut ok = true;
             for &ch in &children[c] {
                 if !lookups[ch]
@@ -109585,7 +109833,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let est_active = active_rows[root_dim].len();
                 if est_active == 0 {
                     drop(guard_opt.take());
-                    return Ok(Some(finish_rows(Vec::new())));
+                    return Ok(Some(finish_rows(Vec::new())?));
                 }
                 p_branches.push(PlainBranch {
                     probe_key,
@@ -109598,6 +109846,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 continue;
             }
             let root_tbl = dims_refs[root_dim].unwrap();
+            budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
             let mut tuple_rows: Vec<u32> = Vec::with_capacity(active_rows[root_dim].len() * stride);
             let mut int_pairs: Vec<(i64, u32)> = Vec::new();
             let mut pair_int_keys: Vec<(i64, i64, u32)> = Vec::new();
@@ -109609,7 +109858,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 VjJoinKey::PairInt(_, _) => false,
             };
             let mut cur_rows = vec![0usize; n_rels];
-            for &r_root in &active_rows[root_dim] {
+            for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+                if i & 1023 == 0 { budget.check()?; }
                 let ru = r_root as usize;
                 cur_rows[root_dim] = ru;
                 let mut ok = true;
@@ -109663,7 +109913,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             let est_active = tuple_rows.len() / stride;
             if est_active == 0 {
                 drop(guard_opt.take());
-                return Ok(Some(finish_rows(Vec::new())));
+                return Ok(Some(finish_rows(Vec::new())?));
             }
             let lookup = match dim_key {
                 VjJoinKey::Single(_) if is_single_int => CtJoinLookup::build_int_pairs(&int_pairs),
@@ -109704,6 +109954,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let mut cur_rows = vec![0usize; n_rels];
                 let mut local_rows: Vec<Vec<JsonValue>> = Vec::new();
                 for r in 0..tile.row_count {
+                    if r & 1023 == 0 { budget.check()?; }
                     cur_rows[probe_rel] = r;
                     let mut matched = true;
                     for b in p_branches_ref {
@@ -109741,7 +109992,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             }
                         })
                         .collect();
-                    local_rows.push(row);
+                    local_rows.push(budget.row(row)?);
                 }
                 if !local_rows.is_empty() {
                     out_chunks
@@ -109763,7 +110014,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         for ch in chunks {
             rows.extend(ch);
         }
-        return Ok(Some(finish_rows(rows)));
+        return Ok(Some(finish_rows(rows)?));
     }
 
     // =========================================================================
@@ -109774,6 +110025,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             tables_opt.iter().map(Option::as_ref).collect();
         if let Some((streamed_rows, already_sorted_limited)) = try_stream_probe_ctseg_join_rows(
             db,
+            &budget,
             &rels[probe_rel].actual_name,
             rels[probe_rel].apply_final,
             &probe_preds,
@@ -109799,6 +110051,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             deferred_fetch_view.as_ref(),
             guard_opt,
         )? {
+            budget.check()?;
             drop(guard_opt.take());
             if already_sorted_limited {
                 return Ok(Some(QueryResult {
@@ -109811,7 +110064,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     extra_json: None,
                 }));
             }
-            return Ok(Some(finish_rows(streamed_rows)));
+            return Ok(Some(finish_rows(streamed_rows)?));
         }
     }
 
@@ -109828,7 +110081,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 push_semi_int_pred(col_name, keys, &mut d_preds);
             }
         }
-        let Some(full_tbl) = db.custom_tables().load_typed_columns_filtered(
+        let Some(full_tbl) = budget.load(
+            db,
             &rels[d].actual_name,
             rels[d].apply_final,
             &d_preds,
@@ -109840,7 +110094,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         tables_opt[d] = Some(full_tbl);
     }
 
-    let Some(probe_tbl) = db.custom_tables().load_typed_columns_filtered(
+    let Some(probe_tbl) = budget.load(
+        db,
         &rels[probe_rel].actual_name,
         rels[probe_rel].apply_final,
         &probe_preds,
@@ -109907,6 +110162,7 @@ fn try_execute_vectorized_ctseg_join_agg(
 
         if can_fold_int_key {
             let mut slot_rep_rows: Vec<Vec<usize>> = Vec::new();
+            budget.reserve(active_rows[root_dim].len().saturating_mul(48usize.saturating_add(n_rels.saturating_mul(8))))?;
             let mut key_to_slot_pairs: Vec<(i64, u32)> =
                 Vec::with_capacity(active_rows[root_dim].len());
             let mut gkey_to_slot: HashMap<Vec<VjGroupKey>, u32, FastBuildHasher> =
@@ -109926,7 +110182,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             collect_subtree(root_dim, &children, &mut subtree_nodes);
 
             let mut cur_rows = vec![0usize; n_rels];
-            for &r_root in &active_rows[root_dim] {
+            for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+                if i & 1023 == 0 { budget.check()?; }
                 let ru = r_root as usize;
                 let Some(pk_val) = tables[root_dim].cols[dim_kcol.col].int_at(ru) else {
                     continue;
@@ -109999,6 +110256,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let chunk_sz = probe_rows.div_ceil(workers);
                 let probe_tbl_ref = &tables[probe_rel];
                 let lkp_ref = &folded_lookup;
+                budget.reserve(num_slots.saturating_mul(9).saturating_mul(workers + 1))?;
                 let partials: Vec<(Vec<f64>, Vec<u64>, Vec<u64>)> =
                     crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                         let s = wi * chunk_sz;
@@ -110008,6 +110266,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         let mut val_any = vec![0u64; seen_words];
                         if s < e {
                             for r in s..e {
+                                if r & 1023 == 0 { budget.check()?; }
                                 if pnulls
                                     .as_ref()
                                     .is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
@@ -110024,8 +110283,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                         }
-                        (sums, row_seen, val_any)
-                    });
+                        Ok((sums, row_seen, val_any))
+                    }).into_iter().collect::<Result<_>>()?;
 
                 let mut merged_sums = vec![0.0f64; num_slots];
                 let mut merged_seen = vec![0u64; seen_words];
@@ -110045,6 +110304,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     .and_then(VjHavingPred::as_simple_agg0_f64_cmp);
                 let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
                 for (w, &bits) in merged_seen.iter().enumerate() {
+                    if w & 15 == 0 { budget.check()?; }
                     let mut m = bits;
                     let base = w << 6;
                     while m != 0 {
@@ -110066,6 +110326,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 continue;
                             }
                         }
+                        budget.reserve(std::mem::size_of::<(usize, Option<f64>)>())?;
                         active_out.push((slot, v_opt));
                     }
                 }
@@ -110143,7 +110404,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                             let aggs = vec![v_opt.map_or(JsonValue::Null, JsonValue::Float)];
                             out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect()
                         })
-                        .collect();
+                        .map(|row| budget.row(row))
+                        .collect::<Result<_>>()?;
+                    budget.check()?;
                     return Ok(Some(QueryResult {
                         columns: out_names,
                         rows,
@@ -110174,8 +110437,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                         }
                         Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &aggs)).collect())
                     })
-                    .collect();
-                return Ok(Some(finish_rows(rows)));
+                    .map(|row| budget.row(row))
+                    .collect::<Result<_>>()?;
+                return Ok(Some(finish_rows(rows)?));
             }
 
             let all_aggs_probe_only = agg_specs.iter().all(|s| match s {
@@ -110200,6 +110464,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let tables_ref = &tables;
                 let specs_ref = &agg_specs;
                 let lkp_ref = &folded_lookup;
+                budget.reserve(num_slots.saturating_mul(workers + 1).saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
                 let partials: Vec<Vec<Option<Vec<VjAcc>>>> =
                     crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                         let s = wi * chunk_sz;
@@ -110209,6 +110474,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         if s < e {
                             let mut cur_rows = vec![0usize; n_rels];
                             for r in s..e {
+                                if r & 1023 == 0 { budget.check()?; }
                                 let Some(slot) = lkp_ref.probe_unique_col(
                                     &tables_ref[probe_rel].cols[probe_kcol.col],
                                     r,
@@ -110216,6 +110482,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                                     continue;
                                 };
                                 cur_rows[probe_rel] = r;
+                                if slots[slot].is_none() {
+                                    budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
+                                }
                                 let accs = slots[slot].get_or_insert_with(|| {
                                     specs_ref
                                         .iter()
@@ -110227,8 +110496,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                         }
-                        slots
-                    });
+                        Ok(slots)
+                    }).into_iter().collect::<Result<_>>()?;
 
                 let mut merged: Vec<Option<Vec<VjAcc>>> = (0..num_slots).map(|_| None).collect();
                 for part in partials {
@@ -110266,8 +110535,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                         }
                         Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
                     })
-                    .collect();
-                return Ok(Some(finish_rows(rows)));
+                    .map(|row| budget.row(row))
+                    .collect::<Result<_>>()?;
+                return Ok(Some(finish_rows(rows)?));
             }
         }
     }
@@ -110299,6 +110569,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             let stride = branch_rels.len();
             let dim_key = my_key_col[root_dim].unwrap();
             let probe_key = parent_key_col[root_dim].unwrap();
+            budget.reserve(active_rows[root_dim].len().saturating_mul(32usize.saturating_add(stride.saturating_mul(4))))?;
             let mut tuple_rows: Vec<u32> =
                 Vec::with_capacity(active_rows[root_dim].len() * stride);
             let mut int_pairs: Vec<(i64, u32)> = Vec::new();
@@ -110310,7 +110581,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             let is_int_key = matches!(dim_key, VjJoinKey::Single(c) if matches!(tables[root_dim].cols[c.col], CtTypedCol::Int64 { .. }));
 
             let mut cur_rows = vec![0usize; n_rels];
-            for &r_root in &active_rows[root_dim] {
+            for (i, &r_root) in active_rows[root_dim].iter().enumerate() {
+                if i & 1023 == 0 { budget.check()?; }
                 let ru = r_root as usize;
                 cur_rows[root_dim] = ru;
                 let mut ok = true;
@@ -110412,6 +110684,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     if s < e {
                         let mut cur_rows = vec![0usize; n_rels];
                         for r in s..e {
+                            if r & 1023 == 0 { budget.check()?; }
                             cur_rows[probe_rel] = r;
                             let mut matched = true;
                             for b in branches_ref {
@@ -110439,8 +110712,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                             }
                         }
                     }
-                    accs
-                });
+                    Ok(accs)
+                }).into_iter().collect::<Result<_>>()?;
 
             let mut merged: Vec<VjAcc> = agg_specs
                 .iter()
@@ -110456,10 +110729,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 .as_ref()
                 .is_some_and(|hp| !hp.is_true(&[], &avals))
             {
-                return Ok(Some(finish_rows(Vec::new())));
+                return Ok(Some(finish_rows(Vec::new())?));
             }
             let row: Vec<JsonValue> = out_exprs.iter().map(|oe| oe.eval(&[], &avals)).collect();
-            return Ok(Some(finish_rows(vec![row])));
+            return Ok(Some(finish_rows(vec![row])?));
         }
 
         // J2-B: Single `DictStr` GROUP BY column ( `n.n_name` `l.l_shipmode`!)
@@ -110473,6 +110746,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         {
             let dlen = gdict.len();
             let nslots = dlen + 1;
+            budget.reserve(nslots.saturating_mul(workers + 1).saturating_mul(std::mem::size_of::<Option<Vec<VjAcc>>>()))?;
             let partials: Vec<Vec<Option<Vec<VjAcc>>>> =
                 crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                     let s = wi * chunk_sz;
@@ -110481,6 +110755,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     if s < e {
                         let mut cur_rows = vec![0usize; n_rels];
                         for r in s..e {
+                            if r & 1023 == 0 { budget.check()?; }
                             cur_rows[probe_rel] = r;
                             let mut matched = true;
                             for b in branches_ref {
@@ -110509,6 +110784,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                             } else {
                                 code as usize
                             };
+                            if slots[slot].is_none() {
+                                budget.reserve(agg_specs.len().saturating_mul(std::mem::size_of::<VjAcc>()))?;
+                            }
                             let accs = slots[slot].get_or_insert_with(|| {
                                 specs_ref
                                     .iter()
@@ -110520,8 +110798,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                             }
                         }
                     }
-                    slots
-                });
+                    Ok(slots)
+                }).into_iter().collect::<Result<_>>()?;
 
             let mut merged: Vec<Option<Vec<VjAcc>>> = (0..nslots).map(|_| None).collect();
             for part in partials {
@@ -110557,8 +110835,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                     }
                     Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
                 })
-                .collect();
-            return Ok(Some(finish_rows(rows)));
+                .map(|row| budget.row(row))
+                .collect::<Result<_>>()?;
+            return Ok(Some(finish_rows(rows)?));
         }
 
         // J2-C: General N-column GROUP BY with unique-key pre-folded branches!
@@ -110573,6 +110852,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     let mut cur_rows = vec![0usize; n_rels];
                     let mut key_buf: Vec<VjGroupKey> = Vec::with_capacity(gexprs_ref.len());
                     for r in s..e {
+                        if r & 1023 == 0 { budget.check()?; }
                         cur_rows[probe_rel] = r;
                         let mut matched = true;
                         for b in branches_ref {
@@ -110606,6 +110886,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         let accs = if let Some(ex) = map.get_mut(&key_buf) {
                             ex
                         } else {
+                            budget.reserve_group(&key_buf, agg_specs.len())?;
                             map.entry(key_buf.clone()).or_insert_with(|| {
                                 specs_ref
                                     .iter()
@@ -110618,15 +110899,16 @@ fn try_execute_vectorized_ctseg_join_agg(
                         }
                     }
                 }
-                map
-            });
+                Ok(map)
+            }).into_iter().collect::<Result<_>>()?;
 
         let mut it = partials.into_iter();
         let mut merged = it
             .next()
             .unwrap_or_else(|| HashMap::with_hasher(FastBuildHasher::new()));
         for m in it {
-            for (k, accs) in m {
+            for (i, (k, accs)) in m.into_iter().enumerate() {
+                if i & 1023 == 0 { budget.check()?; }
                 if let Some(dst) = merged.get_mut(&k) {
                     for (d, x) in dst.iter_mut().zip(accs) {
                         d.merge(x);
@@ -110656,8 +110938,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
                 Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
             })
-            .collect();
-        return Ok(Some(finish_rows(rows)));
+            .map(|row| budget.row(row))
+            .collect::<Result<_>>()?;
+        return Ok(Some(finish_rows(rows)?));
     }
 
     // =========================================================================
@@ -110686,12 +110969,12 @@ fn try_execute_vectorized_ctseg_join_agg(
         tables: &[CtTypedColumnarTable],
         cur_rows: &mut [usize],
         on_tuple: &mut F,
-    ) where
-        F: FnMut(&[usize]),
+    ) -> Result<()>
+    where
+        F: FnMut(&[usize]) -> Result<()>,
     {
         if step == dfs_order.len() {
-            on_tuple(cur_rows);
-            return;
+            return on_tuple(cur_rows);
         }
         let u = dfs_order[step];
         let par = parent_rel[u].unwrap();
@@ -110699,7 +110982,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         let lkp = lookups[u].as_ref().unwrap();
         let mut sbuf = [0u32; 1];
         let matches = lkp.probe_slice_key(&tables[par], pkey, cur_rows[par], &mut sbuf);
-        for &mr in matches {
+        for (idx, &mr) in matches.iter().enumerate() {
+            if idx & 1023 == 0 { crate::storage::custom_tables::ct_query_check()?; }
             cur_rows[u] = mr as usize;
             dfs_probe_emit(
                 step + 1,
@@ -110710,8 +110994,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                 tables,
                 cur_rows,
                 on_tuple,
-            );
+            )?;
         }
+        Ok(())
     }
 
     let chunk_sz = probe_rows.div_ceil(workers);
@@ -110736,6 +111021,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 if s < e {
                     let mut cur_rows = vec![0usize; n_rels];
                     for r in s..e {
+                        if r & 1023 == 0 { budget.check()?; }
                         cur_rows[probe_rel] = r;
                         dfs_probe_emit(
                             0,
@@ -110751,12 +111037,13 @@ fn try_execute_vectorized_ctseg_join_agg(
                                         accs[ai].add_row(sp, tables_ref, rows);
                                     }
                                 }
+                                Ok(())
                             },
-                        );
+                        )?;
                     }
                 }
-                accs
-            });
+                Ok(accs)
+            }).into_iter().collect::<Result<_>>()?;
 
         let mut merged: Vec<VjAcc> = agg_specs
             .iter()
@@ -110772,10 +111059,10 @@ fn try_execute_vectorized_ctseg_join_agg(
             .as_ref()
             .is_some_and(|hp| !hp.is_true(&[], &avals))
         {
-            return Ok(Some(finish_rows(Vec::new())));
+            return Ok(Some(finish_rows(Vec::new())?));
         }
         let row: Vec<JsonValue> = out_exprs.iter().map(|oe| oe.eval(&[], &avals)).collect();
-        return Ok(Some(finish_rows(vec![row])));
+        return Ok(Some(finish_rows(vec![row])?));
     }
 
     let partials: Vec<HashMap<Vec<VjGroupKey>, Vec<VjAcc>, FastBuildHasher>> =
@@ -110788,6 +111075,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 let mut cur_rows = vec![0usize; n_rels];
                 let mut key_buf: Vec<VjGroupKey> = Vec::with_capacity(gexprs_ref.len());
                 for r in s..e {
+                    if r & 1023 == 0 { budget.check()?; }
                     cur_rows[probe_rel] = r;
                     dfs_probe_emit(
                         0,
@@ -110799,7 +111087,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         &mut cur_rows,
                         &mut |rows| {
                             if !res_preds_ref.iter().all(|p| p.is_true(tables_ref, rows)) {
-                                return;
+                                return Ok(());
                             }
                             key_buf.clear();
                             for ge in gexprs_ref {
@@ -110812,6 +111100,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             let accs = if let Some(ex) = map.get_mut(&key_buf) {
                                 ex
                             } else {
+                                budget.reserve_group(&key_buf, agg_specs.len())?;
                                 map.entry(key_buf.clone()).or_insert_with(|| {
                                     specs_ref
                                         .iter()
@@ -110822,19 +111111,21 @@ fn try_execute_vectorized_ctseg_join_agg(
                             for (ai, sp) in specs_ref.iter().enumerate() {
                                 accs[ai].add_row(sp, tables_ref, rows);
                             }
+                            Ok(())
                         },
-                    );
+                    )?;
                 }
             }
-            map
-        });
+            Ok(map)
+        }).into_iter().collect::<Result<_>>()?;
 
     let mut it = partials.into_iter();
     let mut merged = it
         .next()
         .unwrap_or_else(|| HashMap::with_hasher(FastBuildHasher::new()));
     for m in it {
-        for (k, accs) in m {
+        for (i, (k, accs)) in m.into_iter().enumerate() {
+            if i & 1023 == 0 { budget.check()?; }
             if let Some(dst) = merged.get_mut(&k) {
                 for (d, x) in dst.iter_mut().zip(accs) {
                     d.merge(x);
@@ -110864,8 +111155,9 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
             Some(out_exprs.iter().map(|oe| oe.eval(&gkeys, &avals)).collect())
         })
-        .collect();
-    Ok(Some(finish_rows(rows)))
+        .map(|row| budget.row(row))
+        .collect::<Result<_>>()?;
+    Ok(Some(finish_rows(rows)?))
 }
 
 /// Evaluate a single-relation [`VjBoolExpr`] directly on `tbl` at `row` (strict 3VL).
@@ -111080,6 +111372,7 @@ fn compute_ctseg_left_join_key_counts(
     left_actual_override: Option<&str>,
     ctes: &CteMap,
     active_role: Option<&str>,
+    mem: &crate::storage::custom_tables::CtAtomicMemGuard,
     held_inner: Option<&crate::engine::DbInner>,
 ) -> Result<Option<(CtLeftJoinCounts, String, Vec<bool>)>> {
     use crate::storage::custom_tables::{
@@ -111522,12 +111815,13 @@ fn compute_ctseg_left_join_key_counts(
             if tile.row_count == 0 {
                 return Ok(());
             }
+            mem.reserve(tile.row_count.saturating_mul(8))?;
             let (mut lmin, mut lmax, mut keys, mut has_null) = {
                 let mut g = left_pool
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 g.pop()
-                    .unwrap_or_else(|| (i64::MAX, i64::MIN, Vec::with_capacity(8192), false))
+                    .unwrap_or_else(|| (i64::MAX, i64::MIN, Vec::new(), false))
             };
             match &tile.cols[0] {
                 CtJoinTileCol::Int64 { vals, nulls } => {
@@ -111623,6 +111917,7 @@ fn compute_ctseg_left_join_key_counts(
             && span <= (total_left as i128).saturating_mul(8).max(250_000);
         if dense_ok {
             let span_u = span as usize;
+            mem.reserve(span_u.saturating_mul(8))?;
             let mut left_mult = vec![0u32; span_u];
             for (_, _, keys, _) in left_chunks {
                 for k in keys {
@@ -111656,6 +111951,7 @@ fn compute_ctseg_left_join_key_counts(
                             let mut g = rpool
                                 .lock()
                                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            if g.is_empty() { mem.reserve(span_u.saturating_mul(4))?; }
                             g.pop().unwrap_or_else(|| vec![0u32; span_u])
                         };
                         let c_nulls = if need_cnt_col {
@@ -111704,6 +112000,7 @@ fn compute_ctseg_left_join_key_counts(
                 let mut merged = vec![0u32; span_u];
                 for p in parts {
                     for i in 0..span_u {
+                        if i & 1023 == 0 { mem.check()?; }
                         merged[i] += p[i];
                     }
                 }
@@ -111774,6 +112071,7 @@ fn compute_ctseg_left_join_key_counts(
     }
 
     // Sparse fallback (arbitrary huge/negative int64 key ranges): exact `FastHashMap<i64, u32>`.
+    mem.reserve(total_left.saturating_mul(64))?;
     let mut left_mult: FastHashMap<i64, u32> =
         HashMap::with_capacity_and_hasher(total_left, FastBuildHasher::new());
     for (_, _, keys, _) in left_chunks {
@@ -111811,6 +112109,7 @@ fn compute_ctseg_left_join_key_counts(
                 if let Some(k) = tile.cols[0].i64_at(r)
                     && left_mult_ref.contains_key(&k)
                 {
+                    if !local.contains_key(&k) { mem.reserve(32)?; }
                     *local.entry(k).or_insert(0) += 1;
                 }
             }
@@ -111968,8 +112267,9 @@ fn try_execute_vectorized_ctseg_left_join_histogram(
     }
 
     // Execute core `.ctseg` LEFT OUTER JOIN counter (also validates inner query + RBAC/RLS!).
+    let mem = crate::storage::custom_tables::CtAtomicMemGuard::current();
     let Some((counts, _left_k_col, inner_proj_is_count)) =
-        compute_ctseg_left_join_key_counts(db, inner, None, ctes, active_role, None)?
+        compute_ctseg_left_join_key_counts(db, inner, None, ctes, active_role, &mem, None)?
     else {
         return Ok(None);
     };
@@ -112000,6 +112300,7 @@ fn try_execute_vectorized_ctseg_left_join_histogram(
             ..
         } => {
             for i in 0..left_mult.len() {
+                if i & 1023 == 0 { mem.check()?; }
                 let lm = left_mult[i];
                 if lm > 0 {
                     bump((right_counts[i] as u64).saturating_mul(lm as u64));
@@ -112134,12 +112435,14 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     let mut inner_clone = stmt.clone();
     inner_clone.limit = None;
     inner_clone.offset = 0;
+    let mem = crate::storage::custom_tables::CtAtomicMemGuard::current();
     let Some((counts, _left_k_col, proj_is_count)) = compute_ctseg_left_join_key_counts(
         db,
         &inner_clone,
         Some(left_actual),
         ctes,
         active_role,
+        &mem,
         guard_opt.as_deref(),
     )?
     else {
@@ -112157,10 +112460,12 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
             has_null_group,
         } => {
             for i in 0..left_mult.len() {
+                if i & 1023 == 0 { mem.check()?; }
                 let lm = left_mult[i];
                 if lm > 0 {
                     let k = min_k + (i as i64);
                     let cnt = (right_counts[i] as u64).saturating_mul(lm as u64) as i64;
+                    mem.reserve(24usize.saturating_add(proj_is_count.len().saturating_mul(JSON_VALUE_SLOT_BYTES)))?;
                     rows.push(
                         proj_is_count
                             .iter()
@@ -112187,6 +112492,7 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
                 if lm > 0 {
                     let rc = right_counts.get(&k).copied().unwrap_or(0);
                     let cnt = (rc as u64).saturating_mul(lm as u64) as i64;
+                    mem.reserve(24usize.saturating_add(proj_is_count.len().saturating_mul(JSON_VALUE_SLOT_BYTES)))?;
                     rows.push(
                         proj_is_count
                             .iter()
@@ -114278,7 +114584,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
     // Load right table and build `CtJoinLookup`. Note: an empty right table is VALID for LEFT JOIN
     // (every left row still emits with NULL-padded right columns!).
-    let Some(right_tbl) = db.custom_tables().load_typed_columns_filtered(
+    let budget = VjBudget::new(qctx);
+    let Some(right_tbl) = budget.load(
+        db,
         &right_actual,
         right_apply_final,
         &right_preds,
@@ -114288,6 +114596,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         return Ok(None);
     };
 
+    budget.reserve(right_tbl.row_count.saturating_mul(48))?;
     for &ci in &num_cmp_right_cols {
         let has_non_null_text = match &right_tbl.cols[ci] {
             CtTypedCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
@@ -114484,16 +114793,16 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
             let mut single_buf = [0u32; 1];
             let mut gkey_buf: Vec<VjGroupKey> = Vec::with_capacity(group_cols_ref.len());
-            let mut emit_pair = |lr: usize, rr: Option<usize>| {
+            let mut emit_pair = |lr: usize, rr: Option<usize>| -> Result<()> {
                 if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+                    return Ok(());
                 }
                 if !where_ref.is_empty()
                     && !where_ref
                         .iter()
                         .all(|p| p.is_true(&tile, lr, right_tbl_ref, rr))
                 {
-                    return;
+                    return Ok(());
                 }
                 match &mut state {
                     LjWorkerState::Ungrouped(accs) => {
@@ -114540,8 +114849,10 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             {
                                 fall_back_ref
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                                return;
+                                return Ok(());
                             }
+                            budget.reserve_group(&gkey_buf, 0)?;
+                            budget.reserve(agg_specs_ref.len().saturating_mul(std::mem::size_of::<LjAcc>()))?;
                             map.entry(gkey_buf.clone())
                                 .or_insert_with(|| agg_specs_ref.iter().map(LjAcc::new_for).collect())
                         };
@@ -114550,6 +114861,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         }
                     }
                 }
+                Ok(())
             };
 
             if let Some(lkp) = right_lkp_ref {
@@ -114559,7 +114871,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             break;
                         }
                         let dr = lkp.probe_unique_tile_col(&tile.cols[lk_ref.col], lr);
-                        emit_pair(lr, dr);
+                        emit_pair(lr, dr)?;
                     }
                 } else {
                     for lr in 0..tile.row_count {
@@ -114569,25 +114881,27 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         let matches =
                             lkp.probe_slice_tile_col(&tile.cols[lk_ref.col], lr, &mut single_buf);
                         if matches.is_empty() {
-                            emit_pair(lr, None);
+                            emit_pair(lr, None)?;
                         } else if on_match_ref.is_empty() {
-                            for &dr_u32 in matches {
-                                emit_pair(lr, Some(dr_u32 as usize));
+                            for (idx, &dr_u32) in matches.iter().enumerate() {
+                                if idx & 1023 == 0 { budget.check()?; }
+                                emit_pair(lr, Some(dr_u32 as usize))?;
                             }
                         } else {
                             let mut any_matched = false;
-                            for &dr_u32 in matches {
+                            for (idx, &dr_u32) in matches.iter().enumerate() {
+                                if idx & 1023 == 0 { budget.check()?; }
                                 let dr = dr_u32 as usize;
                                 if on_match_ref
                                     .iter()
                                     .all(|p| p.is_true(&tile, lr, right_tbl_ref, Some(dr)))
                                 {
                                     any_matched = true;
-                                    emit_pair(lr, Some(dr));
+                                    emit_pair(lr, Some(dr))?;
                                 }
                             }
                             if !any_matched {
-                                emit_pair(lr, None);
+                                emit_pair(lr, None)?;
                             }
                         }
                     }
@@ -114597,7 +114911,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    emit_pair(lr, None);
+                    emit_pair(lr, None)?;
                 }
             }
 
@@ -114684,7 +114998,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 .iter()
                 .map(|e| e.eval(&gvals, &avals))
                 .collect();
-            grouped.push((tkey, row));
+            grouped.push((tkey, budget.row(row)?));
         }
 
         if order_specs.is_empty() {
@@ -157136,6 +157450,7 @@ mod tests {
             &empty_ctes,
             None,
             &admin,
+            &QueryExecutionContext::default(),
             Instant::now(),
         )
         .unwrap()
@@ -157299,6 +157614,7 @@ mod tests {
             &[],
             &[],
             &vj_ctx,
+            &QueryExecutionContext::default(),
             &mut None,
             Instant::now(),
         )
@@ -157337,6 +157653,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &QueryExecutionContext::default(),
                 &mut None,
                 Instant::now(),
             )
@@ -157370,6 +157687,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &QueryExecutionContext::default(),
                 &mut None,
                 Instant::now(),
             )
@@ -157396,6 +157714,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &QueryExecutionContext::default(),
                 &mut None,
                 Instant::now(),
             )
@@ -157431,6 +157750,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &QueryExecutionContext::default(),
                 &mut None,
                 Instant::now(),
             )
@@ -181420,6 +181740,39 @@ SQL: {stmt}"));
         (dir, db)
     }
 
+    #[test]
+    fn vectorized_join_governs_columns_groups_and_workers() {
+        let (dir, db) = setup_custom_join_ab_db("vectorized_join_limits");
+        let sql = "SELECT x.s, count(*), sum(y.w) FROM a x INNER JOIN b y ON x.k = y.k GROUP BY x.s ORDER BY x.s";
+        let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected select");
+        };
+        let run = |qc: &QueryExecutionContext| {
+            try_execute_vectorized_ctseg_join_agg(
+                &db, &stmt, "a", &CteMap::new(), None, true, None, true, &[], &[],
+                &EvalContext::default(), qc, &mut None, Instant::now(),
+            )
+        };
+        let qc = QueryExecutionContext::new(None, 1024 * 1024, None);
+        qc.reserve_memory(17).unwrap();
+        let rows = run(&qc).unwrap().expect("expected a vectorized join").rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows, db.query(sql).unwrap().rows);
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+
+        for limit in [1, 96] {
+            let tight = QueryExecutionContext::new(None, limit, None);
+            assert!(matches!(run(&tight), Err(DbError::ResourceExhausted(_))));
+            assert_eq!(tight.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
+        let expired = QueryExecutionContext::new(Some(0), 0, None);
+        assert!(matches!(run(&expired), Err(DbError::Timeout(_))));
+        qc.cancel.store(true, AtomicOrdering::Release);
+        assert!(matches!(run(&qc), Err(DbError::QueryCancelled(_))));
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn db_inner_no_nested_read_custom_join_count_star_with_role() {
         let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt");
