@@ -159971,45 +159971,27 @@ mod tests {
     fn attr_map_join_log_entry_ignores_added_col_long_text() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
         use crate::model::eval::{EvalScore, ScoreSource};
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
-
-        fn http_post_spans(addr: &str, rows_json: &[String]) {
-            let body = format!("[{}]", rows_json.join(","));
-            let mut stream = TcpStream::connect(addr).expect("tcp connect");
-            let req = format!(
-                "POST /api/v1/spans HTTP/1.1
-Host: {addr}
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{body}",
-                body.len()
-            );
-            stream.write_all(req.as_bytes()).expect("http write");
-            stream.flush().expect("http flush");
-            let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).expect("http read");
-            let text = String::from_utf8_lossy(&raw);
-            let status: u16 = text
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            assert!(
-                status == 200 || status == 201,
-                "POST /api/v1/spans failed: status={status} resp={text}"
-            );
-        }
 
         let ddl = include_str!("../../tests/fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
         let long_note = "a".repeat(3_000);
         let trace = "4a5b6c7d8e9f40a1b2c3d4e5f6a7b8c9";
         let tid = TraceId::from_hex(trace).unwrap();
-        let span_row = format!(
-            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f600aa","name":"long_note_join","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
+        let mut pre_upgrade_span = Span {
+            trace_id: tid,
+            span_id: SpanId::from_hex("a1b2c3d4e5f600aa").unwrap(),
+            name: "long_note_join".into(),
+            start_ns: 1_790_000_030_000_000_000,
+            end_ns: 1_790_000_030_001_000_000,
+            ..Default::default()
+        };
+        // Pre-#476 layout: `note` is stored only in the added `attrs_string` column, not top-level
+        // in `span.attributes` (after #476, new HTTP ingests retain long values in `attributes`).
+        pre_upgrade_span.attributes.insert(
+            "attrs_string".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "note".into(),
+                JsonValue::String(long_note.clone()),
+            )])),
         );
 
         let mut stored_left = Vec::new();
@@ -160028,9 +160010,7 @@ SQL: {stmt}"));
                 .unwrap();
             db.query("INSERT INTO res VALUES (1, -1), (2, -1)").unwrap();
 
-            let http = crate::server::http::spawn_server(db.clone(), "127.0.0.1:0", 2)
-                .expect("spawn http");
-            http_post_spans(&http.addr, std::slice::from_ref(&span_row));
+            db.ingest_span(pre_upgrade_span.clone()).unwrap();
             db.put_scores(vec![EvalScore {
                 score_id: "sc-join-long-note".into(),
                 trace_id: tid,
@@ -160050,10 +160030,9 @@ SQL: {stmt}"));
             .unwrap();
             db.flush().unwrap();
             if dedup {
-                http_post_spans(&http.addr, std::slice::from_ref(&span_row));
+                db.ingest_span(pre_upgrade_span.clone()).unwrap();
                 db.flush().unwrap();
             }
-            http.stop();
 
             // Level-3 cluster log entry: both dedup-off and dedup-on must store the exact same
             // count for `sp.attrs_string.note IS NULL` in a JOIN (both in the left filter and

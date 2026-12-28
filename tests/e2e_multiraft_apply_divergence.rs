@@ -4038,19 +4038,47 @@ fn test_multiraft_level3_region_whole_request_refusals_do_not_halt() {
     //    `POST /?query=INSERT INTO spans FORMAT JSONEachRow`, and `/api/v1/spans/batch`
     //    (with and without `?dedup_span_id=1`) mixed with a `tenant_a` span.
     {
+        // With #463, `/api/v1/internal/shard/import` enforces geo-residency on the leader before
+        // proposing to Raft, returning PermissionDenied without appending a log entry.
         let tid = TraceId::new_random().to_hex();
         let sid = SpanId::new_random().to_hex();
         let body = format!(
             r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"eu_shard_import","attributes":{{"tenant_id":"tenant_eu_only"}}}}]}}"#
         );
-        assert_whole_http_refused_403(
-            "eu_internal_shard_import",
-            "/api/v1/internal/shard/import",
-            "",
-            "application/json",
-            body.as_bytes(),
-            &[tid],
+        let before = leader_commit();
+        let err = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/internal/shard/import".to_string(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers("application/json"),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect_err("eu_internal_shard_import must be refused before log by leader geo pre-check");
+        assert!(
+            matches!(&err, trajectdb::error::DbError::PermissionDenied(msg) if msg.contains("geo_residency_violation")),
+            "eu_internal_shard_import: expected PermissionDenied(geo_residency_violation), got {err:?}"
         );
+        assert_eq!(
+            leader_commit(),
+            before,
+            "eu_internal_shard_import: refused import must not advance Raft log"
+        );
+        assert_all_ready_and_clean("eu_internal_shard_import", true);
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                ),
+                0,
+                "eu_internal_shard_import: refused trace {tid} must not be stored on replica {i}"
+            );
+        }
+        assert_probe_tenant_a_replicates("eu_internal_shard_import");
     }
     {
         let tid = TraceId::new_random().to_hex();

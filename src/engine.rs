@@ -85788,7 +85788,8 @@ mod tests {
                 assert_eq!(stamped.region_id, us);
                 assert_eq!(stamped.lsn, 0);
 
-                // Drop without flush (crash before checkpoint).
+                // Detach mesh cycle and drop without flush (crash before checkpoint).
+                db.detach_wan_mesh();
                 drop(mesh);
                 drop(db);
             }
