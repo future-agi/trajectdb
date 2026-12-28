@@ -208,6 +208,27 @@ fn attribute_paths_read_the_same_before_and_after_a_flush() {
 }
 
 #[test]
+fn string_group_by_charges_each_group_once() {
+    // 16,100 groups need about 134 MB of accumulators, half of the default 256 MiB budget. The
+    // charge for building a group ends when the group moves into the result.
+    let (_dir, db) = open("group_mem");
+    db.ingest_spans(
+        (0..16_100u64)
+            .map(|i| Span {
+                session_id: format!("{i:08}-aaaa-bbbb-cccc-dddddddddddd"),
+                ..span(i)
+            })
+            .collect(),
+    )
+    .unwrap();
+    db.flush().unwrap();
+    assert_eq!(
+        rows(&db, "SELECT session_id, uniq(trace_id) FROM spans GROUP BY session_id").len(),
+        16_100
+    );
+}
+
+#[test]
 fn not_empty_of_a_map_is_the_negation_of_empty() {
     let (_dir, db) = open("not_empty");
     run(

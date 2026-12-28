@@ -125858,6 +125858,15 @@ where
     }
 }
 
+/// Give back what one group reserved while its accumulators were built, right before they move
+/// into the result map and are charged there. Holding both charges until the end counts every
+/// group twice. Returns the released bytes.
+#[inline]
+fn release_group_scratch(qctx: &QueryExecutionContext, bytes: usize) -> usize {
+    qctx.release_memory(bytes);
+    bytes
+}
+
 /// Hybrid Exact (`<= 2,048` samples) -> `DdSketch(0.01)` (~4 KiB O(1) RAM!) quantile accumulator.
 /// Used by approximate `quantile`/`quantileTDigest` aggregates on the vectorized spans path.
 /// `ExactUnbounded` is used by `PERCENTILE_DISC`, `quantileExact`/`quantilesExact`,
@@ -132753,6 +132762,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 for (comp_key, accs) in slots {
+                    scratch_bytes -= release_group_scratch(qctx, per_group_acc_bytes + comp_key.len() + 32);
                     let decoded_str = fcol.decompress_slice_to_string(comp_key);
                     let key = vec![TypedGroupKey::Str(decoded_str)];
                     if let Some(existing) = local.get_mut(&key) {
@@ -132830,6 +132840,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 for (s, accs) in slots {
+                    scratch_bytes -= release_group_scratch(qctx, per_group_acc_bytes + s.len() + 32);
                     let key = vec![TypedGroupKey::Str(s.to_string())];
                     if let Some(existing) = local.get_mut(&key) {
                         merge_accs(existing, accs)?;
@@ -133385,6 +133396,8 @@ fn try_vectorized_span_aggregation(
                         }
                     }
                     for (comp_key, accs) in by_comp {
+                        scratch_bytes -=
+                            release_group_scratch(qctx, per_group_acc_bytes + comp_key.len() + 32);
                         let decoded_str = fcol.decompress_slice_to_string(comp_key);
                         let key_vec = vec![TypedGroupKey::Str(decoded_str)];
                         if let Some(existing) = local.get_mut(&key_vec) {
@@ -133468,6 +133481,8 @@ fn try_vectorized_span_aggregation(
                         }
                     }
                     for (s, accs) in by_str {
+                        scratch_bytes -=
+                            release_group_scratch(qctx, per_group_acc_bytes + s.len() + 32);
                         let key_vec = vec![TypedGroupKey::Str(s.to_string())];
                         if let Some(existing) = local.get_mut(&key_vec) {
                             merge_accs(existing, accs)?;
@@ -135616,6 +135631,7 @@ fn try_vectorized_span_aggregation(
                             }
                         }
                         for (code, accs) in by_code {
+                            scratch_bytes -= release_group_scratch(qctx, per_group_acc_bytes + 24);
                             let s0 = (code >> 32) as usize;
                             let s1 = (code & 0xFFFF_FFFF) as usize;
                             let key = vec![kc[0].decode_slot(s0), kc[1].decode_slot(s1)];
@@ -135744,6 +135760,7 @@ fn try_vectorized_span_aggregation(
                             }
                         }
                         for (code, accs) in by_code {
+                            scratch_bytes -= release_group_scratch(qctx, per_group_acc_bytes + 24);
                             let s0 = (code >> 42) as usize;
                             let s1 = ((code >> 21) & 0x1F_FFFF) as usize;
                             let s2 = (code & 0x1F_FFFF) as usize;
