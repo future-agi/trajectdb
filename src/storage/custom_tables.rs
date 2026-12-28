@@ -12901,6 +12901,59 @@ pub struct CustomColDef {
     pub encryption: Option<ColumnEncryption>,
 }
 
+/// Column properties that `ALTER TABLE ... MODIFY COLUMN` changes next to the type and a new
+/// default. A default-constructed value leaves all of them as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnPropertyChange {
+    /// New `CODEC(...)`.
+    pub codec: Option<String>,
+    /// New `COMMENT`.
+    pub comment: Option<String>,
+    /// New `MATERIALIZED` expression.
+    pub materialized_expr: Option<String>,
+    /// New `ALIAS` expression.
+    pub alias_expr: Option<String>,
+    pub remove_default: bool,
+    pub remove_codec: bool,
+    pub remove_comment: bool,
+    pub remove_materialized: bool,
+    pub remove_alias: bool,
+}
+
+impl ColumnPropertyChange {
+    fn apply(self, col: &mut CustomColDef) {
+        if self.remove_default {
+            col.default_value = None;
+            col.default_expr = None;
+        }
+        if self.remove_codec {
+            col.codec = None;
+        }
+        if self.remove_comment {
+            col.comment = None;
+        }
+        if self.remove_materialized {
+            col.materialized_expr = None;
+        }
+        if self.remove_alias {
+            col.alias_expr = None;
+        }
+        // An empty text clears the property, as in `CREATE TABLE`.
+        if self.codec.is_some() {
+            col.codec = self.codec.filter(|s| !s.trim().is_empty());
+        }
+        if self.comment.is_some() {
+            col.comment = self.comment.filter(|s| !s.is_empty());
+        }
+        if self.materialized_expr.is_some() {
+            col.materialized_expr = self.materialized_expr;
+        }
+        if self.alias_expr.is_some() {
+            col.alias_expr = self.alias_expr;
+        }
+    }
+}
+
 impl CustomColDef {
     pub fn new(name: impl Into<String>, col_type: CustomColType) -> Self {
         Self {
@@ -36921,6 +36974,35 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.modify_column_with_properties(
+            table,
+            col_name,
+            new_type,
+            new_default,
+            new_default_expr,
+            ColumnPropertyChange::default(),
+            if_exists,
+            caller_role,
+            is_admin,
+            caller_tenant,
+        )
+    }
+
+    /// [`Self::modify_column`] that also changes or removes other column properties.
+    #[allow(clippy::too_many_arguments)]
+    pub fn modify_column_with_properties(
+        &self,
+        table: &str,
+        col_name: &str,
+        new_type: CustomColType,
+        new_default: Option<JsonValue>,
+        new_default_expr: Option<String>,
+        properties: ColumnPropertyChange,
+        if_exists: bool,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -36974,6 +37056,7 @@ impl CustomTableStore {
                     crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
                 );
         col.col_type = new_type;
+        properties.apply(col);
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;

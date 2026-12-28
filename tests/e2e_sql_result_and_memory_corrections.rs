@@ -68,6 +68,13 @@ fn cell(db: &TrajectDb, sql: &str) -> JsonValue {
     rows(db, sql)[0][0].clone()
 }
 
+fn err(db: &TrajectDb, sql: &str) -> String {
+    match db.query(sql) {
+        Ok(r) => panic!("{sql}: expected an error, got {:?}", r.rows),
+        Err(e) => e.to_string(),
+    }
+}
+
 fn text(s: &str) -> JsonValue {
     JsonValue::String(s.into())
 }
@@ -335,6 +342,72 @@ fn ranked_text_skips_words_of_a_replaced_voice_turn() {
         assert_eq!(hits("denied"), vec![vec![text(&sid)]], "{stage}");
         assert!(hits("approved").is_empty(), "{stage}");
     }
+}
+
+#[test]
+fn modify_column_applies_every_clause() {
+    let (_dir, db) = open("modify_column");
+    run(&db, "CREATE TABLE t (id Int64, score Float64) ENGINE=MergeTree ORDER BY id");
+    let ddl = |db: &TrajectDb| cell(db, "SHOW CREATE TABLE t").as_str().unwrap().to_string();
+    let modify = "ALTER TABLE t MODIFY COLUMN score Float64 DEFAULT 1.0 CODEC(ZSTD(3)) COMMENT 'x'";
+    {
+        let _entry = ApplyLevelScope::enter(3);
+        run(&db, modify);
+        let kept = ddl(&db);
+        assert!(!kept.contains("ZSTD") && !kept.contains("COMMENT"), "{kept}");
+    }
+    run(&db, modify);
+    let changed = ddl(&db);
+    assert!(changed.contains("CODEC(ZSTD(3))") && changed.contains("COMMENT 'x'"), "{changed}");
+    run(&db, "INSERT INTO t (id) VALUES (1)");
+    run(
+        &db,
+        "ALTER TABLE t MODIFY COLUMN score Float64 REMOVE DEFAULT REMOVE CODEC REMOVE COMMENT",
+    );
+    let removed = ddl(&db);
+    for gone in ["DEFAULT", "CODEC", "COMMENT"] {
+        assert!(!removed.contains(gone), "{gone}: {removed}");
+    }
+    run(&db, "INSERT INTO t (id) VALUES (2)");
+    assert_eq!(
+        rows(&db, "SELECT score FROM t ORDER BY id"),
+        vec![vec![JsonValue::Float(1.0)], vec![JsonValue::Float(0.0)]]
+    );
+    // A change of type alone keeps the other properties.
+    run(&db, "ALTER TABLE t MODIFY COLUMN score Float64 COMMENT 'kept'");
+    run(&db, "ALTER TABLE t MODIFY COLUMN score Float32");
+    assert!(ddl(&db).contains("COMMENT 'kept'"));
+    // A new kind of default replaces the one before.
+    for (clause, kept, gone) in [
+        ("MATERIALIZED id * 2", "MATERIALIZED", "ALIAS"),
+        ("ALIAS id * 3", "ALIAS", "MATERIALIZED"),
+        ("DEFAULT 4", "DEFAULT", "ALIAS"),
+        ("MATERIALIZED id * 2", "MATERIALIZED", "DEFAULT"),
+        ("REMOVE MATERIALIZED", "score", "MATERIALIZED"),
+    ] {
+        run(&db, &format!("ALTER TABLE t MODIFY COLUMN score Float32 {clause}"));
+        let now = ddl(&db);
+        assert!(now.contains(kept) && !now.contains(gone), "{clause}: {now}");
+    }
+    // The expression is stored, not evaluated, so an earlier default still fills in the value.
+    run(&db, "ALTER TABLE t MODIFY COLUMN score Float64 DEFAULT 5");
+    run(&db, "ALTER TABLE t MODIFY COLUMN score Float64 MATERIALIZED id * 2");
+    run(&db, "INSERT INTO t (id) VALUES (3)");
+    assert_eq!(cell(&db, "SELECT score FROM t WHERE id = 3"), JsonValue::Float(5.0));
+    // An empty text clears the property.
+    run(&db, "ALTER TABLE t MODIFY COLUMN score Float32 REMOVE MATERIALIZED COMMENT ''");
+    assert!(!ddl(&db).contains("COMMENT"), "{}", ddl(&db));
+    for (clause, word) in [("TTL now()", "TTL"), ("REMOVE NOTHING", "NOTHING")] {
+        let e = err(&db, &format!("ALTER TABLE t MODIFY COLUMN score Float32 {clause}"));
+        assert!(e.contains(word), "{clause}: {e}");
+    }
+    // A migration may carry clauses that an added column of a built-in table does not store.
+    run(&db, "ALTER TABLE spans ADD COLUMN batch_no Int64 DEFAULT 7");
+    run(&db, "ALTER TABLE spans MODIFY COLUMN batch_no Int64 CODEC(ZSTD(3)) COMMENT 'x'");
+    db.ingest_spans(vec![span(1)]).unwrap();
+    assert_eq!(cell(&db, "SELECT batch_no FROM spans"), JsonValue::Int(7));
+    run(&db, "ALTER TABLE spans MODIFY COLUMN batch_no Int64 REMOVE DEFAULT");
+    assert_ne!(cell(&db, "SELECT batch_no FROM spans"), JsonValue::Int(7));
 }
 
 fn post(

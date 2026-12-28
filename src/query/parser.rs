@@ -6172,6 +6172,7 @@ impl Parser<'_> {
                     let mut codec: Option<String> = None;
                     let mut comment: Option<String> = None;
                     let mut col_ttl: Option<String> = None;
+                    let mut remove: Vec<String> = Vec::new();
                     let mut mod_count = 0usize;
                     loop {
                         if mod_count >= MAX_COL_MODIFIERS {
@@ -6202,7 +6203,7 @@ impl Parser<'_> {
                         } else if self.eat_kw("COMMENT") {
                             comment = Some(self.expect_str_or_ident()?);
                         } else if self.eat_kw("REMOVE") {
-                            let _ = self.expect_str_or_ident()?;
+                            remove.push(self.expect_str_or_ident()?.to_ascii_uppercase());
                         } else if self.eat_kw("FIRST") {
                             // Accepted
                         } else if self.eat_kw("AFTER") {
@@ -6222,6 +6223,7 @@ impl Parser<'_> {
                         codec,
                         comment,
                         ttl: col_ttl,
+                        remove,
                     }
                 }
             } else if self.eat_kw("REMOVE") {

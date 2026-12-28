@@ -44,7 +44,7 @@ use crate::storage::columnar_seg::ColumnarSegment;
 use crate::storage::custom_tables::{
     AddColumnPosition, ColumnEncryption, CtAggExpr, CtColCmpOp, CtColPred, CtIntSet, CtRlsScope,
     CtStrSet, CustomColDef, CustomColType, CustomIndexDef, CustomProjectionDef, CustomRow,
-    CustomTableEngine, CustomTableSchema, TableCheckPartReport,
+    CustomTableEngine, CustomTableSchema, TableCheckPartReport, ColumnPropertyChange,
 };
 use crate::storage::dictionaries::{
     DictKey, DictReadScope, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef,
@@ -12820,6 +12820,47 @@ fn eval_builtin_scores_insert_rows(
     Ok(raw_rows)
 }
 
+/// Refuse the `MODIFY COLUMN` clauses that cannot be carried out, before the first action of the
+/// statement changes anything.
+fn check_modify_column_clauses(actions: &[AlterTableAction], custom_table: bool) -> Result<()> {
+    for action in actions {
+        if let AlterTableAction::ModifyColumn {
+            name, ttl, remove, ..
+        } = action
+        {
+            if custom_table && ttl.is_some() {
+                return Err(DbError::InvalidArgument(format!(
+                    "ALTER TABLE MODIFY COLUMN '{name}' does not support a column TTL; use MODIFY TTL to expire rows"
+                )));
+            }
+            removed_column_properties(name, remove)?;
+        }
+    }
+    Ok(())
+}
+
+/// The properties an `ALTER TABLE ... MODIFY COLUMN` action takes away with `REMOVE`.
+fn removed_column_properties(column: &str, remove: &[String]) -> Result<ColumnPropertyChange> {
+    let mut change = ColumnPropertyChange::default();
+    for property in remove {
+        match property.as_str() {
+            "DEFAULT" => change.remove_default = true,
+            "CODEC" => change.remove_codec = true,
+            "COMMENT" => change.remove_comment = true,
+            "MATERIALIZED" => change.remove_materialized = true,
+            "ALIAS" => change.remove_alias = true,
+            // No column has a TTL of its own, so there is nothing to take away.
+            "TTL" => {}
+            other => {
+                return Err(DbError::InvalidArgument(format!(
+                    "ALTER TABLE MODIFY COLUMN '{column}' REMOVE {other}: expected DEFAULT, MATERIALIZED, ALIAS, CODEC, COMMENT or TTL"
+                )));
+            }
+        }
+    }
+    Ok(change)
+}
+
 /// Leader-evaluated concrete rows for replicated SQL `INSERT INTO spans/scores` statements.
 pub(crate) enum MaterializedBuiltinInsert {
     Spans {
@@ -14282,7 +14323,11 @@ fn execute_statement_inner_body(
             post_commit_qctx.deadline = None;
             let _post_commit_qctx_guard = ActiveQueryExecCtxGuard::enter(&post_commit_qctx);
 
-            if let Some(actual_name) = resolve_custom_table_name(db, &table) {
+            let custom_target = resolve_custom_table_name(db, &table);
+            if !log_entry_keeps_earlier_sql() {
+                check_modify_column_clauses(&actions, custom_target.is_some())?;
+            }
+            if let Some(actual_name) = custom_target {
                 let mig_alter = crate::cluster::multi_raft::begin_migration_alter_table();
                 let mut affected = 0usize;
                 for (action_idx, action) in actions.into_iter().enumerate() {
@@ -14423,8 +14468,37 @@ fn execute_statement_inner_body(
                             name,
                             ch_type,
                             default_expr,
+                            materialized_expr,
+                            alias_expr,
+                            codec,
+                            comment,
+                            remove,
                             ..
                         } => {
+                            // A replicated log entry with these clauses changed only the type and
+                            // the default on earlier builds, and does so on every replica.
+                            let properties = if log_entry_keeps_earlier_sql() {
+                                ColumnPropertyChange::default()
+                            } else {
+                                let mut change = removed_column_properties(&name, &remove)?;
+                                change.codec = codec;
+                                change.comment = comment;
+                                change.materialized_expr = materialized_expr.as_ref().map(expr_to_sql);
+                                change.alias_expr = alias_expr.as_ref().map(expr_to_sql);
+                                // A column has one kind of default: a new one replaces a computed
+                                // one. No expression of `MATERIALIZED` or `ALIAS` is evaluated yet,
+                                // so an earlier `DEFAULT` keeps filling in omitted values below it.
+                                let kinds = [
+                                    default_expr.is_some(),
+                                    materialized_expr.is_some(),
+                                    alias_expr.is_some(),
+                                ];
+                                if kinds.contains(&true) {
+                                    change.remove_materialized = true;
+                                    change.remove_alias = true;
+                                }
+                                change
+                            };
                             let new_type = CustomColType::parse_ch_type(&ch_type)?;
                             let (new_default, new_default_expr) = match default_expr {
                                 Some(ref dexpr) if expr_is_dynamic_default(dexpr) => {
@@ -14440,12 +14514,13 @@ fn execute_statement_inner_body(
                                 }
                                 None => (None, None),
                             };
-                            db.custom_tables().modify_column(
+                            db.custom_tables().modify_column_with_properties(
                                 &actual_name,
                                 &name,
                                 new_type,
                                 new_default,
                                 new_default_expr,
+                                properties,
                                 if_exists,
                                 caller.role_name.as_deref(),
                                 caller.is_admin,
@@ -14980,6 +15055,7 @@ fn execute_statement_inner_body(
                             name,
                             ch_type,
                             default_expr,
+                            remove,
                             ..
                         } => {
                             if !caller.is_admin {
@@ -14987,6 +15063,10 @@ fn execute_statement_inner_body(
                                     "only an admin may alter built-in table '{builtin_tbl}'"
                                 )));
                             }
+                            // An added column stores a type and a default. The other clauses of a
+                            // ClickHouse migration are accepted here and have no effect.
+                            let remove_default = !log_entry_keeps_earlier_sql()
+                                && removed_column_properties(&name, &remove)?.remove_default;
                             let new_type = CustomColType::parse_ch_type(&ch_type)?;
                             let (new_default, new_default_expr) = match default_expr {
                                 Some(ref dexpr) if expr_is_dynamic_default(dexpr) => {
@@ -15002,12 +15082,13 @@ fn execute_statement_inner_body(
                                 }
                                 None => (None, None),
                             };
-                            db.alter_builtin_modify_column(
+                            db.alter_builtin_modify_column_with_default_removal(
                                 builtin_tbl,
                                 &name,
                                 new_type,
                                 new_default,
                                 new_default_expr,
+                                remove_default,
                                 if_exists,
                                 active_role,
                             )?;

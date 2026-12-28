@@ -13283,6 +13283,32 @@ impl TrajectDb {
         if_exists: bool,
         role: Option<&str>,
     ) -> Result<()> {
+        self.alter_builtin_modify_column_with_default_removal(
+            table,
+            col_name,
+            new_type,
+            new_default,
+            new_default_expr,
+            false,
+            if_exists,
+            role,
+        )
+    }
+
+    /// [`Self::alter_builtin_modify_column`] that can also drop the column's default
+    /// (`REMOVE DEFAULT`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alter_builtin_modify_column_with_default_removal(
+        &self,
+        table: &str,
+        col_name: &str,
+        new_type: CustomColType,
+        new_default: Option<JsonValue>,
+        new_default_expr: Option<String>,
+        remove_default: bool,
+        if_exists: bool,
+        role: Option<&str>,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let canonical = normalize_builtin_ext_table(table).ok_or_else(|| {
             DbError::InvalidArgument(format!(
@@ -13316,7 +13342,7 @@ impl TrajectDb {
             let prev = cols[pos].clone();
             cols[pos].nullable = matches!(new_type, CustomColType::Nullable(_));
             cols[pos].col_type = new_type;
-            if new_default.is_some() || new_default_expr.is_some() {
+            if remove_default || new_default.is_some() || new_default_expr.is_some() {
                 cols[pos].default_value = new_default;
                 cols[pos].default_expr = new_default_expr;
             }
