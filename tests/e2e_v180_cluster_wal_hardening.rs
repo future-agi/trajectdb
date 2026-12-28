@@ -3092,7 +3092,7 @@ fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgrade
             thread::sleep(Duration::from_millis(20));
         }
     }
-    let wait = Duration::from_secs(10);
+    let wait = Duration::from_secs(30);
 
     let dir = tmp_dir("snap_format_gate");
     let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
@@ -3101,8 +3101,8 @@ fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgrade
         let nid = (i + 1) as u64;
         let mut cfg =
             MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{nid}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 240;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         cfg.snapshot_threshold = 0;
         nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
     }

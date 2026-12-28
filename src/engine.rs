@@ -57253,8 +57253,10 @@ fn hnsw_holds_span_for_dim(
 }
 
 /// Return `true` when HNSW holds a vector of width `dim` under a delete-marked ID and no linked
-/// voice turn, media asset or computer action can have put it there. A delete takes its ID out of
-/// HNSW at once, so such a span was sent again above its mark.
+/// voice turn, media asset or computer action can have put it there. Merged deletes, SQL deletes
+/// and replicated deletes take their ID out of HNSW at once, so such a span was normally sent
+/// again above its mark. A plain delete leaves its old vector in HNSW until the next version or
+/// index rebuild; callers must therefore check hits against living rows.
 fn hnsw_holds_resent_span(
     dim: usize,
     vector: &HnswIndex,
