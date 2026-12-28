@@ -2377,6 +2377,94 @@ impl MediaTrackTraceIndex {
     }
 }
 
+/// Most keys [`TraceLinks`] holds for one record type. A larger type is scanned instead.
+const MAX_TRACE_LINK_KEYS: usize = 262_144;
+
+/// How to find the records of one type that belong to a trace. It exists only while every stored
+/// record of the type is known to decode, so an erasure that uses it reports the same records and
+/// the same errors as a scan of the whole type.
+enum TraceLinks {
+    /// The stored key starts with the trace ID.
+    ByKeyPrefix,
+    /// The trace ID is only in the record. The table may list a key too much (an older version,
+    /// or a deleted record), never one too few, so the winning record is read before it is used.
+    ByTrace {
+        keys: HashMap<TraceId, BTreeSet<String>>,
+        count: usize,
+    },
+}
+
+impl TraceLinks {
+    fn new(ns: LsmNamespace) -> Self {
+        match ns {
+            LsmNamespace::Memory | LsmNamespace::SensorFrame | LsmNamespace::MediaTrack => {
+                Self::ByTrace {
+                    keys: HashMap::new(),
+                    count: 0,
+                }
+            }
+            _ => Self::ByKeyPrefix,
+        }
+    }
+
+    /// Note one stored record. `false` when the record does not fit the table any more.
+    fn note(&mut self, key: &str, trace_id: Option<TraceId>, limit: usize) -> bool {
+        match self {
+            Self::ByKeyPrefix => trace_id.is_none_or(|tid| {
+                key.strip_prefix(tid.to_hex().as_str())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            }),
+            Self::ByTrace { keys, count } => {
+                if let Some(tid) = trace_id
+                    && keys.entry(tid).or_default().insert(key.to_string())
+                {
+                    *count += 1;
+                }
+                *count <= limit
+            }
+        }
+    }
+}
+
+/// Decode a trace-linked record and return the trace it names. `None` for a type that is not
+/// linked to a trace, or for a record without one.
+fn linked_trace_id(ns: LsmNamespace, bytes: &[u8]) -> Result<Option<TraceId>> {
+    #[cfg(test)]
+    note_linked_record_decode();
+    Ok(match ns {
+        LsmNamespace::Memory => MemoryRecord::decode_bin(bytes)?.source_trace_id,
+        LsmNamespace::MediaAsset => Some(MediaAsset::decode_bin(bytes)?.trace_id),
+        LsmNamespace::ComputerAction => Some(ComputerAction::decode_bin(bytes)?.trace_id),
+        LsmNamespace::VoiceSession => Some(VoiceSession::decode_bin(bytes)?.trace_id),
+        LsmNamespace::VoiceTurn => Some(VoiceTurn::decode_bin(bytes)?.trace_id),
+        LsmNamespace::PlanGraph => Some(PlanGraph::decode_bin(bytes)?.trace_id),
+        LsmNamespace::SensorFrame => Some(SensorFrame::decode_bin(bytes)?.trace_id),
+        LsmNamespace::RlSignal => Some(RlSignal::decode_bin(bytes)?.trace_id),
+        LsmNamespace::MediaTrack => Some(MediaTrack::decode_bin(bytes)?.trace_id),
+        LsmNamespace::MediaChunk => {
+            MediaChunkRef::decode_bin(bytes)?;
+            None
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINKED_RECORD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Trace-linked records, media tracks and sensor frames that this thread has decoded.
+#[cfg(test)]
+pub(crate) fn linked_record_decodes() -> usize {
+    LINKED_RECORD_DECODES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_linked_record_decode() {
+    LINKED_RECORD_DECODES.with(|c| c.set(c.get() + 1));
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -2425,6 +2513,10 @@ pub struct EvalLsmStore {
     /// tracks without scanning all tracks on every query. Invalidated on track delete, corrupt
     /// decode, and `mount_remote_ssts` (not on `invalidate_inventory_cache`, which compaction calls).
     media_track_trace_index: RwLock<Option<MediaTrackTraceIndex>>,
+    /// Lazily built per record type by the first trace erasure that reads the type. Dropped for a
+    /// type when a record of it does not decode, and for all types by `mount_remote_ssts`.
+    trace_links: RwLock<BTreeMap<u8, TraceLinks>>,
+    trace_link_limit: usize,
     #[cfg(test)]
     pub(crate) media_track_index_scans: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -2568,6 +2660,8 @@ impl EvalLsmStore {
             policy_index: RwLock::new(None),
             voice_session_index: RwLock::new(None),
             media_track_trace_index: RwLock::new(None),
+            trace_links: RwLock::new(BTreeMap::new()),
+            trace_link_limit: MAX_TRACE_LINK_KEYS,
             #[cfg(test)]
             media_track_index_scans: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -3219,6 +3313,9 @@ impl EvalLsmStore {
         if let Ok(slot) = self.media_track_trace_index.get_mut() {
             *slot = None;
         }
+        if let Ok(links) = self.trace_links.get_mut() {
+            links.clear();
+        }
         Ok(newly_mounted)
     }
 
@@ -3335,6 +3432,13 @@ impl EvalLsmStore {
             None => true,
         };
         if should_insert {
+            if let Ok(links) = self.trace_links.get_mut()
+                && let Some(known) = links.get_mut(&(ns as u8))
+                && !linked_trace_id(ns, &payload)
+                    .is_ok_and(|tid| known.note(key, tid, self.trace_link_limit))
+            {
+                links.remove(&(ns as u8));
+            }
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
@@ -4421,11 +4525,198 @@ impl EvalLsmStore {
         Ok(false)
     }
 
+    /// Live records of `ns` that name one of `traces`, by stored key with its namespace prefix.
+    ///
+    /// The first call for a type reads every record of it, returns the first record that does not
+    /// decode as an error, and remembers which record belongs to which trace. Later calls read
+    /// only the records of the traces.
+    fn trace_linked_rows(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+    ) -> Result<BTreeMap<String, LsmEntry>> {
+        enum Known {
+            Prefix,
+            Keys(BTreeSet<String>),
+        }
+        let known = self.trace_links.read().ok().and_then(|links| {
+            links.get(&(ns as u8)).map(|known| match known {
+                TraceLinks::ByKeyPrefix => Known::Prefix,
+                TraceLinks::ByTrace { keys, .. } => Known::Keys(
+                    traces
+                        .iter()
+                        .filter_map(|tid| keys.get(tid))
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                ),
+            })
+        });
+        let mut out = BTreeMap::new();
+        match known {
+            Some(Known::Prefix) => {
+                for tid in traces {
+                    let prefix = Self::composite_key(ns, &format!("{}:", tid.to_hex()));
+                    let rows = self.merged_prefix(prefix, None, None)?.unwrap_or_default();
+                    out.extend(rows.into_iter().filter(|(_, e)| !e.deleted));
+                }
+            }
+            Some(Known::Keys(keys)) => {
+                let mut stale = Vec::new();
+                for key in keys {
+                    match self.get_exact_entry(ns, &key)? {
+                        Some(entry)
+                            if linked_trace_id(ns, &entry.payload)?
+                                .is_some_and(|tid| traces.contains(&tid)) =>
+                        {
+                            out.insert(Self::composite_key(ns, &key), entry);
+                        }
+                        Some(_) => {}
+                        None => stale.push(key),
+                    }
+                }
+                self.forget_deleted_links(ns, traces, &stale);
+            }
+            None => {
+                let prefix = Self::composite_key(ns, "");
+                let mut links = Some(TraceLinks::new(ns));
+                for (key, entry) in
+                    self.merged_prefix(prefix.clone(), None, None)?.unwrap_or_default()
+                {
+                    if entry.deleted {
+                        continue;
+                    }
+                    let tid = linked_trace_id(ns, &entry.payload)?;
+                    let raw = key.strip_prefix(&prefix).unwrap_or(&key);
+                    if !links
+                        .as_mut()
+                        .is_some_and(|links| links.note(raw, tid, self.trace_link_limit))
+                    {
+                        links = None;
+                    }
+                    if tid.is_some_and(|tid| traces.contains(&tid)) {
+                        out.insert(key, entry);
+                    }
+                }
+                if let Some(links) = links
+                    && let Ok(mut slot) = self.trace_links.write()
+                {
+                    slot.insert(ns as u8, links);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drop keys whose winning revision is a delete. A later write of the key notes it again.
+    fn forget_deleted_links(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+        deleted: &[String],
+    ) {
+        if deleted.is_empty() {
+            return;
+        }
+        if let Ok(mut links) = self.trace_links.write()
+            && let Some(TraceLinks::ByTrace { keys, count }) = links.get_mut(&(ns as u8))
+        {
+            for tid in traces {
+                if let Some(of_trace) = keys.get_mut(tid) {
+                    for key in deleted {
+                        *count -= usize::from(of_trace.remove(key));
+                    }
+                    if of_trace.is_empty() {
+                        keys.remove(tid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stored keys of the live records of `ns` that name one of `traces`, in key order.
+    pub(crate) fn trace_linked_keys(
+        &self,
+        ns: LsmNamespace,
+        traces: &HashSet<TraceId>,
+    ) -> Result<Vec<String>> {
+        let prefix = Self::composite_key(ns, "");
+        Ok(self
+            .trace_linked_rows(ns, traces)?
+            .into_keys()
+            .map(|key| key.strip_prefix(&prefix).unwrap_or(&key).to_string())
+            .collect())
+    }
+
+    /// Track IDs of the live media tracks that name one of `traces`, in key order. Fails like
+    /// [`Self::all_media_tracks`] when a chunk of any live track does not decode.
+    pub(crate) fn trace_linked_track_ids(&self, traces: &HashSet<TraceId>) -> Result<Vec<String>> {
+        if self
+            .trace_linked_rows(LsmNamespace::MediaChunk, &HashSet::new())
+            .is_err()
+        {
+            return Ok(self
+                .all_media_tracks()?
+                .into_iter()
+                .filter(|track| traces.contains(&track.trace_id))
+                .map(|track| track.track_id)
+                .collect());
+        }
+        self.trace_linked_keys(LsmNamespace::MediaTrack, traces)
+    }
+
+    /// Live media tracks with their chunks, in key order: those that name one of `traces`, and
+    /// those with a stored key in `also`, whatever trace they name. Fails like
+    /// [`Self::all_media_tracks`] when any live track does not decode.
+    pub(crate) fn trace_linked_tracks<'a>(
+        &self,
+        traces: &HashSet<TraceId>,
+        also: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<MediaTrack>> {
+        let mut ids: BTreeSet<String> = self.trace_linked_track_ids(traces)?.into_iter().collect();
+        ids.extend(also.into_iter().map(str::to_string));
+        let mut tracks = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tracks.extend(self.get_media_track(id)?);
+        }
+        Ok(tracks)
+    }
+
+    /// Live sensor frames that name one of `traces`, in key order. Fails like
+    /// [`Self::all_sensor_frames`] when any live frame does not decode.
+    pub(crate) fn trace_linked_frames(
+        &self,
+        traces: &HashSet<TraceId>,
+    ) -> Result<Vec<SensorFrame>> {
+        self.trace_linked_rows(LsmNamespace::SensorFrame, traces)?
+            .into_values()
+            .map(|entry| SensorFrame::decode_bin(&entry.payload))
+            .collect()
+    }
+
     pub(crate) fn plan_purge_with_scope(
         &self,
         target: &PurgeTarget<'_>,
         version: PurgeVersion<'_>,
         include_trace_linked: bool,
+    ) -> Result<PurgePlan> {
+        // An erasure of one trace needs only the records of that trace.
+        let trace = match &target.0 {
+            PurgeTargetKind::Trace(tid) | PurgeTargetKind::LegacyTrace(tid) => {
+                Some(HashSet::from([*tid]))
+            }
+            PurgeTargetKind::User { .. } | PurgeTargetKind::LegacyUser(_) => None,
+        };
+        self.plan_purge_of(target, version, include_trace_linked, trace.as_ref())
+    }
+
+    /// `trace` limits the records that are read. Without it every record of every type is read.
+    fn plan_purge_of(
+        &self,
+        target: &PurgeTarget<'_>,
+        version: PurgeVersion<'_>,
+        include_trace_linked: bool,
+        trace: Option<&HashSet<TraceId>>,
     ) -> Result<PurgePlan> {
         let mut plan = PurgePlan::default();
         match &target.0 {
@@ -4461,7 +4752,14 @@ impl EvalLsmStore {
             ]
         };
         for &ns in namespaces {
-            for (key, entry) in self.merged_prefix(Self::composite_key(ns, ""), None, None)?.unwrap_or_default() {
+            let rows = match trace {
+                // An experiment names its traces only in its configuration.
+                Some(trace) if ns != LsmNamespace::Experiment => self.trace_linked_rows(ns, trace)?,
+                _ => self
+                    .merged_prefix(Self::composite_key(ns, ""), None, None)?
+                    .unwrap_or_default(),
+            };
+            for (key, entry) in rows {
                 if entry.deleted {
                     continue;
                 }
@@ -4511,7 +4809,7 @@ impl EvalLsmStore {
                 }
             }
         }
-        self.plan_track_purge(target, version, &mut plan.tombstones)?;
+        self.plan_track_purge(target, version, trace, &mut plan.tombstones)?;
         if include_trace_linked {
             self.plan_dataset_purge(target, version, &mut plan.dataset_rewrites)?;
         }
@@ -5170,9 +5468,16 @@ impl EvalLsmStore {
         &self,
         target: &PurgeTarget<'_>,
         version: PurgeVersion<'_>,
+        trace: Option<&HashSet<TraceId>>,
         keys: &mut Vec<(String, u64)>,
     ) -> Result<()> {
-        for (key, entry) in self.merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?.unwrap_or_default() {
+        let rows = match trace {
+            Some(trace) => self.trace_linked_rows(LsmNamespace::MediaTrack, trace)?,
+            None => self
+                .merged_prefix(TRACK_NS_PREFIX.to_owned(), None, None)?
+                .unwrap_or_default(),
+        };
+        for (key, entry) in rows {
             if entry.deleted {
                 continue;
             }
@@ -7076,7 +7381,11 @@ impl EvalLsmStore {
     pub fn all_sensor_frames(&self) -> Result<Vec<SensorFrame>> {
         let rows = self.scan_prefix(LsmNamespace::SensorFrame, "")?;
         rows.into_iter()
-            .map(|(_, b)| SensorFrame::decode_bin(&b))
+            .map(|(_, b)| {
+                #[cfg(test)]
+                note_linked_record_decode();
+                SensorFrame::decode_bin(&b)
+            })
             .collect()
     }
 
@@ -8447,6 +8756,8 @@ impl EvalLsmStore {
         let rows = self.scan_prefix(LsmNamespace::MediaTrack, "")?;
         let mut tracks = Vec::with_capacity(rows.len());
         for (_, b) in rows {
+            #[cfg(test)]
+            note_linked_record_decode();
             let mut t = MediaTrack::decode_bin(&b)?;
             let crows = self.scan_media_chunk_rows(&t.track_id)?;
             let mut chunks = Vec::with_capacity(crows.len());
@@ -17944,4 +18255,331 @@ fn get_snapshot_scan_bytes_read() -> u64 {
 #[cfg(test)]
 fn add_snapshot_scan_bytes_read(n: usize) {
     SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+// Trace erasure through [`TraceLinks`] against the scan of every record.
+#[cfg(test)]
+mod trace_link_tests {
+    use super::*;
+    use crate::model::ids::Rng64;
+
+    const LINKED: [LsmNamespace; 9] = [
+        LsmNamespace::Memory,
+        LsmNamespace::MediaAsset,
+        LsmNamespace::ComputerAction,
+        LsmNamespace::VoiceSession,
+        LsmNamespace::VoiceTurn,
+        LsmNamespace::PlanGraph,
+        LsmNamespace::SensorFrame,
+        LsmNamespace::RlSignal,
+        LsmNamespace::MediaTrack,
+    ];
+
+    fn open(name: &str) -> (PathBuf, EvalLsmStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_trace_links_{name}_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let lsm = EvalLsmStore::open(&dir, 1 << 20).unwrap();
+        (dir, lsm)
+    }
+
+    fn parse(text: String) -> JsonValue {
+        crate::codec::json::parse(&text).unwrap()
+    }
+
+    /// Stored key and payload of a record of `ns` with ID `n` that names `tid`.
+    fn record(ns: LsmNamespace, n: u64, tid: TraceId) -> (String, Vec<u8>) {
+        let hex = tid.to_hex();
+        match ns {
+            LsmNamespace::Memory => {
+                let mut m = MemoryRecord::from_json(&parse(format!(
+                    r#"{{"memory_id":"mem-{n}","user_id":"u","content":"c"}}"#
+                )))
+                .unwrap();
+                m.source_trace_id = Some(tid);
+                (m.memory_id.clone(), m.encode_bin())
+            }
+            LsmNamespace::SensorFrame => {
+                let f = SensorFrame::from_json(&parse(format!(
+                    r#"{{"frame_id":"f-{n}","embodiment_id":"arm","episode_id":"ep","trace_id":"{hex}","step_index":0,"timestamp_ns":{n}}}"#
+                )))
+                .unwrap();
+                (f.lsm_key(), f.encode_bin())
+            }
+            LsmNamespace::MediaTrack => {
+                let t = MediaTrack::from_json(&parse(format!(
+                    r#"{{"track_id":"trk-{n}","user_id":"u","trace_id":"{hex}","start_ns":{n}}}"#
+                )))
+                .unwrap();
+                (t.lsm_key(), t.encode_bin())
+            }
+            LsmNamespace::RlSignal => {
+                let s = RlSignal {
+                    signal_id: format!("sig-{n}"),
+                    trace_id: tid,
+                    created_ns: n,
+                    ..RlSignal::default()
+                };
+                (s.lsm_key(), s.encode_bin())
+            }
+            LsmNamespace::MediaAsset => {
+                let mut a = MediaAsset::from_json(&parse(format!(
+                    r#"{{"asset_id":"a-{n}","trace_id":"{hex}","step_index":1,"kind":"image","mime_type":"image/png"}}"#
+                )))
+                .unwrap();
+                a.trace_id = tid;
+                (a.lsm_key(), a.encode_bin())
+            }
+            LsmNamespace::ComputerAction => {
+                let mut a = ComputerAction::from_json(&parse(format!(
+                    r#"{{"action_id":"c-{n}","trace_id":"{hex}","step_index":1,"action_type":"click"}}"#
+                )))
+                .unwrap();
+                a.trace_id = tid;
+                (a.lsm_key(), a.encode_bin())
+            }
+            LsmNamespace::VoiceSession => {
+                let mut v = VoiceSession::from_json(&parse(format!(
+                    r#"{{"session_id":"vs-{n}","trace_id":"{hex}"}}"#
+                )))
+                .unwrap();
+                v.trace_id = tid;
+                (v.lsm_key(), v.encode_bin())
+            }
+            LsmNamespace::VoiceTurn => {
+                let mut v = VoiceTurn::from_json(&parse(format!(
+                    r#"{{"turn_id":"vt-{n}","session_id":"vs","trace_id":"{hex}","turn_index":1,"role":"user"}}"#
+                )))
+                .unwrap();
+                v.trace_id = tid;
+                (v.lsm_key(), v.encode_bin())
+            }
+            LsmNamespace::PlanGraph => {
+                let mut p = PlanGraph::from_json(&parse(format!(
+                    r#"{{"plan_id":"p-{n}","trace_id":"{hex}","goal":"g","version":1,"created_ns":{n}}}"#
+                )))
+                .unwrap();
+                p.trace_id = tid;
+                (p.lsm_key(), p.encode_bin())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn put(lsm: &mut EvalLsmStore, ns: LsmNamespace, n: u64, tid: TraceId, version: u64) {
+        let (key, payload) = record(ns, n, tid);
+        lsm.put_raw(ns, &key, version, payload).unwrap();
+    }
+
+    fn keys(plan: Result<PurgePlan>) -> Vec<(String, u64)> {
+        plan.unwrap().tombstones
+    }
+
+    fn erase(lsm: &EvalLsmStore, target: &PurgeTarget<'_>, linked: bool) -> Result<PurgePlan> {
+        lsm.plan_purge_with_scope(target, PurgeVersion::Erase(1), linked)
+    }
+
+    fn scan(lsm: &EvalLsmStore, target: &PurgeTarget<'_>, linked: bool) -> Result<PurgePlan> {
+        lsm.plan_purge_of(target, PurgeVersion::Erase(1), linked, None)
+    }
+
+    fn decodes(f: impl FnOnce()) -> usize {
+        let before = LINKED_RECORD_DECODES.with(std::cell::Cell::get);
+        f();
+        LINKED_RECORD_DECODES.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn purge_trace_plan_equals_full_scan_plan() {
+        let (dir, mut lsm) = open("equal_plans");
+        let mut rng = Rng64::from_seed(0x174);
+        let mut traces: Vec<TraceId> = (0..6).map(|_| TraceId::new_random()).collect();
+        traces.push(TraceId::ZERO);
+        for round in 0..600u64 {
+            let ns = LINKED[(rng.next_u64() % 9) as usize];
+            let tid = traces[(rng.next_u64() % 7) as usize];
+            let n = rng.next_u64() % 40;
+            // Versions repeat and go back, so late older writes and deletes are common.
+            let version = 1 + rng.next_u64() % 50;
+            match rng.next_u64() % 10 {
+                0..=6 => put(&mut lsm, ns, n, tid, version),
+                7 | 8 => {
+                    let (key, _) = record(ns, n, tid);
+                    lsm.delete_raw(ns, &key, version).unwrap();
+                }
+                _ => {
+                    lsm.flush().unwrap();
+                }
+            }
+            if round % 7 != 0 {
+                continue;
+            }
+            for &tid in &traces {
+                let mut targets = vec![PurgeTarget::legacy_trace(tid)];
+                if !tid.is_zero() {
+                    targets.push(PurgeTarget::trace(tid).unwrap());
+                }
+                for target in &targets {
+                    for linked in [false, true] {
+                        assert_eq!(
+                            keys(erase(&lsm, target, linked)),
+                            keys(scan(&lsm, target, linked)),
+                            "round {round}, linked={linked}"
+                        );
+                    }
+                }
+                let one = HashSet::from([tid]);
+                for ns in LINKED {
+                    let want: Vec<String> = lsm
+                        .scan_prefix(ns, "")
+                        .unwrap()
+                        .into_iter()
+                        .filter(|(_, b)| linked_trace_id(ns, b).unwrap() == Some(tid))
+                        .map(|(k, _)| k)
+                        .collect();
+                    assert_eq!(lsm.trace_linked_keys(ns, &one).unwrap(), want, "round {round}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_decodes_only_records_of_the_trace() {
+        let (dir, mut lsm) = open("decode_count");
+        let (first, second) = (TraceId::new_random(), TraceId::new_random());
+        for n in 0..50 {
+            for ns in LINKED {
+                put(&mut lsm, ns, n, TraceId::new_random(), 10);
+            }
+        }
+        for ns in LINKED {
+            put(&mut lsm, ns, 100, first, 10);
+            put(&mut lsm, ns, 101, second, 10);
+        }
+        lsm.flush().unwrap();
+        let first = PurgeTarget::trace(first).unwrap();
+        let all = decodes(|| {
+            let plan = erase(&lsm, &first, true).unwrap();
+            lsm.apply_purge_plan(plan).unwrap();
+        });
+        assert!(all >= 50 * LINKED.len(), "the first erasure reads every record: {all}");
+
+        // The erasure deleted a memory, a frame and a track. Writes of other types follow.
+        lsm.delete_media_track("trk-7", 20).unwrap();
+        lsm.put_raw(LsmNamespace::Score, "score", 10, vec![1]).unwrap();
+        let written = decodes(|| put(&mut lsm, LsmNamespace::RlSignal, 102, TraceId::new_random(), 10));
+        assert_eq!(written, 1, "a write notes its own record only");
+        let target = PurgeTarget::trace(second).unwrap();
+        let mut found = Vec::new();
+        let few = decodes(|| found = keys(erase(&lsm, &target, true)));
+        assert_eq!(found.len(), LINKED.len());
+        assert_eq!(few, 3, "only the memory, the frame and the track are decoded to be sure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_undecodable_other_record_same_error_as_scan() {
+        for ns in LINKED {
+            let (dir, mut lsm) = open("undecodable");
+            let tid = TraceId::new_random();
+            put(&mut lsm, ns, 1, tid, 10);
+            let target = PurgeTarget::trace(tid).unwrap();
+            assert_eq!(keys(erase(&lsm, &target, true)).len(), 1);
+            // A damaged record of another trace arrives while the table exists.
+            let (key, _) = record(ns, 2, TraceId::new_random());
+            lsm.put_raw(ns, &key, 11, vec![0xff; 3]).unwrap();
+            for flushed in [false, true] {
+                if flushed {
+                    lsm.flush().unwrap();
+                }
+                let got = erase(&lsm, &target, true).unwrap_err().to_string();
+                let want = scan(&lsm, &target, true).unwrap_err().to_string();
+                assert_eq!(got, want, "namespace {}", ns as u8);
+            }
+            // An erasure at an old level does not read frames, plans and signals at all.
+            let legacy = PurgeTarget::legacy_trace(tid);
+            assert_eq!(
+                erase(&lsm, &legacy, false).map(|p| p.tombstones).map_err(|e| e.to_string()),
+                scan(&lsm, &legacy, false).map(|p| p.tombstones).map_err(|e| e.to_string()),
+                "namespace {}",
+                ns as u8
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn legacy_purge_of_the_zero_trace_finds_its_records() {
+        let (dir, mut lsm) = open("zero_trace");
+        for ns in [LsmNamespace::Memory, LsmNamespace::SensorFrame, LsmNamespace::MediaTrack] {
+            put(&mut lsm, ns, 1, TraceId::ZERO, 10);
+            put(&mut lsm, ns, 2, TraceId::new_random(), 10);
+        }
+        let legacy = PurgeTarget::legacy_trace(TraceId::ZERO);
+        for _ in 0..2 {
+            let found = keys(erase(&lsm, &legacy, false));
+            let want = [(LsmNamespace::Memory, "mem-1"), (LsmNamespace::MediaTrack, "trk-1")]
+                .map(|(ns, key)| (EvalLsmStore::composite_key(ns, key), 11));
+            assert_eq!(found, want);
+            let zero = HashSet::from([TraceId::ZERO]);
+            let frames = lsm.trace_linked_keys(LsmNamespace::SensorFrame, &zero).unwrap();
+            assert_eq!(frames.len(), 1, "a prune also finds the frame");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_type_over_the_limit_is_scanned() {
+        let (dir, mut lsm) = open("limit");
+        lsm.trace_link_limit = 4;
+        let tid = TraceId::new_random();
+        for n in 0..4 {
+            put(&mut lsm, LsmNamespace::SensorFrame, n, tid, 10);
+        }
+        let one = HashSet::from([tid]);
+        assert_eq!(lsm.trace_linked_keys(LsmNamespace::SensorFrame, &one).unwrap().len(), 4);
+        assert!(lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        put(&mut lsm, LsmNamespace::SensorFrame, 4, tid, 10);
+        assert!(!lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        assert_eq!(lsm.trace_linked_keys(LsmNamespace::SensorFrame, &one).unwrap().len(), 5);
+        assert!(!lsm.trace_links.read().unwrap().contains_key(&(LsmNamespace::SensorFrame as u8)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_tracks_and_frames_refuse_a_damaged_other_record_like_a_scan() {
+        for ns in [LsmNamespace::MediaTrack, LsmNamespace::SensorFrame] {
+            let (dir, mut lsm) = open("damaged_other");
+            let one = HashSet::from([TraceId::new_random()]);
+            assert!(lsm.trace_linked_tracks(&one, []).unwrap().is_empty());
+            assert!(lsm.trace_linked_frames(&one).unwrap().is_empty());
+            // It arrives after the first read, when the store knows which trace each record names.
+            lsm.put_raw(ns, "damaged", 1, vec![0xff; 3]).unwrap();
+            let (got, want) = if ns == LsmNamespace::MediaTrack {
+                (lsm.trace_linked_tracks(&one, []).err(), lsm.all_media_tracks().err())
+            } else {
+                (lsm.trace_linked_frames(&one).err(), lsm.all_sensor_frames().err())
+            };
+            assert_eq!(got.unwrap().to_string(), want.unwrap().to_string());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undecodable_media_chunk_still_refuses_a_prune() {
+        let (dir, mut lsm) = open("damaged_chunk");
+        let tid = TraceId::new_random();
+        put(&mut lsm, LsmNamespace::MediaTrack, 1, tid, 10);
+        put(&mut lsm, LsmNamespace::MediaTrack, 2, TraceId::new_random(), 10);
+        let one = HashSet::from([tid]);
+        assert_eq!(lsm.trace_linked_track_ids(&one).unwrap(), ["trk-1"]);
+        lsm.put_raw(LsmNamespace::MediaChunk, "trk-2:0000000000", 10, vec![0xff; 2]).unwrap();
+        assert_eq!(
+            lsm.trace_linked_track_ids(&one).unwrap_err().to_string(),
+            lsm.all_media_tracks().unwrap_err().to_string()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

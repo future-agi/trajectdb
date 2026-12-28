@@ -55817,66 +55817,41 @@ fn purge_trace_aux_in_eval_lsm(
             }
         }
     }
-    for m in eval_lsm.all_memories()? {
-        if m.source_trace_id.is_some_and(|tid| tids.contains(&tid)) {
-            eval_lsm.delete_memory(&m.memory_id, ver)?;
+    type DeleteRecord = fn(&mut EvalLsmStore, &str, u64) -> Result<()>;
+    let mut delete_linked = |eval_lsm: &mut EvalLsmStore,
+                             ns: LsmNamespace,
+                             delete: DeleteRecord|
+     -> Result<()> {
+        for key in eval_lsm.trace_linked_keys(ns, tids)? {
+            delete(eval_lsm, &key, ver)?;
             deleted += 1;
         }
-    }
-    for s in eval_lsm.all_rl_signals()? {
-        if tids.contains(&s.trace_id) {
-            eval_lsm.delete_rl_signal(&s.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for f in eval_lsm.all_sensor_frames()? {
-        if tids.contains(&f.trace_id) {
-            eval_lsm.delete_sensor_frame(&f.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
+        Ok(())
+    };
+    delete_linked(eval_lsm, LsmNamespace::Memory, EvalLsmStore::delete_memory)?;
+    delete_linked(eval_lsm, LsmNamespace::RlSignal, EvalLsmStore::delete_rl_signal)?;
+    delete_linked(eval_lsm, LsmNamespace::SensorFrame, EvalLsmStore::delete_sensor_frame)?;
+    let mut checkpoints = 0usize;
     for tid in tids {
         for cp in eval_lsm.checkpoints_for_trace(tid)? {
             eval_lsm.delete_checkpoint(&cp.lsm_key(), ver)?;
-            deleted += 1;
+            checkpoints += 1;
         }
     }
-    for p in eval_lsm.all_plans()? {
-        if tids.contains(&p.trace_id) {
-            eval_lsm.delete_plan(&p.lsm_key(), ver)?;
-            deleted += 1;
-        }
+    for (ns, delete) in [
+        (LsmNamespace::PlanGraph, EvalLsmStore::delete_plan as DeleteRecord),
+        (LsmNamespace::MediaAsset, EvalLsmStore::delete_media_asset),
+        (LsmNamespace::ComputerAction, EvalLsmStore::delete_computer_action),
+        (LsmNamespace::VoiceSession, EvalLsmStore::delete_voice_session),
+        (LsmNamespace::VoiceTurn, EvalLsmStore::delete_voice_turn),
+    ] {
+        delete_linked(eval_lsm, ns, delete)?;
     }
-    for a in eval_lsm.all_media_assets()? {
-        if tids.contains(&a.trace_id) {
-            eval_lsm.delete_media_asset(&a.lsm_key(), ver)?;
-            deleted += 1;
-        }
+    let tracks = eval_lsm.trace_linked_track_ids(tids)?;
+    for track_id in &tracks {
+        eval_lsm.delete_media_track(track_id, ver)?;
     }
-    for c in eval_lsm.all_computer_actions()? {
-        if tids.contains(&c.trace_id) {
-            eval_lsm.delete_computer_action(&c.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for vs in eval_lsm.all_voice_sessions()? {
-        if tids.contains(&vs.trace_id) {
-            eval_lsm.delete_voice_session(&vs.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for vt in eval_lsm.all_voice_turns()? {
-        if tids.contains(&vt.trace_id) {
-            eval_lsm.delete_voice_turn(&vt.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
-    for mt in eval_lsm.all_media_tracks()? {
-        if tids.contains(&mt.trace_id) {
-            eval_lsm.delete_media_track(&mt.lsm_key(), ver)?;
-            deleted += 1;
-        }
-    }
+    deleted += checkpoints + tracks.len();
     Ok(deleted)
 }
 
@@ -102984,6 +102959,52 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_trace_erases_records_of_an_imported_snapshot() {
+        let open = |name: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_purge_after_import_{name}_{}",
+                TraceId::new_random().to_hex()
+            ));
+            (TrajectDb::open(DbConfig::new(&dir)).unwrap(), dir)
+        };
+        let memory = |id: &str, tid: TraceId| {
+            let text = format!(r#"{{"memory_id":"{id}","user_id":"u","content":"c"}}"#);
+            let json = crate::codec::json::parse(&text).unwrap();
+            let mut memory = MemoryRecord::from_json(&json).unwrap();
+            memory.source_trace_id = Some(tid);
+            memory
+        };
+        let (leader, leader_dir) = open("leader");
+        let (follower, follower_dir) = open("follower");
+        let (known, imported) = (TraceId::new_random(), TraceId::new_random());
+        follower.put_memory(memory("known", known)).unwrap();
+        // The first erasure reads every memory. The snapshot arrives after it.
+        follower.purge_trace(&TraceId::new_random()).unwrap();
+        leader.put_memory(memory("imported", imported)).unwrap();
+        let mut chunks: Vec<String> = Vec::new();
+        leader
+            .stream_keyed_tables_chunks(64 * 1024, |chunk| {
+                chunks.push(chunk);
+                Ok(())
+            })
+            .unwrap();
+        for chunk in &chunks {
+            follower.import_snapshot_keys(chunk, None).unwrap();
+        }
+        let ids = || -> Vec<String> {
+            let inner = follower.inner.read().unwrap();
+            let all = inner.eval_lsm.all_memories().unwrap();
+            all.into_iter().map(|m| m.memory_id).collect()
+        };
+        assert_eq!(ids(), ["imported", "known"]);
+        follower.purge_trace(&imported).unwrap();
+        assert_eq!(ids(), ["known"]);
+        drop((leader, follower));
+        let _ = fs::remove_dir_all(&leader_dir);
+        let _ = fs::remove_dir_all(&follower_dir);
     }
 
     mod retention_payload_queue {

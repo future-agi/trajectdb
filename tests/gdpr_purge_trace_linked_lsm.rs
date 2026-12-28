@@ -1927,3 +1927,195 @@ fn extended_v3_wal_format_flushes_sst_for_rollback_fails_closed_on_dev_v3_decode
     );
     Ok(())
 }
+
+#[test]
+fn purge_trace_indexed_aux_removes_victim_and_preserves_survivor() -> Result<()> {
+    let dir = TestDir::new("purge_trace_indexed_aux");
+    let db = dir.open()?;
+    let victim_tid = TraceId::new_random();
+    let survivor_tid = TraceId::new_random();
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+
+    // Seed background noise across multiple traces so an erasure must pick its own records.
+    for i in 0..40u64 {
+        let bg_tid = TraceId::new_random();
+        db.put_sensor_frame(make_sensor_frame(
+            &format!("bg-frame-{i}"),
+            &format!("bg-ep-{i}"),
+            bg_tid,
+            "background-frame",
+            base_ns + i,
+        )?)?;
+        db.create_media_track(make_media_track(
+            &format!("bg-track-{i}"),
+            "bg-user",
+            bg_tid,
+            base_ns + i,
+        )?)?;
+        db.put_rl_signal(make_rl_signal(
+            &format!("bg-sig-{i}"),
+            bg_tid,
+            None,
+            "bg",
+            base_ns + i,
+        ))?;
+    }
+
+    // Seed victim & survivor spans + plans + rl_signals + sensor_frames + media_tracks.
+    db.ingest_span(make_span(victim_tid, SpanId::new_random(), "alice", "victim-op"))?;
+    db.ingest_span(make_span(survivor_tid, SpanId::new_random(), "bob", "survivor-op"))?;
+    db.put_plan(make_plan("plan-victim", victim_tid, "VICTIM_PLAN", base_ns + 100))?;
+    db.put_plan(make_plan("plan-survivor", survivor_tid, "SURVIVOR_PLAN", base_ns + 101))?;
+    db.put_rl_signal(make_rl_signal("sig-victim", victim_tid, None, "v", base_ns + 102))?;
+    db.put_rl_signal(make_rl_signal("sig-survivor", survivor_tid, None, "s", base_ns + 103))?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-victim",
+        "ep-v",
+        victim_tid,
+        "VICTIM_FRAME",
+        base_ns + 104,
+    )?)?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-survivor",
+        "ep-s",
+        survivor_tid,
+        "SURVIVOR_FRAME",
+        base_ns + 105,
+    )?)?;
+    db.create_media_track(make_media_track("track-victim", "alice", victim_tid, base_ns + 106)?)?;
+    db.create_media_track(make_media_track("track-survivor", "bob", survivor_tid, base_ns + 107)?)?;
+    db.flush()?;
+
+    // Erase two traces one after the other: the first reads every record, the second does not.
+    db.query(&format!("PURGE TRACE '{}'", victim_tid.to_hex()))?;
+    assert!(db.get_trace_spans(&victim_tid)?.is_empty());
+    assert_eq!(db.get_trace_spans(&survivor_tid)?.len(), 1);
+
+    // Records written after the first erasure are found too.
+    let late_tid = TraceId::new_random();
+    db.ingest_span(make_span(late_tid, SpanId::new_random(), "carol", "late-op"))?;
+    db.put_sensor_frame(make_sensor_frame(
+        "frame-late",
+        "ep-late",
+        late_tid,
+        "LATE_FRAME",
+        base_ns + 200,
+    )?)?;
+    db.create_media_track(make_media_track("track-late", "carol", late_tid, base_ns + 201)?)?;
+    db.query(&format!("PURGE TRACE '{}'", late_tid.to_hex()))?;
+
+    // Verify all victim & late-trace aux records are gone while survivor & background remain intact.
+    drop(db);
+    let reopened = dir.open()?;
+    let plans = reopened.query("SELECT plan_id FROM plans")?;
+    let plan_ids: Vec<&str> = plans.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!plan_ids.contains(&"plan-victim"));
+    assert!(plan_ids.contains(&"plan-survivor"));
+
+    let frames = reopened.query("SELECT frame_id FROM sensor_frames")?;
+    let frame_ids: Vec<&str> = frames.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!frame_ids.contains(&"frame-victim"));
+    assert!(!frame_ids.contains(&"frame-late"));
+    assert!(frame_ids.contains(&"frame-survivor"));
+    assert!(frame_ids.len() >= 41, "survivor + 40 background frames must remain");
+
+    let tracks = reopened.query("SELECT track_id FROM media_tracks")?;
+    let track_ids: Vec<&str> = tracks.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!track_ids.contains(&"track-victim"));
+    assert!(!track_ids.contains(&"track-late"));
+    assert!(track_ids.contains(&"track-survivor"));
+    assert!(track_ids.len() >= 41, "survivor + 40 background tracks must remain");
+
+    let sigs = reopened.query("SELECT signal_id FROM rl_signals")?;
+    let sig_ids: Vec<&str> = sigs.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(!sig_ids.contains(&"sig-victim"));
+    assert!(sig_ids.contains(&"sig-survivor"));
+    Ok(())
+}
+
+#[test]
+fn purge_trace_erases_sst_resident_aux_records_after_out_of_order_lww_write_and_delete() -> Result<()> {
+    let dir = TestDir::new("purge_trace_sst_out_of_order_lww");
+    let victim_tid = TraceId::new_random();
+    let decoy_tid = TraceId::new_random();
+    let dummy_tid = TraceId::new_random();
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+
+    let db = dir.open()?;
+    db.ingest_span(make_span(victim_tid, SpanId::new_random(), "alice", "victim-op"))?;
+    let mut mem_hi = MemoryRecord::from_json(&json::parse(
+        r#"{"memory_id":"mem-e2e-sst","user_id":"alice","content":"E2E_VICTIM_MEM"}"#,
+    )?)?;
+    mem_hi.source_trace_id = Some(victim_tid);
+    mem_hi.recorded_ns = base_ns + 20_000;
+    db.put_memory(mem_hi.clone())?;
+    db.create_media_track(make_media_track("track-e2e-sst", "alice", victim_tid, FUTURE + 20_000)?)?;
+    db.flush()?;
+    db.compact_eval_lsm()?;
+
+    // An unrelated erasure first, which reads every record.
+    db.query(&format!("PURGE TRACE '{}'", dummy_tid.to_hex()))?;
+
+    // Out-of-order older writes redirecting to `decoy_tid` at T=5_000 (< SST T=20_000).
+    let mut mem_lo = mem_hi;
+    mem_lo.source_trace_id = Some(decoy_tid);
+    mem_lo.recorded_ns = base_ns + 5_000;
+    db.put_memory(mem_lo)?;
+    db.create_media_track(make_media_track("track-e2e-sst", "alice", decoy_tid, base_ns + 5_000)?)?;
+
+    // PURGE TRACE on `victim_tid` MUST erase both SST-resident records!
+    db.query(&format!("PURGE TRACE '{}'", victim_tid.to_hex()))?;
+    drop(db);
+
+    let reopened = dir.open()?;
+    let mems = reopened.query("SELECT memory_id FROM memories")?;
+    let mem_ids: Vec<&str> = mems.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(
+        !mem_ids.contains(&"mem-e2e-sst"),
+        "SST-resident memory record must be erased by PURGE TRACE after out-of-order older write"
+    );
+    let tracks = reopened.query("SELECT track_id FROM media_tracks")?;
+    let track_ids: Vec<&str> = tracks.rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert!(
+        !track_ids.contains(&"track-e2e-sst"),
+        "SST-resident media track must be erased by PURGE TRACE after out-of-order older write"
+    );
+    Ok(())
+}
+
+#[test]
+fn late_older_memory_version_with_other_trace_does_not_move_it() -> Result<()> {
+    let dir = TestDir::new("late_older_memory");
+    let db = dir.open()?;
+    let (owner, other, unrelated) =
+        (TraceId::new_random(), TraceId::new_random(), TraceId::new_random());
+    for (tid, name) in [(owner, "owner"), (other, "other"), (unrelated, "unrelated")] {
+        db.ingest_span(make_span(tid, SpanId::new_random(), "alice", name))?;
+    }
+    let mut newest = MemoryRecord::from_json(&json::parse(
+        r#"{"memory_id":"mem-late","user_id":"alice","content":"NEWEST"}"#,
+    )?)?;
+    newest.source_trace_id = Some(owner);
+    newest.recorded_ns = 1_700_000_000_000_010_000;
+    db.put_memory(newest.clone())?;
+    db.flush()?;
+    db.compact_eval_lsm()?;
+    // The first erasure reads every memory. The late write below follows it.
+    db.query(&format!("PURGE TRACE '{}'", unrelated.to_hex()))?;
+    let mut late = newest;
+    late.source_trace_id = Some(other);
+    late.recorded_ns -= 5_000;
+    db.put_memory(late)?;
+
+    let ids = |db: &TrajectDb| -> Result<Vec<String>> {
+        let rows = db.query("SELECT memory_id FROM memories")?.rows;
+        Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
+    };
+    db.query(&format!("PURGE TRACE '{}'", other.to_hex()))?;
+    assert_eq!(ids(&db)?, ["mem-late"], "the stored version still belongs to its trace");
+    db.query(&format!("PURGE TRACE '{}'", owner.to_hex()))?;
+    assert!(ids(&db)?.is_empty(), "the trace of the winning version erases it");
+    drop(db);
+    assert!(ids(&dir.open()?)?.is_empty());
+    Ok(())
+}
