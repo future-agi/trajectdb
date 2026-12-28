@@ -2487,11 +2487,12 @@ pub fn eval_score_mem_bytes(sc: &EvalScore) -> usize {
 /// read lock so all SST decoding, LWW merging, filtering, and row conversion execute off-lock.
 ///
 /// When the bounded `ScoreHotIndex` is already warm, capture is an O(1) `Arc::clone`. Otherwise
-/// only score-range memtable entries and score-overlapping SST descriptors (with pinned local file
+/// the whole memtable is shared copy-on-write (it also holds other namespaces, so reads must stay
+/// within the score key range) and only score-overlapping SST descriptors (with pinned local file
 /// handles surviving concurrent compaction unlinks) are cloned.
 pub struct EvalScoreSnapshot {
     hot: Option<Arc<ScoreHotIndex>>,
-    memtable: BTreeMap<String, LsmEntry>,
+    memtable: Arc<BTreeMap<String, LsmEntry>>,
     ssts: Vec<SstMeta>,
     key_ring: Option<KeyRing>,
 }
@@ -2578,8 +2579,18 @@ fn parse_score_key_trace_id(composite_key: &str) -> Option<TraceId> {
 }
 
 impl EvalScoreSnapshot {
+    /// Memtable entries whose key starts with `prefix`, in key order.
+    fn memtable_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a LsmEntry)> {
+        self.memtable
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
     fn is_disjoint_compacted(&self) -> bool {
-        if !self.memtable.is_empty() {
+        if self.memtable_prefix(SCORE_NS_PREFIX).next().is_some() {
             return false;
         }
         let mut ranges: Vec<(&str, &str)> = Vec::new();
@@ -2594,18 +2605,15 @@ impl EvalScoreSnapshot {
     }
 
     fn all_sources_pruned_by_zonemap(&self, filter: &EvalScoreFilter) -> bool {
-        for (k, entry) in &self.memtable {
-            if !k.starts_with(SCORE_NS_PREFIX) {
-                continue;
-            }
-            if !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter) {
-                return false;
-            }
-        }
         let prefix = match filter.trace_id {
             Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
             None => SCORE_NS_PREFIX.to_string(),
         };
+        if self.memtable_prefix(&prefix).any(|(_, entry)| {
+            !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter)
+        }) {
+            return false;
+        }
         for sst in &self.ssts {
             if !sst_key_range_overlaps_prefix(sst, &prefix) {
                 continue;
@@ -3194,7 +3202,9 @@ pub struct EvalLsmStore {
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
     /// after local SST compaction, so keep delete markers for its next snapshot.
     pub(crate) retain_raft_tombstones: bool,
-    memtable: BTreeMap<String, LsmEntry>,
+    /// Shared with outstanding [`EvalScoreSnapshot`]s and copied on the first write after one is
+    /// taken, so taking a snapshot is O(1).
+    memtable: Arc<BTreeMap<String, LsmEntry>>,
     memtable_bytes: usize,
     flush_threshold_bytes: usize,
     ssts: Vec<SstMeta>,
@@ -3370,7 +3380,7 @@ impl EvalLsmStore {
         Ok(Self {
             dir,
             retain_raft_tombstones: false,
-            memtable: BTreeMap::new(),
+            memtable: Arc::default(),
             memtable_bytes: 0,
             flush_threshold_bytes: flush_threshold_bytes.max(32 * 1024),
             ssts,
@@ -4221,7 +4231,7 @@ impl EvalLsmStore {
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 ck,
                 LsmEntry {
                     version_ns,
@@ -4305,7 +4315,7 @@ impl EvalLsmStore {
                 self.bump_all_dataset_gens();
             }
             self.memtable_bytes += ck.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 ck,
                 LsmEntry {
                     version_ns,
@@ -4341,7 +4351,8 @@ impl EvalLsmStore {
             self.key_ring.as_ref(),
         )?;
         self.ssts.push(meta);
-        self.memtable.clear();
+        // Replaced rather than cleared, so a snapshot sharing the map keeps it without a copy.
+        self.memtable = Arc::default();
         self.memtable_bytes = 0;
         self.commit_manifest()?;
         drop(sst_guard);
@@ -6274,7 +6285,8 @@ impl EvalLsmStore {
     }
 
     /// Capture a consistent, owned score snapshot under the store read lock so all SST reads,
-    /// LWW merging, filtering, and SQL row conversion execute off-lock.
+    /// LWW merging, filtering, and SQL row conversion execute off-lock. No score is copied here:
+    /// the memtable is shared, and readers clone one entry at a time as they stream it.
     pub fn snapshot_scores(&self) -> Result<EvalScoreSnapshot> {
         let cached = self
             .hot_score_cache
@@ -6284,17 +6296,10 @@ impl EvalLsmStore {
         if let Some(hot) = cached {
             return Ok(EvalScoreSnapshot {
                 hot: Some(hot),
-                memtable: BTreeMap::new(),
+                memtable: Arc::default(),
                 ssts: Vec::new(),
                 key_ring: None,
             });
-        }
-        let mut memtable = BTreeMap::new();
-        for (k, entry) in self.memtable.range(SCORE_NS_PREFIX.to_string()..) {
-            if !k.starts_with(SCORE_NS_PREFIX) {
-                break;
-            }
-            memtable.insert(k.clone(), entry.clone());
         }
         let mut ssts = Vec::with_capacity(self.ssts.len());
         for sst in &self.ssts {
@@ -6309,7 +6314,7 @@ impl EvalLsmStore {
         }
         Ok(EvalScoreSnapshot {
             hot: None,
-            memtable,
+            memtable: Arc::clone(&self.memtable),
             ssts,
             key_ring: self.key_ring.clone(),
         })
@@ -8381,7 +8386,7 @@ impl EvalLsmStore {
                     };
                     if should_insert {
                         self.memtable_bytes += ck.len() + payload.len() + 16;
-                        self.memtable.insert(
+                        Arc::make_mut(&mut self.memtable).insert(
                             ck,
                             LsmEntry {
                                 version_ns,
@@ -8399,7 +8404,7 @@ impl EvalLsmStore {
                     };
                     if should_insert {
                         self.memtable_bytes += ck.len() + 16;
-                        self.memtable.insert(
+                        Arc::make_mut(&mut self.memtable).insert(
                             ck,
                             LsmEntry {
                                 version_ns,
@@ -9062,7 +9067,7 @@ impl EvalLsmStore {
                 }
             }
             self.memtable_bytes += key.len() + payload.len() + 16;
-            self.memtable.insert(
+            Arc::make_mut(&mut self.memtable).insert(
                 key,
                 LsmEntry {
                     version_ns,
@@ -19087,6 +19092,90 @@ mod tests {
         );
 
         drop(reopened2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_snapshot_shares_the_memtable_and_ignores_later_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_eval_lsm_shared_snapshot_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        let score = |id: &str, tid: TraceId, version_ns: u64| {
+            zm_score(id, tid, ScoreSource::Human, "alice", version_ns, version_ns)
+        };
+        let ids = |snap: &EvalScoreSnapshot, filter: &EvalScoreFilter| {
+            let mut out = Vec::new();
+            snap.visit_scores_filtered(
+                filter,
+                || Ok(()),
+                |sc| {
+                    out.push((sc.score_id, sc.version_ns));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            out
+        };
+        let all = EvalScoreFilter::default();
+        let (t1, t2) = (TraceId([1u8; 16]), TraceId([2u8; 16]));
+
+        // Entries of another namespace are in the shared map but never read as scores.
+        lsm.put_raw(LsmNamespace::Experiment, "other", 1, vec![0u8; 8])
+            .unwrap();
+        let no_scores = lsm.snapshot_scores().unwrap();
+        assert!(!no_scores.memtable.is_empty());
+        assert!(no_scores.is_disjoint_compacted());
+        assert!(no_scores.all_sources_pruned_by_zonemap(&all));
+        assert!(ids(&no_scores, &all).is_empty());
+
+        lsm.put_score(&score("a", t1, 10)).unwrap();
+        lsm.put_score(&score("b", t2, 10)).unwrap();
+        let before = lsm.snapshot_scores().unwrap();
+        assert!(
+            Arc::ptr_eq(&before.memtable, &lsm.memtable),
+            "a snapshot must share the memtable instead of copying it"
+        );
+        assert!(!before.is_disjoint_compacted());
+        let want = vec![("a".to_string(), 10), ("b".to_string(), 10)];
+
+        // Writes after the snapshot go to a private copy; an update, a delete and an insert.
+        lsm.put_score(&score("a", t1, 20)).unwrap();
+        lsm.delete_score(&score("b", t2, 10).lsm_key(), 20).unwrap();
+        lsm.put_score(&score("c", t2, 20)).unwrap();
+        assert!(!Arc::ptr_eq(&before.memtable, &lsm.memtable));
+        assert_eq!(ids(&before, &all), want);
+        let after = lsm.snapshot_scores().unwrap();
+        let want_after = vec![("a".to_string(), 20), ("c".to_string(), 20)];
+        assert_eq!(ids(&after, &all), want_after);
+        let one_trace = EvalScoreFilter {
+            trace_id: Some(t2),
+            ..Default::default()
+        };
+        assert_eq!(ids(&after, &one_trace), [("c".to_string(), 20)]);
+
+        // Without an outstanding snapshot, writes keep the same map.
+        drop(before);
+        drop(after);
+        let map = Arc::as_ptr(&lsm.memtable);
+        lsm.put_score(&score("d", t1, 30)).unwrap();
+        assert_eq!(map, Arc::as_ptr(&lsm.memtable));
+
+        // A flush empties the store's memtable but not the snapshot's.
+        let across_flush = lsm.snapshot_scores().unwrap();
+        lsm.flush().unwrap();
+        assert!(lsm.memtable.is_empty());
+        lsm.put_score(&score("e", t1, 40)).unwrap();
+        let seen = ids(&across_flush, &all);
+        assert_eq!(
+            seen,
+            [("a".to_string(), 20), ("d".to_string(), 30), ("c".to_string(), 20)]
+        );
+        assert_eq!(ids(&lsm.snapshot_scores().unwrap(), &all).len(), 4);
+
+        drop(lsm);
         let _ = fs::remove_dir_all(&dir);
     }
 }

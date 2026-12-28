@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::DbError;
 use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
@@ -2048,6 +2049,134 @@ fn traces_and_entity_rollups_decode_only_surviving_trace_scores() {
     // Cancellation stops promptly.
     let cancel = Arc::new(AtomicBool::new(true));
     assert!(db.query_with_cancel(&sql, None, "tr-cancel", Some(cancel)).is_err());
+}
+
+#[test]
+fn score_reads_fit_a_query_budget_smaller_than_the_score_memtable() {
+    const BUDGET: usize = 512 * 1024;
+    const NOISE: u64 = 400;
+    let dir = TempDirGuard::new("score_memtable_budget");
+    let target_tid = trace_id_from_u64(9999);
+    let target_hex = target_tid.to_hex();
+    let other_hex = trace_id_from_u64(1).to_hex();
+    let pad = "n".repeat(4096);
+    let open = || {
+        let mut cfg = DbConfig::new(dir.path());
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = BUDGET;
+        cfg.eval_lsm_flush_bytes = 64 * 1024 * 1024;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    // About 1.6 MiB of unflushed scores against a 512 KiB query budget. Only two of the 401
+    // scored traces have spans.
+    let db = open();
+    for (tid, user) in [(target_tid, "alice"), (trace_id_from_u64(1), "bob")] {
+        db.ingest_span(Span {
+            trace_id: tid,
+            span_id: span_id_from_u64(1),
+            name: "root".into(),
+            user_id: user.into(),
+            conversation_id: format!("conv_{user}"),
+            start_ns: 1_750_000_000_000_000_000,
+            end_ns: 1_750_000_000_002_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let mut scores = vec![
+        make_score("sc_t1", target_tid, "accuracy", 0.5, "good", 1_750_000_000_010),
+        make_score("sc_t2", target_tid, "faithfulness", 1.0, "ok", 1_750_000_000_020),
+    ];
+    scores.extend((1..=NOISE).map(|i| {
+        let tid = trace_id_from_u64(i);
+        make_score(&format!("n_{i}"), tid, "noise", 0.25, &pad, 1_750_000_000_100 + i)
+    }));
+    db.put_scores(scores).unwrap();
+    db.query("CREATE ROLE r_alice").unwrap();
+    db.query("GRANT SELECT ON spans TO r_alice").unwrap();
+    db.query("GRANT SELECT ON traces TO r_alice").unwrap();
+    db.query("CREATE POLICY pol_alice ON spans FOR r_alice USING (user_id = 'alice')")
+        .unwrap();
+
+    let num = JsonValue::Float;
+    let text = |s: &str| JsonValue::String(s.to_string());
+    // Each query with its rows and the number of scores it may decode or clone.
+    let queries = [
+        (
+            format!(
+                "SELECT scores.accuracy, scores.faithfulness FROM traces \
+                 WHERE trace_id = '{target_hex}'"
+            ),
+            vec![vec![num(0.5), num(1.0)]],
+            2,
+        ),
+        (
+            format!(
+                "SELECT scores.noise, scores.accuracy FROM traces \
+                 WHERE trace_id IN ('{target_hex}', '{other_hex}') ORDER BY trace_id"
+            ),
+            vec![
+                vec![num(0.25), JsonValue::Null],
+                vec![JsonValue::Null, num(0.5)],
+            ],
+            3,
+        ),
+        (
+            "SELECT user_id, avg_score FROM users ORDER BY user_id".to_string(),
+            vec![
+                vec![text("alice"), num(0.75)],
+                vec![text("bob"), num(0.25)],
+            ],
+            3,
+        ),
+        (
+            "SELECT conversation_id, avg_score FROM conversations ORDER BY conversation_id"
+                .to_string(),
+            vec![
+                vec![text("conv_alice"), num(0.75)],
+                vec![text("conv_bob"), num(0.25)],
+            ],
+            3,
+        ),
+        (
+            format!("SELECT score_id FROM scores WHERE trace_id = '{target_hex}' ORDER BY score_id"),
+            vec![vec![text("sc_t1")], vec![text("sc_t2")]],
+            2,
+        ),
+        (
+            "SELECT score_id FROM scores WHERE comment LIKE '%good%'".to_string(),
+            vec![vec![text("sc_t1")]],
+            NOISE + 2,
+        ),
+    ];
+    let check = |db: &TrajectDb, stage: &str| {
+        for (sql, expected, max_scores) in &queries {
+            reset_score_rows_decoded_or_cloned_on_this_thread();
+            let res = db.query(sql).unwrap();
+            let read = score_rows_decoded_or_cloned_on_this_thread();
+            assert_eq!(&res.rows, expected, "{stage}: {sql}");
+            assert!(read <= *max_scores, "{stage}: {sql} read {read} scores");
+        }
+        // Rows that the query itself retains still count against its budget.
+        match db.query("SELECT score_id, comment FROM scores") {
+            Err(DbError::ResourceExhausted(msg)) => {
+                assert!(msg.contains("max_query_memory_bytes"), "{stage}: {msg}");
+            }
+            other => panic!("{stage}: expected the memory budget to refuse: {other:?}"),
+        }
+        // A role reads the scores of its own trace and nothing of the other user's trace.
+        let as_role = |tid: &str| {
+            let sql = format!("SELECT scores.accuracy FROM traces WHERE trace_id = '{tid}'");
+            db.query_as_role(&sql, Some("r_alice")).unwrap().rows
+        };
+        assert_eq!(as_role(&target_hex), vec![vec![num(0.5)]], "{stage}");
+        assert!(as_role(&other_hex).is_empty(), "{stage}");
+    };
+    check(&db, "memtable");
+    db.flush().unwrap();
+    drop(db);
+    check(&open(), "flushed");
 }
 
 // ============================================================================
