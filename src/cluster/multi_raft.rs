@@ -131282,6 +131282,102 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A replica that latched read-only after a storage fault refuses `UPDATE` and `DELETE FROM`
+    /// on a custom table that are sent to it, but applies the committed ones, and ends with the
+    /// rows of a replica without a fault.
+    #[test]
+    fn latched_replica_applies_committed_custom_table_update_and_delete() {
+        let dir = temp_dir("latched_custom_dml");
+        let statements = ["UPDATE t SET v = 'x' WHERE id = 2", "DELETE FROM t WHERE id = 1"];
+        let replica = |level: u32, latched: bool| -> Vec<(i64, String)> {
+            let sub = dir.join(format!("level_{level}_{latched}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+            db.query("CREATE TABLE t (id Int64, v String) ENGINE=MergeTree ORDER BY id").unwrap();
+            db.query("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+            db.set_forced_read_only_for_test(latched);
+            let direct_refused = || {
+                for sql in statements {
+                    let res = db.query(sql);
+                    assert!(matches!(res, Err(DbError::Unavailable { .. })), "{sql}: {res:?}");
+                }
+            };
+            if latched {
+                direct_refused();
+            }
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:2",
+                HashMap::from([(1u64, "127.0.0.1:1".to_string())]),
+                sub.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            let entries: Vec<RaftLogEntry> = (1u64..)
+                .zip(statements)
+                .map(|(index, sql)| RaftLogEntry {
+                    index,
+                    term: 1,
+                    command: MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: crate::codec::base64::base64_encode(
+                            format!(r#"{{"query":"{sql}"}}"#).as_bytes(),
+                        ),
+                        headers: BTreeMap::new(),
+                        auth_token: None,
+                        principal: Some(ReplicatedPrincipal {
+                            actor: "admin".into(),
+                            resolved_role: None,
+                            is_admin: true,
+                            is_superuser: true,
+                            can_write: true,
+                            tenant_scopes: Vec::new(),
+                            unscoped_single_tenant: false,
+                            auth_method: "api_key".into(),
+                        }),
+                    }
+                    .to_log_bytes(level),
+                })
+                .collect();
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: entries.len() as u64,
+                entries,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            let _ = follower.apply_committed();
+            let st = follower.status().unwrap();
+            assert!(
+                st.last_apply_error.is_none(),
+                "level {level}, latched {latched}: {:?}",
+                st.last_apply_error
+            );
+            assert_eq!(st.last_applied, 2, "level {level}, latched {latched}");
+            if latched {
+                direct_refused();
+            }
+            db.query("SELECT id, v FROM t ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+                .collect()
+        };
+        for level in 1..=3 {
+            let healthy = replica(level, false);
+            assert_eq!(healthy, [(2, "x".to_string()), (3, "c".to_string())], "level {level}");
+            assert_eq!(replica(level, true), healthy, "level {level}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn execute_ddl_non_default_drop_dictionary_not_found_level_gating() {
         use crate::cluster::apply_level::{

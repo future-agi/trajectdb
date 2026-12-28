@@ -9206,6 +9206,19 @@ pub(crate) fn log_entry_keeps_earlier_sql() -> bool {
     !crate::cluster::apply_level::apply_semantics_at_least_forwarded(4)
 }
 
+/// Refuse a custom-table rewrite on a node that does not accept writes. The rewrite does not pass
+/// the main WAL, so nothing later refuses it after a storage fault. A committed log entry is not
+/// checked, whatever its apply level: the latch belongs to this node alone, and every replica has
+/// to apply the entry alike.
+fn ensure_custom_table_rewrite_allowed(db: &TrajectDb) -> Result<()> {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return Ok(());
+    }
+    db.ensure_writable()
+}
+
 #[inline]
 fn is_in_replicated_apply() -> bool {
     crate::engine::in_replicated_apply()
@@ -16133,6 +16146,7 @@ fn execute_statement_inner_body(
                     caller.is_admin,
                     caller.tenant_scope.as_deref(),
                 )?;
+                ensure_custom_table_rewrite_allowed(db)?;
                 bind_custom_table_map_subscripts(
                     &schema,
                     &[actual_name.as_str(), table.as_str()],
@@ -16335,6 +16349,7 @@ fn execute_statement_inner_body(
                     caller.is_admin,
                     caller.tenant_scope.as_deref(),
                 )?;
+                ensure_custom_table_rewrite_allowed(db)?;
                 bind_custom_table_map_subscripts(
                     &schema,
                     &[actual_name.as_str(), table.as_str()],
