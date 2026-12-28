@@ -2741,10 +2741,21 @@ impl Parser<'_> {
                     user_id = Some(self.expect_str_or_ident()?);
                 } else if self.eat_kw("AS") {
                     let _ = self.eat_kw("OF");
-                    if let Token::IntLit(ts) = self.advance()
-                        && ts >= 0 {
+                    if crate::query::executor::log_entry_keeps_earlier_sql() {
+                        // A migration in a replicated log entry is parsed as when it was written.
+                        if let Token::IntLit(ts) = self.advance()
+                            && ts >= 0
+                        {
                             as_of_ns = Some(ts as u64);
                         }
+                    } else {
+                        let ts = self.expect_i64("RECALL MEMORY AS OF")?;
+                        as_of_ns = Some(u64::try_from(ts).map_err(|_| {
+                            DbError::QueryParse(format!(
+                                "RECALL MEMORY AS OF expects Unix nanoseconds, found {ts}"
+                            ))
+                        })?);
+                    }
                 } else if self.eat_kw("LIMIT") {
                     if let Token::IntLit(i) = self.advance() {
                         limit = i.clamp(1, 1000) as usize;

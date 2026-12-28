@@ -509,6 +509,21 @@ fn fleet_wide_analyses_skip_over_long_prompt_chains() {
     assert!(e.contains("4096 messages") && !e.to_lowercase().contains("corrupt"), "{e}");
 }
 
+#[test]
+fn recall_memory_as_of_refuses_a_value_that_is_not_a_timestamp() {
+    let (_dir, db) = open("recall_as_of");
+    for bad in ["'soon'", "1.5", "-5", "later", "'2026-01-01'"] {
+        let e = err(&db, &format!("RECALL MEMORY 'x' USER 'u' AS OF {bad} LIMIT 5"));
+        assert!(e.contains("RECALL MEMORY AS OF"), "{bad}: {e}");
+    }
+    for good in ["1500000", "'1500000'"] {
+        run(&db, &format!("RECALL MEMORY 'x' USER 'u' AS OF {good} LIMIT 5"));
+    }
+    // A migration in a log entry is parsed as when it was written.
+    let _entry = ApplyLevelScope::enter(3);
+    run(&db, "RECALL MEMORY 'x' USER 'u' AS OF 'soon' LIMIT 5");
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,
