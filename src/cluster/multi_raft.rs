@@ -156852,6 +156852,22 @@ mod routed_replication_tests {
                     );
                     idx += 1;
                 }
+                // A leader refuses this drop before the log, but a log can hold one from an
+                // earlier build.
+                let drop_path = format!("/v1/namespaces/{}", phrase.replace(' ', "%20"));
+                for is_local in [true, false] {
+                    let outcome = group
+                        .apply_single_entry(&http_entry(idx, "DELETE", &drop_path, b""), is_local)
+                        .unwrap_or_else(|e| {
+                            panic!("a committed drop of {phrase:?} must be recorded (local={is_local}): {e:?}")
+                        });
+                    assert_eq!(
+                        outcome.http_response.as_ref().map(|(status, _)| *status),
+                        Some(400),
+                        "expected HTTP 400 recorded for the drop of {phrase:?} (local={is_local})"
+                    );
+                    idx += 1;
+                }
             }
             // Dictionary store marked read-only while the database itself stays writable:
             // apply_single_entry returns Err and records nothing, both as proposer and follower.

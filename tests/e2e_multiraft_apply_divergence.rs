@@ -5889,7 +5889,8 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
         );
 
-        // 2. DELETE /v1/namespaces/<encoded> (admin key)
+        // 2. DELETE /v1/namespaces/<encoded> (admin key): the leader refuses the invalid name
+        // before the log.
         let before_ns = max_commit_index(&nodes);
         let ns_receipt = router
             .propose_local_http_write_quorum(
@@ -5910,9 +5911,10 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
             Some(400),
             "DELETE /v1/namespaces/{encoded} must return HTTP 400"
         );
-        assert!(
-            ns_receipt.index > before_ns && max_commit_index(&nodes) > before_ns,
-            "DELETE /v1/namespaces/{encoded} must advance commit_index past {before_ns}"
+        assert_eq!(
+            max_commit_index(&nodes),
+            before_ns,
+            "DELETE /v1/namespaces/{encoded} must not enter the Raft log"
         );
 
         // 3. ALTER TABLE scores DELETE WHERE name = '<phrase>'
