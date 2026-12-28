@@ -452,8 +452,9 @@ impl SidecarRepair<'_> {
 
     /// Whether an entry above the watermark can write keys that its command does not name, such
     /// as a delete by user. A cut record is then taken as its own, and the entry runs again. At
-    /// worst a key stays without an owner. Snapshots carry such a key too and order it by version,
-    /// so this does not justify a shard that applies nothing.
+    /// worst a key stays without an owner, which does not justify a shard that applies nothing.
+    /// Snapshots order such a key by version, but they carry no deleted scores: a score that the
+    /// leader deleted can then stay readable here.
     fn replays_unnamed_keys(&self) -> bool {
         self.node.log.iter().filter(|entry| entry.index > self.applied).any(|entry| {
             matches!(

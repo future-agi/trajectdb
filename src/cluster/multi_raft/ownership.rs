@@ -580,9 +580,10 @@ fn with_local_rows(db: &TrajectDb, mut traces: HashSet<TraceId>) -> Result<HashS
     Ok(traces)
 }
 
-/// Traces that unpublished entries above the snapshot add to. The whole pass ran here, so their
-/// scores and linked rows are as the replay leaves them. An install may purge only their spans: a
-/// full purge writes tombstones that are newer than the rows that the replay writes again.
+/// Traces that unpublished entries above the snapshot add to. An install may purge only their
+/// spans: a full purge writes tombstones that are newer than the scores and linked rows that the
+/// replay writes again. This does not limit the keyed import before the purge, which can store an
+/// older row of the snapshot above the version that the replay writes.
 pub(super) fn later_traces(rt: &ShardRaftRuntime, snapshot_index: u64) -> HashSet<TraceId> {
     let later = rt.ownership_unpublished.range(snapshot_index.saturating_add(1)..);
     later.flat_map(|(_, effects)| effects.added.iter().copied()).collect()
