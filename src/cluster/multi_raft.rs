@@ -20002,7 +20002,7 @@ impl ShardRaftGroup {
                             explicit_db.as_deref(),
                             dialect,
                             apply_level,
-                            Some(req),
+                            Some((req, principal)),
                         )? {
                             analyze_prechecked = true;
                         }
@@ -20636,7 +20636,7 @@ impl ShardRaftGroup {
     /// Pre-check object ownership and target existence/access at a snapshotted `apply_level`,
     /// returning `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran (including via
     /// `EXPLAIN*` or `EXECUTE <prepared>`). `request` is the HTTP request that carries the
-    /// statement, and `None` for an `ExecuteDdl` command.
+    /// statement and its caller, and `None` for an `ExecuteDdl` command.
     #[allow(clippy::too_many_arguments)]
     fn pre_check_leader_sql_objects_at_level(
         &self,
@@ -20647,7 +20647,7 @@ impl ShardRaftGroup {
         active_database: Option<&str>,
         dialect: crate::query::lexer::SqlDialect,
         apply_level: u32,
-        request: Option<&HttpRequest>,
+        request: Option<(&HttpRequest, &crate::engine::AuthenticatedPrincipal)>,
     ) -> Result<bool> {
         let mut analyze_prechecked = false;
         use crate::query::ast::{AlterTableAction, Statement};
@@ -20702,6 +20702,14 @@ impl ShardRaftGroup {
             (Some(false), None) => (false, principal_tenant.map(str::to_string)),
         };
 
+        // Apply looks up a prepared statement of a request under the role of its route, which is
+        // no role for most requests of a superuser. The same name can exist under both.
+        let template_role = || match request {
+            Some((req, principal)) => {
+                crate::server::routes::http_write_prepared_stmt_role(&self.db, req, principal)
+            }
+            None => active_role,
+        };
         // SQL mutations use the custom-table namespace and owner policy of
         // the executed statement. Plain EXPLAIN does not execute its operand.
         let mut prepared = None;
@@ -20712,7 +20720,7 @@ impl ShardRaftGroup {
                 break;
             };
             let Some((template, stored)) =
-                self.db.get_prepared_statement_with_dialect(active_role, name)?
+                self.db.get_prepared_statement_with_dialect(template_role(), name)?
             else {
                 break;
             };
@@ -20795,7 +20803,7 @@ impl ShardRaftGroup {
                                 {
                                     break;
                                 }
-                                if self.db.get_prepared_statement(active_role, name)?.is_none() {
+                                if self.db.get_prepared_statement(template_role(), name)?.is_none() {
                                     let is_superuser = match active_role {
                                         Some(rn) => self
                                             .db
@@ -20806,7 +20814,9 @@ impl ShardRaftGroup {
                                             .is_some_and(|r| r.is_superuser),
                                         None => false,
                                     };
-                                    let found_fallback = is_superuser
+                                    // A request has one lookup at apply, without this fallback.
+                                    let found_fallback = request.is_none()
+                                        && is_superuser
                                         && self.db.get_prepared_statement(None, name)?.is_some();
                                     if !found_fallback {
                                         return Err(DbError::NotFound(format!(
@@ -20820,11 +20830,12 @@ impl ShardRaftGroup {
                         }
                     }
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                    // Where the two roles differ, the caller is a superuser and has every right.
                     if crate::query::executor::pre_check_resolved_analyze_table(
                         &self.db,
                         stmt,
                         active_database,
-                        active_role,
+                        template_role(),
                     )? {
                         analyze_prechecked = true;
                     }
@@ -21072,7 +21083,7 @@ impl ShardRaftGroup {
             | Statement::DropBranch { .. }
             | Statement::Replay { .. } => {
                 if self.leader_ready_for_catalog_check()? {
-                    let branch = request.and_then(|req| {
+                    let branch = request.and_then(|(req, _)| {
                         let body = std::str::from_utf8(&req.body).ok().and_then(|s| json::parse(s).ok());
                         crate::server::routes::resolve_request_branch_opt(req, body.as_ref())
                     });
@@ -96831,6 +96842,105 @@ mod tests {
                 assert_eq!(count(db, "MixedItems"), Some(0), "level {level}");
             }
             drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Most requests of a superuser run under no role at apply, also with the key of a named role.
+    /// `EXECUTE` is checked with the statement that apply runs, not with another one of the same
+    /// name, and is refused before the append wherever the direct form is.
+    #[test]
+    fn prepared_statements_of_a_named_superuser_are_checked_as_applied_across_levels() {
+        let post = |path: &str, query: &str, sql: &str| {
+            let quoted = JsonValue::String(sql.into()).to_canonical_string();
+            let body =
+                if path == "/" { sql.to_string() } else { format!(r#"{{"query":{quoted}}}"#) };
+            let mut cmd = admin_http_post("named_superuser_key", path, &body);
+            if let MultiRaftCmd::ApplyLocalHttpWrite { query: q, .. } = &mut cmd {
+                *q = query.into();
+            }
+            cmd
+        };
+        let plain = |sql: &str| post("/api/v1/query", "", sql);
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("named_superuser_l{level}"));
+            let (dbs, [leader, f1, f2]) =
+                open_three_replica_group_at_level(&dir, level, "named-superuser-admin");
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let commits = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(cmd, None)
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt = leader
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"));
+                assert!(
+                    receipt.http_status.is_none_or(|s| s == 200),
+                    "{label} at level {level}: {receipt:?}"
+                );
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{label} at level {level}");
+                }
+            };
+            let refused = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let before = last_index();
+                let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                assert_eq!(last_index(), before, "{label} at level {level}: {err:?}");
+                assert!(matches!(err, DbError::NotFound(_)), "{label} at level {level}: {err:?}");
+                err.to_string()
+            };
+            for sql in [
+                "CREATE ROLE ops SUPERUSER API_KEY 'named_superuser_key'",
+                "CREATE DATABASE analytics",
+            ] {
+                commits(MultiRaftCmd::execute_ddl(0, sql.into(), None), sql);
+            }
+            commits(plain("PREPARE shared AS DROP TABLE absent"), "role template");
+            commits(plain("PREPARE plain_only AS SELECT 1"), "role template");
+
+            for (i, (path, query)) in
+                [("/", ""), ("/", "database=analytics"), ("/api/v1/query", "database=analytics")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let table = format!("items_{i}");
+                let route = format!("{path}?{query}");
+                commits(
+                    plain(&format!("CREATE TABLE {table} (id Int64) ENGINE = MergeTree ORDER BY id")),
+                    &route,
+                );
+                let drop_table = format!("DROP TABLE default.{table}");
+                let templates =
+                    [("shared", drop_table.as_str()), ("statistics", "ANALYZE TABLE absent")];
+                for (name, sql) in templates {
+                    commits(post(path, query, &format!("PREPARE {name} AS {sql}")), &route);
+                }
+                commits(post(path, query, "EXECUTE shared"), &route);
+                for db in &dbs {
+                    assert!(
+                        db.custom_tables().sql_table_name(&table).is_none(),
+                        "{route} at level {level}"
+                    );
+                }
+                for (name, sql) in templates {
+                    let expected = refused(post(path, query, sql), &route);
+                    for form in [format!("EXECUTE {name}"), format!("EXPLAIN ANALYZE EXECUTE {name}")] {
+                        assert_eq!(refused(post(path, query, &form), &route), expected, "{form}");
+                    }
+                }
+                let err = refused(post(path, query, "EXECUTE plain_only"), &route);
+                assert!(err.contains("prepared statement 'plain_only' not found"), "{route}: {err}");
+            }
+            let err = refused(plain("EXECUTE shared"), "plain route");
+            assert!(err.contains("table 'absent' does not exist"), "level {level}: {err}");
+            let err = refused(plain("EXECUTE statistics"), "plain route");
+            assert!(err.contains("prepared statement 'statistics' not found"), "level {level}: {err}");
+            commits(plain("EXECUTE plain_only"), "plain route");
+            drop((leader, f1, f2, dbs));
             let _ = fs::remove_dir_all(dir);
         }
     }
