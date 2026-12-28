@@ -63617,6 +63617,16 @@ impl CtTemporalKind {
             }
             Self::DateTimePrec(7..=9) => Some(i128::from(v)),
             Self::DateTimePrec(p) => {
+                // Years 0000-01-01..=9999-12-31 in ticks at precision `p <= 6`. Integers
+                // outside this tick range (such as constant-folded nanosecond literals from
+                // `toDateTime64(...)` or raw `start_ns` values) fall back to 4-band epoch
+                // scaling just like `i64_to_ns_signed`.
+                let scale = 10_i64.pow(u32::from(p));
+                let min_ticks = -62_167_219_200_i64.saturating_mul(scale);
+                let max_ticks = 253_402_300_800_i64.saturating_mul(scale);
+                if v < min_ticks || v > max_ticks {
+                    return Some(i128::from(scale_epoch_4band_signed(v)));
+                }
                 let factor = 10_i128.pow(9 - u32::from(p));
                 i128::from(v).checked_mul(factor)
             }
@@ -63636,6 +63646,11 @@ impl CtTemporalKind {
             }
             Self::DateTimePrec(7..=9) => Some(i128::from(u)),
             Self::DateTimePrec(p) => {
+                let scale = 10_u64.pow(u32::from(p));
+                let max_ticks = 253_402_300_800_u64.saturating_mul(scale);
+                if u > max_ticks {
+                    return epoch_u64_to_ns(u).map(i128::from);
+                }
                 let factor = 10_i128.pow(9 - u32::from(p));
                 i128::from(u).checked_mul(factor)
             }

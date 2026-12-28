@@ -360,6 +360,9 @@ pub struct QueryExecutionContext {
     /// Per-query cache of evaluated lazy live SQL `VIEW`s (e.g., relational `supplier_revenue` evaluated once
     /// across both outer join and scalar `MAX(...)` subquery within the same query!).
     pub live_view_cache: Arc<std::sync::Mutex<HashMap<String, Arc<QueryResult>>>>,
+    /// Per-query memo of validated live-view subgraphs `(view_lower -> (longest_sub_depth, deepest_name))`
+    /// so diamond DAG views validate and parse each unique definition once per query.
+    pub validated_live_views: Arc<std::sync::Mutex<HashMap<String, (usize, String)>>>,
     /// Per-query execution statistics shared by every clone of this context.
     pub exec_stats: Arc<QueryExecStats>,
     /// Shared collector for shard vector query width observations when serving a coordinator `TDBR` read.
@@ -582,6 +585,7 @@ impl QueryExecutionContext {
             skip_memtable: false,
             lww_scan_used: None,
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            validated_live_views: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
             vector_width_report: None,
             entry_time_ns,
@@ -9402,6 +9406,15 @@ impl Drop for LiveViewDepthGuard {
 /// allocating any recursive `execute_statement_with_ctx` stack frame (prevents stack overflow
 /// even on small debug-mode thread stacks).
 fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -> Result<()> {
+    validate_live_view_acyclic_with_memo(db, root_name, root_sql, None)
+}
+
+fn validate_live_view_acyclic_with_memo(
+    db: &TrajectDb,
+    root_name: &str,
+    root_sql: &str,
+    query_memo: Option<&std::sync::Mutex<HashMap<String, (usize, String)>>>,
+) -> Result<()> {
     fn collect_expr_table_refs(
         expr: &Expr,
         cte_names: &HashSet<String>,
@@ -9673,12 +9686,34 @@ fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -
         Ok((best_sub_depth, deepest_name))
     }
 
+    let mut preloaded_completed: HashMap<String, (usize, String)> = HashMap::new();
+    if let Some(memo) = query_memo
+        && let Ok(g) = memo.lock()
+    {
+        if let Some((sub_depth, deepest)) = g.get(&root_low) {
+            if root_depth.saturating_sub(1).saturating_add(*sub_depth) > MAX_LIVE_VIEW_DEPTH {
+                return Err(DbError::InvalidArgument(format!(
+                    "view '{deepest}' exceeded maximum view nesting depth ({MAX_LIVE_VIEW_DEPTH})"
+                )));
+            }
+            return Ok(());
+        }
+        preloaded_completed = g.clone();
+    }
+
     let mut state = LiveViewDfsState {
         active: base_active.into_iter().collect(),
-        completed: HashMap::new(),
+        completed: preloaded_completed,
         catalog_cache: HashMap::new(),
     };
     let _ = dfs_validate(db, root_name, &root_low, root_sql, root_depth, &mut state)?;
+    if let Some(memo) = query_memo
+        && let Ok(mut g) = memo.lock()
+    {
+        for (k, v) in state.completed {
+            g.entry(k).or_insert(v);
+        }
+    }
     Ok(())
 }
 
@@ -64101,7 +64136,12 @@ fn execute_select_leaf_inner(
         let v_res: Arc<QueryResult> = if let Some(cached) = cached_opt {
             cached
         } else {
-            validate_live_view_acyclic(db, vname, vsql)?;
+            validate_live_view_acyclic_with_memo(
+                db,
+                vname,
+                vsql,
+                Some(&qctx.validated_live_views),
+            )?;
             let _depth_guard = LiveViewDepthGuard::enter(vname)?;
             let (parsed_view, view_is_ch) = parse_view_sql_with_dialect(vsql)?;
             let mut view_qctx = qctx.clone();
@@ -81949,51 +81989,24 @@ fn eval_expr_to_unix_ns_typed(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> O
     if ctx.is_legacy_temporal_eval() {
         return value_to_unix_ns(&eval_expr(expr, row, ctx));
     }
-    match expr {
-        Expr::Function { name, args } if matches!(name.as_str(), "COALESCE" | "IFNULL") => {
-            for a in args {
-                let v = eval_expr(a, row, ctx);
-                if !matches!(v, JsonValue::Null) {
-                    return if let Some(ct) = expr_effective_temporal_type(a, row, ctx) {
-                        temporal_value_to_unix_ns_for_col(&v, ct)
-                    } else {
-                        value_to_unix_ns(&v)
-                    };
-                }
-            }
+    let is_cond = matches!(expr, Expr::Case { .. })
+        || matches!(
+            expr,
+            Expr::Function { name, .. } if matches!(name.as_str(), "COALESCE" | "IFNULL" | "IF")
+        );
+    if is_cond {
+        let (v, meta) = eval_expr_with_temporal_meta(expr, row, ctx);
+        if matches!(v, JsonValue::Null) {
             return None;
         }
-        Expr::Function { name, args } if name == "IF" && args.len() >= 3 => {
-            let chosen = if eval_bool(&args[0], row, ctx) {
-                &args[1]
-            } else {
-                &args[2]
-            };
-            return eval_expr_to_unix_ns_typed(chosen, row, ctx);
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            let op_val = operand.as_ref().map(|o| eval_expr(o, row, ctx));
-            for (cond, res) in branches {
-                let matched = match (&op_val, operand.as_deref()) {
-                    (Some(ov), Some(op_expr)) => {
-                        let cv = eval_expr(cond, row, ctx);
-                        val_eq_sql(ov, &cv, op_expr, cond, ctx)
-                    }
-                    _ => eval_bool(cond, row, ctx),
-                };
-                if matched {
-                    return eval_expr_to_unix_ns_typed(res, row, ctx);
-                }
-            }
-            return else_expr
-                .as_deref()
-                .and_then(|e| eval_expr_to_unix_ns_typed(e, row, ctx));
-        }
-        _ => {}
+        return match meta {
+            EffectiveTemporalMeta::RawNs => match &v {
+                JsonValue::Int(i) => Some(*i),
+                _ => value_to_unix_ns(&v),
+            },
+            EffectiveTemporalMeta::ColType(ct) => temporal_value_to_unix_ns_for_col(&v, ct),
+            EffectiveTemporalMeta::None => value_to_unix_ns(&v),
+        };
     }
     let v = eval_expr(expr, row, ctx);
     if matches!(v, JsonValue::Null) {
