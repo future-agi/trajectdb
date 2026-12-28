@@ -9550,11 +9550,22 @@ impl TrajectEdgeDb {
         let post_first = j_opt_hash32(val, "post_compaction_first_hash")?;
         let compaction_seq = match j_strict_opt_u32(val, "compaction_seq")? {
             Some(v) => v,
-            None => self
-                .compaction_ledger
-                .edges_for_trace(trace_id, tenant_id)
-                .map_or(0, |v| v.len() as u32)
-                .saturating_add(1),
+            None => {
+                // Sorted by sequence number.
+                let edges = self
+                    .compaction_ledger
+                    .edges_for_trace(trace_id, tenant_id)
+                    .unwrap_or_default();
+                let highest = if self.wal_replaying {
+                    // Frames without a number were logged when the default was count plus one.
+                    edges.len() as u32
+                } else {
+                    edges.last().map_or(0, |e| e.compaction_seq)
+                };
+                highest.checked_add(1).ok_or_else(|| {
+                    inv_arg("compaction_seq is exhausted for this trace; pass an unused value")
+                })?
+            }
         };
         let pre_tokens = match j_strict_opt_u64(val, "pre_tokens")? {
             Some(v) => v,
@@ -9620,9 +9631,12 @@ impl TrajectEdgeDb {
             self.admit(growth)?;
             let log = self.wal_enabled && !self.wal_replaying;
             if log {
+                // Log the resolved number, so that a replay does not derive it again.
+                let mut request = obj.clone();
+                j_int(&mut request, "compaction_seq", compaction_seq.into());
                 self.append_wal_frame_no_checkpoint(
                     WAL_OP_COMPACTION_SUMMARY,
-                    val.to_canonical_string().as_bytes(),
+                    JsonValue::Object(request).to_canonical_string().as_bytes(),
                 )?;
             }
             self.compaction_ledger.commit_turn(trace_id, tenant_id, turn);
@@ -14337,6 +14351,87 @@ mod tests {
             let err = parse_frame_modality(text, 7).unwrap_err();
             assert!(matches!(err, DbError::InvalidArgument(_)), "{text}: {err}");
         }
+    }
+
+    fn db_with_compaction_turns(count: usize) -> (TrajectEdgeDb, Vec<String>) {
+        let mut db = TrajectEdgeDb::new();
+        db.enable_wal(true);
+        let mut head = None;
+        let mut turns = Vec::new();
+        for i in 0..count {
+            let hash = db
+                .record_compaction_turn("t", "default", head, "user", &format!("turn {i}"), None)
+                .unwrap();
+            head = Some(hash);
+            turns.push(hex_encode(&hash));
+        }
+        (db, turns)
+    }
+
+    /// Request for an edge over one turn; `seq` is empty or `"compaction_seq":N,`.
+    fn compaction_edge_request(turn: &str, summary: &str, seq: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","trace_id":"t",{seq}"compacted_turn_hashes":["{turn}"],"summary_content":"{summary}"}}"#
+        )
+    }
+
+    fn compaction_edge_seqs(db: &TrajectEdgeDb) -> Vec<(u32, [u8; 32])> {
+        db.compaction_ledger
+            .edges_for_trace("t", "default")
+            .unwrap()
+            .iter()
+            .map(|e| (e.compaction_seq, e.edge_id))
+            .collect()
+    }
+
+    #[test]
+    fn default_compaction_seq_follows_the_highest_number() {
+        for (explicit, want) in [(&[2][..], 3), (&[1, 3][..], 4)] {
+            let (mut db, turns) = db_with_compaction_turns(3);
+            for (i, seq) in explicit.iter().enumerate() {
+                db.record_compaction_json(&compaction_edge_request(
+                    &turns[i],
+                    &format!("s {i}"),
+                    &format!(r#""compaction_seq":{seq},"#),
+                ))
+                .unwrap();
+            }
+            let request = compaction_edge_request(&turns[2], "s last", "");
+            let reply = json::parse(&db.record_compaction_json(&request).unwrap()).unwrap();
+            assert_eq!(reply.get("compaction_seq").and_then(JsonValue::as_i64), Some(want));
+            let mut copy = TrajectEdgeDb::new();
+            copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+            assert_eq!(compaction_edge_seqs(&copy), compaction_edge_seqs(&db));
+        }
+
+        // The highest number leaves none for a default.
+        let (mut db, turns) = db_with_compaction_turns(2);
+        let seq = format!(r#""compaction_seq":{},"#, u32::MAX);
+        db.record_compaction_json(&compaction_edge_request(&turns[0], "s one", &seq)).unwrap();
+        let before = db.wal_stats().bytes_since_checkpoint;
+        let err = db
+            .record_compaction_json(&compaction_edge_request(&turns[1], "s two", ""))
+            .unwrap_err();
+        assert!(err.to_string().contains("compaction_seq is exhausted"), "{err}");
+        assert_eq!(db.wal_stats().bytes_since_checkpoint, before);
+    }
+
+    #[test]
+    fn old_summary_frame_without_seq_replays_with_its_original_number() {
+        let (mut db, turns) = db_with_compaction_turns(3);
+        db.record_compaction_json(&compaction_edge_request(&turns[0], "s one", r#""compaction_seq":3,"#))
+            .unwrap();
+        // Frames as earlier versions wrote them: the raw request, without the resolved number.
+        for (turn, summary, seq) in
+            [(&turns[1], "s two", ""), (&turns[2], "s three", r#""compaction_seq":4,"#)]
+        {
+            let request = compaction_edge_request(turn, summary, seq);
+            db.append_wal_frame(WAL_OP_COMPACTION_SUMMARY, request.as_bytes()).unwrap();
+        }
+        let mut copy = TrajectEdgeDb::new();
+        copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+        let seqs: Vec<u32> = compaction_edge_seqs(&copy).iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, [2, 3, 4]);
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
