@@ -6030,6 +6030,10 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         "PROVE TRACE 'key ring is locked'",
     ];
     let statements = [
+        "OPTIMIZE TABLE \"read-only replica\"",
+        "OPTIMIZE TABLE \"key ring is locked\"",
+    ];
+    let refresh_statements = [
         "REFRESH MATERIALIZED VIEW 'read-only replica'",
         "REFRESH MATERIALIZED VIEW 'keyring is locked'",
     ];
@@ -6102,6 +6106,34 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
                 receipt.index > before_commit
                     && nodes[leader_idx].shard_status(0).unwrap().commit_index > before_commit,
                 "level 3 missing-name statement `{sql}` must advance commit_index past {before_commit}"
+            );
+        }
+
+        for sql in &refresh_statements {
+            let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String((*sql).to_string()).to_canonical_string()
+            );
+            assert!(
+                router
+                    .propose_local_http_write_quorum(
+                        0,
+                        "POST".into(),
+                        "/api/v1/query".into(),
+                        String::new(),
+                        body.as_bytes(),
+                        admin_headers(),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .is_err(),
+                "missing materialized view must be refused before the log"
+            );
+            assert_eq!(
+                nodes[leader_idx].shard_status(0).unwrap().commit_index,
+                before_commit,
+                "missing materialized view must not advance commit_index"
             );
         }
 
@@ -6199,6 +6231,33 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
     }
 
     assert_reloads_refused_before_log(&router, &nodes[leader_idx]);
+    for sql in &refresh_statements {
+        let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String((*sql).to_string()).to_canonical_string()
+        );
+        assert!(
+            router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/query".into(),
+                    String::new(),
+                    body.as_bytes(),
+                    admin_headers(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .is_err(),
+            "missing materialized view must be refused at apply level 2 before the log"
+        );
+        assert_eq!(
+            nodes[leader_idx].shard_status(0).unwrap().commit_index,
+            before_commit,
+            "missing materialized view must not advance commit_index at level 2"
+        );
+    }
 
     for (stmt_i, sql) in statements.iter().enumerate() {
         let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;

@@ -20111,6 +20111,11 @@ impl ShardRaftGroup {
                                 "table '{table_name}' already exists"
                             )));
                         }
+                        self.pre_check_refresh_view_exists(
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            None,
+                        )?;
                         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
                             &self.db,
                             &stmt,
@@ -20661,6 +20666,47 @@ impl ShardRaftGroup {
             && self.db.dictionaries().get_dictionary(bare)?.is_some())
     }
 
+    fn pre_check_refresh_view_exists(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        active_role: Option<&str>,
+        active_database: Option<&str>,
+    ) -> Result<()> {
+        let resolved = crate::query::executor::resolve_pre_check_statement(
+            &self.db, stmt, active_role, None,
+        ).or_else(|| {
+            let is_superuser = active_role.is_some_and(|role| {
+                self.db.inner.read().ok()
+                    .and_then(|guard| guard.get_role_effective(role).ok().flatten())
+                    .is_some_and(|r| r.is_superuser)
+            });
+            is_superuser.then(|| crate::query::executor::resolve_pre_check_statement(
+                &self.db, stmt, None, None,
+            )).flatten()
+        });
+        let Some(crate::query::ast::Statement::RefreshMaterializedView { name }) = resolved else {
+            return Ok(());
+        };
+        if !self.leader_ready_for_catalog_check()? { return Ok(()); }
+        let (database, object) = crate::query::namespace::split_name(
+            &name, active_database.unwrap_or("default"),
+        );
+        if !database.eq_ignore_ascii_case("default") {
+            return Err(DbError::NotFound(format!("object '{database}.{object}' not found")));
+        }
+        let exists = {
+            let guard = self.db.inner.read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.eval_lsm.get_materialized_view(object)?.is_some()
+        };
+        if !exists {
+            return Err(DbError::NotFound(format!(
+                "materialized view '{object}' not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// Pre-check object ownership and target existence/access at a snapshotted `apply_level`,
     /// returning `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran (including via
     /// `EXPLAIN*` or `EXECUTE <prepared>`). `request` is the HTTP request that carries the
@@ -20679,6 +20725,7 @@ impl ShardRaftGroup {
     ) -> Result<bool> {
         let mut analyze_prechecked = false;
         use crate::query::ast::{AlterTableAction, Statement};
+        self.pre_check_refresh_view_exists(stmt, active_role, active_database)?;
         let (is_admin, tenant_scope) = match (principal_is_admin, active_role) {
             (Some(true), _) | (None, None) => (true, None),
             (adm_opt, Some(rn)) => {
