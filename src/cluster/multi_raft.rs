@@ -15304,11 +15304,11 @@ impl ShardRaftGroup {
 
                     // Only track per-span keys for traces that already exist locally, keeping
                     // reconciliation memory bounded to the existing local overlap. Each entry
-                    // counts live rows seen for that key (0 = delete row only, 1 = one live row,
-                    // 2 = two or more live rows, which are never compared and whose trace is not
-                    // dropped on refill).
+                    // counts the rows seen for that key. A span with one live row is compared at
+                    // once, one with several live rows after the first pass has counted them all.
                     let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
-                    let mut seen_span_keys: HashMap<SpanLwwKey, u8> = HashMap::new();
+                    let mut seen_span_keys: HashMap<SpanLwwKey, snapshot_rows::RowCount> =
+                        HashMap::new();
                     let mut row_diff = snapshot_rows::SnapshotRowDiff::default();
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
                         let (part, _) =
@@ -15318,12 +15318,10 @@ impl ShardRaftGroup {
                             if local_span_traces.contains(&sp.trace_id) {
                                 seen_span_traces.insert(sp.trace_id);
                                 let key = sp.lww_key();
-                                let live_cnt = seen_span_keys.entry(key.clone()).or_insert(0);
-                                if !sp.is_lww_deleted() {
-                                    *live_cnt = live_cnt.saturating_add(1).min(2);
-                                    if *live_cnt >= 2 {
-                                        row_diff.leave_out(&key);
-                                    }
+                                let count = seen_span_keys.entry(key.clone()).or_default();
+                                count.add(sp);
+                                if count.is_several() {
+                                    row_diff.forget(&key);
                                 }
                             }
                         }
@@ -15335,7 +15333,10 @@ impl ShardRaftGroup {
                                 {
                                     continue;
                                 }
-                                if seen_span_keys.get(&sp.lww_key()).copied().unwrap_or(0) == 1 {
+                                if seen_span_keys
+                                    .get(&sp.lww_key())
+                                    .is_some_and(snapshot_rows::RowCount::is_single)
+                                {
                                     compare_rows.push(sp);
                                 }
                             }
@@ -15352,6 +15353,47 @@ impl ShardRaftGroup {
                         drop(part);
                         if (i + 1).is_multiple_of(32) {
                             maybe_trim_snapshot_allocator();
+                        }
+                    }
+
+                    // Spans sent in several live rows: join the rows as a read would, compare the
+                    // joined span, and import it below as one row. Imported one by one, a second
+                    // row at the same version would be skipped as a repeat of the first.
+                    let mut rows_to_join = if cold_detached {
+                        HashMap::new()
+                    } else {
+                        snapshot_rows::rows_to_join(&seen_span_keys)
+                    };
+                    if !rows_to_join.is_empty() {
+                        let mut joiner = snapshot_rows::RowJoiner::new(
+                            rows_to_join.clone(),
+                            session.apply_level,
+                            snapshot_rows::max_open_join_bytes(),
+                        );
+                        for (i, &seq) in session.data_chunks.iter().enumerate() {
+                            let (mut part, _) =
+                                self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                            let joined = joiner.take_joined(&mut part.spans);
+                            let compare_rows: Vec<&Span> = joined.iter().map(|j| &j.row).collect();
+                            row_diff.compare(&self.db, &compare_rows, session.apply_level)?;
+                            drop(part);
+                            if (i + 1).is_multiple_of(32) {
+                                maybe_trim_snapshot_allocator();
+                            }
+                        }
+                        let given_up = joiner.finish()?;
+                        if let Some(first) = given_up.first() {
+                            eprintln!(
+                                "[trajectdb][multi-raft][shard={}] snapshot rows of {} span(s) are too large to join, for example {}/{}; their traces are not compared",
+                                self.shard_id,
+                                given_up.len(),
+                                first.trace_id.to_hex(),
+                                first.span_id.to_hex(),
+                            );
+                        }
+                        for key in given_up {
+                            row_diff.leave_out(&key);
+                            rows_to_join.remove(&key);
                         }
                     }
 
@@ -15457,9 +15499,18 @@ impl ShardRaftGroup {
                         crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(
                             effective_snap_level,
                         ));
+                    // Holds at most what the comparison held, so it needs no limit of its own.
+                    let mut joiner = snapshot_rows::RowJoiner::new(
+                        rows_to_join,
+                        session.apply_level,
+                        usize::MAX,
+                    );
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
-                        let (part, _) =
+                        let (mut part, _) =
                             self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        for joined in joiner.take_joined(&mut part.spans) {
+                            part.spans.extend(joined.into_rows());
+                        }
                         if !part.spans.is_empty() {
                             // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so
                             // pre-adoption level-1 tombstone rows in `part.spans` never seed the
@@ -15483,6 +15534,7 @@ impl ShardRaftGroup {
                             maybe_trim_snapshot_allocator();
                         }
                     }
+                    joiner.finish()?;
                 } else {
                     // Empty/wiped follower: zero stale local rows exist, so replay keyed chunks and
                     // data chunks directly in a single pass with zero per-span reconciliation sets.
@@ -16229,19 +16281,34 @@ impl ShardRaftGroup {
         // and importing them over the local row would leave the old value visible.
         let mut row_diff = snapshot_rows::SnapshotRowDiff::default();
         if !cold_detached {
-            let mut compare_rows: Vec<&Span> = Vec::new();
-            let mut live_rows: HashMap<SpanLwwKey, u32> = HashMap::new();
-            for sp in snap.spans.iter().filter(|sp| !sp.is_lww_deleted()) {
+            let mut counts: HashMap<SpanLwwKey, snapshot_rows::RowCount> = HashMap::new();
+            for sp in &snap.spans {
                 let key = sp.lww_key();
                 if local_keys.contains_key(&key) {
-                    *live_rows.entry(key).or_insert(0) += 1;
+                    counts.entry(key).or_default().add(sp);
+                }
+            }
+            let mut compare_rows: Vec<&Span> = Vec::new();
+            let mut several_rows: Vec<Span> = Vec::new();
+            for sp in &snap.spans {
+                let Some(count) = counts.get(&sp.lww_key()) else {
+                    continue;
+                };
+                if count.is_several() {
+                    several_rows.push(sp.clone());
+                } else if !sp.is_lww_deleted() {
                     compare_rows.push(sp);
                 }
             }
-            for (key, _) in live_rows.iter().filter(|(_, count)| **count > 1) {
-                row_diff.leave_out(key);
-            }
-            compare_rows.retain(|sp| live_rows.get(&sp.lww_key()) == Some(&1));
+            // The import below takes the payload as one batch and joins such rows by itself.
+            let mut joiner = snapshot_rows::RowJoiner::new(
+                snapshot_rows::rows_to_join(&counts),
+                snap_apply_level,
+                usize::MAX,
+            );
+            let joined = joiner.take_joined(&mut several_rows);
+            joiner.finish()?;
+            compare_rows.extend(joined.iter().map(|j| &j.row));
             row_diff.compare(&self.db, &compare_rows, snap_apply_level)?;
         }
         // Also purge any score-only trace previously owned by this shard that is no longer in `snap`!
@@ -51893,6 +51960,213 @@ mod tests {
         Ok(())
     }
 
+    /// A manifest and stream pieces holding `pieces` in order.
+    fn snapshot_pieces(
+        applied_index: u64,
+        apply_level: u32,
+        pieces: Vec<Vec<Span>>,
+    ) -> (SnapshotStreamManifest, Vec<RealSnapshotChunk>) {
+        let total_chunks = pieces.len();
+        let chunks = pieces
+            .into_iter()
+            .enumerate()
+            .map(|(chunk_seq, spans)| {
+                let chunk = SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    chunk_seq,
+                    total_chunks,
+                    applied_index,
+                    fencing_term: 3,
+                    fencing_leader_id: 1,
+                    spans,
+                    scores: Vec::new(),
+                    lww_tombstones: Vec::new(),
+                    keyed_tables_json: None,
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    catalog_part: None,
+                    shredded_keys: None,
+                    refused_rollup_views: None,
+                    builtin_schema_extensions_json: None,
+                    active_features: BTreeMap::new(),
+                    geo_residency_policies: None,
+                };
+                let bytes = chunk.to_bytes_at_level(Some(apply_level));
+                (chunk_seq, chunk, bytes)
+            })
+            .collect();
+        let manifest = SnapshotStreamManifest {
+            snapshot_format_version: Some(SNAPSHOT_FORMAT_VERSION),
+            shard_id: 0,
+            applied_index,
+            fencing_term: 3,
+            fencing_leader_id: 1,
+            chunk_count: total_chunks,
+            chunks_dir: String::new(),
+            geo_policies: false,
+            spans_joined: false,
+        };
+        (manifest, chunks)
+    }
+
+    /// Both receivers compare a span stored or sent in several live rows as one joined span. With
+    /// two stored copies or two sent rows, a span that reads the same is left alone, one that
+    /// differs is replaced once, and a repeated install writes nothing. A span above the local
+    /// version keeps both sent parts.
+    #[test]
+    fn snapshot_install_compares_joined_rows_of_one_span() -> Result<()> {
+        let tid = |n: u8| format!("eef92f3577b34da6a3ce929d0e0e57{n:02x}");
+        let row = |n: u8, version: u64, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{}","span_id":"a0f067aa0ba903{n:02x}","start_ns":1760000000000000000,"_version":{version},{fields}}}"#,
+                tid(n)
+            ))
+        };
+        let first = r#""name":"chat","user_id":"alice""#;
+        let second = r#""output":"4","user_id":"bob""#;
+        let joined = r#""name":"chat","user_id":"bob","output":"4""#;
+        // Trace, stored rows in write order, sent rows in stream order, and whether they differ.
+        let cases: Vec<(u8, Vec<Span>, Vec<Span>, bool)> = vec![
+            (1, vec![row(1, 1, first)?, row(1, 1, second)?], vec![row(1, 1, joined)?], false),
+            (2, vec![row(2, 1, second)?, row(2, 1, first)?], vec![row(2, 1, joined)?], true),
+            (3, vec![row(3, 1, joined)?], vec![row(3, 1, first)?, row(3, 1, second)?], false),
+            (4, vec![row(4, 1, first)?], vec![row(4, 1, first)?, row(4, 1, second)?], true),
+            (5, vec![row(5, 1, first)?], vec![row(5, 2, first)?, row(5, 2, second)?], true),
+        ];
+
+        for apply_level in [1u32, 2, 3] {
+            for streamed in [true, false] {
+                for differing in [false, true] {
+                    let label =
+                        format!("l{apply_level} streamed={streamed} differing={differing}");
+                    let dir = temp_dir(&format!(
+                        "snapshot_joined_rows_l{apply_level}_{streamed}_{differing}"
+                    ));
+                    let cases: Vec<_> = cases.iter().filter(|case| case.3 == differing).collect();
+                    let sent = |pos: usize| -> Vec<Span> {
+                        cases.iter().filter_map(|case| case.2.get(pos).cloned()).collect()
+                    };
+                    let install = |follower: &ShardRaftGroup, applied_index: u64| -> Result<()> {
+                        let (manifest, chunks) =
+                            snapshot_pieces(applied_index, apply_level, vec![sent(0), sent(1)]);
+                        if streamed {
+                            install_real_chunks_onto(follower, &manifest, 3, &chunks)
+                        } else {
+                            install_single_payload_onto(follower, &manifest, 3, &chunks, apply_level)
+                        }
+                    };
+                    let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        for (n, ..) in &cases {
+                            let rows = db.get_trace_spans_hydrated_by_str(&tid(*n))?;
+                            assert_eq!(rows.len(), 1, "{label} {stage}: case {n}");
+                            let read = (
+                                rows[0].name.as_str(),
+                                rows[0].user_id.as_str(),
+                                rows[0].output_text.as_str(),
+                            );
+                            assert_eq!(read, ("chat", "bob", "4"), "{label} {stage}: case {n}");
+                        }
+                        Ok(())
+                    };
+                    {
+                        let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                        for pos in 0..2 {
+                            let rows: Vec<Span> =
+                                cases.iter().filter_map(|case| case.1.get(pos).cloned()).collect();
+                            db.ingest_spans(rows)?;
+                            db.flush()?;
+                        }
+                        let lsn_before = db.wal_last_lsn();
+                        install(&follower, 5)?;
+                        check(&db, "live")?;
+                        let lsn_after = db.wal_last_lsn();
+                        assert_eq!(lsn_after != lsn_before, differing, "{label}: rows written");
+                        install(&follower, 6)?;
+                        check(&db, "repeated")?;
+                        assert_eq!(db.wal_last_lsn(), lsn_after, "{label}: repeated install");
+                    }
+                    check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows of one span that take too much memory to join are imported as they arrive, and their
+    /// trace is not dropped: the replica keeps the complete span it has, together with a differing
+    /// sibling. A differing span in another trace is still replaced.
+    #[test]
+    fn streamed_install_keeps_a_trace_with_a_span_too_large_to_join() -> Result<()> {
+        let tid_large = "eff92f3577b34da6a3ce929d0e0e5701";
+        let tid_other = "eff92f3577b34da6a3ce929d0e0e5702";
+        let sid_large = "b0f067aa0ba90301";
+        let sid_sibling = "b0f067aa0ba90302";
+        let row = |tid: &str, sid: &str, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":1,{fields}}}"#
+            ))
+        };
+        let part_1 = row(tid_large, sid_large, r#""name":"chat","user_id":"alice""#)?;
+        let part_2 = row(tid_large, sid_large, r#""output":"4","user_id":"bob""#)?;
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("stream_join_limit_l{apply_level}"));
+            let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let label = format!("l{apply_level} {stage}");
+                let spans = db.get_trace_spans_hydrated_by_str(tid_large)?;
+                assert_eq!(spans.len(), 2, "{label}");
+                for sp in &spans {
+                    if sp.span_id.to_hex() == sid_large {
+                        let read =
+                            (sp.name.as_str(), sp.user_id.as_str(), sp.output_text.as_str());
+                        assert_eq!(read, ("chat", "bob", "4"), "{label}: both parts must stay");
+                    } else {
+                        assert_eq!(sp.name, "local_sibling", "{label}");
+                    }
+                }
+                let spans = db.get_trace_spans_hydrated_by_str(tid_other)?;
+                assert_eq!(spans.len(), 1, "{label}");
+                assert_eq!(spans[0].name, "leader_other", "{label}: other trace is repaired");
+                Ok(())
+            };
+            {
+                let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                db.ingest_spans(vec![
+                    part_1.clone(),
+                    row(tid_large, sid_sibling, r#""name":"local_sibling""#)?,
+                    row(tid_other, sid_large, r#""name":"local_other""#)?,
+                ])?;
+                db.flush()?;
+                db.ingest_spans(vec![part_2.clone()])?;
+                db.flush()?;
+                let (manifest, chunks) = snapshot_pieces(
+                    5,
+                    apply_level,
+                    vec![
+                        vec![
+                            part_1.clone(),
+                            row(tid_large, sid_sibling, r#""name":"leader_sibling""#)?,
+                            row(tid_other, sid_large, r#""name":"leader_other""#)?,
+                        ],
+                        vec![part_2.clone()],
+                    ],
+                );
+                let _limit = snapshot_rows::TestJoinLimit::set(1);
+                install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, 5);
+                check(&db, "live")?;
+            }
+            check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
     /// Change every stored payload byte behind the first pack record header, as bit rot would.
     fn damage_stored_payloads(db_dir: &Path) -> Result<()> {
         let mut damaged = 0usize;
@@ -52167,7 +52441,7 @@ mod tests {
     /// - opposite `auto_cost_estimation` settings (both directions) plus explicit cost,
     /// - unreadable local long text (corrupted local pack bytes), which the second install
     ///   replaces and the third leaves alone, and
-    /// - a snapshot stream carrying two live rows for one key (not compared).
+    /// - a snapshot stream carrying two live rows for one key, which are joined and compared.
     #[test]
     fn copy_sends_receiver_repeated_installs_keep_last_lsn_unchanged() -> Result<()> {
         const BIG_U64: u64 = 18_446_744_073_709_551_605;
@@ -52544,8 +52818,8 @@ mod tests {
                 let _ = fs::remove_dir_all(&dir);
             }
 
-            // --- Sub-test 10D (Step 7): a key with TWO live rows in the snapshot stream is NOT
-            // compared (matching v1.13.2 snapshot behavior) ---
+            // --- Sub-test 10D (Step 7): a key with TWO live rows in the snapshot stream is joined
+            // and compared, and the joined span replaces a differing local row ---
             {
                 let dir = temp_dir(&format!("copy_receiver_two_live_10d_l{apply_level}"));
                 let follower_dir = dir.join("follower");
@@ -52560,7 +52834,6 @@ mod tests {
                 ))?)?;
                 follower_db.ingest_spans_lww(vec![local_sp])?;
                 follower_db.flush()?;
-                let lsn_before = follower_db.wal_last_lsn();
 
                 let snap_row_1 = Span::from_json(&json::parse(&format!(
                     r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","name":"snap_part1","start_ns":1760000000000000000,"_version":1}}"#
@@ -52569,12 +52842,12 @@ mod tests {
                     r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","output":"snap_part2","start_ns":1760000000000000000,"_version":1}}"#
                 ))?)?;
 
-                let make_chunk = |seq: usize, sp: Span| SnapshotStreamChunk {
+                let make_chunk = |applied_index: u64, seq: usize, sp: Span| SnapshotStreamChunk {
                     snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
                     shard_id: 0,
                     chunk_seq: seq,
                     total_chunks: 2,
-                    applied_index: 5,
+                    applied_index,
                     fencing_term: 3,
                     fencing_leader_id: 1,
                     spans: vec![sp],
@@ -52593,25 +52866,32 @@ mod tests {
                     active_features: BTreeMap::new(),
                     geo_residency_policies: None,
                 };
-                let b0 = make_chunk(0, snap_row_1).to_bytes_at_level(Some(apply_level));
-                let b1 = make_chunk(1, snap_row_2).to_bytes_at_level(Some(apply_level));
-                for (seq, bytes, is_last) in [(0usize, b0, false), (1usize, b1, true)] {
-                    let req = InstallSnapshotReq {
-                        term: 3,
-                        leader_id: 1,
-                        last_included_index: 5,
-                        last_included_term: 3,
-                        data: bytes,
-                    };
-                    let resp = follower.handle_install_snapshot_chunk(&req, seq, 2, is_last)?;
-                    assert!(resp.success);
-                }
-                // Key had two live rows across the two pieces -> NOT compared -> local row kept
-                // and last_lsn untouched (matching v1.13.2 behavior).
-                assert_eq!(follower_db.wal_last_lsn(), lsn_before);
-                let sp = follower_db.get_trace_spans_hydrated_by_str(tid_dup)?;
-                assert_eq!(sp.len(), 1);
-                assert_eq!(sp[0].name, "local_kept_v1132");
+                let install = |applied_index: u64| -> Result<u64> {
+                    for (seq, sp) in [snap_row_1.clone(), snap_row_2.clone()].into_iter().enumerate() {
+                        let req = InstallSnapshotReq {
+                            term: 3,
+                            leader_id: 1,
+                            last_included_index: applied_index,
+                            last_included_term: 3,
+                            data: make_chunk(applied_index, seq, sp)
+                                .to_bytes_at_level(Some(apply_level)),
+                        };
+                        let resp =
+                            follower.handle_install_snapshot_chunk(&req, seq, 2, seq == 1)?;
+                        assert!(resp.success);
+                    }
+                    let sp = follower_db.get_trace_spans_hydrated_by_str(tid_dup)?;
+                    assert_eq!(sp.len(), 1);
+                    assert_eq!(sp[0].name, "snap_part1", "l{apply_level}: part 1");
+                    assert_eq!(sp[0].output_text, "snap_part2", "l{apply_level}: part 2");
+                    Ok(follower_db.wal_last_lsn())
+                };
+                let lsn_after_1 = install(5)?;
+                assert_eq!(
+                    install(6)?,
+                    lsn_after_1,
+                    "l{apply_level}: joined rows 2nd install must leave last_lsn unchanged"
+                );
 
                 drop((follower, follower_db));
                 let _ = fs::remove_dir_all(&dir);
@@ -52623,14 +52903,14 @@ mod tests {
     /// Guard beside Test 10: When trace `T` on the receiver holds a complete span `K1` (both
     /// parts at the same version) alongside an older/differing sibling `K2`, and the snapshot
     /// copy carries `K1` as two live rows in two pieces plus a differing row for `K2`, trace `T`
-    /// must NOT be dropped on refill -- so `K1` keeps both parts and `K2` keeps its local fields
-    /// (matching v1.13.2 behavior), regardless of whether `K1` arrives before `K2` or `K2`
-    /// arrives in the first piece before `K1`'s two pieces. Meanwhile a second trace in the same
-    /// copy with only one differing span is still refilled.
-    /// Covered for both a same-version differing `K2` (strictly unchanged) and `V, delete, part`
-    /// against a local `V`, across apply levels 1, 2, and 3, live and reopened.
+    /// is refilled -- `K1` comes back with both parts and `K2` takes the copy's fields --
+    /// regardless of whether `K1` arrives before `K2` or `K2` arrives in the first piece before
+    /// `K1`'s two pieces. A second trace in the same copy with only one differing span is
+    /// refilled as well.
+    /// Covered for both a same-version differing `K2` and `V, delete, part` against a local `V`,
+    /// across apply levels 1, 2, and 3, live and reopened.
     #[test]
-    fn copy_sends_receiver_multi_row_span_skips_trace_refill() -> Result<()> {
+    fn copy_sends_receiver_multi_row_span_is_joined_for_trace_refill() -> Result<()> {
         let tid_multi = "ebf92f3577b34da6a3ce929d0e0e4740";
         let sid_k1 = "a0f067aa0ba902c1";
         let sid_k2 = "a0f067aa0ba902c2";
@@ -52687,8 +52967,8 @@ mod tests {
             for k2_first in [false, true] {
                 let order_tag = if k2_first { "k2_first" } else { "k1_first" };
 
-                // --- Case A: K2 is a same-version differing span against local V (K2 stays
-                // strictly unchanged, K1 keeps both parts, second trace T2 is refilled) ---
+                // --- Case A: K2 is a same-version differing span against local V (K2 is refilled,
+                // K1 keeps both parts, second trace T2 is refilled) ---
                 {
                     let dir = temp_dir(&format!(
                         "copy_receiver_multi_row_eq_l{apply_level}_{order_tag}"
@@ -52717,9 +52997,9 @@ mod tests {
                             ))?
                             .rows;
                         assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
-                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 name unchanged");
-                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 user unchanged");
-                        assert_eq!(k2_rows[0][2].as_str(), Some("local_v"), "{lbl}: K2 output unchanged");
+                        assert_eq!(k2_rows[0][0].as_str(), Some("copy_k2"), "{lbl}: K2 refilled name");
+                        assert_eq!(k2_rows[0][1].as_str(), Some("bob"), "{lbl}: K2 refilled user");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("4"), "{lbl}: K2 refilled output");
 
                         let t2_rows = db
                             .query(&format!(
@@ -52786,9 +53066,8 @@ mod tests {
                 }
 
                 // --- Case B: K2 as `V, delete, part` (single joined `part` row at _version 3
-                // against local `V` at _version 1): K1 keeps both parts, K2 keeps local `V`'s
-                // fields (matching v1.13.2 instead of refilling), while second trace T2 with
-                // `V, delete, part` against local `V` is still refilled ---
+                // against local `V` at _version 1): K1 keeps both parts, and K2 is refilled like
+                // the second trace T2 with `V, delete, part` against local `V` ---
                 {
                     let dir = temp_dir(&format!(
                         "copy_receiver_multi_row_vdp_l{apply_level}_{order_tag}"
@@ -52817,9 +53096,9 @@ mod tests {
                             ))?
                             .rows;
                         assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
-                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 local V name kept");
-                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 local V user kept");
-                        assert_eq!(k2_rows[0][2].as_str(), Some("4"), "{lbl}: K2 merged output");
+                        assert_eq!(k2_rows[0][0].as_str(), Some(""), "{lbl}: K2 refilled name");
+                        assert_eq!(k2_rows[0][1].as_str(), Some(""), "{lbl}: K2 refilled user");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("4"), "{lbl}: K2 refilled output");
 
                         let t2_rows = db
                             .query(&format!(

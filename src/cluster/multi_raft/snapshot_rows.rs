@@ -1,5 +1,42 @@
 //! Row repair shared by the streamed and the single-payload snapshot receivers.
 use super::*;
+use crate::model::span::SpanLwwMerger;
+
+/// Most bytes of incomplete spans held while the rows of a stream are joined. This also keeps a
+/// joined span below the largest section a segment can be read back with.
+const MAX_OPEN_JOIN_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MAX_OPEN_JOIN_BYTES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn max_open_join_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_MAX_OPEN_JOIN_BYTES.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_OPEN_JOIN_BYTES
+}
+
+/// Lowers [`max_open_join_bytes`] for installs on the current thread until dropped.
+#[cfg(test)]
+pub(super) struct TestJoinLimit(Option<usize>);
+
+#[cfg(test)]
+impl TestJoinLimit {
+    pub(super) fn set(limit: usize) -> Self {
+        Self(TEST_MAX_OPEN_JOIN_BYTES.with(|cell| cell.replace(Some(limit))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestJoinLimit {
+    fn drop(&mut self) {
+        TEST_MAX_OPEN_JOIN_BYTES.with(|cell| cell.set(self.0));
+    }
+}
 
 /// Local spans that differ from the snapshot being installed. Both receivers collect them before
 /// any span changes and then drop the same traces, so a replica ends with the same rows whichever
@@ -34,11 +71,16 @@ impl SnapshotRowDiff {
         Ok(())
     }
 
-    /// Leave a span out of the comparison because the snapshot carries it in several live rows.
-    /// Its trace is not dropped, or the rows would come back one at a time and lose parts.
-    pub(super) fn leave_out(&mut self, key: &SpanLwwKey) {
+    /// Discard the result for a span compared before all of its rows were known.
+    pub(super) fn forget(&mut self, key: &SpanLwwKey) {
         self.refill.remove(key);
         self.kept.remove(key);
+    }
+
+    /// Leave a span out of the comparison because its rows could not be joined. Its trace is not
+    /// dropped, or the rows would come back one at a time and lose parts.
+    pub(super) fn leave_out(&mut self, key: &SpanLwwKey) {
+        self.forget(key);
         self.uncompared_traces.insert(key.trace_id);
     }
 
@@ -69,5 +111,241 @@ impl SnapshotRowDiff {
             db.purge_trace_spans_for_snapshot_refill(&traces)?;
         }
         Ok(dropped)
+    }
+}
+
+/// Rows a snapshot carries for one span key.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RowCount {
+    all: u32,
+    live: u32,
+}
+
+impl RowCount {
+    pub(super) fn add(&mut self, sp: &Span) {
+        self.all = self.all.saturating_add(1);
+        if !sp.is_lww_deleted() {
+            self.live = self.live.saturating_add(1);
+        }
+    }
+
+    pub(super) fn is_single(&self) -> bool {
+        self.live == 1
+    }
+
+    /// Whether the span arrives in two or more live rows: an earlier build sends rows as stored,
+    /// and a span too large for one piece is sent in parts.
+    pub(super) fn is_several(&self) -> bool {
+        self.live > 1
+    }
+}
+
+/// Keys whose rows have to be joined, with the number of rows to wait for. Rows without a span ID
+/// are separate spans that only share the missing ID, so they are never joined.
+pub(super) fn rows_to_join(counts: &HashMap<SpanLwwKey, RowCount>) -> HashMap<SpanLwwKey, u32> {
+    counts
+        .iter()
+        .filter(|(key, count)| count.is_several() && !key.span_id.is_zero())
+        .map(|(key, count)| (key.clone(), count.all))
+        .collect()
+}
+
+/// A span joined from all of its snapshot rows.
+pub(super) struct JoinedRow {
+    /// Newest delete below an incomplete `row`. Importing it first keeps values from before the
+    /// delete out of the span, as in a snapshot whose rows the leader joined.
+    delete: Option<Span>,
+    pub(super) row: Span,
+}
+
+impl JoinedRow {
+    pub(super) fn into_rows(self) -> impl Iterator<Item = Span> {
+        self.delete.into_iter().chain([self.row])
+    }
+}
+
+/// Joins snapshot rows of one span the way a read joins its stored rows: the highest version
+/// wins, a later row wins at the same version, and fields the winner omits come from older rows
+/// above the newest delete. Snapshots send rows in write order.
+pub(super) struct RowJoiner {
+    /// Keys to join, with the number of their rows still to come.
+    pending: HashMap<SpanLwwKey, u32>,
+    open: HashMap<SpanLwwKey, (SpanLwwMerger, usize)>,
+    open_bytes: usize,
+    max_open_bytes: usize,
+    next_rank: u128,
+    apply_level: u32,
+    given_up: Vec<SpanLwwKey>,
+}
+
+impl RowJoiner {
+    pub(super) fn new(
+        pending: HashMap<SpanLwwKey, u32>,
+        apply_level: u32,
+        max_open_bytes: usize,
+    ) -> Self {
+        Self {
+            pending,
+            open: HashMap::new(),
+            open_bytes: 0,
+            max_open_bytes,
+            next_rank: 0,
+            apply_level,
+            given_up: Vec::new(),
+        }
+    }
+
+    /// Take the rows to join out of `spans` and return the spans completed by them.
+    pub(super) fn take_joined(&mut self, spans: &mut Vec<Span>) -> Vec<JoinedRow> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(self.apply_level);
+        let mut joined = Vec::new();
+        let mut others = Vec::with_capacity(spans.len());
+        for sp in std::mem::take(spans) {
+            let key = sp.lww_key();
+            let Some(left) = self.pending.get_mut(&key) else {
+                others.push(sp);
+                continue;
+            };
+            *left = left.saturating_sub(1);
+            let complete = *left == 0;
+            let bytes = crate::storage::relations::estimate_span_bytes(&sp);
+            let (version, deleted, rank) = (sp.lww_version(), sp.is_lww_deleted(), self.next_rank);
+            self.next_rank += 1;
+            self.open_bytes = self.open_bytes.saturating_add(bytes);
+            let (merger, held_bytes) = match self.open.remove(&key) {
+                Some((mut merger, held_bytes)) => {
+                    merger.push(version, deleted, rank, sp);
+                    (merger, held_bytes.saturating_add(bytes))
+                }
+                None => (SpanLwwMerger::new(version, deleted, rank, sp), bytes),
+            };
+            if complete {
+                self.pending.remove(&key);
+                self.open_bytes = self.open_bytes.saturating_sub(held_bytes);
+                let (_, _, _, row, delete) = merger.finalize_with_barrier_delete();
+                joined.push(JoinedRow { delete, row });
+                continue;
+            }
+            self.open.insert(key, (merger, held_bytes));
+            if self.open_bytes > self.max_open_bytes {
+                for (key, _) in self.open.drain() {
+                    self.pending.remove(&key);
+                    self.given_up.push(key);
+                }
+                self.open_bytes = 0;
+            }
+        }
+        *spans = others;
+        joined
+    }
+
+    /// Keys given up because their incomplete rows took more than the allowed memory.
+    pub(super) fn finish(self) -> Result<Vec<SpanLwwKey>> {
+        if !self.pending.is_empty() {
+            return Err(DbError::Corruption(
+                "staged snapshot lacks rows it carried before".into(),
+            ));
+        }
+        Ok(self.given_up)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(span: u8, version: u64, fields: &str) -> Span {
+        Span::from_json(
+            &json::parse(&format!(
+                r#"{{"trace_id":"cbf92f3577b34da6a3ce929d0e0e5700","span_id":"80f067aa0ba903{span:02x}","start_ns":1760000000000000000,"_version":{version}{fields}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn joiner(rows: &[&Span], max_open_bytes: usize) -> RowJoiner {
+        let mut counts: HashMap<SpanLwwKey, RowCount> = HashMap::new();
+        for sp in rows {
+            counts.entry(sp.lww_key()).or_default().add(sp);
+        }
+        RowJoiner::new(rows_to_join(&counts), 1, max_open_bytes)
+    }
+
+    /// Rows spread over pieces join once the last one arrives: a later row wins at the same
+    /// version and inherits omitted fields, but nothing from before a delete. A span with one
+    /// live row passes through untouched.
+    #[test]
+    fn rows_join_in_stream_order_and_stop_at_a_delete() {
+        let part_1 = row(1, 1, r#","name":"chat","user_id":"alice""#);
+        let part_2 = row(1, 1, r#","user_id":"bob","output":"4""#);
+        let before_delete = row(2, 1, r#","name":"old""#);
+        let delete = row(2, 2, r#","is_deleted":true"#);
+        let after_delete = row(2, 3, r#","output":"new""#);
+        let single = row(3, 1, r#","name":"single""#);
+        let rows = [&part_1, &before_delete, &delete, &single, &after_delete, &part_2];
+        let mut joiner = joiner(&rows, usize::MAX);
+
+        let mut piece = vec![part_1.clone(), before_delete.clone(), delete.clone()];
+        assert!(joiner.take_joined(&mut piece).is_empty());
+        assert!(piece.is_empty());
+
+        let mut piece = vec![single.clone(), after_delete.clone(), part_2.clone()];
+        let joined = joiner.take_joined(&mut piece);
+        assert_eq!(piece.len(), 1);
+        assert_eq!(piece[0].name, "single");
+        assert_eq!(joined.len(), 2);
+        assert_eq!((joined[0].row.name.as_str(), joined[0].row.output_text.as_str()), ("", "new"));
+        let versions: Vec<u64> = joined
+            .into_iter()
+            .flat_map(|join| {
+                if join.row.span_id == part_1.span_id {
+                    assert_eq!(join.row.name, "chat");
+                    assert_eq!(join.row.user_id, "bob");
+                    assert_eq!(join.row.output_text, "4");
+                }
+                join.into_rows().map(|sp| sp.lww_version())
+            })
+            .collect();
+        assert_eq!(versions, vec![2, 3, 1], "the delete is imported before the row above it");
+        assert!(joiner.finish().unwrap().is_empty());
+    }
+
+    /// Spans stored without an ID share one key, and joining them would leave only one of them.
+    #[test]
+    fn rows_without_a_span_id_are_never_joined() {
+        let without_id = |name: &str| Span {
+            span_id: SpanId::ZERO,
+            ..row(1, 0, &format!(r#","name":"{name}""#))
+        };
+        let (first, second) = (without_id("first"), without_id("second"));
+        assert_eq!(first.lww_key(), second.lww_key());
+        let mut joiner = joiner(&[&first, &second], usize::MAX);
+        let mut piece = vec![first, second];
+        assert!(joiner.take_joined(&mut piece).is_empty());
+        let names: Vec<&str> = piece.iter().map(|sp| sp.name.as_str()).collect();
+        assert_eq!(names, ["first", "second"]);
+        assert!(joiner.finish().unwrap().is_empty());
+    }
+
+    /// Incomplete spans above the memory limit are given up and later rows pass through, so the
+    /// caller imports them as they arrive. A missing row is an error, never a lost span.
+    #[test]
+    fn oversized_open_rows_are_given_up_and_missing_rows_are_an_error() {
+        let part_1 = row(1, 1, r#","name":"chat""#);
+        let part_2 = row(1, 1, r#","output":"4""#);
+        let mut limited = joiner(&[&part_1, &part_2], 1);
+        assert!(limited.take_joined(&mut vec![part_1.clone()]).is_empty());
+        let mut piece = vec![part_2.clone()];
+        assert!(limited.take_joined(&mut piece).is_empty());
+        assert_eq!(piece.len(), 1);
+        assert_eq!(limited.finish().unwrap(), vec![part_1.lww_key()]);
+
+        let mut incomplete = joiner(&[&part_1, &part_2], usize::MAX);
+        assert!(incomplete.take_joined(&mut vec![part_1.clone()]).is_empty());
+        assert!(incomplete.finish().is_err());
     }
 }
