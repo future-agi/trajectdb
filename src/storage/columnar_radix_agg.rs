@@ -5322,20 +5322,25 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
         }
     }
 
+    /// Order of two rank keys. NULL ranks below every number, so it comes first for `ASC` and
+    /// last for `DESC`, like in the final sort of the query. With `legacy_nulls_last` it comes
+    /// last in both directions.
     #[inline(always)]
-    fn cmp_opt_i64_nulls_last(a: Option<i64>, b: Option<i64>, desc: bool) -> Ordering {
-        match (a, b) {
-            (Some(av), Some(bv)) => {
-                if desc {
-                    bv.cmp(&av)
-                } else {
-                    av.cmp(&bv)
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
+    fn cmp_opt_i64_rank(
+        a: Option<i64>,
+        b: Option<i64>,
+        desc: bool,
+        legacy_nulls_last: bool,
+    ) -> Ordering {
+        if legacy_nulls_last && a.is_some() != b.is_some() {
+            return if a.is_some() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
+        let ord = compare_opt_i64_sql(a, b);
+        if desc { ord.reverse() } else { ord }
     }
 
     let make_agg_vals = |min_v: i64, max_v: i64, has_val: bool| -> Vec<JsonValue> {
@@ -5349,6 +5354,10 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
         }
     };
     let make_agg_vals_ref = &make_agg_vals;
+
+    // Statements applied from a replicated log keep NULL last. Read once before the workers start,
+    // so the per-partition cut and the global cut always use the same order.
+    let legacy_nulls_last = ct_int_expr_legacy();
 
     // Pass 2: Parallel L2-resident partition merging + per-partition Top-K extraction BEFORE String alloc!
     let p2_workers = ct_worker_count().min(num_parts).max(1);
@@ -5406,7 +5415,7 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
                     }
                     if top_cands.len() > limit {
                         top_cands.select_nth_unstable_by(limit - 1, |a, b| {
-                            cmp_opt_i64_nulls_last(a.0, b.0, desc)
+                            cmp_opt_i64_rank(a.0, b.0, desc, legacy_nulls_last)
                         });
                         top_cands.truncate(limit);
                     }
@@ -5460,11 +5469,13 @@ pub(super) fn try_execute_multi_seg_1str_minmax_int_radix(
             };
             if rows.len() > limit {
                 rows.select_nth_unstable_by(limit - 1, |a, b| {
-                    cmp_opt_i64_nulls_last(span_of(a), span_of(b), desc)
+                    cmp_opt_i64_rank(span_of(a), span_of(b), desc, legacy_nulls_last)
                 });
                 rows.truncate(limit);
             }
-            rows.sort_by(|a, b| cmp_opt_i64_nulls_last(span_of(a), span_of(b), desc));
+            rows.sort_by(|a, b| {
+                cmp_opt_i64_rank(span_of(a), span_of(b), desc, legacy_nulls_last)
+            });
         }
         _ => apply_final_rows_topk(&mut rows, top_k),
     }

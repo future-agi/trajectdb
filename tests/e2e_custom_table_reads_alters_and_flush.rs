@@ -153,3 +153,88 @@ fn two_pass_topk_fill_does_not_repeat_group_from_segment_without_json_path() {
         );
     }
 }
+
+/// One flushed segment with 10,000 strings that hold the value 5 and one string, `zz_null`, that
+/// holds only NULL. The strings spread over all 64 partitions of the MIN/MAX group-by.
+fn minmax_radix_null_group_db(label: &str) -> (TestDir, TrajectDb) {
+    use trajectdb::storage::custom_tables::CustomRow;
+
+    let dir = TestDir::new(label);
+    let db = dir.open();
+    db.query("CREATE TABLE t (s String, v Nullable(Int64)) ENGINE = MergeTree ORDER BY s")
+        .expect("create table");
+    let mut rows: Vec<CustomRow> = (0..10_000)
+        .map(|i| {
+            CustomRow::from([
+                ("s".to_string(), JsonValue::String(format!("g{i}"))),
+                ("v".to_string(), JsonValue::Int(5)),
+            ])
+        })
+        .collect();
+    rows.push(CustomRow::from([
+        ("s".to_string(), JsonValue::String("zz_null".into())),
+        ("v".to_string(), JsonValue::Null),
+    ]));
+    db.custom_tables().insert_rows("t", rows).expect("insert rows");
+    db.custom_tables().flush_table("t").expect("flush table");
+    (dir, db)
+}
+
+/// Run a `LIMIT 1` query that the MIN/MAX group-by engine must answer, and return its row.
+fn minmax_radix_single_row(db: &TrajectDb, sql: &str) -> Vec<JsonValue> {
+    use trajectdb::storage::custom_tables::columnar_accel_hits;
+
+    let hits_before = columnar_accel_hits();
+    let mut rows = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    assert!(columnar_accel_hits() > hits_before, "fast path must run: {sql}");
+    assert_eq!(rows.len(), 1, "{sql}");
+    rows.remove(0)
+}
+
+#[test]
+fn minmax_radix_topk_asc_keeps_all_null_group() {
+    let (_dir, db) = minmax_radix_null_group_db("minmax_null_group");
+    for agg in ["min(v)", "max(v)"] {
+        let asc = format!("SELECT s, {agg} FROM t GROUP BY s ORDER BY {agg} ASC LIMIT 1");
+        assert_eq!(
+            minmax_radix_single_row(&db, &asc),
+            vec![JsonValue::String("zz_null".into()), JsonValue::Null],
+            "NULL sorts first in ascending order: {asc}"
+        );
+        let desc = format!("SELECT s, {agg} FROM t GROUP BY s ORDER BY {agg} DESC LIMIT 1");
+        let row = minmax_radix_single_row(&db, &desc);
+        assert_eq!(row[1], JsonValue::Int(5), "NULL sorts last in descending order: {desc}");
+    }
+}
+
+#[test]
+fn minmax_radix_span_topk_asc_keeps_all_null_group() {
+    let (_dir, db) = minmax_radix_null_group_db("minmax_null_span");
+    let sql = |direction: &str| {
+        format!(
+            "SELECT s, date_diff('milliseconds', min(fromUnixTimestamp64Micro(v)), \
+             max(fromUnixTimestamp64Micro(v))) AS d \
+             FROM t GROUP BY s ORDER BY d {direction} LIMIT 1"
+        )
+    };
+    assert_eq!(
+        minmax_radix_single_row(&db, &sql("ASC")),
+        vec![JsonValue::String("zz_null".into()), JsonValue::Null]
+    );
+    let row = minmax_radix_single_row(&db, &sql("DESC"));
+    assert_eq!(row[1], JsonValue::Int(0));
+}
+
+#[test]
+fn minmax_radix_topk_null_order_unchanged_in_replicated_apply() {
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+
+    let (_dir, db) = minmax_radix_null_group_db("minmax_null_apply");
+    let row = with_ct_int_expr_legacy_for_test(true, || {
+        minmax_radix_single_row(
+            &db,
+            "SELECT s, min(v) FROM t GROUP BY s ORDER BY min(v) ASC LIMIT 1",
+        )
+    });
+    assert_eq!(row[1], JsonValue::Int(5));
+}
