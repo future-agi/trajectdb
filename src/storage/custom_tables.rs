@@ -7703,6 +7703,9 @@ struct WalSegmentCommit {
 const DEFAULT_AUTO_FLUSH_WAL_FRAMES: usize = 1024;
 /// Auto-flush threshold in raw WAL bytes (32 MiB to prevent segment fragmentation on wide tables like `traces`).
 const DEFAULT_AUTO_FLUSH_WAL_BYTES: u64 = 32 * 1024 * 1024;
+/// While automatic flushes keep failing, only the first failure and every one whose number is a
+/// multiple of this is logged.
+const AUTO_FLUSH_FAILURE_LOG_INTERVAL: u64 = 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -15998,6 +16001,9 @@ pub struct CustomTableStore {
     catalog_log: super::catalog_log::CatalogLog,
     root_dir: PathBuf,
     memtable_max_rows: AtomicUsize,
+    /// Automatic flushes that failed since the last flush of any table that succeeded. See
+    /// [`Self::note_auto_flush_failure`].
+    auto_flush_failures: AtomicU64,
     compression_profile: AtomicU8,
     block_cache: Arc<CtBlockCache>,
     remote_store: RwLock<Option<Arc<dyn ObjectStore>>>,
@@ -17083,6 +17089,7 @@ impl CustomTableStore {
         Ok(Self {
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(profile)),
             block_cache: Arc::new(CtBlockCache::new(DEFAULT_CTSEG_BLOCK_CACHE_BYTES)),
             remote_store: RwLock::new(None),
@@ -17731,6 +17738,7 @@ impl CustomTableStore {
             catalog_log: super::catalog_log::CatalogLog::new(&root_dir, "tables"),
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(
                 CompressionProfile::Balanced,
             )),
@@ -19863,7 +19871,21 @@ impl CustomTableStore {
                 let Ok(_publish_guard) = self.publish_gate.try_read() else {
                     return Ok(());
                 };
-                self.flush_state_locked(&actual_table, state, true)
+                let Err(err) = self.flush_state_locked(&actual_table, state, true) else {
+                    return Ok(());
+                };
+                // The batch is already in the WAL and visible, so this flush is optional: when it
+                // fails, the rows stay in memory and a later flush writes them. Replicated apply
+                // does this only for I/O and storage errors, which are never recorded as the
+                // result of a log entry. It returns every other kind, so that the recorded result
+                // of an entry does not change.
+                if crate::cluster::apply_level::is_in_replicated_apply_scope()
+                    && !matches!(err, DbError::Io(_) | DbError::Storage(_))
+                {
+                    return Err(err);
+                }
+                self.note_auto_flush_failure(&actual_table, &err);
+                Ok(())
             },
         )?;
         Ok(CustomInsertWithSeq {
@@ -19873,6 +19895,21 @@ impl CustomTableStore {
             seq_range,
             table_uuid,
         })
+    }
+
+    /// Count and log an automatic flush of `table` that failed after its rows were already durable
+    /// in the table WAL. Logs the first failure and then every
+    /// [`AUTO_FLUSH_FAILURE_LOG_INTERVAL`]th one; a flush that succeeds starts the count again.
+    fn note_auto_flush_failure(&self, table: &str, err: &DbError) {
+        let failures = self
+            .auto_flush_failures
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .saturating_add(1);
+        if failures == 1 || failures.is_multiple_of(AUTO_FLUSH_FAILURE_LOG_INTERVAL) {
+            eprintln!(
+                "[trajectdb] WARN: automatic flush of custom table '{table}' failed; its rows are safe in the table WAL and stay in memory until a flush succeeds (automatic flushes failed in a row: {failures}): {err}"
+            );
+        }
     }
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
@@ -41926,6 +41963,7 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
         self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        self.auto_flush_failures.store(0, AtomicOrdering::Relaxed);
         Ok(())
     }
 
@@ -144989,6 +145027,96 @@ mod tests {
         assert!((full_sum - seg_sum).abs() < 1e-9);
         assert!((full_sum - (50.0 + 120.0 + 150.0 + 250.0) * 1.5).abs() < 1e-9);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Store with a table `t` whose manifest cannot be written, because a directory that is not
+    /// empty has its name, and that flushes after every row.
+    fn store_with_unwritable_manifest(dir: &Path) -> CustomTableStore {
+        let store = CustomTableStore::open(dir).unwrap();
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "t",
+                    vec![CustomColDef::new("id", CustomColType::Int64)],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store.set_memtable_max_rows(1);
+        let manifest = manifest_path_in(&store.table_dir("t"));
+        remove_file_if_exists(&manifest).unwrap();
+        fs::create_dir_all(manifest.join("in_the_way")).unwrap();
+        store
+    }
+
+    /// A replicated INSERT whose optional flush meets a local I/O error is applied: its rows are
+    /// in the table WAL and visible. Applying the same entry again skips the stored step and
+    /// returns the same coerced row and sequence range for the views of the table.
+    #[test]
+    fn replicated_insert_hides_node_local_flush_error_and_a_second_pass_skips_the_step() {
+        let dir = temp_test_dir("replicated_flush_error");
+        let store = store_with_unwritable_manifest(&dir);
+        let row = CustomRow::from([("id".into(), JsonValue::Int(7))]);
+        let apply = || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+                store.insert_rows_idempotent_returning_coerced_with_seq_in(
+                    "t",
+                    None,
+                    vec![row.clone()],
+                    None,
+                    true,
+                )
+            })
+        };
+        let first = apply().unwrap();
+        assert_eq!((first.inserted, first.replayed), (1, false));
+        assert_eq!(first.coerced, vec![row.clone()]);
+        assert!(first.seq_range.is_some());
+        assert_eq!(
+            store.auto_flush_failures.load(AtomicOrdering::Relaxed),
+            1,
+            "the flush must have been tried"
+        );
+
+        let second = apply().unwrap();
+        assert_eq!((second.inserted, second.replayed), (0, false));
+        assert_eq!(second.coerced, vec![row.clone()]);
+        assert_eq!(second.seq_range, first.seq_range);
+        assert_eq!(store.scan_rows("t", false).unwrap(), vec![row]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A flush error that is neither an I/O nor a storage error is returned by a replicated
+    /// INSERT and only logged by a direct one. The rows of both are stored.
+    #[test]
+    fn insert_returns_other_flush_errors_only_during_replicated_apply() {
+        let dir = temp_test_dir("other_flush_error");
+        let store = store_with_unwritable_manifest(&dir);
+        // A flush refuses a memtable with purged column data. No column of `t` has this id, so
+        // that the rows can still be read.
+        store
+            .tables
+            .lease("t", false)
+            .unwrap()
+            .edit("t")
+            .unwrap()
+            .shredded_memtable_col_ids
+            .insert(1_000);
+        let row = |id: i64| CustomRow::from([("id".into(), JsonValue::Int(id))]);
+        let replicated = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            store.insert_rows("t", vec![row(1)])
+        });
+        assert!(matches!(replicated, Err(DbError::Corruption(_))), "{replicated:?}");
+        assert_eq!(store.auto_flush_failures.load(AtomicOrdering::Relaxed), 0);
+
+        assert_eq!(store.insert_rows("t", vec![row(2)]).unwrap(), 1);
+        assert_eq!(store.auto_flush_failures.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(store.scan_rows("t", false).unwrap(), vec![row(1), row(2)]);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 

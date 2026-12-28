@@ -1271,3 +1271,130 @@ fn topk_count_min_pass_b_obeys_max_query_memory() {
         .collect();
     assert_top_urls_obey_query_memory(&dir, 4 * 1024 * 1024, 256 * 1024 * 1024, &expected);
 }
+
+/// Put a directory that is not empty where the manifest of `table` belongs, so that every flush
+/// of the table fails after its segment files. Returns the path of the manifest.
+fn block_manifest(custom_tables_dir: &Path, table: &str) -> PathBuf {
+    let manifest = custom_tables_dir.join(table).join("manifest.json");
+    let _ = fs::remove_file(&manifest);
+    fs::create_dir_all(&manifest).expect("create the blocking directory");
+    fs::write(manifest.join("in_the_way"), b"x").expect("write the blocking file");
+    manifest
+}
+
+fn segment_file_count(table_dir: &Path) -> usize {
+    fs::read_dir(table_dir)
+        .expect("list the table directory")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with("seg_") && name.ends_with(".ctseg")
+        })
+        .count()
+}
+
+/// The rows of an INSERT are in the table WAL and visible before the size-triggered flush runs,
+/// so a failure of that flush does not fail the INSERT, and an attached view sees every row
+/// once. An explicit flush still returns the error, and the next INSERT retries the flush.
+#[test]
+fn insert_returns_ok_when_size_triggered_flush_fails() {
+    let dir = TestDir::new("size_flush_fails");
+    let db = dir.open();
+    db.query("CREATE TABLE t (k String, id Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create table");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_t ENGINE = AggregatingMergeTree ORDER BY k AS \
+         SELECT k, countState() AS c FROM t GROUP BY k",
+    )
+    .expect("create view");
+    let counts = |db: &TrajectDb| {
+        ["SELECT count() FROM t", "SELECT countMerge(c) FROM mv_t"]
+            .map(|sql| db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows[0][0].as_u64())
+    };
+    db.custom_tables().set_memtable_max_rows(4);
+    let table_dir = dir.path().join("custom_tables").join("t");
+    let manifest = block_manifest(&dir.path().join("custom_tables"), "t");
+
+    // The flush is due from the fourth row on.
+    for id in 1..=5 {
+        db.query(&format!("INSERT INTO t VALUES ('a', {id})"))
+            .unwrap_or_else(|e| panic!("insert {id}: {e}"));
+    }
+    assert_eq!(counts(&db), [Some(5), Some(5)]);
+    assert!(db.custom_tables().flush_table("t").is_err());
+    assert_eq!(segment_file_count(&table_dir), 0);
+
+    fs::remove_dir_all(&manifest).expect("remove the blocking directory");
+    db.query("INSERT INTO t VALUES ('a', 6)").expect("insert 6");
+    assert!(manifest.is_file());
+    assert!(segment_file_count(&table_dir) >= 1);
+    assert_eq!(counts(&db), [Some(6), Some(6)]);
+
+    drop(db);
+    let db = dir.open();
+    assert_eq!(counts(&db), [Some(6), Some(6)]);
+}
+
+/// On a shard with one voter the proposer applies the entry itself. The INSERT is stored and
+/// acknowledged although the flush after it fails, and the shard goes on applying entries.
+#[test]
+fn single_voter_shard_insert_is_acked_when_auto_flush_fails() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use trajectdb::cluster::multi_raft::{MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig};
+    use trajectdb::cluster::raft::RaftRole;
+
+    let dir = TestDir::new("single_voter_flush_fails");
+    let db_dir = dir.path().join("db");
+    let mut cfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.path().join("node"));
+    cfg.heartbeat_ms = 35;
+    cfg.election_timeout_ms = 260;
+    let node = MultiRaftClusterNode::spawn(cfg).expect("spawn node");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open database"));
+    node.add_shard(0, HashMap::new(), db.clone(), None)
+        .expect("add shard 0");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !node
+        .shard_status(0)
+        .is_ok_and(|st| st.role == RaftRole::Leader)
+    {
+        assert!(Instant::now() < deadline, "shard 0 elected no leader");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let group = node.shard_group(0).expect("shard 0");
+    let propose = |cmd: MultiRaftCmd| {
+        let (index, term, _) = group
+            .propose_cmd_local(cmd, None)
+            .expect("propose")
+            .expect("shard 0 leads");
+        group
+            .wait_for_commit(index, term, 1, Duration::from_secs(10))
+            .expect("commit");
+    };
+    propose(MultiRaftCmd::execute_ddl(
+        0,
+        "CREATE TABLE ev (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+        None,
+    ));
+    db.custom_tables().set_memtable_max_rows(1);
+    block_manifest(&db_dir.join("custom_tables"), "ev");
+
+    for id in 1..=2u64 {
+        propose(MultiRaftCmd::insert_custom_rows(
+            0,
+            "ev".into(),
+            format!("[{{\"id\":{id}}}]"),
+            None,
+        ));
+        let rows = db.query("SELECT count() FROM ev").expect("count").rows;
+        assert_eq!(rows[0][0].as_u64(), Some(id));
+        assert!(!db.is_multi_raft_apply_halted());
+    }
+    assert!(
+        db.custom_tables().flush_table("ev").is_err(),
+        "the flush of this table must still fail"
+    );
+    node.stop();
+}
