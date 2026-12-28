@@ -4958,6 +4958,93 @@ fn custom_table_compaction_reports_json(
     )
 }
 
+/// Returns `true` when plain `VACUUM` or `SYSTEM COMPACT` runs inside a Multi-Raft log entry at
+/// [`crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS`] or above, where a node-local
+/// custom-table compaction fault must halt apply as [`DbError::Storage`] instead of being recorded
+/// as a client `InvalidArgument` error.
+fn compaction_node_fault_halts_in_current_entry() -> bool {
+    crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS,
+        )
+}
+
+/// Errors from custom-table compaction that can occur deterministically on every replica (such as
+/// an invalid stored TTL or an unreadable block), so plain `VACUUM` and `SYSTEM COMPACT` keep
+/// collecting them into `InvalidArgument` instead of halting every replica.
+pub(crate) fn is_compaction_non_halting_error(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::InvalidArgument(_)
+            | DbError::QueryParse(_)
+            | DbError::QueryExec(_)
+            | DbError::NotFound(_)
+            | DbError::PermissionDenied(_)
+            | DbError::PayloadTooLarge(_)
+            // Inside a Multi-Raft log entry, query memory limits are disabled, so
+            // `ResourceExhausted` during compaction comes only from deterministic evaluation of a
+            // stored TTL condition; `StorageFull`, `Io`, and `Storage` remain halting.
+            | DbError::ResourceExhausted(_)
+            | DbError::Json(_)
+            | DbError::Codec(_)
+            | DbError::Corruption(_)
+    )
+}
+
+struct CustomTablesCompactionPass {
+    compacted: i64,
+    reports: Vec<crate::storage::custom_tables::CustomTableCompactionReport>,
+    errors: Vec<String>,
+}
+
+fn compact_all_custom_tables(
+    db: &TrajectDb,
+    stmt_name: &str,
+    halt_on_node_fault: bool,
+) -> Result<CustomTablesCompactionPass> {
+    let mut compacted = 0i64;
+    let mut errors: Vec<String> = Vec::new();
+    let mut reports = Vec::new();
+    let tables = if halt_on_node_fault {
+        db.ensure_writable()?;
+        db.custom_tables().list_tables().map_err(|e| {
+            if is_compaction_non_halting_error(&e) {
+                e
+            } else {
+                DbError::Storage(format!(
+                    "{stmt_name} failed to compact custom table(s): {e}"
+                ))
+            }
+        })?
+    } else {
+        db.custom_tables().list_tables().unwrap_or_default()
+    };
+    for ct in tables {
+        match db.custom_tables().compact_table(&ct.name) {
+            Ok(rep) => {
+                compacted += 1;
+                reports.push(rep);
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e}", ct.name));
+                if halt_on_node_fault && !is_compaction_non_halting_error(&e) {
+                    db.bump_data_generation();
+                    let _ = db.mv_catalog().flush();
+                    return Err(DbError::Storage(format!(
+                        "{stmt_name} failed to compact custom table(s): {}",
+                        errors.join("; ")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(CustomTablesCompactionPass {
+        compacted,
+        reports,
+        errors,
+    })
+}
+
 /// Enforce statement-level RBAC (`can_admin`/`is_superuser` for DCL/DDL/COPY/admin ops,
 /// target WRITE for DML/table mutations) whenever executing under an explicit RBAC role.
 /// Prevents any tenant/analyst key from self-granting superuser, creating policies, or writing data!
@@ -18834,34 +18921,32 @@ fn execute_statement_inner_body(
             })
         }
         Statement::Vacuum => {
-            let mut res = db.vacuum()?;
-            let mut custom_compacted = 0i64;
-            let mut compact_errors: Vec<String> = Vec::new();
-            let mut custom_reports = Vec::new();
-            for ct in db.custom_tables().list_tables().unwrap_or_default() {
-                match db.custom_tables().compact_table(&ct.name) {
-                    Ok(rep) => {
-                        custom_compacted += 1;
-                        custom_reports.push(rep);
-                    }
-                    Err(e) => compact_errors.push(format!("{}: {e}", ct.name)),
-                }
-            }
+            let halt_on_node_fault = compaction_node_fault_halts_in_current_entry();
+            let (mut res, custom_pass) = if halt_on_node_fault {
+                let custom_pass = compact_all_custom_tables(db, "VACUUM", true)?;
+                db.bump_data_generation();
+                let res = db.vacuum()?;
+                (res, custom_pass)
+            } else {
+                let res = db.vacuum()?;
+                let custom_pass = compact_all_custom_tables(db, "VACUUM", false)?;
+                (res, custom_pass)
+            };
             if let JsonValue::Object(fields) = &mut res {
                 fields.insert(
                     "custom_tables".into(),
-                    custom_table_compaction_reports_json(&custom_reports),
+                    custom_table_compaction_reports_json(&custom_pass.reports),
                 );
             }
             // Compaction can drop TTL-expired rows. Invalidate cached SELECTs as
             // VACUUM TABLE does, also when another table failed.
             db.bump_data_generation();
             let _ = db.mv_catalog().flush();
-            if !compact_errors.is_empty() {
+            if !custom_pass.errors.is_empty() {
                 return Err(DbError::InvalidArgument(format!(
                     "{}{}",
                     crate::error::VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX,
-                    compact_errors.join("; ")
+                    custom_pass.errors.join("; ")
                 )));
             }
             Ok(QueryResult {
@@ -18874,7 +18959,7 @@ fn execute_statement_inner_body(
                 rows: vec![vec![
                     res.get("segments_compacted")
                         .cloned()
-                        .unwrap_or(JsonValue::Int(custom_compacted)),
+                        .unwrap_or(JsonValue::Int(custom_pass.compacted)),
                     res.get("eval_ssts_compacted").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("indexes_rebuilt").cloned().unwrap_or(JsonValue::Bool(false)),
                     res.get("merkle_reclaim").cloned().unwrap_or(JsonValue::Null),
@@ -19344,33 +19429,34 @@ fn execute_statement_inner_body(
                             compacted = segs as i64;
                         }
                     } else {
-                        let (segs, _) = db.compact()?;
-                        compacted += segs as i64;
-                        let mut compact_errors: Vec<String> = Vec::new();
-                        let mut reports = Vec::new();
-                        for ct in db.custom_tables().list_tables().unwrap_or_default() {
-                            match db.custom_tables().compact_table(&ct.name) {
-                                Ok(rep) => {
-                                    compacted += 1;
-                                    reports.push(rep);
-                                }
-                                Err(e) => compact_errors.push(format!("{}: {e}", ct.name)),
-                            }
-                        }
+                        let halt_on_node_fault = compaction_node_fault_halts_in_current_entry();
+                        let (segs, custom_pass) = if halt_on_node_fault {
+                            let custom_pass =
+                                compact_all_custom_tables(db, "SYSTEM COMPACT", true)?;
+                            db.bump_data_generation();
+                            let (segs, _) = db.compact()?;
+                            (segs, custom_pass)
+                        } else {
+                            let (segs, _) = db.compact()?;
+                            let custom_pass =
+                                compact_all_custom_tables(db, "SYSTEM COMPACT", false)?;
+                            (segs, custom_pass)
+                        };
+                        compacted += segs as i64 + custom_pass.compacted;
                         // As above, also when another table failed.
                         db.bump_data_generation();
-                        if !compact_errors.is_empty() {
+                        if !custom_pass.errors.is_empty() {
                             let _ = db.mv_catalog().flush();
                             return Err(DbError::InvalidArgument(format!(
                                 "{}{}",
                                 crate::error::SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX,
-                                compact_errors.join("; ")
+                                custom_pass.errors.join("; ")
                             )));
                         }
                         let mut m = BTreeMap::new();
                         m.insert(
                             "custom_tables".to_string(),
-                            custom_table_compaction_reports_json(&reports),
+                            custom_table_compaction_reports_json(&custom_pass.reports),
                         );
                         custom_report = Some(JsonValue::Object(m));
                     }

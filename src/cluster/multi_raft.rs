@@ -65964,6 +65964,595 @@ mod tests {
         Ok(())
     }
 
+    fn count_span_segments(db_dir: &std::path::Path) -> usize {
+        let seg_dir = db_dir.join("segments");
+        fs::read_dir(seg_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+            .count()
+    }
+
+    fn ingest_unflushed_span(db: &TrajectDb) -> Result<()> {
+        let now_ns = now_unix_nanos();
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "u_compact_fault".into(),
+            model: "gpt-4o".into(),
+            name: "mem_only_span".into(),
+            start_ns: now_ns,
+            end_ns: now_ns + 1_000,
+            ..Span::default()
+        })?;
+        Ok(())
+    }
+
+    fn setup_ev_table_and_unflushed_span(
+        db: &TrajectDb,
+        db_dir: &std::path::Path,
+        inject_manifest_dir_fault: bool,
+    ) -> Result<std::path::PathBuf> {
+        let now_secs = (now_unix_nanos() / 1_000_000_000) as i64;
+        let old_ts = now_secs - 5 * 86_400;
+        db.query(
+            "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+             TTL ts + INTERVAL 1 DAY",
+        )?;
+        db.query(&format!("INSERT INTO ev VALUES (1, {old_ts}), (2, {now_secs})"))?;
+        ingest_unflushed_span(db)?;
+        let manifest_path = db_dir.join("custom_tables").join("ev").join("manifest.json");
+        if inject_manifest_dir_fault {
+            if manifest_path.is_file() {
+                fs::remove_file(&manifest_path)?;
+            } else if manifest_path.is_dir() {
+                fs::remove_dir_all(&manifest_path)?;
+            }
+            fs::create_dir_all(&manifest_path)?;
+            fs::write(manifest_path.join("blocker"), b"fault")?;
+        }
+        Ok(manifest_path)
+    }
+
+    fn ev_table_ids(db: &TrajectDb) -> Result<Vec<i64>> {
+        let mut ids: Vec<i64> = db
+            .custom_tables()
+            .scan_rows("ev", false)?
+            .iter()
+            .filter_map(|r| r.get("id").and_then(|v| v.as_i64()))
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn compaction_entry_for_level(
+        index: u64,
+        level: u32,
+        stmt: &str,
+        via_http: bool,
+        stamp_ns: u64,
+    ) -> RaftLogEntry {
+        let mut value = if via_http {
+            let body = format!(r#"{{"query":"{stmt}"}}"#);
+            let admin = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: true,
+                auth_method: "open_dev".into(),
+            };
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin),
+            }
+            .to_json()
+        } else {
+            MultiRaftCmd::execute_ddl(1, stmt.into(), None).to_json()
+        };
+        if let JsonValue::Object(fields) = &mut value {
+            fields.insert(
+                "op".into(),
+                JsonValue::String(
+                    if via_http {
+                        APPLY_LOCAL_HTTP_WRITE_AT_OP
+                    } else {
+                        EXECUTE_DDL_AT_OP
+                    }
+                    .into(),
+                ),
+            );
+            fields.insert("purge_floor_ns".into(), JsonValue::Int(stamp_ns as i64));
+            fields.insert(
+                crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                JsonValue::Int(level as i64),
+            );
+        }
+        RaftLogEntry {
+            index,
+            term: 1,
+            command: value.to_canonical_string().into_bytes(),
+        }
+    }
+
+    /// At apply level 3, plain `VACUUM` and `SYSTEM COMPACT` (typed or via `POST /api/v1/query`,
+    /// on both proposer and follower) halt with `DbError::Storage` before flushing spans when a
+    /// custom table hits a node-local disk fault. Once the fault clears, re-applying the same
+    /// entry compacts `ev` down to id 2 and writes the span segment.
+    #[test]
+    fn plain_compaction_node_fault_halts_at_level_3_and_retries_cleanly() -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        for stmt in ["VACUUM", "SYSTEM COMPACT"] {
+            for via_http in [false, true] {
+                for is_proposer in [true, false] {
+                    let dir = temp_dir("compact_node_fault_l3");
+                    let group = purge_test_group(&dir)?;
+                    let db_dir = dir.join("db");
+                    let manifest_path =
+                        setup_ev_table_and_unflushed_span(&group.db, &db_dir, true)?;
+                    assert_eq!(count_span_segments(&db_dir), 0);
+                    assert_eq!(ev_table_ids(&group.db)?, vec![1, 2]);
+
+                    let entry = compaction_entry_for_level(
+                        1,
+                        crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS,
+                        stmt,
+                        via_http,
+                        stamp_ns,
+                    );
+                    let Err(err) = group.apply_single_entry(&entry, is_proposer) else {
+                        panic!(
+                            "{stmt} via_http={via_http} proposer={is_proposer}: level-3 node-local custom-table fault must halt apply"
+                        );
+                    };
+                    assert!(
+                        matches!(err, DbError::Storage(ref m) if m.contains(stmt) && m.contains("ev")),
+                        "{stmt} via_http={via_http} proposer={is_proposer}: expected Storage error, got {err:?}"
+                    );
+                    assert_eq!(
+                        ev_table_ids(&group.db)?,
+                        vec![1, 2],
+                        "{stmt} via_http={via_http} proposer={is_proposer}: ev must still hold both rows"
+                    );
+                    assert_eq!(
+                        count_span_segments(&db_dir),
+                        0,
+                        "{stmt} via_http={via_http} proposer={is_proposer}: database pass must not run before node fault returns"
+                    );
+
+                    // Clear the manifest-directory fault and retry the exact same entry.
+                    fs::remove_dir_all(&manifest_path)?;
+                    let outcome = group.apply_single_entry(&entry, is_proposer)?;
+                    assert!(
+                        outcome.apply_error.is_none(),
+                        "{stmt} via_http={via_http} proposer={is_proposer}: retry failed: {:?}",
+                        outcome.apply_error
+                    );
+                    if via_http && is_proposer {
+                        let (status, _) = outcome
+                            .http_response
+                            .as_ref()
+                            .expect("proposer HTTP response");
+                        assert_eq!(*status, 200);
+                    }
+                    assert_eq!(
+                        ev_table_ids(&group.db)?,
+                        vec![2],
+                        "{stmt} via_http={via_http} proposer={is_proposer}: retry must expire row 1 and keep row 2"
+                    );
+                    assert!(
+                        count_span_segments(&db_dir) >= 1,
+                        "{stmt} via_http={via_http} proposer={is_proposer}: retry must flush span segment"
+                    );
+
+                    drop(group);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At apply level 3, a custom table that fails only with a deterministic `InvalidArgument`
+    /// (such as an invalid stored TTL) must NOT halt apply: the database pass still writes the
+    /// span segment and the error is recorded as a client error.
+    #[test]
+    fn plain_compaction_invalid_stored_ttl_records_and_writes_segment_at_level_3() -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        let old_ts = (stamp_ns / 1_000_000_000) as i64 - 5 * 86_400;
+        for stmt in ["VACUUM", "SYSTEM COMPACT"] {
+            for via_http in [false, true] {
+                for is_proposer in [true, false] {
+                    let dir = temp_dir("compact_bad_ttl_l3");
+                    let db_dir = dir.join("db");
+                    {
+                        let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+                        db.query(
+                            "CREATE TABLE a_broken (id Int64, ts Int64) ENGINE = MergeTree \
+                             ORDER BY id TTL ts + INTERVAL 30 DAY DELETE",
+                        )?;
+                        db.query(&format!("INSERT INTO a_broken VALUES (1, {old_ts})"))?;
+                    }
+                    let cat_path = db_dir.join("custom_tables").join("catalog.json");
+                    let raw = fs::read_to_string(&cat_path)?;
+                    let patched = raw.replace(
+                        "ts + INTERVAL 30 DAY DELETE",
+                        "ts + INTERVAL 1 DAY TO VOLUME 'cold'",
+                    );
+                    assert_ne!(raw, patched, "expected catalog.json to hold stored TTL");
+                    fs::write(&cat_path, patched)?;
+
+                    let group = purge_test_group(&dir)?;
+                    ingest_unflushed_span(&group.db)?;
+                    assert_eq!(count_span_segments(&db_dir), 0);
+
+                    let entry = compaction_entry_for_level(
+                        1,
+                        crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS,
+                        stmt,
+                        via_http,
+                        stamp_ns,
+                    );
+                    let outcome = group.apply_single_entry(&entry, is_proposer)?;
+                    if via_http {
+                        assert!(outcome.apply_error.is_none());
+                        if is_proposer {
+                            let (status, body) = outcome
+                                .http_response
+                                .as_ref()
+                                .expect("proposer HTTP response");
+                            assert_eq!(
+                                *status,
+                                400,
+                                "{stmt}: body={}",
+                                String::from_utf8_lossy(body)
+                            );
+                        }
+                    } else {
+                        assert!(
+                            matches!(
+                                outcome.apply_error,
+                                Some(AppliedEntryError::InvalidArgument(ref m))
+                                    if m.contains(stmt) && m.contains("a_broken")
+                            ),
+                            "{stmt} proposer={is_proposer}: expected recorded InvalidArgument, got {:?}",
+                            outcome.apply_error
+                        );
+                    }
+                    assert!(
+                        count_span_segments(&db_dir) >= 1,
+                        "{stmt} via_http={via_http} proposer={is_proposer}: database pass must still write span segment"
+                    );
+
+                    drop(group);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At apply level 3, a custom table whose stored TTL expression hits
+    /// `DbError::ResourceExhausted` (such as an oversized `range(n)` allocation) must NOT halt
+    /// Multi-Raft apply on either the leader or a follower: the error is recorded as
+    /// `InvalidArgument`, the database pass still writes the span segment, and a subsequent
+    /// `ALTER TABLE ev MODIFY TTL` applies cleanly.
+    #[test]
+    fn plain_compaction_ttl_resource_exhausted_records_and_allows_alter_ttl_at_level_3(
+    ) -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        let old_ts = (stamp_ns / 1_000_000_000) as i64 - 5 * 86_400;
+        let level = crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS;
+        for is_proposer in [true, false] {
+            let dir = temp_dir("compact_ttl_res_l3");
+            let group = purge_test_group(&dir)?;
+            let db_dir = dir.join("db");
+            group.db.query(
+                "CREATE TABLE ev (id Int64, ts Int64, n Int64) ENGINE = MergeTree ORDER BY id \
+                 TTL ts + INTERVAL 1 DAY DELETE WHERE length(range(n)) > 5",
+            )?;
+            group.db.query(&format!(
+                "INSERT INTO ev VALUES (1, {old_ts}, 9223372036854775807)"
+            ))?;
+            ingest_unflushed_span(&group.db)?;
+            assert_eq!(count_span_segments(&db_dir), 0);
+
+            let vacuum_entry = compaction_entry_for_level(1, level, "VACUUM", false, stamp_ns);
+            let outcome = group.apply_single_entry(&vacuum_entry, is_proposer)?;
+            assert!(
+                !group.db.is_multi_raft_apply_halted(),
+                "proposer={is_proposer}: TTL ResourceExhausted must not halt apply"
+            );
+            assert!(
+                matches!(
+                    outcome.apply_error,
+                    Some(AppliedEntryError::InvalidArgument(ref m))
+                        if m.contains("VACUUM") && m.contains("ev") && m.contains("range()")
+                ),
+                "proposer={is_proposer}: expected recorded InvalidArgument from range(), got {:?}",
+                outcome.apply_error
+            );
+            assert!(
+                count_span_segments(&db_dir) >= 1,
+                "proposer={is_proposer}: database pass must still write span segment"
+            );
+            assert_eq!(ev_table_ids(&group.db)?, vec![1]);
+
+            let alter_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE ev MODIFY TTL ts + INTERVAL 1 DAY DELETE".into(),
+                    None,
+                )
+                .to_log_bytes(level),
+            };
+            let alter_outcome = group.apply_single_entry(&alter_entry, is_proposer)?;
+            assert!(
+                alter_outcome.apply_error.is_none(),
+                "proposer={is_proposer}: ALTER TABLE ev MODIFY TTL must apply cleanly, got {:?}",
+                alter_outcome.apply_error
+            );
+
+            let follow_up_vacuum = compaction_entry_for_level(3, level, "VACUUM", false, stamp_ns);
+            let follow_up_outcome = group.apply_single_entry(&follow_up_vacuum, is_proposer)?;
+            assert!(
+                follow_up_outcome.apply_error.is_none(),
+                "proposer={is_proposer}: follow-up VACUUM after MODIFY TTL must succeed, got {:?}",
+                follow_up_outcome.apply_error
+            );
+            assert_eq!(
+                ev_table_ids(&group.db)?,
+                Vec::<i64>::new(),
+                "proposer={is_proposer}: modified TTL must expire the old row on follow-up VACUUM"
+            );
+
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Below apply level 3 (levels 1 and 2), plain `VACUUM` and `SYSTEM COMPACT` keep `v1.13.2`
+    /// behavior: a custom-table manifest-directory fault is recorded as a client error and `ev`
+    /// retains both rows.
+    #[test]
+    fn plain_compaction_node_fault_records_below_level_3() -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        for level in [1u32, 2u32] {
+            for stmt in ["VACUUM", "SYSTEM COMPACT"] {
+                for via_http in [false, true] {
+                    for is_proposer in [true, false] {
+                        let dir = temp_dir(&format!("compact_node_fault_l{level}"));
+                        let group = purge_test_group(&dir)?;
+                        let db_dir = dir.join("db");
+                        let _manifest =
+                            setup_ev_table_and_unflushed_span(&group.db, &db_dir, true)?;
+
+                        let entry =
+                            compaction_entry_for_level(1, level, stmt, via_http, stamp_ns);
+                        let outcome = group.apply_single_entry(&entry, is_proposer)?;
+                        if via_http {
+                            assert!(outcome.apply_error.is_none());
+                            if is_proposer {
+                                let (status, _) = outcome
+                                    .http_response
+                                    .as_ref()
+                                    .expect("proposer HTTP response");
+                                assert_eq!(*status, 400);
+                            }
+                        } else {
+                            assert!(
+                                matches!(
+                                    outcome.apply_error,
+                                    Some(AppliedEntryError::InvalidArgument(ref m))
+                                        if m.contains(stmt) && m.contains("ev")
+                                ),
+                                "level {level} {stmt} proposer={is_proposer}: got {:?}",
+                                outcome.apply_error
+                            );
+                        }
+                        assert_eq!(
+                            ev_table_ids(&group.db)?,
+                            vec![1, 2],
+                            "level {level} {stmt} via_http={via_http} proposer={is_proposer}: ev keeps both rows"
+                        );
+
+                        drop(group);
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+        // Outside a cluster log entry (`current_raft_apply_entry()` is `None`), plain `VACUUM` and
+        // `SYSTEM COMPACT` keep single-node `v1.13.2` behavior even though
+        // `apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS)` is `true` outside a scope.
+        for stmt in ["VACUUM", "SYSTEM COMPACT"] {
+            let dir = temp_dir("compact_node_fault_direct");
+            let db_dir = dir.join("db");
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            let _manifest = setup_ev_table_and_unflushed_span(&db, &db_dir, true)?;
+            let err = db
+                .query(stmt)
+                .expect_err("direct statement with manifest fault must still return error");
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains(stmt) && m.contains("ev")),
+                "direct {stmt}: expected InvalidArgument outside cluster entry, got {err:?}"
+            );
+            assert_eq!(ev_table_ids(&db)?, vec![1, 2]);
+            assert!(count_span_segments(&db_dir) >= 1);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Verify the non-halting vs halting error-variant classification matches the specification:
+        // deterministic client, codec, and corruption errors never halt; node-local errors do.
+        for non_halting in [
+            DbError::InvalidArgument("x".into()),
+            DbError::QueryParse("x".into()),
+            DbError::QueryExec("x".into()),
+            DbError::NotFound("x".into()),
+            DbError::PermissionDenied("x".into()),
+            DbError::PayloadTooLarge("x".into()),
+            DbError::ResourceExhausted("mem".into()),
+            DbError::Json("x".into()),
+            DbError::Codec("x".into()),
+            DbError::Corruption("x".into()),
+        ] {
+            assert!(
+                crate::query::executor::is_compaction_non_halting_error(&non_halting),
+                "expected non-halting for {non_halting:?}"
+            );
+        }
+        for halting in [
+            DbError::Io(std::io::Error::other("disk")),
+            DbError::Storage("disk".into()),
+            DbError::StorageFull("enospc".into()),
+            DbError::LockPoisoned("poison".into()),
+            DbError::Timeout("timeout".into()),
+            DbError::QueryCancelled("cancel".into()),
+            DbError::Http("http".into()),
+            DbError::unavailable("io_fault", 1000, false, "latched"),
+        ] {
+            assert!(
+                !crate::query::executor::is_compaction_non_halting_error(&halting),
+                "expected halting for {halting:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A migration running `CREATE TABLE m` then `VACUUM` through
+    /// `POST /api/v1/admin/migrations/record` halts apply at level 3 on a node-local custom-table
+    /// fault (without rolling back `m` or flushing spans, and succeeds once the fault clears), and
+    /// records the failure (rolling back `m`) below level 3.
+    #[test]
+    fn migration_vacuum_node_fault_halts_at_level_3_and_records_below() -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        let body = migration_json_body(
+            "v_vacuum_node_fault",
+            "statements",
+            &[
+                "CREATE TABLE m (id Int64) ENGINE = MergeTree ORDER BY id",
+                "VACUUM",
+            ],
+        );
+        for level in [
+            1u32,
+            2u32,
+            crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS,
+        ] {
+            for is_proposer in [true, false] {
+                let dir = temp_dir(&format!("mig_vacuum_fault_l{level}"));
+                let group = purge_test_group(&dir)?;
+                let db_dir = dir.join("db");
+                let manifest_path =
+                    setup_ev_table_and_unflushed_span(&group.db, &db_dir, true)?;
+
+                let cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/record",
+                    body.as_bytes(),
+                );
+                let mut value = cmd.to_json();
+                if let JsonValue::Object(fields) = &mut value {
+                    fields.insert("purge_floor_ns".into(), JsonValue::Int(stamp_ns as i64));
+                    fields.insert(
+                        crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                        JsonValue::Int(level as i64),
+                    );
+                }
+                let entry = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: value.to_canonical_string().into_bytes(),
+                };
+
+                if level >= crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS {
+                    let Err(err) = group.apply_single_entry(&entry, is_proposer) else {
+                        panic!(
+                            "level {level} proposer={is_proposer}: level-3 migration VACUUM node fault must halt apply"
+                        );
+                    };
+                    assert!(
+                        matches!(err, DbError::Storage(_)),
+                        "level {level} proposer={is_proposer}: expected Storage error, got {err:?}"
+                    );
+                    assert_eq!(ev_table_ids(&group.db)?, vec![1, 2]);
+                    assert_eq!(count_span_segments(&db_dir), 0);
+                    assert!(
+                        group
+                            .db
+                            .custom_tables()
+                            .list_tables()?
+                            .iter()
+                            .any(|t| t.name == "m"),
+                        "level {level} proposer={is_proposer}: halting migration must not drop table m"
+                    );
+
+                    fs::remove_dir_all(&manifest_path)?;
+                    let outcome = group.apply_single_entry(&entry, is_proposer)?;
+                    assert!(outcome.apply_error.is_none());
+                    if is_proposer {
+                        let (status, resp_body) = outcome
+                            .http_response
+                            .as_ref()
+                            .expect("proposer HTTP response");
+                        assert_eq!(
+                            *status,
+                            200,
+                            "retry status expected 200, body={}",
+                            String::from_utf8_lossy(resp_body)
+                        );
+                    }
+                    assert!(
+                        group
+                            .db
+                            .custom_tables()
+                            .list_tables()?
+                            .iter()
+                            .any(|t| t.name == "m")
+                    );
+                    assert_eq!(ev_table_ids(&group.db)?, vec![2]);
+                    assert!(count_span_segments(&db_dir) >= 1);
+                } else {
+                    let outcome = group.apply_single_entry(&entry, is_proposer)?;
+                    assert!(outcome.apply_error.is_none());
+                    if is_proposer {
+                        let (status, _) = outcome
+                            .http_response
+                            .as_ref()
+                            .expect("proposer HTTP response");
+                        assert_eq!(*status, 400);
+                    }
+                    assert_eq!(ev_table_ids(&group.db)?, vec![1, 2]);
+                    assert!(
+                        !group
+                            .db
+                            .custom_tables()
+                            .list_tables()?
+                            .iter()
+                            .any(|t| t.name == "m"),
+                        "level {level} proposer={is_proposer}: recorded failure must roll back table m"
+                    );
+                }
+
+                drop(group);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
     /// Replayed HTTP SQL that starts with `APPLY` (after leading comments, any case) is parsed
     /// as a possible stamped statement, like `OPTIMIZE`, `VACUUM` and `SYSTEM`; inserts are not.
     #[test]

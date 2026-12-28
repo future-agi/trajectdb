@@ -1182,6 +1182,13 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which plain `VACUUM` and `SYSTEM COMPACT` inside a Multi-Raft log entry compact
+/// custom tables before the database-wide pass and halt apply with
+/// [`crate::error::DbError::Storage`] on a node-local custom-table failure instead of recording a
+/// client `InvalidArgument` error. Below this level (levels 1 and 2) and outside a cluster log
+/// entry, both statements keep the `v1.13.2` order and error behavior.
+pub const LEVEL_COMPACTION_NODE_FAULT_HALTS: u32 = 3;
+
 /// First level at which Multi-Raft apply matches row-level security policies stored under a
 /// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
 /// when reading the built-in table or a linked table, records replicated row-policy read refusals
@@ -5278,5 +5285,22 @@ mod tests {
                 Some(ENTRY_TIME)
             );
         }
+    }
+
+    #[test]
+    fn compaction_node_fault_halts_gate_uses_level_3() {
+        assert_eq!(LEVEL_COMPACTION_NODE_FAULT_HALTS, 3);
+        const { assert!(LEVEL_COMPACTION_NODE_FAULT_HALTS <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+        for legacy_lvl in [1u32, LEVEL_COMPACTION_NODE_FAULT_HALTS - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+                let _level = ApplyLevelScope::enter(legacy_lvl);
+                assert!(!apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _level = ApplyLevelScope::enter(LEVEL_COMPACTION_NODE_FAULT_HALTS);
+            assert!(apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+        });
     }
 }

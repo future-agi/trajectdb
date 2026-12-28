@@ -556,6 +556,200 @@ fn test_multiraft_halted_follower_auto_snapshot_repair_and_leader_takeover() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// At apply level 3, a follower whose `custom_tables/ev/manifest.json` fails to write during a
+/// replicated plain `VACUUM` halts below the `VACUUM` entry while keeping both rows, then
+/// automatically converges via leader-initiated snapshot repair without manual intervention so
+/// all three replicas hold only the surviving row (`id = 2`).
+#[test]
+fn test_multiraft_level3_vacuum_custom_table_node_fault_halts_and_auto_repairs() {
+    let dir = make_temp_dir("level3_vacuum_node_fault");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    let mut db_dirs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_dir = dir.join(format!("db_n{}_s0", node.node_id()));
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open db"));
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+        db_dirs.push(db_dir);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let adopt_deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes
+        .iter()
+        .all(|n| n.shard_status(0).is_ok_and(|s| s.apply_level >= 3))
+    {
+        assert!(
+            Instant::now() < adopt_deadline,
+            "timed out waiting for shard 0 to adopt apply level 3: {:?}",
+            nodes
+                .iter()
+                .map(|n| n.shard_status(0))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix clock")
+        .as_secs() as i64;
+    let old_ts = now_secs - 5 * 86_400;
+
+    let (create_idx, create_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+                 TTL ts + INTERVAL 1 DAY"
+                    .into(),
+                None,
+            ),
+            None,
+        )
+        .expect("propose create ev")
+        .expect("leader create ev");
+    leader_group
+        .wait_for_commit(create_idx, create_term, 1, Duration::from_secs(5))
+        .expect("commit create ev");
+
+    let (ins_idx, ins_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                format!("INSERT INTO ev VALUES (1, {old_ts}), (2, {now_secs})"),
+                None,
+            ),
+            None,
+        )
+        .expect("propose insert ev")
+        .expect("leader insert ev");
+    leader_group
+        .wait_for_commit(ins_idx, ins_term, 1, Duration::from_secs(5))
+        .expect("commit insert ev");
+
+    let apply_deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|n| n.shard_status(0).is_ok_and(|s| s.last_applied >= ins_idx))
+    {
+        assert!(Instant::now() < apply_deadline, "replicas did not apply insert");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(query_count(db, "ev"), 2, "node {i} must start with 2 rows");
+    }
+
+    // Replace follower f2's `custom_tables/ev/manifest.json` with a non-empty directory so every
+    // manifest write for `ev` fails on f2 only.
+    let f2_manifest = db_dirs[f2_idx]
+        .join("custom_tables")
+        .join("ev")
+        .join("manifest.json");
+    if f2_manifest.is_file() {
+        std::fs::remove_file(&f2_manifest).expect("remove f2 manifest file");
+    } else if f2_manifest.is_dir() {
+        std::fs::remove_dir_all(&f2_manifest).expect("remove existing f2 manifest dir");
+    }
+    std::fs::create_dir_all(&f2_manifest).expect("create blocking manifest dir on f2");
+    std::fs::write(f2_manifest.join("blocker"), b"fault").expect("write blocker file");
+
+    let (vac_idx, vac_term, _) = leader_group
+        .propose_cmd_local(MultiRaftCmd::execute_ddl(0, "VACUUM".into(), None), None)
+        .expect("propose VACUUM")
+        .expect("leader VACUUM");
+    leader_group
+        .wait_for_commit(vac_idx, vac_term, 1, Duration::from_secs(5))
+        .expect("commit VACUUM");
+
+    // Verify f2 halts below the VACUUM entry with both rows intact while healthy replicas hold 1.
+    let halt_deadline = Instant::now() + Duration::from_secs(3);
+    while !dbs[f2_idx].is_multi_raft_apply_halted() {
+        assert!(
+            Instant::now() < halt_deadline,
+            "f2 did not halt on custom-table manifest fault during level-3 VACUUM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(nodes[f2_idx].shard_status(0).unwrap().last_applied < vac_idx);
+    assert_eq!(
+        query_count(&dbs[f2_idx], "ev"),
+        2,
+        "halted follower f2 must still hold 2 rows"
+    );
+    assert_eq!(query_count(&dbs[leader_idx], "ev"), 1);
+    let f1_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < vac_idx {
+        assert!(Instant::now() < f1_deadline, "f1 did not apply VACUUM");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(query_count(&dbs[f1_idx], "ev"), 1);
+
+    // Without manual repair, the healthy leader automatically compacts and streams a repair
+    // snapshot to f2 so all three replicas converge to 1 row (`id = 2`).
+    let repair_deadline = Instant::now() + Duration::from_secs(20);
+    while nodes[f2_idx].shard_status(0).unwrap().last_applied < vac_idx
+        || dbs[f2_idx].is_multi_raft_apply_halted()
+    {
+        assert!(
+            Instant::now() < repair_deadline,
+            "halted follower f2 did not automatically recover via snapshot repair (status={:?}, halted={})",
+            nodes[f2_idx].shard_status(0),
+            dbs[f2_idx].is_multi_raft_apply_halted()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let readyz_recovered = trajectdb::server::routes::handle_request(
+        &dbs[f2_idx],
+        &trajectdb::server::http::HttpRequest {
+            method: "GET".into(),
+            path: "/readyz".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(readyz_recovered.status, 200);
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count(db, "ev"),
+            1,
+            "node {i} must hold 1 row after automatic snapshot repair"
+        );
+        let ids: Vec<i64> = db
+            .query("SELECT id FROM ev ORDER BY id")
+            .expect("select ev ids")
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2], "node {i} must hold only id 2");
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Typed `InsertCustomRows` targeting a missing table must fail cleanly with `NotFound` at leader
 /// pre-check BEFORE appending to the Raft log, so zero entries are appended and no follower halts.
 #[test]
