@@ -72,3 +72,7 @@ mod edge_camera_regression;
 mod edge_sync_regression;
 #[path = "edge_metric_regression.rs"]
 mod edge_metric_regression;
+#[path = "edge_zero_vector_regression.rs"]
+mod edge_zero_vector_regression;
+#[path = "edge_sq8_range_regression.rs"]
+mod edge_sq8_range_regression;

@@ -1291,7 +1291,15 @@ impl StoredVector {
         }
         let norm = norm_sq.sqrt() as f32;
         let range = max_v - min_v;
-        let scale = if range > 0.0 { range / 255.0 } else { 0.0 };
+        // The difference of two finite values can exceed the f32 range; 1/255 of it cannot.
+        let wide = range == f32::INFINITY;
+        let scale = if wide {
+            ((max_v as f64 - min_v as f64) / 255.0) as f32
+        } else if range > 0.0 {
+            range / 255.0
+        } else {
+            0.0
+        };
         let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
 
         let mut sq8 = Vec::with_capacity(vector.len());
@@ -1300,7 +1308,9 @@ impl StoredVector {
             if v >= 0.0 {
                 sign_bits[i >> 6] |= 1u64 << (i & 63);
             }
-            let q = if inv_scale > 0.0 {
+            let q = if wide {
+                ((v as f64 - min_v as f64) / scale as f64).round().clamp(0.0, 255.0) as u8
+            } else if inv_scale > 0.0 {
                 ((v - min_v) * inv_scale).round().clamp(0.0, 255.0) as u8
             } else {
                 0u8
@@ -1332,13 +1342,13 @@ impl StoredVector {
         q_i16: &[i16],
         q_scale: f32,
         q_sum: f64,
-        q_norm: f32,
+        q_norm: f64,
         metric: EdgeDistanceMetric,
     ) -> f64 {
         let est_dot = self.rabitq4.dot_i16(q_i16, q_scale, q_sum);
         let raw = match metric {
             EdgeDistanceMetric::Cosine => {
-                let denom = (self.norm as f64) * (q_norm as f64);
+                let denom = (self.norm as f64) * q_norm;
                 if denom > 0.0 {
                     (est_dot / denom).clamp(-1.0, 1.0)
                 } else {
@@ -1348,7 +1358,7 @@ impl StoredVector {
             EdgeDistanceMetric::Dot => est_dot,
             EdgeDistanceMetric::L2 => {
                 let n2 = (self.norm as f64) * (self.norm as f64)
-                    + (q_norm as f64) * (q_norm as f64)
+                    + q_norm * q_norm
                     - 2.0 * est_dot;
                 -n2.max(0.0).sqrt()
             }
@@ -1367,56 +1377,63 @@ impl StoredVector {
         if let Some(ref exact) = self.exact_f32 {
             return exact.clone();
         }
-        let min_v = self.min_val;
-        let scale = self.scale;
-        self.sq8
-            .iter()
-            .map(|&q| min_v + (q as f32) * scale)
-            .collect()
+        self.sq8.iter().map(|&q| decode_sq8(self.min_val, self.scale, q)).collect()
     }
 
-    fn score(&self, query: &[f32], query_norm: f32, metric: EdgeDistanceMetric) -> f64 {
-        if let Some(ref exact) = self.exact_f32 {
-            return score_f32_slices(exact, self.norm, query, query_norm, metric);
-        }
-        let min_v = self.min_val as f64;
-        let scale = self.scale as f64;
-        match metric {
-            EdgeDistanceMetric::Cosine => {
-                if query_norm <= 0.0 || self.norm <= 0.0 {
-                    return 0.0;
+    /// Score against a query with the norm `q_norm` (see [`edge_query_norm`]). `None` when the
+    /// result is undefined: the cosine of an all-zero vector, or an entry that cannot be decoded.
+    /// Such a vector has no rank and must not be sorted among real scores.
+    fn score(&self, query: &[f32], q_norm: f64, metric: EdgeDistanceMetric) -> Option<f64> {
+        let score = if let Some(ref exact) = self.exact_f32 {
+            score_f32_slices(exact, self.norm, query, q_norm, metric)
+        } else {
+            let min_v = self.min_val as f64;
+            let scale = self.scale as f64;
+            let pairs = self
+                .sq8
+                .iter()
+                .zip(query.iter())
+                .map(|(&q_byte, &qv)| (min_v + (q_byte as f64) * scale, qv as f64));
+            match metric {
+                EdgeDistanceMetric::Cosine => {
+                    let mut dot = 0.0f64;
+                    let mut v_norm_sq = 0.0f64;
+                    for (v, qv) in pairs {
+                        dot += v * qv;
+                        v_norm_sq += v * v;
+                    }
+                    cosine(dot, v_norm_sq.sqrt() * q_norm)
                 }
-                let mut dot = 0.0f64;
-                let mut v_norm_sq = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let v = min_v + (q_byte as f64) * scale;
-                    dot += v * (qv as f64);
-                    v_norm_sq += v * v;
-                }
-                let denom = v_norm_sq.sqrt() * (query_norm as f64);
-                if denom > 0.0 {
-                    (dot / denom).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                }
+                _ => dot_or_l2(pairs, metric),
             }
-            EdgeDistanceMetric::Dot => {
-                let mut dot = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let v = min_v + (q_byte as f64) * scale;
-                    dot += v * (qv as f64);
-                }
-                dot
-            }
-            EdgeDistanceMetric::L2 => {
-                let mut dist_sq = 0.0f64;
-                for (&q_byte, &qv) in self.sq8.iter().zip(query.iter()) {
-                    let diff = (min_v + (q_byte as f64) * scale) - (qv as f64);
-                    dist_sq += diff * diff;
-                }
-                -dist_sq.sqrt()
-            }
-        }
+        };
+        score.is_finite().then_some(score)
+    }
+}
+
+/// Decode one SQ8 value. The f32 sum can overflow for a vector that spans more than the f32 range.
+fn decode_sq8(min_val: f32, scale: f32, q: u8) -> f32 {
+    let v = min_val + (q as f32) * scale;
+    if v.is_finite() {
+        return v;
+    }
+    let v = min_val as f64 + (q as f64) * (scale as f64);
+    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+}
+
+/// Norm of a query, rounded to f32 as stored norms are, unless it exceeds the f32 range.
+fn edge_query_norm(q: &[f32]) -> f64 {
+    let root = q.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    let rounded = root as f32;
+    if rounded.is_finite() { rounded as f64 } else { root }
+}
+
+/// NaN when the cosine is undefined.
+fn cosine(dot: f64, denom: f64) -> f64 {
+    if denom > 0.0 && denom.is_finite() {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else {
+        f64::NAN
     }
 }
 
@@ -1424,35 +1441,32 @@ fn score_f32_slices(
     v: &[f32],
     v_norm: f32,
     q: &[f32],
-    q_norm: f32,
+    q_norm: f64,
     metric: EdgeDistanceMetric,
 ) -> f64 {
+    let pairs = v.iter().zip(q.iter()).map(|(&a, &b)| (a as f64, b as f64));
     match metric {
         EdgeDistanceMetric::Cosine => {
-            if v_norm <= 0.0 || q_norm <= 0.0 {
-                return 0.0;
-            }
-            let mut dot = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                dot += (a as f64) * (b as f64);
-            }
-            (dot / ((v_norm as f64) * (q_norm as f64))).clamp(-1.0, 1.0)
+            let v_norm = if v_norm.is_finite() { v_norm as f64 } else { edge_query_norm(v) };
+            cosine(dot_or_l2(pairs, EdgeDistanceMetric::Dot), v_norm * q_norm)
         }
-        EdgeDistanceMetric::Dot => {
-            let mut dot = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                dot += (a as f64) * (b as f64);
-            }
-            dot
+        _ => dot_or_l2(pairs, metric),
+    }
+}
+
+/// Negative distance for `L2`, else the dot product.
+fn dot_or_l2(pairs: impl Iterator<Item = (f64, f64)>, metric: EdgeDistanceMetric) -> f64 {
+    let mut sum = 0.0f64;
+    if metric == EdgeDistanceMetric::L2 {
+        for (a, b) in pairs {
+            sum += (a - b) * (a - b);
         }
-        EdgeDistanceMetric::L2 => {
-            let mut dist_sq = 0.0f64;
-            for (&a, &b) in v.iter().zip(q.iter()) {
-                let d = (a as f64) - (b as f64);
-                dist_sq += d * d;
-            }
-            -dist_sq.sqrt()
+        -sum.sqrt()
+    } else {
+        for (a, b) in pairs {
+            sum += a * b;
         }
+        sum
     }
 }
 
@@ -1482,6 +1496,14 @@ impl VectorPool {
         self.logical_bytes += (vec.len() * 4) as u64;
         if let Some(existing) = self.vectors.get_mut(&h) {
             existing.ref_count += 1;
+            if !existing.scale.is_finite() {
+                // Earlier versions stored unusable codes for a vector wider than the f32 range.
+                *existing = StoredVector {
+                    ref_count: existing.ref_count,
+                    exact_f32: existing.exact_f32.take(),
+                    ..StoredVector::encode(vec, false)
+                };
+            }
             if store_exact_f32 && existing.exact_f32.is_none() {
                 existing.exact_f32 = Some(vec.to_vec());
                 self.stored_bytes += (vec.len() * 4) as u64;
@@ -3535,11 +3557,11 @@ impl TrajectEdgeDb {
         if top_k == 0 || query.is_empty() || query.iter().any(|x| !x.is_finite()) {
             return Vec::new();
         }
-        let q_norm = query
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum::<f64>()
-            .sqrt() as f32;
+        let q_norm = edge_query_norm(query);
+        let cosine = metric == EdgeDistanceMetric::Cosine;
+        if cosine && q_norm == 0.0 {
+            return Vec::new();
+        }
         let dim = query.len() as u32;
 
         let mut candidates: Vec<(&InternalVectorDoc, &StoredVector)> = Vec::new();
@@ -3551,6 +3573,9 @@ impl TrajectEdgeDb {
             }
             if let Some(sv) = self.vector_pool.get(&doc.vec_hash)
                 && sv.dim == dim
+                // Without a direction, or without usable codes, it must not take a prefilter slot.
+                && !(cosine && sv.norm <= 0.0)
+                && (sv.scale.is_finite() || sv.exact_f32.is_some())
             {
                 candidates.push((doc, sv));
             }
@@ -3565,10 +3590,19 @@ impl TrajectEdgeDb {
         let rerank_k = (top_k.saturating_mul(8)).max(64).min(candidates.len());
         let use_rabitq4 = (force_rabitq4 && candidates.len() > rerank_k)
             || (query.len() >= 16 && candidates.len() > prefilter_threshold);
-        let rerank_pool: Vec<(&InternalVectorDoc, &StoredVector)> = if use_rabitq4 {
-            let (q_i16, q_scale, q_sum) = RabitQ4Code::quantize_query(query);
+        // A query that is too large to rotate has no code; then rank all candidates exactly.
+        let code = use_rabitq4
+            .then(|| RabitQ4Code::quantize_query(query))
+            .filter(|(_, q_scale, _)| *q_scale > 0.0 || q_norm == 0.0);
+        let rerank_pool = if let Some((q_i16, q_scale, q_sum)) = code {
+            let mut pool = Vec::new();
             let mut heap: Vec<(f64, usize)> = Vec::with_capacity(rerank_k);
-            for (idx, (_, sv)) in candidates.iter().enumerate() {
+            for (idx, &(doc, sv)) in candidates.iter().enumerate() {
+                if sv.norm > 0.0 && sv.rabitq4.scale == 0.0 && sv.rabitq4.offset == 0.0 {
+                    // Too large to rotate. Rank it exactly, beside the best of the others.
+                    pool.push((doc, sv));
+                    continue;
+                }
                 let sc_raw = sv.score_rabitq4(&q_i16, q_scale, q_sum, q_norm, metric);
                 let sc = if sc_raw.is_finite() { sc_raw } else { f64::NEG_INFINITY };
                 if heap.len() < rerank_k {
@@ -3608,7 +3642,8 @@ impl TrajectEdgeDb {
                     }
                 }
             }
-            heap.into_iter().map(|(_, idx)| candidates[idx]).collect()
+            pool.extend(heap.into_iter().map(|(_, idx)| candidates[idx]));
+            pool
         } else {
             candidates
         };
@@ -3616,7 +3651,7 @@ impl TrajectEdgeDb {
         // Stage 2: Exact (or high-precision SQ8) rerank
         let mut scored: Vec<(&InternalVectorDoc, f64)> = rerank_pool
             .into_iter()
-            .map(|(doc, sv)| (doc, sv.score(query, q_norm, metric)))
+            .filter_map(|(doc, sv)| Some((doc, sv.score(query, q_norm, metric)?)))
             .collect();
         heapsort_by(&mut scored, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         scored.truncate(top_k);
@@ -4022,18 +4057,14 @@ impl TrajectEdgeDb {
         }
 
         if let Some(qv) = valid_vec {
-            let q_norm = qv
-                .iter()
-                .map(|&x| (x as f64) * (x as f64))
-                .sum::<f64>()
-                .sqrt() as f32;
+            let q_norm = edge_query_norm(qv);
             let mut vec_ranked: Vec<(usize, f64)> = Vec::new();
             for (idx, mem) in valid_mems.iter().enumerate() {
                 if let Some(vh) = mem.vec_hash
                     && let Some(sv) = self.vector_pool.get(&vh)
                     && sv.dim as usize == qv.len()
+                    && let Some(sim) = sv.score(qv, q_norm, EdgeDistanceMetric::Cosine)
                 {
-                    let sim = sv.score(qv, q_norm, EdgeDistanceMetric::Cosine);
                     vec_ranked.push((idx, sim));
                 }
             }
@@ -5744,7 +5775,7 @@ impl TrajectEdgeDb {
             } else if sq8.len() == dim as usize {
                 let decoded: Vec<f32> = sq8
                     .iter()
-                    .map(|&q| min_val + (q as f32) * scale)
+                    .map(|&q| decode_sq8(min_val, scale, q))
                     .collect();
                 RabitQ4Code::encode(&decoded, norm)
             } else {
@@ -14442,6 +14473,68 @@ mod tests {
         assert_eq!(seqs, [2, 3, 4]);
     }
 
+    #[test]
+    fn wide_vector_survives_wal_replay() {
+        let mut db = TrajectEdgeDb::new();
+        db.enable_wal(true);
+        db.upsert_vector("a", "", &[2e38, -2e38], None, BTreeMap::new()).unwrap();
+        let mut copy = TrajectEdgeDb::new();
+        copy.apply_wal_bytes(&db.export_wal_bytes().unwrap()).unwrap();
+        copy.upsert_vector("b", "", &[1.0, 0.0], None, BTreeMap::new()).unwrap();
+        let hits = copy.search_vectors(&[1.0, -1.0], None, 1);
+        assert_eq!(hits[0].id, "a");
+        assert!(hits[0].score > 0.99999, "{}", hits[0].score);
+    }
+
+    #[test]
+    fn rewriting_a_wide_vector_repairs_an_old_pool_entry() {
+        let wide = [2e38f32, -2e38];
+        let query = [1.0f32, -1.0];
+        let mut db = TrajectEdgeDb::new();
+        db.upsert_vector("a", "", &wide, None, BTreeMap::new()).unwrap();
+        for i in 0..70 {
+            db.upsert_vector(&format!("w{i:02}"), "", &wide, None, BTreeMap::new()).unwrap();
+        }
+        db.upsert_vector("b", "", &[1.0, 0.0], None, BTreeMap::new()).unwrap();
+        // The entry as earlier versions stored it.
+        let entry = db.vector_pool.vectors.get_mut(&hash_f32_slice(&wide)).unwrap();
+        entry.scale = f32::INFINITY;
+        entry.sq8 = vec![0, 0];
+        entry.rabitq4 = RabitQ4Code::default();
+        let mut db = TrajectEdgeDb::from_bytes(&db.to_bytes().unwrap()).unwrap();
+
+        // Unusable entries are left out and take no slot of the approximate first pass.
+        for hits in [db.search_vectors(&query, None, 100), db.search_vectors_rabitq4(&query, None, 1)] {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "b");
+            assert!((hits[0].score - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        }
+        for metric in [EdgeDistanceMetric::Dot, EdgeDistanceMetric::L2] {
+            assert_eq!(db.search_vectors_with_metric(&query, None, 100, metric).len(), 1);
+        }
+
+        // A repair counts references and bytes as any repeated vector does.
+        let rewrite = |db: &mut TrajectEdgeDb, id: &str, vector: &[f32]| {
+            let pool = |db: &TrajectEdgeDb| {
+                let entry = &db.vector_pool.vectors[&hash_f32_slice(vector)];
+                (entry.ref_count, db.vector_pool.total_refs, db.vector_pool.logical_bytes)
+            };
+            let before = pool(db);
+            db.upsert_vector(id, "", vector, None, BTreeMap::new()).unwrap();
+            let after = pool(db);
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+        };
+        let stored_bytes = db.vector_pool.stored_bytes;
+        let repaired = rewrite(&mut db, "a", &wide);
+        assert_eq!(repaired, rewrite(&mut db, "b", &[1.0, 0.0]));
+        assert_eq!(db.vector_pool.stored_bytes, stored_bytes);
+        let hits = db.search_vectors(&query, None, 100);
+        assert_eq!(hits.len(), 72);
+        assert_eq!((hits[0].id.as_str(), hits[71].id.as_str()), ("a", "b"));
+        assert!(hits[0].score > 0.99999, "{}", hits[0].score);
+        assert_eq!(db.search_vectors_rabitq4(&query, None, 1)[0].id, "a");
+    }
+
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     type DirSyncProbe = Box<dyn FnOnce(&Path) -> std::io::Result<()>>;
 
@@ -15476,7 +15569,7 @@ mod tests {
                 let mut exact: Vec<(f64, &str)> = raw_vecs
                     .iter()
                     .map(|(id, v, vn)| {
-                        (score_f32_slices(v, *vn, q, qn, EdgeDistanceMetric::Cosine), id.as_str())
+                        (score_f32_slices(v, *vn, q, f64::from(qn), EdgeDistanceMetric::Cosine), id.as_str())
                     })
                     .collect();
                 exact.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
@@ -15517,7 +15610,8 @@ mod tests {
         edge_db.upsert_vector("z", "t", &[0.0; 17], None, BTreeMap::new()).unwrap();
         edge_db.upsert_vector("a", "t", &[1.0; 17], None, BTreeMap::new()).unwrap();
         let odd_hits = edge_db.search_vectors_rabitq4(&[1.0; 17], Some("t"), 2);
-        assert_eq!(odd_hits.len(), 2);
+        // The zero vector has no cosine.
+        assert_eq!(odd_hits.len(), 1);
         assert_eq!(odd_hits[0].id, "a");
         assert!(edge_db.search_vectors_rabitq4(&[f32::NAN; 17], Some("t"), 2).is_empty());
     }
