@@ -53347,6 +53347,25 @@ fn prepare_numeric_predicates(stmt: &mut SelectStmt, schema: Option<&CustomTable
     Ok(())
 }
 
+fn time_travel_unsupported() -> DbError {
+    DbError::InvalidArgument(
+        "AS OF SNAPSHOT/VERSION/TIMESTAMP time-travel is only supported on Apache Iceberg v2 external tables".into(),
+    )
+}
+
+/// `true` when `FROM` is a built-in table. Built-in and custom tables keep no older snapshots, so
+/// `AS OF` cannot read them. A custom table is refused after its owner check instead; views, CTEs,
+/// subqueries and external tables are resolved later still.
+fn select_reads_builtin_table(stmt: &SelectStmt) -> bool {
+    !matches!(
+        stmt.from,
+        TableRef::MaterializedView(_)
+            | TableRef::Subquery(_)
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. }
+    )
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_select_leaf_inner(
@@ -53514,9 +53533,16 @@ fn execute_select_leaf_inner(
         }));
     }
 
+    // The fast paths read the current rows and know nothing about `AS OF`. A statement that has it
+    // skips the ones that run before the access checks of its table and is refused right after
+    // those checks. Replicated apply keeps the earlier behaviour.
+    let refuse_time_travel =
+        stmt.time_travel.is_some() && !keeps_replicated_rules();
+
     // Invention #5b: General `HAVING SUM(e) <op> scale * (SELECT SUM(e) FROM <same tables/WHERE>)`
     // Total-Sum-of-Groups Fusion (`relational — cuts 2 full joins into 1 single vectorized scan!).
     if stmt.having.is_some()
+        && !refuse_time_travel
         && let Some(fused_having_res) = try_execute_having_total_sum_fusion(
             db,
             &stmt,
@@ -53647,18 +53673,33 @@ fn execute_select_leaf_inner(
 
     // Correlated Subquery Single-Pass Engines + General Decorrelator!
     if ctx.has_correlated_subqueries {
-        if let Some(res) =
-            try_execute_copart_exists_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) =
+                try_execute_copart_exists_agg(db, &stmt, ctes, active_role, &caller_id, start)?
         {
             return Ok(res);
         }
-        if let Some(res) =
-            try_execute_copart_self_antimatch_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) = try_execute_copart_self_antimatch_agg(
+                db,
+                &stmt,
+                ctes,
+                active_role,
+                &caller_id,
+                start,
+            )?
         {
             return Ok(res);
         }
-        if let Some(res) =
-            try_execute_fused_self_corr_scalar_agg(db, &stmt, ctes, active_role, &caller_id, start)?
+        if !refuse_time_travel
+            && let Some(res) = try_execute_fused_self_corr_scalar_agg(
+                db,
+                &stmt,
+                ctes,
+                active_role,
+                &caller_id,
+                start,
+            )?
         {
             return Ok(res);
         }
@@ -54015,6 +54056,9 @@ fn execute_select_leaf_inner(
                 role.role_name, table_name_lower
             ))));
         }
+    }
+    if refuse_time_travel && select_reads_builtin_table(&stmt) {
+        return Err(time_travel_unsupported());
     }
 
     let span_extensions = if matches!(stmt.from, TableRef::Spans) {
@@ -59698,6 +59742,9 @@ fn execute_select_leaf_inner(
                         caller_id.tenant_scope.as_deref(),
                     )?;
                 }
+                if refuse_time_travel {
+                    return Err(time_travel_unsupported());
+                }
                 #[cfg(test)]
                 fire_custom_table_before_row_read_hook();
                 prepare_numeric_predicates(&mut stmt, Some(&schema))?;
@@ -61594,9 +61641,7 @@ fn execute_select_leaf_inner(
         || lake_external_table_name.is_some()
         || matches!(stmt.from, TableRef::ExternalIceberg { .. });
     if !supports_time_travel && stmt.time_travel.is_some() {
-        return Err(DbError::InvalidArgument(
-            "AS OF SNAPSHOT/VERSION/TIMESTAMP time-travel is only supported on Apache Iceberg v2 external tables".into(),
-        ));
+        return Err(time_travel_unsupported());
     }
     // Same policy set as the lake-table RLS filter applied after the load (below).
     let lake_row_policy: Vec<(String, String)> = if lake_external_table_name.is_some() {

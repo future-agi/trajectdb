@@ -4,7 +4,7 @@
 //! as replicated apply and expects the earlier result, so replicas on different builds agree.
 use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue::{self, Array, Bool, Int, Null};
-use trajectdb::{DbConfig, QueryResult, SpanId, TrajectDb};
+use trajectdb::{DbConfig, DbError, QueryResult, SpanId, TrajectDb};
 
 fn with_db(test: impl FnOnce(&TrajectDb)) {
     let dir = std::env::temp_dir().join(format!("low-sql-2-{}", SpanId::new_random().to_hex()));
@@ -158,6 +158,65 @@ fn parse_date_time_best_effort_returns_whole_seconds() {
                 ),
                 vec![vec![Int(1)]],
                 "flushed: {flush}"
+            );
+        }
+    });
+}
+
+#[test]
+fn as_of_is_refused_on_tables_without_snapshots() {
+    const ONLY_ICEBERG: &str = "only supported on Apache Iceberg v2 external tables";
+    with_db(|db| {
+        run(db, "CREATE TABLE docs (id Int64, body String) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO docs VALUES (1,'disk error'),(2,'all fine')");
+        run(db, "CREATE ROLE stranger");
+        run(db, "CREATE ROLE maker WRITE");
+        run(db, "CREATE ROLE reader");
+        run(db, "GRANT ALL ON * TO maker");
+        run(db, "GRANT SELECT ON * TO reader");
+        db.query_as_role("CREATE TABLE owned (id Int64) ENGINE = MergeTree ORDER BY id", Some("maker"))
+            .unwrap();
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("docs").unwrap();
+            }
+            for sql in [
+                "SELECT id FROM docs AS OF TIMESTAMP 1000 ORDER BY BM25_SCORE(body,'error') DESC LIMIT 10",
+                "SELECT id, BM25_SCORE(body,'error') AS sc FROM docs AS OF TIMESTAMP 1000 ORDER BY sc DESC LIMIT 1",
+                "SELECT id FROM docs AS OF TIMESTAMP 1000",
+                "SELECT SUBSTRING(body,1,2), count() FROM docs AS OF TIMESTAMP 1000 GROUP BY SUBSTRING(body,1,2)",
+                "SELECT count() FROM docs AS OF VERSION main",
+                "SELECT id FROM docs AS OF SNAPSHOT 5 WHERE id > (SELECT min(d.id) FROM docs d WHERE d.body = docs.body)",
+                "SELECT trace_id FROM spans AS OF TIMESTAMP 1000",
+                "SELECT name, count() FROM spans AS OF TIMESTAMP 1000 GROUP BY name",
+                "SELECT trace_id FROM traces AS OF TIMESTAMP 1000",
+                "SELECT score FROM scores AS OF TIMESTAMP 1000",
+            ] {
+                let msg = error(db, sql);
+                assert!(msg.contains(ONLY_ICEBERG), "{sql}: {msg}");
+            }
+            // The grant is checked first, so the message says nothing about a hidden table.
+            let msg = db
+                .query_as_role("SELECT id FROM docs AS OF TIMESTAMP 1000", Some("stranger"))
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("permission denied") && !msg.contains(ONLY_ICEBERG), "{msg}");
+            // So is the owner of the table, whose refusal is a denial and not a syntax problem.
+            for sql in ["SELECT id FROM owned", "SELECT id FROM owned AS OF TIMESTAMP 1000"] {
+                let err = db.query_as_role(sql, Some("reader")).unwrap_err();
+                assert!(matches!(err, DbError::PermissionDenied(_)), "{sql}: {err}");
+            }
+            assert_eq!(
+                rows(db, "SELECT id FROM docs ORDER BY BM25_SCORE(body,'error') DESC LIMIT 1"),
+                vec![vec![Int(1)]]
+            );
+            assert_eq!(
+                replicated(
+                    db,
+                    "SELECT id FROM docs AS OF TIMESTAMP 1000 ORDER BY BM25_SCORE(body,'error') DESC LIMIT 1"
+                )
+                .rows,
+                vec![vec![Int(1)]]
             );
         }
     });
