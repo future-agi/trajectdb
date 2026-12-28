@@ -20795,6 +20795,11 @@ fn select_has_any_subquery(sel: &crate::query::ast::SelectStmt) -> bool {
             .order_by
             .iter()
             .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_subquery))
+        || sel
+            .limit_by
+            .as_ref()
+            .is_some_and(|(_, by)| by.iter().any(expr_contains_subquery))
+        || sel.array_joins.iter().any(|aj| expr_contains_subquery(&aj.expr))
         || sel.projections.iter().any(|p| match p {
             SelectItem::Expr { expr, .. } => expr_contains_subquery(expr),
             _ => false,
@@ -40249,6 +40254,23 @@ fn select_has_unmergeable_cross_shard_ops_ex(
         || !sel.ctes.is_empty()
         || sel.with_rollup
         || matches!(sel.from, crate::query::ast::TableRef::Subquery(_))
+    {
+        return true;
+    }
+    // Each shard would answer such a subquery from its own rows. One in GROUP BY that is also in
+    // the select list keeps going through the select-list rules.
+    let projected = |e: &crate::query::ast::Expr| {
+        sel.projections.iter().any(|p| {
+            matches!(p, crate::query::ast::SelectItem::Expr { expr, .. } if expr == e)
+        })
+    };
+    if sel
+        .group_by_exprs
+        .iter()
+        .filter(|e| !projected(e))
+        .chain(sel.order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+        .chain(sel.array_joins.iter().map(|aj| &aj.expr))
+        .any(expr_contains_subquery)
     {
         return true;
     }

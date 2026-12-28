@@ -754,6 +754,97 @@ fn trace_reads_find_the_tenant_when_none_is_named() {
     assert!(db.query_as_role(&sql, Some("agent_reader")).is_err());
 }
 
+#[test]
+fn subqueries_in_order_by_group_by_limit_by_and_array_join() {
+    let (_dir, db) = open("order_subquery");
+    three_rows(&db);
+    run(&db, "CREATE TABLE vip (id Int64) ENGINE=MergeTree ORDER BY id");
+    run(&db, "INSERT INTO vip VALUES (3)");
+    let ids = |sql: &str| -> Vec<i64> { rows(&db, sql).iter().map(|r| r[0].as_i64().unwrap()).collect() };
+    let order = "SELECT id FROM t ORDER BY id IN (SELECT id FROM vip) DESC, id";
+    assert_eq!(ids(order), [3, 1, 2]);
+    assert_eq!(ids("SELECT id FROM t ORDER BY id = (SELECT max(id) FROM vip) DESC, id LIMIT 2"), [3, 1]);
+    assert_eq!(ids("SELECT id FROM t ORDER BY id LIMIT 1 BY id IN (SELECT id FROM vip)"), [1, 3]);
+    assert_eq!(
+        ids("SELECT count() AS n FROM t GROUP BY id IN (SELECT id FROM vip) ORDER BY n"),
+        [1, 2]
+    );
+    // Next to a subquery in WHERE, whose set is replaced and dropped before the rows are read.
+    assert_eq!(
+        ids("SELECT id FROM t WHERE id IN (SELECT id FROM vip) ORDER BY id LIMIT 1 BY id IN (SELECT id FROM vip)"),
+        [3]
+    );
+    assert_eq!(
+        ids("SELECT v FROM t ARRAY JOIN (SELECT groupArray(id) FROM vip) AS v WHERE id IN (SELECT id FROM vip)"),
+        [3]
+    );
+    // Correlated, alone and next to one in WHERE.
+    let by_match = "ORDER BY (SELECT count() FROM vip WHERE vip.id = t.id) DESC, id";
+    assert_eq!(ids(&format!("SELECT id FROM t {by_match}")), [3, 1, 2]);
+    assert_eq!(
+        ids(&format!("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id) {by_match}")),
+        [3, 1, 2]
+    );
+    assert_eq!(ids("SELECT id FROM t ORDER BY id NOT IN (SELECT id FROM vip), id DESC"), [3, 2, 1]);
+    // Over a derived table, by an output alias of an aggregate query, as a ROLLUP key and on a UNION.
+    assert_eq!(
+        ids("SELECT d.x FROM (SELECT id AS x FROM t) AS d ORDER BY (SELECT count() FROM vip WHERE vip.id = d.x) DESC, d.x"),
+        [3, 1, 2]
+    );
+    assert_eq!(
+        ids("SELECT count() AS n FROM (SELECT id AS x FROM t) AS d GROUP BY (SELECT count() FROM vip WHERE vip.id = d.x) ORDER BY n"),
+        [1, 2]
+    );
+    assert_eq!(
+        ids("SELECT id AS k, count() FROM t GROUP BY id ORDER BY (SELECT count() FROM vip WHERE vip.id = k) DESC, k"),
+        [3, 1, 2]
+    );
+    let key = "(SELECT count() FROM vip WHERE vip.id = t.id)";
+    let mut rolled: Vec<(Option<i64>, i64)> = rows(
+        &db,
+        &format!("SELECT {key} AS c, x, count() AS n FROM t GROUP BY {key}, x WITH ROLLUP"),
+    )
+    .iter()
+    .filter(|r| r[1] == JsonValue::Null)
+    .map(|r| (r[0].as_i64(), r[2].as_i64().unwrap()))
+    .collect();
+    rolled.sort();
+    assert_eq!(rolled, [(None, 3), (Some(0), 2), (Some(1), 1)]);
+    assert_eq!(
+        ids("SELECT id FROM t UNION ALL SELECT id FROM vip ORDER BY id IN (SELECT id FROM vip) DESC, id"),
+        [3, 3, 1, 2]
+    );
+    let by_outer = "SELECT id FROM t UNION ALL SELECT id FROM vip ORDER BY (SELECT count() FROM vip WHERE vip.id = t.id) DESC";
+    assert!(err(&db, by_outer).contains("outer columns"));
+    // An output alias reaches no subquery in HAVING, where the names mean the inner columns.
+    run(&db, "CREATE TABLE ev (id Int64, kind String) ENGINE=MergeTree ORDER BY id");
+    run(&db, "INSERT INTO ev VALUES (1, 'a'), (2, 'a'), (3, 'a')");
+    run(&db, "CREATE TABLE kinds (name String) ENGINE=MergeTree ORDER BY name");
+    run(&db, "INSERT INTO kinds VALUES ('a')");
+    let own_alias = |least: i64| {
+        rows(&db, &format!(
+            "SELECT kind, count() AS n FROM ev GROUP BY kind HAVING EXISTS (SELECT kinds.name, count() AS n FROM kinds WHERE kinds.name = ev.kind GROUP BY kinds.name HAVING n > {least})"
+        ))
+    };
+    assert_eq!(own_alias(0), vec![vec![text("a"), JsonValue::Int(3)]]);
+    assert!(own_alias(1).is_empty());
+    for (sub, found) in [
+        ("SELECT n FROM kinds AS v(n) WHERE n = ev.kind GROUP BY n", true),
+        (
+            "SELECT kinds.name FROM kinds WHERE kinds.name = 'none' AND ev.kind = 'a' UNION ALL SELECT kind FROM (SELECT kind, 1 AS n FROM ev) AS w WHERE n > 1",
+            false,
+        ),
+    ] {
+        let sql = format!("SELECT kind, count() AS n FROM ev GROUP BY kind HAVING EXISTS ({sub})");
+        assert_eq!(rows(&db, &sql).len(), usize::from(found), "{sql}");
+    }
+    let _entry = ApplyLevelScope::enter(3);
+    let repeated = "SELECT id FROM t WHERE id IN (SELECT id FROM vip) ORDER BY id LIMIT 1 BY id IN (SELECT id FROM vip)";
+    for sql in [order, repeated] {
+        assert!(err(&db, sql).contains("not precomputed"), "{sql}");
+    }
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,

@@ -13430,6 +13430,7 @@ fn execute_set_op_iterative(
                     r_branch,
                     start,
                     active_role,
+                    session_id,
                     qctx,
                 );
                 match combined {
@@ -13461,6 +13462,7 @@ fn finalize_set_op_combine(
     r_branch: (Vec<Option<SortExprType>>, HashMap<String, SortExprType>),
     start: Instant,
     active_role: Option<&str>,
+    session_id: &str,
     qctx: &QueryExecutionContext,
 ) -> Result<QueryResult> {
     let (col_sort_types, merged_col_types, merged_sort_types) =
@@ -13597,6 +13599,19 @@ fn finalize_set_op_combine(
         }
         if !merged_sort_types.is_empty() {
             eval_ctx.bind_wide_sort_types_map(&merged_sort_types, None);
+        }
+        if !log_entry_keeps_earlier_sql() {
+            let no_ctes = CteMap::new();
+            for e in order_by.iter().filter_map(|ob| ob.expr.as_ref()) {
+                precompute_subqueries(
+                    db, e, &no_ctes, &mut eval_ctx, start, active_role, session_id, qctx, 0,
+                )?;
+            }
+            if eval_ctx.has_correlated_subqueries {
+                return Err(DbError::InvalidArgument(
+                    "ORDER BY after UNION, INTERSECT or EXCEPT does not support a subquery that refers to outer columns or combines several SELECTs".into(),
+                ));
+            }
         }
         let ob_sort_types: Vec<Option<SortExprType>> = order_by
             .iter()
@@ -46111,7 +46126,13 @@ fn merge_derived_from_subquery(
             }))
         || stmt.projections.iter().any(|p| {
             matches!(p, SelectItem::Expr { expr, .. } if expr_contains_subquery_or_volatile(expr))
-        });
+        })
+        || (!log_entry_keeps_earlier_sql()
+            && stmt
+                .group_by_exprs
+                .iter()
+                .chain(stmt.order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+                .any(expr_has_nested_subquery));
     if outer_has_subquery {
         return Ok(false);
     }
@@ -47572,6 +47593,16 @@ fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContex
             substitute_precomputed_subqueries_in_expr(oe, ctx, &mut changed);
         }
     }
+    if !log_entry_keeps_earlier_sql() {
+        let row_clause_exprs = stmt
+            .limit_by
+            .iter_mut()
+            .flat_map(|(_, by)| by.iter_mut())
+            .chain(stmt.array_joins.iter_mut().map(|aj| &mut aj.expr));
+        for e in row_clause_exprs {
+            substitute_precomputed_subqueries_in_expr(e, ctx, &mut changed);
+        }
+    }
     if !changed {
         return;
     }
@@ -47629,6 +47660,16 @@ fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContex
                 &mut rem_in,
                 &mut rem_exists,
             );
+        }
+    }
+    if !log_entry_keeps_earlier_sql() {
+        let row_clause_exprs = stmt
+            .limit_by
+            .iter()
+            .flat_map(|(_, by)| by.iter())
+            .chain(stmt.array_joins.iter().map(|aj| &aj.expr));
+        for e in row_clause_exprs {
+            collect_remaining_subquery_keys_expr(e, &mut rem_scalar, &mut rem_in, &mut rem_exists);
         }
     }
     ctx.scalar_subqueries.retain(|k, _| rem_scalar.contains(k));
@@ -47733,7 +47774,14 @@ fn stmt_has_any_correlated_subquery(db: &TrajectDb, stmt: &SelectStmt, ctes: &Ct
             return true;
         }
     }
-    false
+    !log_entry_keeps_earlier_sql()
+        && stmt
+            .group_by_exprs
+            .iter()
+            .chain(stmt.order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+            .chain(stmt.limit_by.iter().flat_map(|(_, by)| by.iter()))
+            .chain(stmt.array_joins.iter().map(|aj| &aj.expr))
+            .any(|e| expr_contains_correlated_subquery(db, e, ctes))
 }
 
 /// Outer relation scope metadata used by the general correlated subquery decorrelator.
@@ -54860,6 +54908,14 @@ fn decorrelate_general_subqueries(
     if !tiny_unordered_limit {
         for item in &mut stmt.projections {
             if let SelectItem::Expr { expr, alias } = item {
+                // `WITH ROLLUP` finds a retained key by comparing it with the `GROUP BY`
+                // expression, so such an item keeps its subquery.
+                if outer_snapshot.with_rollup
+                    && !log_entry_keeps_earlier_sql()
+                    && outer_snapshot.group_by_exprs.contains(expr)
+                {
+                    continue;
+                }
                 let orig_name = if alias.is_none() {
                     Some(default_expr_name(expr))
                 } else {
@@ -56043,6 +56099,21 @@ fn execute_select_leaf_inner(
                 qctx,
                 depth,
             )?;
+        }
+    }
+
+    // `ORDER BY`, `GROUP BY`, `LIMIT BY` and `ARRAY JOIN` expressions are evaluated per row or
+    // per group as well. A replicated log entry with a subquery there was recorded as an error,
+    // and stays one.
+    if !log_entry_keeps_earlier_sql() {
+        let clause_exprs = stmt
+            .group_by_exprs
+            .iter()
+            .chain(stmt.order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+            .chain(stmt.limit_by.iter().flat_map(|(_, by)| by.iter()))
+            .chain(stmt.array_joins.iter().map(|aj| &aj.expr));
+        for e in clause_exprs {
+            precompute_subqueries(db, e, ctes, &mut ctx, start, active_role, session_id, qctx, depth)?;
         }
     }
 
@@ -66536,6 +66607,32 @@ fn written_output_names(sel: &SelectStmt) -> Option<Vec<String>> {
             _ => None,
         })
         .collect()
+}
+
+/// First source row of a group with the output aliases added, for an `ORDER BY` expression with a
+/// correlated subquery: `ORDER BY (SELECT ... WHERE x = alias)`. A source column wins over an
+/// alias of the same name, and so does an alias written inside the expression.
+fn group_row_with_aliases(
+    order_expr: &Expr,
+    group: &[&RowMap],
+    projected: &RowMap,
+    ctx: &EvalContext,
+) -> Option<RowMap> {
+    if !ctx.has_correlated_subqueries
+        || log_entry_keeps_earlier_sql()
+        || !expr_has_nested_subquery(order_expr)
+    {
+        return None;
+    }
+    let mut row = (*group.first()?).clone();
+    let written = format!("{order_expr:?}").to_ascii_lowercase();
+    for (k, v) in projected {
+        let own_alias = format!("alias: some({:?})", k.to_ascii_lowercase());
+        if !written.contains(&own_alias) && !row.keys().any(|c| c.eq_ignore_ascii_case(k)) {
+            row.insert(k.clone(), v.clone());
+        }
+    }
+    Some(row)
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {
@@ -88707,6 +88804,12 @@ fn execute_aggregation(
                                     )));
                         if rolled_up {
                             JsonValue::Null
+                        } else if let Some(first) =
+                            group_row_with_aliases(oe, group_rows, out, sort_eval_ctx)
+                        {
+                            let mut rows = group_rows.to_vec();
+                            rows[0] = &first;
+                            eval_agg_expr(oe, &rows, out, sort_eval_ctx, qctx)?
                         } else {
                             eval_agg_expr(oe, group_rows, out, sort_eval_ctx, qctx)?
                         }
