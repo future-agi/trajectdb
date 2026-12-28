@@ -91,6 +91,11 @@ pub(super) fn may_need_read(cmd: &MultiRaftCmd) -> bool {
     }
 }
 
+/// A request that runs a stored schedule has no SQL, so [`http`] sees every request of this route.
+pub(super) fn is_schedule_path(path: &str) -> bool {
+    path.trim_end_matches('/') == "/api/v1/iceberg/schedules"
+}
+
 fn is_direct_uri(name: &str) -> bool {
     matches!(name, "__external_parquet__" | "__external_iceberg__")
 }
@@ -1104,6 +1109,11 @@ pub(super) fn http(
     let texts: Vec<(String, SqlDialect, bool)> = if is_migration_path(&req.path) {
         let (texts, dialect) = replicated_http_write_sql_texts_tagged(db, req, level)?;
         texts.into_iter().map(|(sql, down)| (sql, dialect, down)).collect()
+    } else if is_schedule_path(&req.path) {
+        crate::server::routes::iceberg_schedule_query_at_apply(db, req)
+            .into_iter()
+            .map(|sql| (sql, SqlDialect::Standard, false))
+            .collect()
     } else {
         replicated_http_write_sql_texts_with_dialect(db, req, level)?
             .into_iter()
@@ -1851,6 +1861,58 @@ mod tests {
                 assert_refused(scoped, &format!("{level} scoped ANALYZE"));
             } else {
                 assert!(matches!(scoped, Ok(false)), "{scoped:?}");
+            }
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Storing a schedule reads nothing. The query counts for a request that also runs it, and
+    /// for one that runs a stored schedule, whose body does not have the query.
+    #[test]
+    fn iceberg_schedule_reads_its_source_only_when_the_request_runs_it() {
+        let (dir, db) = open_db("lake_schedules");
+        db.query(&format!("CREATE VIEW v AS {LAKE}")).unwrap();
+        let view = "SELECT id FROM v";
+        for (id, query) in [("direct", LAKE), ("view", view), ("local", "SELECT 1 AS id")] {
+            let target = dir.join("exports").join(id);
+            let schedule = crate::storage::iceberg::IcebergRefreshSchedule::new(
+                id, "spans", target.to_string_lossy(), false, query, 3600,
+            );
+            db.add_iceberg_refresh_schedule(schedule.unwrap()).unwrap();
+        }
+        let mut accepted = vec![
+            r#"{"id":"local","action":"run"}"#.to_owned(),
+            r#"{"id":"local","run_now":true}"#.into(),
+            r#"{"id":"absent","action":"run"}"#.into(),
+            r#"{"id":"s","target":"s","run_now":true}"#.into(),
+            // The run takes the stored query, not the one of the body.
+            format!(r#"{{"id":"local","action":"trigger","target":"s","query":"{view}"}}"#),
+        ];
+        let mut refused = vec![
+            r#"{"id":"direct","action":"run"}"#.to_owned(),
+            r#"{"id":"view","action":" Trigger "}"#.into(),
+            r#"{"id":"view","run_now":true}"#.into(),
+            r#"{"id":"view","action":"run","target":"s","query":"SELECT 1 AS id"}"#.into(),
+            format!(r#"{{"id":"s","path":"s","sql":"{view}","run_now":true}}"#),
+        ];
+        for query in [LAKE, view] {
+            let body = |more: &str| {
+                format!(r#"{{"schedule_id":"s","target":"s","query":"{query}"{more}}}"#)
+            };
+            accepted.extend(["", r#","enabled":false"#, r#","run_now":false"#].map(&body));
+            refused.extend([r#","run_now":true"#, r#","enabled":false,"run_now":true"#].map(&body));
+        }
+        for level in 1..=3 {
+            let send = |body: &str| {
+                admit(&db, &post("/api/v1/iceberg/schedules", &[], body), level)
+            };
+            for body in &accepted {
+                let result = send(body);
+                assert!(matches!(result, Ok(false)), "{level} {body}: {result:?}");
+            }
+            for body in &refused {
+                assert_refused(send(body), &format!("{level} {body}"));
             }
         }
         drop(db);

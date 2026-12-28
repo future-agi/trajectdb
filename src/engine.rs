@@ -51094,6 +51094,11 @@ impl TrajectDb {
         self.iceberg_scheduler.get(schedule_id).is_some()
     }
 
+    /// The query that [`Self::run_iceberg_refresh_schedule_now`] would run for `schedule_id`.
+    pub(crate) fn iceberg_refresh_schedule_query(&self, schedule_id: &str) -> Option<String> {
+        self.iceberg_scheduler.get(schedule_id).map(|s| s.query)
+    }
+
     pub fn run_iceberg_refresh_schedule_now(
         &self,
         schedule_id: &str,

@@ -24131,7 +24131,8 @@ impl ShardRaftGroup {
                 // Inspect the final request before any trial. The source read itself is the
                 // trial for frozen membership queries.
                 let mut lake_frozen = false;
-                if texts.iter().any(|(sql, _)| lake_admission::may_read_table(sql))
+                if (texts.iter().any(|(sql, _)| lake_admission::may_read_table(sql))
+                    || lake_admission::is_schedule_path(path))
                     && materialized_builtin_insert_body.is_none()
                     && deferred_http_write_precheck_err.is_none()
                 {
@@ -95969,6 +95970,66 @@ mod tests {
                 assert!(!db.check_cdc_sink_drop("sink_1", "", true).unwrap());
             }
             drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Every replica stores a schedule without reading its source. A request that runs the query
+    /// at apply is refused before the log, also when only the stored schedule has the query.
+    #[test]
+    fn iceberg_schedule_over_an_external_source_is_stored_but_not_run_across_levels() {
+        let token = "lake-schedule-admin";
+        let lake = "SELECT id FROM parquet('missing.parquet')";
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("lake_schedule_l{level}"));
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let post = |body: &str| admin_http_post(token, "/api/v1/iceberg/schedules", body);
+            let commits = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(cmd, None)
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt =
+                    leader.wait_for_commit(idx, term, spans, Duration::from_secs(5)).unwrap();
+                assert!(
+                    receipt.http_status.is_none_or(|s| (200..300).contains(&s)),
+                    "{label} at level {level}: {receipt:?}"
+                );
+            };
+            let create = format!("CREATE VIEW v AS {lake}");
+            commits(MultiRaftCmd::execute_ddl(0, create.clone(), None), &create);
+            for (id, query) in [("direct", lake), ("view", "SELECT id FROM v")] {
+                let store = |more: &str| {
+                    format!(r#"{{"schedule_id":"{id}","target":"{id}","query":"{query}"{more}}}"#)
+                };
+                for body in [store(""), store(r#","enabled":false"#)] {
+                    commits(post(&body), &body);
+                }
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{id} at level {level}");
+                    let saved = db.list_iceberg_refresh_schedules();
+                    let saved = saved.iter().find(|s| s.schedule_id == id).unwrap();
+                    assert!(saved.query == query && !saved.enabled, "level {level}: {saved:?}");
+                }
+                let before = last_index();
+                for body in [
+                    store(r#","run_now":true"#),
+                    format!(r#"{{"id":"{id}","action":"run"}}"#),
+                    format!(r#"{{"id":"{id}","run_now":true}}"#),
+                ] {
+                    let refused = leader.propose_cmd_local(post(&body), None).unwrap_err();
+                    assert!(
+                        matches!(&refused, DbError::InvalidArgument(m)
+                            if m.contains("reads an external source")),
+                        "{body} at level {level}: {refused:?}"
+                    );
+                    assert_eq!(last_index(), before, "{body} at level {level}");
+                }
+            }
+            drop((leader, f1, f2, dbs));
             let _ = fs::remove_dir_all(dir);
         }
     }

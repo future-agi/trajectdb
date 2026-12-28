@@ -30109,6 +30109,23 @@ fn iceberg_schedule_request(val: &JsonValue) -> (String, bool) {
     (schedule_id, run)
 }
 
+/// The query that a `POST /api/v1/iceberg/schedules` request runs while it is applied. `None` for
+/// a request that only stores its schedule, because each node runs that query later on its own.
+pub(crate) fn iceberg_schedule_query_at_apply(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
+    let val = parse_http_json_object_or_empty(req).ok()?;
+    let (schedule_id, run) = iceberg_schedule_request(&val);
+    if run {
+        return db.iceberg_refresh_schedule_query(&schedule_id);
+    }
+    if val.get("run_now").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    val.get("query")
+        .or_else(|| val.get("sql"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 fn handle_upsert_iceberg_schedule(
     db: &TrajectDb,
     req: &HttpRequest,
