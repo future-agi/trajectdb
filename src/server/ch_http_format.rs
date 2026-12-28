@@ -1307,69 +1307,94 @@ pub(crate) fn resolve_effective_readonly(
 const MAX_CH_HTTP_SESSIONS: usize = 4096;
 pub(crate) const CH_HTTP_SESSION_TTL: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ClickHouseHttpSessionEntry {
     readonly: ClickHouseReadOnlyMode,
+    /// Database selected with `USE`; `None` until the session runs one.
+    database: Option<String>,
     last_used: Instant,
 }
 
-/// Bounded in-memory ClickHouse HTTP session `readonly` registry (scoped per node / coordinator).
+impl ClickHouseHttpSessionEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            readonly: ClickHouseReadOnlyMode::Off,
+            database: None,
+            last_used: now,
+        }
+    }
+}
+
+/// Bounded in-memory registry of what a ClickHouse HTTP session (`?session_id=`) carries between
+/// requests: its `readonly` mode and its current database (scoped per node / coordinator).
 #[derive(Debug, Default)]
 pub(crate) struct ClickHouseHttpSessionStore {
     sessions: Mutex<HashMap<String, ClickHouseHttpSessionEntry>>,
 }
 
 impl ClickHouseHttpSessionStore {
-    pub(crate) fn get_readonly(&self, key: &str) -> ClickHouseReadOnlyMode {
-        let Ok(mut map) = self.sessions.lock() else {
-            return ClickHouseReadOnlyMode::Off;
-        };
+    /// Read from a live session and keep it alive; an expired one is dropped.
+    fn read<R>(&self, key: &str, get: impl FnOnce(&ClickHouseHttpSessionEntry) -> R) -> Option<R> {
+        let mut map = self.sessions.lock().ok()?;
         let now = Instant::now();
-        if let Some(entry) = map.get_mut(key) {
-            if now.duration_since(entry.last_used) <= CH_HTTP_SESSION_TTL {
-                entry.last_used = now;
-                return entry.readonly;
-            }
-            map.remove(key);
+        let entry = map.get_mut(key)?;
+        if now.duration_since(entry.last_used) <= CH_HTTP_SESSION_TTL {
+            entry.last_used = now;
+            return Some(get(entry));
         }
-        ClickHouseReadOnlyMode::Off
+        map.remove(key);
+        None
+    }
+
+    pub(crate) fn get_readonly(&self, key: &str) -> ClickHouseReadOnlyMode {
+        self.read(key, |e| e.readonly)
+            .unwrap_or(ClickHouseReadOnlyMode::Off)
+    }
+
+    /// Database the session selected with `USE`.
+    pub(crate) fn get_database(&self, key: &str) -> Option<String> {
+        self.read(key, |e| e.database.clone()).flatten()
     }
 
     pub(crate) fn record_readonly(&self, key: &str, mode: ClickHouseReadOnlyMode) {
-        if !mode.is_active() {
-            return;
+        if mode.is_active() {
+            self.update(key, |e| e.readonly = e.readonly.strictest(mode));
         }
+    }
+
+    pub(crate) fn record_database(&self, key: &str, database: &str) {
+        self.update(key, |e| e.database = Some(database.to_string()));
+    }
+
+    fn update(&self, key: &str, set: impl FnOnce(&mut ClickHouseHttpSessionEntry)) {
         let Ok(mut map) = self.sessions.lock() else {
             return;
         };
         let now = Instant::now();
         if let Some(entry) = map.get_mut(key) {
-            if now.duration_since(entry.last_used) <= CH_HTTP_SESSION_TTL {
-                entry.readonly = entry.readonly.strictest(mode);
-            } else {
-                entry.readonly = mode;
+            if now.duration_since(entry.last_used) > CH_HTTP_SESSION_TTL {
+                *entry = ClickHouseHttpSessionEntry::new(now);
             }
+            set(entry);
             entry.last_used = now;
             return;
         }
         if map.len() >= MAX_CH_HTTP_SESSIONS {
             map.retain(|_, v| now.duration_since(v.last_used) <= CH_HTTP_SESSION_TTL);
         }
+        // Sessions that only selected a database go first: a dropped `readonly` session would
+        // become writable again.
         if map.len() >= MAX_CH_HTTP_SESSIONS
             && let Some(oldest_k) = map
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
+                .min_by_key(|(_, v)| (v.readonly.is_active(), v.last_used))
                 .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_k);
         }
-        map.insert(
-            key.to_string(),
-            ClickHouseHttpSessionEntry {
-                readonly: mode,
-                last_used: now,
-            },
-        );
+        let mut entry = ClickHouseHttpSessionEntry::new(now);
+        set(&mut entry);
+        map.insert(key.to_string(), entry);
     }
 }
 

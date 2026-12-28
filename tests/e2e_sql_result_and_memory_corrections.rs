@@ -872,6 +872,37 @@ fn body(resp: &HttpResponse) -> String {
 }
 
 #[test]
+fn use_database_holds_for_the_http_session() {
+    let (_dir, db) = open("session_db");
+    let ch = |query: &str, sql: &str| -> String {
+        let resp = post(&db, "/", query, sql, &[]);
+        assert_eq!(resp.status, 200, "{query} {sql}: {}", body(&resp));
+        body(&resp)
+    };
+    ch("session_id=s1", "CREATE DATABASE analytics");
+    ch("session_id=s1", "USE analytics");
+    assert_eq!(ch("session_id=s1", "SELECT currentDatabase()"), "analytics");
+    ch("session_id=s1", "CREATE TABLE t (id Int64) ENGINE=MergeTree ORDER BY id");
+    assert_eq!(cell(&db, "SELECT database FROM system.tables WHERE name = 't' OR name LIKE '%.t'"), text("analytics"));
+    ch("session_id=s1", "INSERT INTO t VALUES (7)");
+    ch("session_id=s1", "INSERT INTO t FORMAT JSONEachRow {\"id\":8}");
+    assert_eq!(ch("session_id=s1", "SELECT id FROM t ORDER BY id"), "7\n8");
+    // The database of the request wins, other sessions and plain requests keep the default.
+    assert_eq!(ch("session_id=s1&database=default", "SELECT currentDatabase()"), "default");
+    assert_eq!(ch("session_id=s1&database=", "SELECT currentDatabase()"), "default");
+    assert_eq!(ch("session_id=s2", "SELECT currentDatabase()"), "default");
+    assert_eq!(ch("", "SELECT currentDatabase()"), "default");
+    // Without a session USE still succeeds and holds for nothing.
+    ch("", "USE analytics");
+    assert_eq!(ch("", "SELECT currentDatabase()"), "default");
+    // An unknown database changes nothing, and the session can go back.
+    assert_ne!(post(&db, "/", "session_id=s1", "USE missing", &[]).status, 200);
+    assert_eq!(ch("session_id=s1", "SELECT currentDatabase()"), "analytics");
+    ch("session_id=s1", "USE default");
+    assert_eq!(ch("session_id=s1", "SELECT currentDatabase()"), "default");
+}
+
+#[test]
 fn not_empty_of_a_map_is_the_negation_of_empty() {
     let (_dir, db) = open("not_empty");
     run(

@@ -15467,6 +15467,30 @@ pub(crate) fn decode_clickhouse_http_custom_insert_rows_parts(
     }
 }
 
+/// The request with the database its `?session_id=` selected with `USE`, or `None` when the
+/// session has none or the request names a database itself (an empty `?database=` names
+/// `default`). Sessions live on the node that serves
+/// them, so a replicated log entry never reads one.
+fn with_session_database(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> Option<HttpRequest> {
+    if crate::cluster::apply_level::is_in_replicated_apply_scope()
+        || parse_query_param(&req.query, "database").is_some()
+        || !matches!(resolve_clickhouse_http_database(req), Ok((_, false)))
+    {
+        return None;
+    }
+    let key = crate::server::ch_http_format::resolve_clickhouse_session_key(req, &principal.actor)?;
+    let database = db.ch_http_sessions().get_database(&key)?;
+    let mut scoped = req.clone();
+    scoped
+        .headers
+        .insert("x-clickhouse-database".into(), database);
+    Some(scoped)
+}
+
 fn handle_clickhouse_http(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -15478,6 +15502,8 @@ fn handle_clickhouse_http(
     } else {
         None
     };
+    let session_req = with_session_database(db, req, principal);
+    let req = session_req.as_ref().unwrap_or(req);
     use crate::server::ch_http_format::{
         apply_inline_settings_readonly, check_clickhouse_readonly_sql,
         parse_clickhouse_set_statement, parse_request_clickhouse_readonly,
@@ -16963,6 +16989,36 @@ fn handle_clickhouse_http(
         };
     }
 
+    // `USE <db>` with a `?session_id=` selects the database of the session's later requests.
+    let session_use = ch_session_key
+        .as_deref()
+        .filter(|_| !crate::cluster::apply_level::is_in_replicated_apply_scope())
+        .and_then(|key| {
+            match crate::query::parser::parse_query_with_dialect(
+                &sql,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            ) {
+                Ok(crate::query::ast::Statement::UseDatabase { name }) => Some((key, name)),
+                _ => None,
+            }
+        });
+    if let Some((_, name)) = &session_use
+        && db.is_multi_raft_replica_guard()
+        && !name.eq_ignore_ascii_case("default")
+    {
+        // Writes go through the shard's log, which does not carry the session, so they would
+        // still use the default database.
+        return clickhouse_http_error(
+            400,
+            CH_ERR_BAD_ARGUMENTS,
+            &format!(
+                "USE {name} does not apply to a session on a Multi-Raft shard; send ?database={name} with each request"
+            ),
+            &query_id,
+            canon_fmt,
+        );
+    }
+
     let receipt = match SqlWriteReceipt::begin(
         db,
         req,
@@ -17061,6 +17117,10 @@ fn handle_clickhouse_http(
             }
         }
     };
+
+    if let Some((key, name)) = &session_use {
+        db.ch_http_sessions().record_database(key, name);
+    }
 
     let mut res = res;
     if canon_fmt != "Native" {
