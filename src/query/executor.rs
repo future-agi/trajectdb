@@ -125394,12 +125394,7 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
         sp.attributes
             .get(key)
             .map(std::borrow::Cow::Borrowed)
-            .or_else(|| {
-                JsonValue::Object(sp.attributes.clone())
-                    .json_path(key)
-                    .cloned()
-                    .map(std::borrow::Cow::Owned)
-            })
+            .or_else(|| crate::codec::json::json_path_in_map(&sp.attributes, key))
     })
 }
 

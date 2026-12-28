@@ -68,6 +68,28 @@ pub(crate) fn strip_json_path_root(path: &str) -> &str {
     rest.strip_prefix('.').unwrap_or(rest)
 }
 
+/// [`JsonValue::json_path`] on an object whose members are at hand as a borrowed map. Follows
+/// references, so nothing is copied unless the path names the whole object.
+#[cfg(feature = "full")]
+pub(crate) fn json_path_in_map<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    path: &str,
+) -> Option<std::borrow::Cow<'a, JsonValue>> {
+    use std::borrow::Cow;
+    let rest = strip_json_path_root(path).trim_start_matches('.');
+    if rest.is_empty() {
+        return Some(Cow::Owned(JsonValue::Object(map.clone())));
+    }
+    if rest.starts_with('[') {
+        // An object has no index.
+        return None;
+    }
+    let field = &rest[..rest.find(['.', '[']).unwrap_or(rest.len())];
+    map.get(field)?
+        .walk_json_path(&rest[field.len()..])
+        .map(Cow::Borrowed)
+}
+
 /// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
 /// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
 /// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).
@@ -400,8 +422,12 @@ impl JsonValue {
 
     /// Evaluate a JSONPath expression like `$.output.steps[1].error.code` or `output.code`.
     pub fn json_path(&self, path: &str) -> Option<&JsonValue> {
+        self.walk_json_path(strip_json_path_root(path))
+    }
+
+    /// [`Self::json_path`] for a path whose root prefix (`$.`) is already removed.
+    fn walk_json_path(&self, trimmed: &str) -> Option<&JsonValue> {
         let mut curr = self;
-        let trimmed = strip_json_path_root(path);
         if trimmed.is_empty() {
             return Some(curr);
         }
@@ -1680,6 +1706,34 @@ mod tests {
         assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)));
         assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)));
         assert_eq!(v.json_path("$.$items[0]"), Some(&JsonValue::Int(7)));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn json_path_in_map_matches_json_path_on_the_object() {
+        let v = parse(
+            r#"{"a":1,"":[7],"d.e":2,"n":{"x":{"y":[10,{"z":"deep"}]},"":5},"arr":[[1,2],{"k":3}],"$q":9,"s":"t","nul":null}"#,
+        )
+        .unwrap();
+        let JsonValue::Object(map) = &v else {
+            panic!("object expected");
+        };
+        for path in [
+            "a", "missing", "d.e", "n", "n.x", "n.x.y", "n.x.y[0]", "n.x.y[1].z", "n.x.y.1.z",
+            "n..x", ".a", "..a", "n.", "n.x.", "arr[0]", "arr[0][1]", "arr[1].k", "arr.0.1",
+            "arr[9]", "arr[x]", "arr[0", "[0]", "[0].a", "$", "$.", "$.a", "$.n.x", "$q", "$.$q",
+            "$[0]", "", " a ", ".", "..", "s.x", "s[0]", "nul", "nul.x", "a.b", "missing.x",
+        ] {
+            assert_eq!(
+                json_path_in_map(map, path).as_deref(),
+                v.json_path(path),
+                "path {path:?}"
+            );
+        }
+        assert!(matches!(
+            json_path_in_map(map, "n.x.y[1].z"),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
     }
 
     #[cfg(feature = "full")]

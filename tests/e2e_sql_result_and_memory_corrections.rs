@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use trajectdb::cluster::apply_level::ApplyLevelScope;
-use trajectdb::codec::json::JsonValue;
+use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
@@ -175,6 +175,36 @@ fn score_variance_keeps_the_digits_of_large_values() {
     );
     let _entry = ApplyLevelScope::enter(3);
     near("SELECT stddevPop(value_num) FROM scores WHERE name = 'q'", 0.0);
+}
+
+#[test]
+fn attribute_paths_read_the_same_before_and_after_a_flush() {
+    // An attribute path is looked up in the borrowed map. Every shape of key gives the same
+    // answer before and after the flush.
+    let (_dir, db) = open("attr_paths");
+    let attrs = |s: &str| match json::parse(s).unwrap() {
+        JsonValue::Object(m) => m,
+        other => panic!("{other:?}"),
+    };
+    db.ingest_spans(vec![
+        Span {
+            attributes: attrs(r#"{"a":"1","n":{"x":"1","y":{"z":"2"}},"d.e":"1"}"#),
+            ..span(1)
+        },
+        Span {
+            attributes: attrs(r#"{"a":"2","n":{"x":"1"},"list":["1","2"]}"#),
+            ..span(2)
+        },
+        Span { attributes: attrs(r#"{"other":"1"}"#), ..span(3) },
+    ])
+    .unwrap();
+    let sql = "SELECT countIf(attributes->'a'='1'), countIf(attributes->'n.x'='1'), \
+               countIf(attributes->'n.y.z'='2'), countIf(attributes->'d.e'='1'), \
+               countIf(attributes->'missing'='1'), countIf(attributes->'n.missing'='1') FROM spans";
+    let want: Vec<JsonValue> = [1, 2, 1, 1, 0, 0].into_iter().map(JsonValue::Int).collect();
+    assert_eq!(rows(&db, sql)[0], want, "memtable");
+    db.flush().unwrap();
+    assert_eq!(rows(&db, sql)[0], want, "flushed");
 }
 
 #[test]
