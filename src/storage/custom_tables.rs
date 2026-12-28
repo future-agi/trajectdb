@@ -16014,6 +16014,9 @@ pub struct CustomTableStore {
     /// `read()` before per-table locks (concurrent in normal operation), while `BACKUP` holds
     /// `write()` across `f()` so no `OPTIMIZE`, compaction, flush, or bulk segment ingest can
     /// publish a manifest referencing an uncopied segment while `INSERT` and `SELECT` stay live.
+    /// An `ALTER` or `TRUNCATE` takes `read()` too until its change is published: `BACKUP` writes
+    /// `catalog.json` from the table states it pinned, so their catalog records are written either
+    /// before the pins or after the backup.
     publish_gate: RwLock<()>,
     /// Named encryption keys recorded as retired/shredded in the durable retirement ledger.
     /// Allows WAL replay, flush, and compaction to omit shredded column payloads while keeping
@@ -37611,6 +37614,10 @@ impl CustomTableStore {
             Err(DbError::NotFound(_)) if if_exists => return Ok(()),
             lease => lease?,
         };
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         if !state.schema.matches_database(database) {
@@ -37665,6 +37672,7 @@ impl CustomTableStore {
             );
         }
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         if let Err(err) = self.checkpoint_catalog_after_delta() {
             eprintln!(
@@ -39917,6 +39925,10 @@ impl CustomTableStore {
         self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -39936,6 +39948,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -39952,6 +39965,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -39990,6 +40007,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40099,6 +40117,10 @@ impl CustomTableStore {
         self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40123,6 +40145,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40139,6 +40162,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40162,6 +40189,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40269,6 +40297,10 @@ impl CustomTableStore {
             ));
         }
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40279,6 +40311,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40294,6 +40327,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40303,6 +40340,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40326,6 +40364,10 @@ impl CustomTableStore {
             ));
         }
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40343,6 +40385,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -40358,6 +40401,10 @@ impl CustomTableStore {
     ) -> Result<()> {
         self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
+        let _publish_guard = self
+            .publish_gate
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
         state
@@ -40371,6 +40418,7 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
         drop(guard);
+        drop(_publish_guard);
         drop(lease);
         self.checkpoint_catalog_after_delta()
     }
@@ -153758,6 +153806,154 @@ mod maintenance_io_concurrency_tests {
         let reopened = CustomTableStore::open(&dir).unwrap();
         assert_eq!(reopened.scan_rows("a", false).unwrap().len(), 3);
         assert_eq!(reopened.scan_rows("b", false).unwrap().len(), 5);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run `change` on its own thread while a backup is paused between pinning every table and
+    /// writing the catalog, then let the backup go on. Returns once both succeeded, with whether
+    /// `change` finished while the backup was still paused.
+    fn finishes_while_backup_is_paused(
+        store: &Arc<CustomTableStore>,
+        change: impl FnOnce(&CustomTableStore) -> Result<()> + Send + 'static,
+    ) -> bool {
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(store);
+        let backup = thread::spawn(move || {
+            SNAPSHOT_LOCK_PHASE2_CATALOG_IO.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(HANG + HANG).unwrap();
+                })));
+            });
+            s.with_consistent_snapshot_lock(|| Ok(())).unwrap();
+        });
+        wait.recv_timeout(HANG).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let s = Arc::clone(store);
+        let changer = thread::spawn(move || {
+            change(&s).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        let early = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release.send(()).unwrap();
+        if !early {
+            done_rx
+                .recv_timeout(HANG)
+                .expect("the change must finish once the backup ended");
+        }
+        changer.join().unwrap();
+        backup.join().unwrap();
+        early
+    }
+
+    #[test]
+    fn alter_during_backup_catalog_step_survives_reopen() {
+        const TTL: &str = "ts + INTERVAL 1 DAY DELETE";
+        type Change = fn(&CustomTableStore) -> Result<()>;
+        type Changed = fn(&CustomTableSchema) -> bool;
+        fn index() -> CustomIndexDef {
+            CustomIndexDef::new("idx", "id", "minmax", 1)
+        }
+        fn projection() -> CustomProjectionDef {
+            CustomProjectionDef::new("prj", "SELECT id ORDER BY id")
+        }
+        // Name, preparation, the ALTER, and whether its change shows in the schema.
+        let cases: [(&str, Change, Change, Changed); 8] = [
+            (
+                "remove_ttl",
+                |s| s.modify_ttl("t", TTL, None, true, None),
+                |s| s.remove_ttl("t", None, true, None),
+                |t| t.ttl.is_none(),
+            ),
+            (
+                "modify_ttl",
+                |_| Ok(()),
+                |s| s.modify_ttl("t", TTL, None, true, None),
+                |t| t.ttl.as_deref() == Some(TTL),
+            ),
+            (
+                "modify_setting",
+                |s| s.modify_setting("t", "allow_extra_columns", "0", None, true, None),
+                |s| s.modify_setting("t", "allow_extra_columns", "1", None, true, None),
+                |t| t.allow_extra_columns,
+            ),
+            (
+                "modify_comment",
+                |_| Ok(()),
+                |s| s.modify_comment("t", "kept", None, true, None),
+                |t| t.comment.as_deref() == Some("kept"),
+            ),
+            (
+                "add_index",
+                |_| Ok(()),
+                |s| s.add_index("t", index(), false, None, true, None),
+                |t| t.indexes == [index()],
+            ),
+            (
+                "drop_index",
+                |s| s.add_index("t", index(), false, None, true, None),
+                |s| s.drop_index("t", "idx", false, None, true, None),
+                |t| t.indexes.is_empty(),
+            ),
+            (
+                "add_projection",
+                |_| Ok(()),
+                |s| s.add_projection("t", projection(), false, None, true, None),
+                |t| t.projections == [projection()],
+            ),
+            (
+                "drop_projection",
+                |s| s.add_projection("t", projection(), false, None, true, None),
+                |s| s.drop_projection("t", "prj", false, None, true, None),
+                |t| t.projections.is_empty(),
+            ),
+        ];
+        for (name, prepare, change, changed) in cases {
+            let dir = scratch_dir(&format!("alter_backup_{name}"));
+            let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+            let mut schema = id_schema("t");
+            schema.columns.push(CustomColDef::new("ts", CustomColType::Int64));
+            store.create_table(schema, false).unwrap();
+            prepare(&store).unwrap();
+            let before = store.describe_table("t").unwrap();
+            assert!(!changed(&before), "{name}: fixture");
+
+            let early = finishes_while_backup_is_paused(&store, change);
+
+            assert!(changed(&store.describe_table("t").unwrap()), "{name}");
+            drop(store);
+            let reopened = CustomTableStore::open(&dir).unwrap();
+            assert!(
+                changed(&reopened.describe_table("t").unwrap()),
+                "{name}: the change must still be there after a restart"
+            );
+            assert!(!early, "{name}: must wait until the backup ends");
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn truncate_waits_for_backup_and_stays_truncated() {
+        let dir = scratch_dir("truncate_backup");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        store.create_table(id_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![id_row(1), id_row(2)]).unwrap();
+        store.flush_table("t").unwrap();
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 2);
+
+        let early = finishes_while_backup_is_paused(&store, |s| {
+            s.truncate_table("t", false, None, true, None)
+        });
+
+        assert!(!early, "TRUNCATE must wait until the backup ends");
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 0);
+        drop(store);
+        let reopened = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(reopened.scan_rows("t", false).unwrap().len(), 0);
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
