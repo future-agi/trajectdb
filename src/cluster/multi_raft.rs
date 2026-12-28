@@ -3914,7 +3914,8 @@ const ICEBERG_TABLE_UUID_ENVELOPE_KEY: &str = "iceberg_table_uuid";
 /// Capability, advertised like [`STRICT_WRITE_VALUES_CAPABILITY`], of a build that decodes MCAP
 /// uploads carrying official spec `DataEnd` (`0x0F`) or linked-block LZ4 (`B.Indep = 0`) when
 /// marked by the leader in the log envelope ([`MCAP_SPEC_DECODE_ENVELOPE_KEY`]). An earlier
-/// build fails those uploads with HTTP 500 and halts apply. Until every peer has advertised it in
+/// build fails those uploads with HTTP 500 and halts apply. Below
+/// [`crate::cluster::apply_level::LEVEL_MCAP_SPEC_DECODE`], until every peer has advertised it in
 /// a confirmed reply (`all_peers_advertise_locked`), the leader refuses spec MCAP uploads
 /// retryably before the Raft log.
 pub const MCAP_SPEC_DECODE_CAPABILITY: &str = "mcap_spec_decode";
@@ -23844,11 +23845,15 @@ impl ShardRaftGroup {
                     self.shard_id
                 )));
             }
-            // An older build cannot decode spec 0x0F DataEnd or linked-block LZ4 (B.Indep=0)
-            // MCAP uploads and halts apply with HTTP 500. Pause such uploads retryably until every
-            // peer has confirmed MCAP_SPEC_DECODE_CAPABILITY (matching strict_write_values so an
-            // unreached or restarted peer on an earlier release cannot receive a stamped entry).
+            // Below `LEVEL_MCAP_SPEC_DECODE`, an older build cannot decode spec 0x0F DataEnd or
+            // linked-block LZ4 (B.Indep=0) MCAP uploads and halts apply with HTTP 500. Pause such
+            // uploads retryably until every peer has confirmed MCAP_SPEC_DECODE_CAPABILITY
+            // (matching strict_write_values so an unreached or restarted peer on an earlier release
+            // cannot receive a stamped entry). Once the shard has adopted `LEVEL_MCAP_SPEC_DECODE`,
+            // every replica supports spec MCAP decoding and a stopped or momentarily unreachable
+            // follower must not pause uploads on a healthy quorum.
             if mcap_spec_decode
+                && stamp_level < crate::cluster::apply_level::LEVEL_MCAP_SPEC_DECODE
                 && !Self::all_peers_advertise_locked(&rt, MCAP_SPEC_DECODE_CAPABILITY)
             {
                 return Err(DbError::ResourceExhausted(format!(
@@ -77898,6 +77903,239 @@ mod tests {
         );
         drop(group);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Once a three-server shard has adopted apply level 2 (`LEVEL_MCAP_SPEC_DECODE`) or level 3,
+    /// stopping one follower leaves that peer's capabilities unconfirmed, yet a spec MCAP upload
+    /// still commits with HTTP 201 and is stored on the two healthy replicas.
+    #[test]
+    fn three_servers_store_spec_mcap_with_stopped_follower_at_adopted_levels() -> Result<()> {
+        use crate::ingest::mcap::{
+            mcap_bytes_require_spec_decode, McapCompression, McapHeader, McapMessage,
+            McapWriteOptions, McapWriter,
+        };
+        for level in [crate::cluster::apply_level::LEVEL_MCAP_SPEC_DECODE, 3] {
+            let dir = temp_dir(&format!("mcap_adopted_level_{level}_stopped_follower"));
+            let mut nodes = Vec::new();
+            for node_id in 1..=3u64 {
+                let mut ncfg = MultiRaftNodeConfig::new(
+                    node_id,
+                    "127.0.0.1:0",
+                    dir.join(format!("node_{node_id}")),
+                );
+                ncfg.heartbeat_ms = 40;
+                ncfg.election_timeout_ms = 1_500;
+                nodes.push(MultiRaftClusterNode::spawn(ncfg)?);
+            }
+            let mut dbs = Vec::new();
+            for node in &nodes {
+                let peers: HashMap<u64, String> = nodes
+                    .iter()
+                    .filter(|other| other.node_id() != node.node_id())
+                    .map(|other| (other.node_id(), other.addr().to_string()))
+                    .collect();
+                let db = Arc::new(TrajectDb::open(DbConfig::new(
+                    dir.join(format!("db_{}", node.node_id())),
+                ))?);
+                let mut scfg = ShardRaftConfig::new(
+                    0,
+                    node.node_id(),
+                    node.addr(),
+                    peers,
+                    dir.join(format!("node_{}", node.node_id())),
+                    db.clone(),
+                );
+                scfg.heartbeat_ms = 40;
+                scfg.election_timeout_ms = 1_500;
+                scfg.apply_level_max_override = Some(level);
+                scfg.preserve_downgrade = false;
+                node.add_shard_with_config(scfg)?;
+                dbs.push(db);
+            }
+
+            // Wait for leader election and full apply-level adoption across all three servers.
+            let adopt_deadline = Instant::now() + Duration::from_secs(15);
+            let initial_leader_idx = loop {
+                let leader = (0..3).find(|&i| {
+                    nodes[i]
+                        .shard_status(0)
+                        .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
+                });
+                let all_adopted = (0..3).all(|i| {
+                    nodes[i]
+                        .shard_status(0)
+                        .is_ok_and(|s| s.apply_level == level)
+                });
+                if let (Some(li), true) = (leader, all_adopted) {
+                    break li;
+                }
+                assert!(
+                    Instant::now() < adopt_deadline,
+                    "level {level}: cluster did not elect leader and adopt level {level}; statuses={:?}",
+                    nodes.iter().map(|n| n.shard_status(0)).collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            };
+
+            let stopped_idx = (0..3)
+                .find(|&i| i != initial_leader_idx)
+                .expect("follower to stop");
+            let healthy_idxs: Vec<usize> = (0..3).filter(|&i| i != stopped_idx).collect();
+
+            // Stop one follower and wait until the healthy leader observes the failed RPC and
+            // marks that peer's capabilities unconfirmed (`!all_peers_advertise_locked`).
+            nodes[stopped_idx].stop();
+            let unconfirmed_deadline = Instant::now() + Duration::from_secs(10);
+            let cur_leader_idx = loop {
+                let live_leader = healthy_idxs.iter().copied().find(|&i| {
+                    nodes[i]
+                        .shard_status(0)
+                        .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
+                });
+                if let Some(li) = live_leader {
+                    let group = nodes[li].shard_group(0).expect("leader group");
+                    let unconfirmed = {
+                        let rt = group.runtime.lock().unwrap();
+                        !ShardRaftGroup::all_peers_advertise_locked(
+                            &rt,
+                            MCAP_SPEC_DECODE_CAPABILITY,
+                        )
+                    };
+                    if unconfirmed {
+                        break li;
+                    }
+                }
+                assert!(
+                    Instant::now() < unconfirmed_deadline,
+                    "level {level}: leader did not mark stopped follower {stopped_idx} unconfirmed"
+                );
+                thread::sleep(Duration::from_millis(25));
+            };
+
+            // Build a spec MCAP file using McapWriter (emits spec 0x0F DataEnd).
+            let mut w = McapWriter::new(
+                McapHeader::default(),
+                McapWriteOptions {
+                    compression: McapCompression::Zstd,
+                    use_chunks: true,
+                    chunk_target_bytes: 512,
+                },
+            );
+            let sid = w.add_schema("sensor_msgs/Imu", "jsonschema", b"{}")?;
+            let cid = w.add_channel(sid, "/imu", "json", BTreeMap::new())?;
+            for seq in 0..3u32 {
+                w.write_message(&McapMessage {
+                    channel_id: cid,
+                    sequence: seq,
+                    log_time: 1_000_000_000 + u64::from(seq) * 10_000_000,
+                    publish_time: 1_000_000_000 + u64::from(seq) * 10_000_000,
+                    data: format!(r#"{{"accel_z":9.81,"seq":{seq}}}"#).into_bytes(),
+                })?;
+            }
+            let spec_mcap = w.finish()?;
+            assert!(
+                mcap_bytes_require_spec_decode(&spec_mcap),
+                "McapWriter output must require spec decode so the level gate is exercised"
+            );
+
+            let trace_id = TraceId::new_random();
+            let make_cmd = || {
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".into(), "application/x-mcap".into());
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/robotics/mcap".into(),
+                    query: format!("trace_id={}", trace_id.to_hex()),
+                    body_b64: crate::codec::base64::base64_encode(&spec_mcap),
+                    headers,
+                    auth_token: None,
+                    principal: None,
+                }
+            };
+
+            let propose_deadline = Instant::now() + Duration::from_secs(10);
+            let mut active_leader_idx = cur_leader_idx;
+            let (leader_group, idx, term, n) = loop {
+                let group = nodes[active_leader_idx].shard_group(0).expect("leader group");
+                match group.propose_cmd_local(make_cmd(), None)? {
+                    Ok((idx, term, n)) => break (group, idx, term, n),
+                    Err(_) => {
+                        assert!(
+                            Instant::now() < propose_deadline,
+                            "level {level}: leader kept stepping down before accepting MCAP upload"
+                        );
+                        thread::sleep(Duration::from_millis(25));
+                        if let Some(li) = healthy_idxs.iter().copied().find(|&i| {
+                            nodes[i].shard_status(0).is_ok_and(|s| {
+                                s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64)
+                            })
+                        }) {
+                            active_leader_idx = li;
+                        }
+                    }
+                }
+            };
+            let receipt = leader_group.wait_for_commit(idx, term, n, Duration::from_secs(10))?;
+            assert_eq!(
+                receipt.http_status,
+                Some(201),
+                "level {level}: expected HTTP 201 for MCAP upload, got receipt={receipt:?}"
+            );
+
+            // Both healthy servers must apply the MCAP entry without error and store its data.
+            let apply_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let healthy_applied = healthy_idxs.iter().all(|&i| {
+                    nodes[i]
+                        .shard_status(0)
+                        .is_ok_and(|s| s.last_applied >= idx)
+                });
+                if healthy_applied {
+                    break;
+                }
+                assert!(
+                    Instant::now() < apply_deadline,
+                    "level {level}: healthy quorum did not apply MCAP index {idx}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            for &i in &healthy_idxs {
+                let status = nodes[i].shard_status(0)?;
+                assert_eq!(
+                    status.apply_error_count, 0,
+                    "level {level}: healthy node {} must have zero apply errors",
+                    i + 1
+                );
+                assert!(
+                    nodes[i].shard_group(0).unwrap().apply_halted_index().is_none(),
+                    "level {level}: healthy node {} must not halt",
+                    i + 1
+                );
+                assert!(
+                    !dbs[i].get_trace_spans(&trace_id)?.is_empty(),
+                    "level {level}: healthy node {} must store the uploaded MCAP episode trace",
+                    i + 1
+                );
+                assert_eq!(
+                    dbs[i]
+                        .query("SELECT COUNT(*) FROM sensor_frames")?
+                        .rows[0][0]
+                        .as_i64(),
+                    Some(3),
+                    "level {level}: healthy node {} must store all 3 MCAP sensor frames",
+                    i + 1
+                );
+            }
+
+            for n in &nodes {
+                n.stop();
+            }
+            drop(nodes);
+            drop(dbs);
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
