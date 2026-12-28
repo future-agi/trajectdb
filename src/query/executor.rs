@@ -136908,6 +136908,22 @@ fn try_vectorized_span_aggregation(
 /// 2. Reads ONLY `WHERE` + `ORDER BY` columns first (`ColMask` projection pushdown), evaluates `WHERE`
 ///    into 64-row packed SIMD bitmasks, and filters against the Top-K threshold BEFORE decoding any
 ///    output string/ID columns or allocating a single `RowMap`!
+static VECTORIZED_SPAN_SCAN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of queries that entered `try_vectorized_span_scan` (for diagnostics and tests).
+pub fn vectorized_span_scan_call_count() -> usize {
+    VECTORIZED_SPAN_SCAN_CALLS.load(AtomicOrdering::Relaxed)
+}
+
+#[inline]
+fn materialized_vec_row_mem_bytes(row: &[JsonValue]) -> usize {
+    64usize.saturating_add(
+        row.iter()
+            .map(json_value_mem_bytes)
+            .fold(0usize, usize::saturating_add),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_vectorized_span_scan(
     stmt: &SelectStmt,
@@ -137222,6 +137238,88 @@ fn try_vectorized_span_scan(
         Some([value, key])
     } else {
         None
+    };
+
+    VECTORIZED_SPAN_SCAN_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
+
+    let preflight_proj_row_bytes = |proj: &ProjectedColumns,
+                                    shredded: &HashMap<
+        String,
+        Arc<crate::storage::attr_store::DecodedAttrColumn>,
+    >,
+                                    i: usize|
+     -> usize {
+        let mut total = 64usize.saturating_add(out_specs.len().saturating_mul(JSON_VALUE_SLOT_BYTES));
+        for spec in &out_specs {
+            let extra = match spec {
+                ScanOutCol::TraceId => 32,
+                ScanOutCol::SpanId => 16,
+                ScanOutCol::Name => proj.names.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::UserId => proj.user_ids.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::ConversationId => {
+                    let cid_len = proj.conversation_ids.as_ref().map_or(0, |c| c.get(i).len());
+                    if cid_len > 0 {
+                        cid_len
+                    } else {
+                        proj.session_ids.as_ref().map_or(0, |c| c.get(i).len())
+                    }
+                }
+                ScanOutCol::SessionId => proj.session_ids.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::Model => proj.models.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::Provider => proj.providers.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::AgentName => proj.agents.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::ToolName => proj.tools.as_ref().map_or(0, |c| c.get(i).len()),
+                ScanOutCol::ExperimentId => {
+                    proj.experiments.as_ref().map_or(0, |c| c.get(i).len())
+                }
+                ScanOutCol::GenerationId => {
+                    proj.generation_ids.as_ref().map_or(0, |c| c.get(i).len())
+                }
+                ScanOutCol::Kind | ScanOutCol::Status => 16,
+                ScanOutCol::Attr(k) => shredded
+                    .get(k)
+                    .and_then(|col| col.get_row(i as u32))
+                    .map_or(0, |v| json_value_mem_bytes(&v).saturating_sub(JSON_VALUE_SLOT_BYTES)),
+                _ => 0,
+            };
+            total = total.saturating_add(extra);
+        }
+        total
+    };
+
+    let preflight_span_row_bytes = |sp: &Span| -> usize {
+        let mut total = 64usize.saturating_add(out_specs.len().saturating_mul(JSON_VALUE_SLOT_BYTES));
+        for spec in &out_specs {
+            let extra = match spec {
+                ScanOutCol::TraceId => sp.display_trace_id().len(),
+                ScanOutCol::SpanId => sp.display_span_id().len(),
+                ScanOutCol::Name => sp.name.len(),
+                ScanOutCol::UserId => sp.user_id.len(),
+                ScanOutCol::ConversationId => {
+                    if !sp.conversation_id.is_empty() {
+                        sp.conversation_id.len()
+                    } else {
+                        sp.session_id.len()
+                    }
+                }
+                ScanOutCol::SessionId => sp.session_id.len(),
+                ScanOutCol::Model => sp.model.len(),
+                ScanOutCol::Provider => sp.provider.len(),
+                ScanOutCol::AgentName => sp.agent_name.len(),
+                ScanOutCol::ToolName => sp.tool_name.len(),
+                ScanOutCol::ExperimentId => sp.experiment_id.len(),
+                ScanOutCol::GenerationId => sp.generation_id.len(),
+                ScanOutCol::Kind => sp.kind.as_str().len(),
+                ScanOutCol::Status => sp.status.as_str().len(),
+                ScanOutCol::Attr(k) => sp
+                    .attributes
+                    .get(k)
+                    .map_or(0, |v| json_value_mem_bytes(v).saturating_sub(JSON_VALUE_SLOT_BYTES)),
+                _ => 0,
+            };
+            total = total.saturating_add(extra);
+        }
+        total
     };
 
     let materialize_proj_row = |proj: &ProjectedColumns,
@@ -137575,6 +137673,7 @@ fn try_vectorized_span_scan(
             desc: bool,
             tie_desc: bool,
             seq: u64,
+            reserved_bytes: usize,
             row: Vec<JsonValue>,
         }
         impl PartialEq for HeapItem {
@@ -137676,6 +137775,7 @@ fn try_vectorized_span_scan(
 
         let mut heap: std::collections::BinaryHeap<HeapItem> =
             std::collections::BinaryHeap::with_capacity(spec.target_k.min(4096) + 1);
+        let mut heap_scratch = QueryScratch::new_scan(qctx);
         let mut seq = 0u64;
 
         // 1. Seed Top-K heap from in-memory memtable using TWO-PASS LATE MATERIALIZATION:
@@ -137719,6 +137819,7 @@ fn try_vectorized_span_scan(
                     desc: spec.desc,
                     tie_desc,
                     seq: idx as u64,
+                    reserved_bytes: 0,
                     row: Vec::new(),
                 });
                 if mem_heap.len() > spec.target_k {
@@ -137726,20 +137827,31 @@ fn try_vectorized_span_scan(
                 }
             }
             for item in mem_heap {
-                qctx.reserve_memory(256)?;
-                seq += 1;
+                qctx.check()?;
                 let sp = &memtable[item.seq as usize];
+                let est_bytes = preflight_span_row_bytes(sp);
+                heap_scratch.reserve(est_bytes)?;
+                let row = materialize_span_row(sp);
+                let actual_bytes = materialized_vec_row_mem_bytes(&row);
+                if actual_bytes > est_bytes {
+                    heap_scratch.reserve(actual_bytes - est_bytes)?;
+                } else if est_bytes > actual_bytes {
+                    heap_scratch.release_partial(est_bytes - actual_bytes);
+                }
+                seq += 1;
                 heap.push(HeapItem {
                     key: item.key,
                     tie: item.tie,
                     desc: spec.desc,
                     tie_desc,
                     seq,
-                    row: materialize_span_row(sp),
+                    reserved_bytes: actual_bytes,
+                    row,
                 });
-                if heap.len() > spec.target_k {
-                    heap.pop();
-                    qctx.release_memory(256);
+                if heap.len() > spec.target_k
+                    && let Some(evicted) = heap.pop()
+                {
+                    heap_scratch.release_partial(evicted.reserved_bytes);
                 }
             }
         }
@@ -138008,6 +138120,7 @@ fn try_vectorized_span_scan(
                         desc: spec.desc,
                         tie_desc,
                         seq: r_u32 as u64,
+                        reserved_bytes: 0,
                         row: Vec::new(),
                     });
                     if local_heap.len() > spec.target_k {
@@ -138037,6 +138150,7 @@ fn try_vectorized_span_scan(
                         desc: spec.desc,
                         tie_desc,
                         seq: i as u64,
+                        reserved_bytes: 0,
                         row: Vec::new(),
                     });
                     if local_heap.len() > spec.target_k {
@@ -138128,7 +138242,15 @@ fn try_vectorized_span_scan(
                 {
                     continue;
                 }
-                qctx.reserve_memory(256)?;
+                let est_bytes = preflight_proj_row_bytes(&proj_out, &shredded_out, row_idx);
+                heap_scratch.reserve(est_bytes)?;
+                let row = materialize_proj_row(&proj_out, &shredded_out, row_idx);
+                let actual_bytes = materialized_vec_row_mem_bytes(&row);
+                if actual_bytes > est_bytes {
+                    heap_scratch.reserve(actual_bytes - est_bytes)?;
+                } else if est_bytes > actual_bytes {
+                    heap_scratch.release_partial(est_bytes - actual_bytes);
+                }
                 seq += 1;
                 heap.push(HeapItem {
                     key: k,
@@ -138136,11 +138258,13 @@ fn try_vectorized_span_scan(
                     desc: spec.desc,
                     tie_desc,
                     seq,
-                    row: materialize_proj_row(&proj_out, &shredded_out, row_idx),
+                    reserved_bytes: actual_bytes,
+                    row,
                 });
-                if heap.len() > spec.target_k {
-                    heap.pop();
-                    qctx.release_memory(256);
+                if heap.len() > spec.target_k
+                    && let Some(evicted) = heap.pop()
+                {
+                    heap_scratch.release_partial(evicted.reserved_bytes);
                 }
             }
         }
@@ -138172,6 +138296,7 @@ fn try_vectorized_span_scan(
     // ── BRANCH 2: LATE-MATERIALIZED UNORDERED SCAN WITH EARLY-STOP LIMIT ──
     let target_limit = stmt.limit.map(|l| stmt.offset.saturating_add(l));
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(target_limit.unwrap_or(1024).min(4096));
+    let mut rows_scratch = QueryScratch::new_scan(qctx);
     let mut scanned_segs = 0usize;
     let mut early_pruned_segs = 0usize;
     let mut all_out_attrs = filter_attrs.clone();
@@ -138286,13 +138411,24 @@ fn try_vectorized_span_scan(
         } else {
             read_shredded_attributes_with_defaults(seg, &all_out_attrs, None, true, ctx)?
         };
-        for idx in winning_indices {
+        for (wi, idx) in winning_indices.into_iter().enumerate() {
+            if (wi & 63) == 0 {
+                qctx.check()?;
+            }
             if let Some(s) = sink.as_deref_mut() {
                 s.push(&mut materialize_proj_row(&proj_out, &shredded_out, idx), qctx)?;
                 continue;
             }
-            qctx.reserve_memory(256)?;
-            rows.push(materialize_proj_row(&proj_out, &shredded_out, idx));
+            let est_bytes = preflight_proj_row_bytes(&proj_out, &shredded_out, idx);
+            rows_scratch.reserve(est_bytes)?;
+            let row = materialize_proj_row(&proj_out, &shredded_out, idx);
+            let actual_bytes = materialized_vec_row_mem_bytes(&row);
+            if actual_bytes > est_bytes {
+                rows_scratch.reserve(actual_bytes - est_bytes)?;
+            } else if est_bytes > actual_bytes {
+                rows_scratch.release_partial(est_bytes - actual_bytes);
+            }
+            rows.push(row);
         }
     }
 
@@ -138310,8 +138446,16 @@ fn try_vectorized_span_scan(
                 s.push(&mut materialize_span_row(sp), qctx)?;
                 continue;
             }
-            qctx.reserve_memory(256)?;
-            rows.push(materialize_span_row(sp));
+            let est_bytes = preflight_span_row_bytes(sp);
+            rows_scratch.reserve(est_bytes)?;
+            let row = materialize_span_row(sp);
+            let actual_bytes = materialized_vec_row_mem_bytes(&row);
+            if actual_bytes > est_bytes {
+                rows_scratch.reserve(actual_bytes - est_bytes)?;
+            } else if est_bytes > actual_bytes {
+                rows_scratch.release_partial(est_bytes - actual_bytes);
+            }
+            rows.push(row);
             if let Some(lim) = target_limit
                 && rows.len() >= lim
             {
