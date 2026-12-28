@@ -30410,13 +30410,120 @@ fn exec_list_continuous_alerts_json(
     Ok(JsonValue::Object(out))
 }
 
-fn exec_drop_continuous_alert_json(
+/// Leader-only check. Keep receipt lookup ahead of returning the handler response.
+pub(crate) fn preflight_catalog_drop(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+    use crate::storage::iceberg_catalog::{IcebergRestCatalog, validate_iceberg_ref_name};
+
+    let path = req.path.as_str();
+    let alert = match req.method.as_str() {
+        "POST" if path == "/api/v1/alerts/drop" => Some(None),
+        "DELETE" => path.strip_prefix("/api/v1/alerts/").map(Some),
+        _ => None,
+    };
+    if let Some(raw) = alert {
+        if !principal.is_admin {
+            return Some(HttpResponse::error_json(403, "forbidden: admin/superuser privilege required"));
+        }
+        let (name, tenant, if_exists) = match raw {
+            Some(raw) => {
+                let (tenant, flag) = alert_drop_query(req);
+                (url_decode_path_segment(raw.trim_end_matches('/')), tenant, flag)
+            }
+            None => match alert_drop_body(req) {
+                Ok(parts) => parts,
+                Err(resp) => return Some(resp),
+            },
+        };
+        let name = name.trim();
+        let tenant = match resolve_alert_drop_tenant(db, name, tenant.as_deref(), principal) {
+            Ok(t) => t,
+            Err(e) => return Some(db_err_to_http_resp(e)),
+        };
+        return (!if_exists && db.streaming_alerts.get_rule(&tenant, name).is_none()).then(|| {
+            db_err_to_http_resp(DbError::NotFound(format!(
+                "continuous alert '{name}' not found for tenant '{tenant}'"
+            )))
+        });
+    }
+    if req.method != "DELETE" {
+        return None;
+    }
+    let v2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+    );
+    let segs: Vec<_> = path.strip_prefix('/')?.trim_end_matches('/').split('/').collect();
+    let (ns, table, refs) = match segs.as_slice() {
+        ["v1", "trajectdb", "namespaces", _, ..] if !v2 => {
+            return Some(HttpResponse::error_json(404, "route not found"));
+        }
+        ["v1", "namespaces", ns] | ["v1", "trajectdb", "namespaces", ns] => (*ns, None, false),
+        ["v1", "namespaces", ns, "tables", table]
+        | ["v1", "trajectdb", "namespaces", ns, "tables", table] => (*ns, Some(*table), false),
+        ["api", "v1", "iceberg", "v1", "namespaces", ns, "tables", table, "refs", ..] => {
+            (*ns, Some(*table), true)
+        }
+        _ => return None,
+    };
+    let ns = url_decode_path_segment(ns);
+    if !principal_can_write_globally(db, principal) {
+        return Some(HttpResponse::error_json(403, "forbidden: role lacks write privileges"));
+    }
+    if !IcebergRestCatalog::namespace_allowed(&ns, principal.is_admin, &principal.tenant_scopes) {
+        return Some(HttpResponse::error_json(403, &format!("forbidden: namespace '{ns}' outside tenant scope")));
+    }
+    let cat = db.iceberg_catalog();
+    let Some(table) = table.map(url_decode_path_segment) else {
+        let (status, body) = cat.get_namespace(&ns);
+        return (status != 200).then(|| HttpResponse::json(status, body.to_canonical_string()));
+    };
+    if refs {
+        let name = match iceberg_drop_ref_name(req, &segs) {
+            Ok(name) => name,
+            Err(resp) => return Some(resp),
+        };
+        if name == "main" || validate_iceberg_ref_name(&name).is_err() {
+            return None;
+        }
+        let (status, body) = cat.load_table(&ns, &table);
+        if status != 200 {
+            let msg = body.get("error").and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str).unwrap_or("Iceberg catalog operation failed");
+            return Some(db_err_to_http_resp(match status {
+                404 => DbError::NotFound(msg.to_owned()),
+                400 => DbError::InvalidArgument(msg.to_owned()),
+                _ => DbError::Storage(msg.to_owned()),
+            }));
+        }
+        let metadata = body.get("metadata");
+        if metadata.and_then(|m| m.get("refs")).and_then(|r| r.get(&name)).is_none() {
+            return Some(db_err_to_http_resp(DbError::NotFound(format!(
+                "Snapshot ref '{name}' does not exist in table {ns}.{table}"
+            ))));
+        }
+        return None;
+    }
+    let (status, body) = cat.load_table(&ns, &table);
+    if status == 404 && v2 && parse_query_bool_flag(&req.query, "purgeRequested", false) {
+        match cat.has_pending_table_purge(&ns, &table) {
+            Ok(true) => return None,
+            Err(err) => return Some(db_err_to_http_resp(err)),
+            Ok(false) => {}
+        }
+    }
+    (status != 200).then(|| HttpResponse::json(status, body.to_canonical_string()))
+}
+
+fn resolve_alert_drop_tenant(
     db: &TrajectDb,
     name: &str,
     req_tenant: Option<&str>,
-    if_exists: bool,
     principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<JsonValue> {
+) -> crate::error::Result<String> {
     use crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE;
     if !principal.is_admin {
         return Err(crate::error::DbError::PermissionDenied(
@@ -30440,6 +30547,18 @@ fn exec_drop_continuous_alert_json(
     } else {
         resolve_alert_v190_tenant_required(db, principal, req_tenant)?
     };
+    Ok(eff_tenant)
+}
+
+fn exec_drop_continuous_alert_json(
+    db: &TrajectDb,
+    name: &str,
+    req_tenant: Option<&str>,
+    if_exists: bool,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<JsonValue> {
+    let clean_name = name.trim();
+    let eff_tenant = resolve_alert_drop_tenant(db, name, req_tenant, principal)?;
     let removed = db.drop_continuous_alert(clean_name, &eff_tenant, principal.is_superuser)?;
     if !removed && !if_exists {
         return Err(crate::error::DbError::NotFound(format!(
@@ -30518,6 +30637,36 @@ fn handle_list_continuous_alerts(
     }
 }
 
+fn alert_drop_query(req: &HttpRequest) -> (Option<String>, bool) {
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let if_exists = matches!(
+        parse_query_param(&req.query, "if_exists").as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    );
+    (req_tenant, if_exists)
+}
+
+fn alert_drop_body(req: &HttpRequest) -> std::result::Result<(String, Option<String>, bool), HttpResponse> {
+    let val = match parse_http_json_object_or_empty(req) {
+        Ok(v) => v,
+        Err(resp) => return Err(resp),
+    };
+    let name = match json_req_str(&val, &["name", "alert_name"], "name") {
+        Ok(n) => n,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    let req_tenant = match json_opt_tenant(&val) {
+        Ok(t) => t,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    let if_exists = match json_opt_bool(&val, "if_exists", false) {
+        Ok(b) => b,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    Ok((name.to_owned(), req_tenant, if_exists))
+}
+
 fn handle_drop_continuous_alert_by_name(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -30527,12 +30676,7 @@ fn handle_drop_continuous_alert_by_name(
     if !principal.is_admin {
         return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
     }
-    let req_tenant = parse_query_param(&req.query, "tenant")
-        .or_else(|| parse_query_param(&req.query, "tenant_id"));
-    let if_exists = matches!(
-        parse_query_param(&req.query, "if_exists").as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    );
+    let (req_tenant, if_exists) = alert_drop_query(req);
     match exec_drop_continuous_alert_json(db, name, req_tenant.as_deref(), if_exists, principal) {
         Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
@@ -30547,23 +30691,11 @@ fn handle_drop_continuous_alert_post(
     if !principal.is_admin {
         return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
     }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
+    let (name, req_tenant, if_exists) = match alert_drop_body(req) {
+        Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    let name = match json_req_str(&val, &["name", "alert_name"], "name") {
-        Ok(n) => n,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let req_tenant = match json_opt_tenant(&val) {
-        Ok(t) => t,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let if_exists = match json_opt_bool(&val, "if_exists", false) {
-        Ok(b) => b,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    match exec_drop_continuous_alert_json(db, name, req_tenant.as_deref(), if_exists, principal) {
+    match exec_drop_continuous_alert_json(db, &name, req_tenant.as_deref(), if_exists, principal) {
         Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
     }
@@ -33095,6 +33227,51 @@ fn handle_training_stream_stats(
     }
 }
 
+fn iceberg_drop_ref_name(req: &HttpRequest, segs: &[&str]) -> std::result::Result<String, HttpResponse> {
+    let ref_from_path = if segs.len() >= 10 {
+        let raw_tail = segs[9..].join("/");
+        let decoded = url_decode_path_segment(&raw_tail);
+        if decoded.trim().is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    } else {
+        None
+    };
+    let ref_from_query = parse_query_param(&req.query, "ref")
+        .or_else(|| parse_query_param(&req.query, "ref_name"))
+        .filter(|s| !s.trim().is_empty());
+    let ref_from_body = if ref_from_path.is_none()
+        && ref_from_query.is_none()
+        && !req.body.is_empty()
+    {
+        if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+            return Err(HttpResponse::error_json(
+                413,
+                "Iceberg ref delete request body exceeds 1 MiB safety limit",
+            ));
+        }
+        let val = match parse_http_json_object_or_empty(req) {
+            Ok(v) => v,
+            Err(resp) => return Err(resp),
+        };
+        match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
+            Ok(s) => Some(s.to_string()),
+            Err(e) => return Err(db_err_to_http_resp(e)),
+        }
+    } else {
+        None
+    };
+    let Some(ref_name) = ref_from_path.or(ref_from_query).or(ref_from_body) else {
+        return Err(HttpResponse::error_json(
+            400,
+            "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
+        ));
+    };
+    Ok(ref_name)
+}
+
 fn handle_iceberg_v2_refs_route(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -33199,46 +33376,9 @@ fn handle_iceberg_v2_refs_route(
             }
         }
         "DELETE" => {
-            let ref_from_path = if segs.len() >= 10 {
-                let raw_tail = segs[9..].join("/");
-                let decoded = url_decode_path_segment(&raw_tail);
-                if decoded.trim().is_empty() {
-                    None
-                } else {
-                    Some(decoded)
-                }
-            } else {
-                None
-            };
-            let ref_from_query = parse_query_param(&req.query, "ref")
-                .or_else(|| parse_query_param(&req.query, "ref_name"))
-                .filter(|s| !s.trim().is_empty());
-            let ref_from_body = if ref_from_path.is_none()
-                && ref_from_query.is_none()
-                && !req.body.is_empty()
-            {
-                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
-                    return HttpResponse::error_json(
-                        413,
-                        "Iceberg ref delete request body exceeds 1 MiB safety limit",
-                    );
-                }
-                let val = match parse_http_json_object_or_empty(req) {
-                    Ok(v) => v,
-                    Err(resp) => return resp,
-                };
-                match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
-                    Ok(s) => Some(s.to_string()),
-                    Err(e) => return db_err_to_http_resp(e),
-                }
-            } else {
-                None
-            };
-            let Some(ref_name) = ref_from_path.or(ref_from_query).or(ref_from_body) else {
-                return HttpResponse::error_json(
-                    400,
-                    "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
-                );
+            let ref_name = match iceberg_drop_ref_name(req, segs) {
+                Ok(name) => name,
+                Err(resp) => return resp,
             };
             match db.iceberg_remove_snapshot_ref(&ns, &tbl, &ref_name) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),

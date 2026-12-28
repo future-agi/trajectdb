@@ -5630,6 +5630,12 @@ impl IcebergRestCatalog {
         Ok(())
     }
 
+    /// A retried purge can still have work after its table has left the namespace.
+    pub(crate) fn has_pending_table_purge(&self, namespace: &str, name: &str) -> Result<bool> {
+        let state = self.state.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(state.pending_purges.keys().any(|key| pending_purge_key_matches(key, namespace, name)))
+    }
+
     pub fn drop_table_with_purge(
         &self,
         namespace: &str,

@@ -715,3 +715,52 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn concurrent_catalog_drops_append_one_entry_and_replay_cached_alert_receipts() {
+    let (dir, nodes, dbs, router) = spawn_three_node_shard_with_router("catalog_drops");
+    let submit = |method: &str, path: &str, body: &[u8], key: Option<&str>| {
+        let mut headers = BTreeMap::new();
+        if let Some(key) = key {
+            headers.insert("idempotency-key".to_string(), key.to_string());
+        }
+        router.propose_local_http_write_quorum(
+            0, method.into(), path.into(), String::new(), body, headers, None,
+            Duration::from_secs(5),
+        ).expect("catalog drop response")
+    };
+    let created = submit("POST", "/v1/namespaces", br#"{"namespace":["orders"]}"#, None);
+    assert_eq!(created.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, created.index, Duration::from_secs(5));
+    let drop_namespace = || submit("DELETE", "/v1/namespaces/orders", b"", None);
+    let (first, second) = std::thread::scope(|scope| {
+        let handle = scope.spawn(drop_namespace);
+        let second = drop_namespace();
+        (handle.join().unwrap(), second)
+    });
+    let mut statuses = [first.http_status, second.http_status];
+    statuses.sort();
+    assert_eq!(statuses, [Some(204), Some(404)]);
+    wait_all_replicas_applied(&nodes, created.index + 1, Duration::from_secs(5));
+
+    let alert = || submit(
+        "POST", "/api/v1/alerts/drop",
+        br#"{"name":"inactive","tenant_id":"orders","if_exists":true}"#, Some("drop-alert"),
+    );
+    let receipt = alert();
+    assert_eq!(receipt.index, created.index + 2);
+    assert_eq!(receipt.http_status, Some(200));
+    let repeated = alert();
+    assert_eq!(repeated.index, receipt.index);
+    assert_eq!(repeated.http_body_b64, receipt.http_body_b64);
+    wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(5));
+    for (node, db) in nodes.iter().zip(&dbs) {
+        assert_eq!(node.shard_status(0).unwrap().commit_index, receipt.index);
+        assert_eq!(db.iceberg_catalog().get_namespace("orders").0, 404);
+        assert!(!db.is_multi_raft_apply_halted());
+    }
+    for node in &nodes {
+        node.stop();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

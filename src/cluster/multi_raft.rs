@@ -19936,6 +19936,14 @@ impl ShardRaftGroup {
             .runtime
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.catalog_receipt_locked(&rt, http_response)
+    }
+
+    fn catalog_receipt_locked(
+        &self,
+        rt: &ShardRaftRuntime,
+        http_response: Option<(u16, Vec<u8>)>,
+    ) -> Result<LocalProposeResult> {
         if rt.node.role != RaftRole::Leader {
             return Ok(LocalProposeResult::NotLeader(NotLeader {
                 shard_id: self.shard_id,
@@ -19945,7 +19953,7 @@ impl ShardRaftGroup {
             }));
         }
         if rt.apply_halted {
-            return Err(self.leader_apply_halted_refusal(&rt));
+            return Err(self.leader_apply_halted_refusal(rt));
         }
         if !rt.catalog_reads_are_current(self.election_timeout_ms) {
             return Err(DbError::ResourceExhausted(format!(
@@ -21772,6 +21780,8 @@ impl ShardRaftGroup {
         // span write scope, and branch/rollup/training-priority REST writes. Returned only after
         // the proposer `Idempotency-Key` lookup so repeated writes still replay their cached receipt.
         let mut deferred_http_write_precheck_err: Option<DbError> = None;
+        let mut deferred_drop_response = None;
+        let mut drop_checked_level = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
         let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
@@ -22750,6 +22760,19 @@ impl ShardRaftGroup {
                         Some(role),
                     )?;
                     pre_check_apply_level = Some(effective_level);
+                }
+                if ((auth_req.method == "DELETE"
+                    && (auth_req.path.starts_with("/v1/")
+                        || auth_req.path.starts_with("/api/v1/iceberg/")
+                        || auth_req.path.starts_with("/api/v1/alerts/")))
+                    || (auth_req.method == "POST" && auth_req.path == "/api/v1/alerts/drop"))
+                    && self.leader_ready_for_catalog_check()?
+                {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    deferred_drop_response =
+                        crate::server::routes::preflight_catalog_drop(&self.db, &auth_req, &verified)
+                            .map(|resp| (resp.status, resp.body));
+                    drop_checked_level = Some(effective_level);
                 }
                 if deferred_http_write_precheck_err.is_none()
                     && crate::server::routes::is_branch_rollup_or_priority_http_write(&auth_req)
@@ -24177,6 +24200,19 @@ impl ShardRaftGroup {
                     ProposerHttpIdempCheck::Proceed => {
                         idemp_guard = Some(ProposerHttpIdempGuard::new(self, ck.clone(), cur_term));
                     }
+                }
+            }
+            // Keep cached successes ahead of a missing target on a retry. Both
+            // positive and negative lookups require the original catalog and level.
+            if let Some(level) = drop_checked_level {
+                if level != stamp_level || catalog_wait_term != Some(cur_term) {
+                    *apply_level_changed = level != stamp_level;
+                    return Err(DbError::ResourceExhausted(
+                        "catalog changed during drop preflight; retry the write".into(),
+                    ));
+                }
+                if let Some(response) = deferred_drop_response.take() {
+                    return self.catalog_receipt_locked(&rt, Some(response)).map(LocalProposeStep::Done);
                 }
             }
             if let Some(err) = deferred_http_write_precheck_err.take() {
@@ -93156,6 +93192,70 @@ mod tests {
         }
         sync_three_replicas(&g1, &g2, &g3);
         ([db1, db2, db3], [g1, g2, g3])
+    }
+
+    #[test]
+    fn catalog_drop_preflight_preserves_http_response_and_log_across_levels() {
+        let token = "catalog-drop-admin";
+        for level in [1, 2, 3] {
+            let dir = temp_dir(&format!("catalog_drop_l{level}"));
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let propose = |method: &str, path: &str, query: &str, body: &str| {
+                let mut cmd = admin_http_post(token, path, body);
+                if let MultiRaftCmd::ApplyLocalHttpWrite { method: m, query: q, .. } = &mut cmd {
+                    *m = method.into();
+                    *q = query.into();
+                }
+                let mut logged = false;
+                let result = leader.propose_cmd_local_within(
+                    cmd, None, None, None, Duration::from_secs(2), Duration::from_secs(2),
+                    &mut logged, true,
+                ).unwrap();
+                (logged, result)
+            };
+            let before = leader.runtime.lock().unwrap().node.last_log_index();
+            for (method, path, query, body) in [
+                ("DELETE", "/v1/namespaces/absent", "", ""),
+                ("DELETE", "/v1/trajectdb/namespaces/absent", "", ""),
+                ("DELETE", "/v1/namespaces/absent/tables/t", "purgeRequested=true", ""),
+                ("DELETE", "/v1/trajectdb/namespaces/absent/tables/t", "", ""),
+                ("DELETE", "/api/v1/iceberg/v1/namespaces/absent/tables/t/refs/tag", "", ""),
+                ("DELETE", "/api/v1/iceberg/v1/namespaces/absent/tables/t/refs", "ref_name=tag", ""),
+                ("DELETE", "/api/v1/iceberg/v1/namespaces/absent/tables/t/refs", "", r#"{"name":"tag"}"#),
+                ("DELETE", "/api/v1/alerts/missing", "tenant_id=acme", ""),
+                ("POST", "/api/v1/alerts/drop", "", r#"{"alert_name":"missing","tenant":"acme"}"#),
+            ] {
+                for _ in 0..2 {
+                    let (logged, result) = propose(method, path, query, body);
+                    assert!(!logged, "{path} at level {level}");
+                    let LocalProposeResult::Replayed(receipt) = result else { panic!("{path}") };
+                    assert_eq!(receipt.http_status, Some(404), "{path}");
+                    if path == "/v1/namespaces/absent" {
+                        assert_eq!(receipt.http_body_b64, Some(base64_encode(
+                            dbs[0].iceberg_catalog().get_namespace("absent").1.to_canonical_string().as_bytes(),
+                        )));
+                    }
+                    assert_eq!(leader.runtime.lock().unwrap().node.last_log_index(), before);
+                }
+            }
+            for (method, path, query, body) in [
+                ("DELETE", "/api/v1/alerts/missing", "tenant_id=acme&if_exists=1", ""),
+                ("POST", "/api/v1/alerts/drop", "", r#"{"name":"missing","tenant_id":"acme","if_exists":true}"#),
+                ("POST", "/v1/namespaces", "", r#"{"namespace":["present"]}"#),
+                ("DELETE", "/v1/namespaces/present", "", ""),
+            ] {
+                assert!(propose(method, path, query, body).0, "{path}");
+                sync_three_replicas(&leader, &f1, &f2);
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted());
+                }
+            }
+            for db in &dbs {
+                assert_eq!(db.iceberg_catalog().get_namespace("present").0, 404);
+            }
+            drop((leader, f1, f2, dbs));
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     /// Edge-sync push component grants (`chunks`, `spans`, `memories`), plain span write alias
