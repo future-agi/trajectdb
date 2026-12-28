@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import datetime
+import email.utils
 import hashlib
 import hmac
 import io
@@ -29,7 +31,9 @@ import logging
 import math
 import mmap
 import os
+import random
 import re
+import ssl
 import stat
 import struct
 import threading
@@ -2382,6 +2386,138 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+_DLPACK_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _dlpack_parse_retry_after(value: Optional[str], max_delay: float) -> Optional[float]:
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    cap = max(0.0, float(max_delay))
+    try:
+        secs = float(raw)
+        if math.isfinite(secs) and secs >= 0.0:
+            return min(secs, cap)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, min(dt.timestamp() - time.time(), cap))
+
+
+def _dlpack_build_ssl_context(
+    *,
+    client: Optional[Any] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    ca_cert: Optional[str] = None,
+    client_cert: Optional[str] = None,
+    client_key: Optional[str] = None,
+    verify: bool = True,
+) -> Optional[ssl.SSLContext]:
+    if ssl_context is not None:
+        return ssl_context
+    has_explicit_tls = (
+        ca_cert is not None
+        or client_cert is not None
+        or client_key is not None
+        or not verify
+    )
+    if has_explicit_tls:
+        if not verify:
+            ctx = ssl._create_unverified_context()
+        elif ca_cert:
+            ctx = ssl.create_default_context(cafile=ca_cert)
+        else:
+            ctx = ssl.create_default_context()
+        if client_cert:
+            ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+        return ctx
+    if client is not None:
+        existing = getattr(client, "_ssl_ctx", None)
+        if existing is not None:
+            return existing
+        c_ca = getattr(client, "_tls_ca_cert", None)
+        c_cert = getattr(client, "_tls_client_cert", None)
+        c_key = getattr(client, "_tls_client_key", None)
+        c_verify = getattr(client, "_tls_verify", True)
+        if c_ca is not None or c_cert is not None or c_key is not None or not c_verify:
+            return _dlpack_build_ssl_context(
+                ca_cert=c_ca,
+                client_cert=c_cert,
+                client_key=c_key,
+                verify=c_verify,
+            )
+    return None
+
+
+def _dlpack_open_http(
+    url: str,
+    *,
+    method: str,
+    headers: Dict[str, str],
+    data: Optional[bytes],
+    timeout_s: float,
+    ssl_ctx: Optional[ssl.SSLContext],
+    max_retries: int,
+    backoff_base_secs: float,
+    backoff_max_secs: float,
+) -> Any:
+    handlers: List[Any] = [_NoRedirectHandler()]
+    if ssl_ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
+    retries = max(0, int(max_retries))
+    base_delay = max(0.01, float(backoff_base_secs))
+    max_delay = max(base_delay, float(backoff_max_secs))
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            return opener.open(req, timeout=timeout_s)
+        except urllib.error.HTTPError as err:
+            if err.code in _DLPACK_RETRYABLE_STATUSES and attempt < retries:
+                retry_after = err.headers.get("Retry-After") if err.headers is not None else None
+                try:
+                    err.read()
+                except Exception:
+                    pass
+                try:
+                    err.close()
+                except Exception:
+                    pass
+                parsed = _dlpack_parse_retry_after(retry_after, max_delay)
+                if parsed is not None:
+                    delay = parsed
+                else:
+                    cap = min(max_delay, base_delay * (2 ** attempt))
+                    delay = random.uniform(cap * 0.25, cap)
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
+            raise
+        except urllib.error.URLError as err:
+            reason = getattr(err, "reason", None)
+            if isinstance(reason, ssl.SSLError) and not isinstance(
+                reason, (ssl.SSLEOFError, ssl.SSLZeroReturnError)
+            ):
+                raise
+            if attempt < retries:
+                cap = min(max_delay, base_delay * (2 ** attempt))
+                delay = random.uniform(cap * 0.25, cap)
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
+            raise
+
+
 class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     """Production PyTorch `IterableDataset` (with zero-dep pure-Python fallback) for TrajectDB RLVR.
 
@@ -2419,6 +2555,15 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         cursor_signing_key: Optional[bytes] = None,
         ring_scope: str = "rank",
         shard_by_rank: bool = False,
+        client: Optional[Any] = None,
+        ca_cert: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        verify: bool = True,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_secs: Optional[float] = None,
+        backoff_max_secs: Optional[float] = None,
         _worker_info_override: Optional[Tuple[int, int]] = None,
     ) -> None:
         super().__init__()
@@ -2452,6 +2597,31 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self.priority_endpoint = priority_endpoint
         self.priority_callback = priority_callback
         self.headers = dict(headers) if headers else {}
+        self.client = client
+        self.ca_cert = ca_cert
+        self.client_cert = client_cert
+        self.client_key = client_key
+        self.verify = bool(verify)
+        self.ssl_context = ssl_context
+        self._ssl_ctx = _dlpack_build_ssl_context(
+            client=client,
+            ssl_context=ssl_context,
+            ca_cert=ca_cert,
+            client_cert=client_cert,
+            client_key=client_key,
+            verify=self.verify,
+        )
+        default_retries = getattr(client, "max_retries", 3) if client is not None else 3
+        default_base = getattr(client, "backoff_base_secs", 0.2) if client is not None else 0.2
+        default_max = getattr(client, "backoff_max_secs", 10.0) if client is not None else 10.0
+        self.max_retries = max(0, int(default_retries if max_retries is None else max_retries))
+        self.backoff_base_secs = max(
+            0.01, float(default_base if backoff_base_secs is None else backoff_base_secs)
+        )
+        self.backoff_max_secs = max(
+            self.backoff_base_secs,
+            float(default_max if backoff_max_secs is None else backoff_max_secs),
+        )
         self._cursor_signing_key: Optional[bytes] = (
             bytes(cursor_signing_key) if cursor_signing_key is not None else None
         )
@@ -2624,9 +2794,20 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 }
             ).encode("utf-8")
             req_headers = {"Content-Type": "application/json", **self.headers}
-            req = urllib.request.Request(target_url, data=payload, headers=req_headers, method="POST")
-            opener = urllib.request.build_opener(_NoRedirectHandler)
-            with opener.open(req, timeout=self.timeout_s) as resp:
+            client_api_key = getattr(self.client, "api_key", None) if self.client is not None else None
+            if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
+                req_headers["Authorization"] = f"Bearer {client_api_key}"
+            with _dlpack_open_http(
+                target_url,
+                method="POST",
+                headers=req_headers,
+                data=payload,
+                timeout_s=self.timeout_s,
+                ssl_ctx=self._ssl_ctx,
+                max_retries=self.max_retries,
+                backoff_base_secs=self.backoff_base_secs,
+                backoff_max_secs=self.backoff_max_secs,
+            ) as resp:
                 status = getattr(resp, "status", None) or resp.getcode()
                 if not (200 <= status < 300):
                     raise urllib.error.HTTPError(
@@ -2831,9 +3012,21 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 req_headers["X-TrajectDB-Cursor"] = cur
             if self.tenant_id:
                 req_headers["X-TrajectDB-Tenant"] = self.tenant_id
+            client_api_key = getattr(self.client, "api_key", None) if self.client is not None else None
+            if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
+                req_headers["Authorization"] = f"Bearer {client_api_key}"
 
-            req = urllib.request.Request(url, headers=req_headers, method="GET")
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with _dlpack_open_http(
+                url,
+                method="GET",
+                headers=req_headers,
+                data=None,
+                timeout_s=self.timeout_s,
+                ssl_ctx=self._ssl_ctx,
+                max_retries=self.max_retries,
+                backoff_base_secs=self.backoff_base_secs,
+                backoff_max_secs=self.backoff_max_secs,
+            ) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 hdr_has_more = (resp.headers.get("X-TrajectDB-Has-More") or "").strip().lower()
                 hdr_cursor = (resp.headers.get("X-TrajectDB-Cursor") or "").strip() or None
@@ -3135,6 +3328,15 @@ class TrajectDbRayDatasource:
         verify_crc: bool = True,
         timeout_s: float = 5.0,
         headers: Optional[Dict[str, str]] = None,
+        client: Optional[Any] = None,
+        ca_cert: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        verify: bool = True,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_secs: Optional[float] = None,
+        backoff_max_secs: Optional[float] = None,
     ) -> None:
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
@@ -3155,6 +3357,15 @@ class TrajectDbRayDatasource:
         self.verify_crc = bool(verify_crc)
         self.timeout_s = float(timeout_s)
         self.headers = dict(headers) if headers else {}
+        self.client = client
+        self.ca_cert = ca_cert
+        self.client_cert = client_cert
+        self.client_key = client_key
+        self.verify = bool(verify)
+        self.ssl_context = ssl_context
+        self.max_retries = max_retries
+        self.backoff_base_secs = backoff_base_secs
+        self.backoff_max_secs = backoff_max_secs
 
     def _build_bytes_read_tasks(self, buf: bytes, parallelism: int) -> List[RayReadTask]:
         index = _index_tdbdl1_frames(buf)
@@ -3384,6 +3595,15 @@ class TrajectDbRayDatasource:
                         timeout_s=self.timeout_s,
                         verify_crc=self.verify_crc,
                         headers=self.headers,
+                        client=self.client,
+                        ca_cert=self.ca_cert,
+                        client_cert=self.client_cert,
+                        client_key=self.client_key,
+                        verify=self.verify,
+                        ssl_context=self.ssl_context,
+                        max_retries=self.max_retries,
+                        backoff_base_secs=self.backoff_base_secs,
+                        backoff_max_secs=self.backoff_max_secs,
                     )
                     yield from ds
 

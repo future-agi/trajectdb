@@ -3107,6 +3107,428 @@ else:
         finally:
             _stop_server(srv, thr)
 
+    def test_direct_url_repo_roots_requires_dir_info_checkout_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Wheel installed from <root>/sub/trajectdb.whl has archive_info, not dir_info: must be ignored.
+            (root / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            whl = sub / "trajectdb-1.13.2-py3-none-any.whl"
+            whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            class _FakeDist:
+                def __init__(self, payload: dict):
+                    self._payload = payload
+
+                def read_text(self, name: str):
+                    return json.dumps(self._payload) if name == "direct_url.json" else None
+
+            import importlib.metadata as _im
+
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": whl.as_uri(), "archive_info": {"hash": "sha256=00"}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 2. dir_info pointing to a directory NOT under <root>/sdk/python must be ignored.
+            other_dir = root / "other" / "pkg"
+            other_dir.mkdir(parents=True)
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": other_dir.as_uri(), "dir_info": {"editable": False}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 3. dir_info under <root>/sdk/python with non-trajectdb Cargo.toml must be ignored.
+            wrong_root = root / "wrong_proj"
+            wrong_sdk = wrong_root / "sdk" / "python"
+            wrong_sdk.mkdir(parents=True)
+            (wrong_root / "Cargo.toml").write_text('[package]\nname = "other_crate"\n', encoding="utf-8")
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": wrong_sdk.as_uri(), "dir_info": {"editable": True}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 4. Valid <root>/sdk/python dir_info with trajectdb Cargo.toml is accepted,
+            #    and candidate search dirs include only target/{release,debug}, never root itself.
+            good_root = root / "good_checkout"
+            good_sdk = good_root / "sdk" / "python"
+            good_sdk.mkdir(parents=True)
+            (good_root / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            (good_root / "target" / "release").mkdir(parents=True)
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": good_sdk.as_uri(), "dir_info": {"editable": False}}),
+            ):
+                roots = trajectdb._direct_url_repo_roots()
+                self.assertEqual(roots, [os.path.abspath(str(good_root))])
+                cands = trajectdb._candidate_native_search_dirs()
+                self.assertIn(os.path.abspath(str(good_root / "target" / "release")), cands)
+                self.assertNotIn(os.path.abspath(str(good_root)), cands)
+
+    def test_server_reported_ambiguous_write_and_retried_delete(self):
+        # 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true raises AmbiguousWriteError.
+        class Sqlstate40003Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                body = b'{"error":"SQLSTATE 40003: propose outcome unknown","outcome_unknown":true,"retryable":false}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Sqlstate40003Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+            self.assertEqual(ctx.exception.status, 500)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 2. Nested shard error with SQLSTATE 40003 raises AmbiguousWriteError.
+        class NestedShardHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                body = b'{"error":"shard_insert_failure","shards":[{"shard":1,"error":"SQLSTATE 40003: unknown"}]}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(NestedShardHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=0)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("INSERT INTO t VALUES (1)")
+            self.assertEqual(ctx.exception.status, 500)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 3. 503 with ambiguous=true followed by 503 with ambiguous=false retains AmbiguousWriteError.
+        calls_503 = [0]
+
+        class Latch503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                calls_503[0] += 1
+                body = (
+                    b'{"error":"wal fsync failed","ambiguous":true}'
+                    if calls_503[0] == 1
+                    else b'{"error":"wal latched","ambiguous":false}'
+                )
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Latch503Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.ingest_otlp_json({"resourceSpans": []})
+            self.assertEqual(ctx.exception.status, 503)
+            self.assertEqual(calls_503[0], 3)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 4. Retried DELETE returning 404 after lost reply raises AmbiguousWriteError(404).
+        del_calls = [0]
+
+        class LostReplyDeleteHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                del_calls[0] += 1
+                if del_calls[0] == 1:
+                    self.close_connection = True
+                    return
+                body = b'{"error":"source not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(LostReplyDeleteHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.drop_stream_source("src-lost")
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertEqual(del_calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 5. Direct 404 on attempt 1 still raises TrajectHttpError(404); exhausted lost-reply DELETE raises AmbiguousWriteError.
+        class Direct404Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                body = b'{"error":"not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Direct404Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx:
+                cli.drop_cdc_sink("missing-sink")
+            self.assertEqual(ctx.exception.status, 404)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        class AlwaysCloseDeleteHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                self.close_connection = True
+
+        srv, thr, url = _start_server(AlwaysCloseDeleteHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.drop_cdc_sink("lost-sink")
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_embedded_handle_inherited_across_fork_does_not_hang_on_exit(self):
+        try:
+            lib_path = trajectdb._find_native_library()
+        except Exception as exc:
+            self.skipTest(f"native library unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "fork_safe.tdb")
+            script = (
+                f"import os, sys; sys.path.insert(0, {str(SDK_DIR)!r})\n"
+                "import trajectdb\n"
+                f"with trajectdb.open({db_path!r}, lib_path={lib_path!r}) as db:\n"
+                "    db.ingest_span({'trace_id': '1'*32, 'span_id': '2'*16, 'name': 'parent_before'})\n"
+                "    pid = os.fork()\n"
+                "    if pid == 0:\n"
+                "        try:\n"
+                "            db.query('SELECT count() FROM spans')\n"
+                "            os._exit(99)\n"
+                "        except trajectdb.TrajectEmbeddedError:\n"
+                "            pass\n"
+                "        sys.exit(0)\n"
+                "    _, status = os.waitpid(pid, 0)\n"
+                "    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f'child status={status}'\n"
+                "    db.ingest_span({'trace_id': '1'*32, 'span_id': '3'*16, 'name': 'parent_after'})\n"
+                f"with trajectdb.open({db_path!r}, lib_path={lib_path!r}) as db2:\n"
+                "    res = db2.query('SELECT count() AS n FROM spans')\n"
+                "    row0 = res['rows'][0]\n"
+                "    cnt = row0['n'] if isinstance(row0, dict) else row0[0]\n"
+                "    assert cnt == 2, res\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_rlvr_and_ray_http_retry_503_and_private_ca_mtls(self):
+        stream_bytes = _make_tdbdl1_stream(2, rank=0, world_size=1)
+
+        # 1. 503 + Retry-After on GET stream and POST update_priorities retries and succeeds.
+        get_calls = [0]
+        post_calls = [0]
+        seen_auth: List[Optional[str]] = []
+
+        class BusyRlvrHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                get_calls[0] += 1
+                seen_auth.append(self.headers.get("Authorization"))
+                if get_calls[0] == 1:
+                    body = b'{"error":"governor busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("Content-Length", str(len(stream_bytes)))
+                self.end_headers()
+                self.wfile.write(stream_bytes)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                post_calls[0] += 1
+                if post_calls[0] == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"updated_count":2}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(BusyRlvrHandler)
+        cli = trajectdb.TrajectClient(url, api_key="rlvr-secret-token", max_retries=2, backoff_base_secs=0.01)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                client=cli,
+            )
+            batches = list(ds)
+            self.assertEqual(len(batches), 2)
+            for b in batches:
+                b.release()
+            self.assertEqual(get_calls[0], 2)
+            self.assertEqual(seen_auth, ["Bearer rlvr-secret-token", "Bearer rlvr-secret-token"])
+
+            prio_res = ds.update_priorities([10, 20], [1.5, 2.5])
+            self.assertEqual(prio_res["updated_count"], 2)
+            self.assertEqual(post_calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 2. Private-CA + mTLS HTTPS server works via ca_cert/client_cert/client_key and TrajectClient
+        #    for both TrajectDbRlvrIterableDataset and TrajectDbRayDatasource.
+        if shutil.which("openssl") is None:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ca_key = tdir / "ca.key"
+            ca_crt = tdir / "ca.crt"
+            srv_key = tdir / "srv.key"
+            srv_csr = tdir / "srv.csr"
+            srv_crt = tdir / "srv.crt"
+            srv_ext = tdir / "srv.ext"
+            cli_key = tdir / "cli.key"
+            cli_csr = tdir / "cli.csr"
+            cli_crt = tdir / "cli.crt"
+            srv_ext.write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\n", encoding="utf-8")
+
+            cmds = [
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=TestCA", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-subj", "/CN=127.0.0.1", "-keyout", str(srv_key), "-out", str(srv_csr)],
+                ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+                 "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(srv_ext)],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-subj", "/CN=TestClient", "-keyout", str(cli_key), "-out", str(cli_csr)],
+                ["openssl", "x509", "-req", "-in", str(cli_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+                 "-CAcreateserial", "-out", str(cli_crt), "-days", "1"],
+            ]
+            for cmd in cmds:
+                subprocess.run(cmd, check=True, capture_output=True)
+
+            class TlsRlvrHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(stream_bytes)))
+                    self.end_headers()
+                    self.wfile.write(stream_bytes)
+
+            tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TlsRlvrHandler)
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+            srv_ctx.load_verify_locations(cafile=str(ca_crt))
+            srv_ctx.verify_mode = ssl.CERT_REQUIRED
+            tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+            tls_thr = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+            tls_thr.start()
+            https_url = f"https://127.0.0.1:{tls_srv.server_address[1]}/api/v1/training/grpo/stream"
+            try:
+                # Without ca_cert, untrusted self-signed cert fails verification.
+                ds_untrusted = dlp.TrajectDbRlvrIterableDataset(endpoint=https_url, max_retries=0)
+                with self.assertRaises(urllib.error.URLError):
+                    list(ds_untrusted)
+
+                # Direct ca_cert + client_cert + client_key verifies mTLS cleanly.
+                ds_mtls = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=https_url,
+                    ca_cert=str(ca_crt),
+                    client_cert=str(cli_crt),
+                    client_key=str(cli_key),
+                )
+                mtls_batches = list(ds_mtls)
+                self.assertEqual(len(mtls_batches), 2)
+                for b in mtls_batches:
+                    b.release()
+
+                # TrajectDbRayDatasource forwarding TrajectClient TLS config verifies mTLS cleanly.
+                tls_cli = trajectdb.TrajectClient(
+                    f"https://127.0.0.1:{tls_srv.server_address[1]}",
+                    ca_cert=str(ca_crt),
+                    client_cert=str(cli_crt),
+                    client_key=str(cli_key),
+                )
+                try:
+                    ray_ds = dlp.TrajectDbRayDatasource(endpoint=https_url, client=tls_cli)
+                    tasks = ray_ds.get_read_tasks(1)
+                    ray_batches = list(tasks[0]())
+                    self.assertEqual(len(ray_batches), 2)
+                    for b in ray_batches:
+                        b.release()
+                finally:
+                    tls_cli.close()
+            finally:
+                _stop_server(tls_srv, tls_thr)
+
 
 if __name__ == "__main__":
     unittest.main()

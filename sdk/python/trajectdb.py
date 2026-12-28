@@ -262,6 +262,38 @@ def parse_retry_after(
     return max(0.0, min(delta, cap))
 
 
+def _json_indicates_ambiguous_write(val: Any, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(val, dict):
+        if val.get("ambiguous") is True or val.get("outcome_unknown") is True:
+            return True
+        for k, v in val.items():
+            if isinstance(v, str) and "SQLSTATE 40003" in v:
+                return True
+            if isinstance(v, (dict, list)) and _json_indicates_ambiguous_write(v, depth + 1):
+                return True
+    elif isinstance(val, list):
+        for item in val:
+            if isinstance(item, str) and "SQLSTATE 40003" in item:
+                return True
+            if isinstance(item, (dict, list)) and _json_indicates_ambiguous_write(item, depth + 1):
+                return True
+    return False
+
+
+def _response_indicates_ambiguous_write(body: bytes) -> bool:
+    if not body:
+        return False
+    if b"SQLSTATE 40003" in body:
+        return True
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    return _json_indicates_ambiguous_write(parsed)
+
+
 class TrajectHttpError(RuntimeError):
     """HTTP error raised by TrajectDB server with status code and parsed body."""
 
@@ -1443,6 +1475,10 @@ class TrajectClient:
         self._on_export_error = on_export_error
         self._sync_failed_spans = 0
         self._closed_batch_processor: Optional[BatchSpanProcessor] = None
+        self._tls_ca_cert = ca_cert
+        self._tls_client_cert = client_cert
+        self._tls_client_key = client_key
+        self._tls_verify = verify
         self._ssl_ctx = (
             _build_ssl_context(ca_cert, client_cert, client_key, verify)
             if self._scheme == "https"
@@ -1586,6 +1622,8 @@ class TrajectClient:
         eff_max_retries = self.max_retries if max_retries_override is None else max(0, max_retries_override)
         last_exc: Optional[Exception] = None
         outcome_ambiguous = False
+        server_reported_ambiguous = False
+        delete_sent_ambiguous = False
         last_was_inflight_409 = False
         timeout_count = 0
         attempt = 0
@@ -1669,7 +1707,10 @@ class TrajectClient:
                     else (status in _RETRYABLE_STATUSES and can_retry_after_send)
                 )
                 if retryable_status_after_send and attempt < eff_max_retries:
-                    resp.read()
+                    retry_body = resp.read()
+                    if _response_indicates_ambiguous_write(retry_body):
+                        outcome_ambiguous = True
+                        server_reported_ambiguous = True
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
                     if active_conn_cb is not None:
@@ -1680,15 +1721,21 @@ class TrajectClient:
                         attempt += 1
                         continue
                     # Stopped or deadline reached while waiting to retry
-                    if outcome_ambiguous and idempotency_key is not None:
+                    retry_body_text = retry_body.decode("utf-8", errors="replace")
+                    if outcome_ambiguous and (
+                        idempotency_key is not None
+                        or server_reported_ambiguous
+                        or delete_sent_ambiguous
+                    ):
                         raise AmbiguousWriteError(
                             f"TrajectDB write outcome unknown on {path} "
-                            f"(HTTP {status}, Idempotency-Key={idempotency_key})",
-                            idempotency_key=idempotency_key,
+                            f"(HTTP {status}, Idempotency-Key={idempotency_key or ''})",
+                            idempotency_key=idempotency_key or "",
                             path=path,
                             status=status,
+                            body=retry_body_text,
                         )
-                    raise TrajectHttpError(status, "", path)
+                    raise TrajectHttpError(status, retry_body_text, path)
 
                 if stream_to_file is not None and 200 <= status < 300:
                     # A retry starts a fresh response, not a range continuation.
@@ -1721,16 +1768,33 @@ class TrajectClient:
 
                 if not (200 <= status < 300):
                     body_text = body.decode("utf-8", errors="replace")
+                    if _response_indicates_ambiguous_write(body):
+                        outcome_ambiguous = True
+                        server_reported_ambiguous = True
                     if 300 <= status < 400:
                         loc = resp_headers.get("location")
                         if loc:
                             prefix = f"Unexpected HTTP {status} redirect to {loc}"
                             body_text = f"{prefix}: {body_text}" if body_text else prefix
-                    if status in _RETRYABLE_STATUSES and outcome_ambiguous and idempotency_key is not None:
+                    if method_upper == "DELETE" and status == 404 and delete_sent_ambiguous:
+                        raise AmbiguousWriteError(
+                            f"TrajectDB DELETE outcome unknown after {attempts_made} attempts on {path} "
+                            f"(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): "
+                            f"{body_text}",
+                            idempotency_key=idempotency_key or "",
+                            path=path,
+                            status=status,
+                            body=body_text,
+                        )
+                    if server_reported_ambiguous or (
+                        status in _RETRYABLE_STATUSES
+                        and outcome_ambiguous
+                        and (idempotency_key is not None or delete_sent_ambiguous)
+                    ):
                         raise AmbiguousWriteError(
                             f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
-                            f"(HTTP {status}, Idempotency-Key={idempotency_key}): {body_text}",
-                            idempotency_key=idempotency_key,
+                            f"(HTTP {status}, Idempotency-Key={idempotency_key or ''}): {body_text}",
+                            idempotency_key=idempotency_key or "",
                             path=path,
                             status=status,
                             body=body_text,
@@ -1754,8 +1818,12 @@ class TrajectClient:
                 last_exc = exc
                 if isinstance(exc, (socket.timeout, TimeoutError)):
                     timeout_count += 1
-                if request_sent and mutating and idempotency_key is not None:
-                    outcome_ambiguous = True
+                if request_sent and mutating:
+                    if idempotency_key is not None:
+                        outcome_ambiguous = True
+                    elif method_upper == "DELETE" and not retry_only_explicit_retry_after:
+                        outcome_ambiguous = True
+                        delete_sent_ambiguous = True
                 may_retry = (not request_sent) or can_retry_after_send
                 if (
                     retry_stale_keepalive
@@ -1777,11 +1845,15 @@ class TrajectClient:
                 ):
                     attempt += 1
                     continue
-                if outcome_ambiguous and idempotency_key is not None:
+                if outcome_ambiguous and (
+                    idempotency_key is not None
+                    or server_reported_ambiguous
+                    or delete_sent_ambiguous
+                ):
                     err = AmbiguousWriteError(
                         f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
-                        f"(transport error: {exc}, Idempotency-Key={idempotency_key})",
-                        idempotency_key=idempotency_key,
+                        f"(transport error: {exc}, Idempotency-Key={idempotency_key or ''})",
+                        idempotency_key=idempotency_key or "",
                         path=path,
                         cause=exc,
                     )
@@ -1789,11 +1861,15 @@ class TrajectClient:
                     err._last_was_inflight_409 = last_was_inflight_409
                     raise err from exc
                 raise
-        if outcome_ambiguous and idempotency_key is not None:
+        if outcome_ambiguous and (
+            idempotency_key is not None
+            or server_reported_ambiguous
+            or delete_sent_ambiguous
+        ):
             err = AmbiguousWriteError(
                 f"TrajectDB write outcome unknown on {path} "
-                f"(Idempotency-Key={idempotency_key}): {last_exc}",
-                idempotency_key=idempotency_key,
+                f"(Idempotency-Key={idempotency_key or ''}): {last_exc}",
+                idempotency_key=idempotency_key or "",
                 path=path,
                 cause=last_exc,
             )
@@ -4623,17 +4699,22 @@ def _direct_url_repo_roots() -> List[str]:
         if not raw:
             return roots
         info = json.loads(raw)
+        if not isinstance(info, dict) or not isinstance(info.get("dir_info"), dict):
+            return roots
         url = info.get("url")
         if isinstance(url, str) and url.startswith("file://"):
             parsed = urlparse(url)
             src_dir = unquote(parsed.path)
             if os.name == "nt" and src_dir.startswith("/") and len(src_dir) > 2 and src_dir[2] == ":":
                 src_dir = src_dir[1:]
-            cand_root = os.path.abspath(os.path.join(src_dir, "..", ".."))
-            if os.path.isfile(os.path.join(cand_root, "Cargo.toml")):
+            src_abs = os.path.abspath(src_dir)
+            if not os.path.isdir(src_abs):
+                return roots
+            cand_root = os.path.dirname(os.path.dirname(src_abs))
+            if src_abs == os.path.join(cand_root, "sdk", "python") and _is_trajectdb_cargo_toml(
+                os.path.join(cand_root, "Cargo.toml")
+            ):
                 roots.append(cand_root)
-            elif os.path.isdir(src_dir):
-                roots.append(os.path.abspath(src_dir))
     except Exception:
         pass
     return roots
@@ -4768,14 +4849,13 @@ def _candidate_native_search_dirs(
     except Exception:
         pass
 
-    # PEP 610 direct_url.json fallback (handles isolated sdist builds from local checkouts).
+    # PEP 610 direct_url.json fallback (handles local checkout directory installs).
     for direct_root in _direct_url_repo_roots():
         if not _check_trusted_dir(direct_root, refused):
             continue
         for cand in (
             os.path.join(direct_root, "target", "release"),
             os.path.join(direct_root, "target", "debug"),
-            direct_root,
         ):
             if _check_trusted_dir(cand, refused):
                 search_dirs.append(cand)
@@ -4930,6 +5010,7 @@ class EmbeddedTrajectDb:
     def __init__(self, path: str = ":memory:", lib_path: Optional[str] = None):
         import threading
 
+        self._pid = os.getpid()
         self._lock = threading.RLock()
         self._lib = _load_trajectdb_cdll(lib_path)
         self.path = path
@@ -4938,11 +5019,19 @@ class EmbeddedTrajectDb:
             raise TrajectEmbeddedError(self._last_error("trajectdb_open failed"))
         self._handle: Optional[int] = handle
 
+    def _ensure_same_process(self) -> None:
+        if os.getpid() != self._pid:
+            raise TrajectEmbeddedError(
+                "EmbeddedTrajectDb handle was opened in a parent process and cannot be used after fork(); "
+                "open a separate handle in the child process."
+            )
+
     def _last_error(self, fallback: str) -> str:
         raw = self._lib.trajectdb_last_error()
         return raw.decode("utf-8", errors="replace") if raw else fallback
 
     def _require_open(self) -> int:
+        self._ensure_same_process()
         if not self._handle:
             raise TrajectEmbeddedError("EmbeddedTrajectDb handle is closed")
         return self._handle
@@ -4958,6 +5047,7 @@ class EmbeddedTrajectDb:
 
     @property
     def version(self) -> str:
+        self._ensure_same_process()
         raw = self._lib.trajectdb_version()
         return raw.decode("utf-8") if raw else "unknown"
 
@@ -4965,6 +5055,7 @@ class EmbeddedTrajectDb:
         return self.ingest_spans([span])
 
     def ingest_spans(self, spans: List[Dict[str, Any]]) -> Dict[str, Any]:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             payload = json.dumps(spans).encode("utf-8")
@@ -4972,6 +5063,7 @@ class EmbeddedTrajectDb:
             return self._take_json(ptr, "ingest_spans")
 
     def query(self, sql: str) -> Dict[str, Any]:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             ptr = self._lib.trajectdb_query_json(h, sql.encode("utf-8"))
@@ -4985,6 +5077,7 @@ class EmbeddedTrajectDb:
         nlist: int = 0,
         store_exact_f32: bool = True,
     ) -> Dict[str, Any]:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             req: Dict[str, Any] = {
@@ -5005,6 +5098,7 @@ class EmbeddedTrajectDb:
         nprobe: int = 0,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             req: Dict[str, Any] = {"vector": vector, "k": k, "nprobe": nprobe}
@@ -5014,12 +5108,14 @@ class EmbeddedTrajectDb:
             return self._take_json(ptr, "vector_search")
 
     def stats(self) -> Dict[str, Any]:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             ptr = self._lib.trajectdb_stats_json(h)
             return self._take_json(ptr, "stats")
 
     def save(self) -> None:
+        self._ensure_same_process()
         with self._lock:
             h = self._require_open()
             rc = self._lib.trajectdb_save(h)
@@ -5027,6 +5123,10 @@ class EmbeddedTrajectDb:
                 raise TrajectEmbeddedError(self._last_error("trajectdb_save failed"))
 
     def close(self) -> None:
+        if os.getpid() != getattr(self, "_pid", os.getpid()):
+            # Detach inherited native pointer without flushing or touching parent locks/files.
+            self._handle = None
+            return
         with self._lock:
             if self._handle:
                 h = self._handle
