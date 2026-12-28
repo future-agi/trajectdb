@@ -9461,11 +9461,9 @@ fn edge_sync_span_id(content: &[u8; 32], occurrence: u64) -> SpanId {
     SpanId(id)
 }
 
-/// Synthetic routing trace ID for an `edge/sync` span that has neither `trace_id` nor
-/// `project_id` in a push carrying an `Idempotency-Key`: derived with BLAKE3 from the key, the
-/// span's original canonical JSON, and `occurrence` (its position among equal spans in the same
-/// request), so retries produce the same routing key, pinned IDs, shard placement, and sub-request
-/// body.
+/// Derive a stable routing trace from the request key, original span JSON and position.
+/// Zero IDs use the batch index. Edge pushes without either ID retain their occurrence
+/// number among identical spans.
 fn edge_sync_span_trace_id_for(
     idempotency_key: &str,
     original_span_json: &str,
@@ -9485,6 +9483,42 @@ fn edge_sync_span_trace_id_for(
         id[15] = 1;
     }
     TraceId(id)
+}
+
+/// An explicit zero trace needs its own ID when pinned, even when the project is set.
+/// A missing trace retains its usual routing unless the project key itself is zero.
+/// Read the client input because policy processing can fill in missing IDs and timestamps.
+fn zero_span_routing_key(
+    original: &JsonValue,
+    pin_trace_ids: bool,
+    idempotency_key: Option<&str>,
+    position: usize,
+) -> Option<String> {
+    if let Some(trace) = original
+        .get("trace_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !pin_trace_ids || !TraceId::parse_lossless(trace).0.is_zero() {
+            return None;
+        }
+    } else {
+        let project = extract_span_json_explicit_partition_key(original)?;
+        if !TraceId::parse_lossless(&project).0.is_zero() {
+            return None;
+        }
+        if !pin_trace_ids {
+            return Some(project);
+        }
+    }
+    let trace = match idempotency_key {
+        Some(key) => {
+            edge_sync_span_trace_id_for(key, &original.to_canonical_string(), position as u64)
+        }
+        None => TraceId::new_random(),
+    };
+    Some(trace.to_hex())
 }
 
 /// Return `true` when `fields["trace_id"]` is a non-blank string whose lossless parse produces a
@@ -9526,9 +9560,9 @@ fn pin_edge_sync_span_ids(
     let mut routing_occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut keys = Vec::with_capacity(spans.len());
-    for sp in spans.iter_mut() {
-        let key = match extract_span_json_explicit_partition_key(sp)
-            .filter(|k| !TraceId::parse_lossless(k).0.is_zero())
+    for (position, sp) in spans.iter_mut().enumerate() {
+        let key = match zero_span_routing_key(sp, pin_trace_ids, idem_key, position)
+            .or_else(|| extract_span_json_explicit_partition_key(sp))
         {
             Some(k) => k,
             None => match idem_key {
@@ -11424,13 +11458,11 @@ fn route_span_write(
         .as_ref()
         .map(|_| extract_span_branch_tenant(req, Some(&val)));
     let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
-    let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
-        arr.to_vec()
-    } else if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
-        arr.to_vec()
-    } else {
-        vec![val]
-    };
+    let original_spans = val
+        .as_array()
+        .or_else(|| val.get("spans").and_then(JsonValue::as_array))
+        .unwrap_or_else(|| std::slice::from_ref(&val));
+    let mut spans = original_spans.to_vec();
     for item in &mut spans {
         strip_client_wan_provenance_attr(item);
     }
@@ -11509,10 +11541,17 @@ fn route_span_write(
 
     type SpanShardBatch = (Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
     let mut by_shard: BTreeMap<u32, SpanShardBatch> = BTreeMap::new();
-    for (mut sp, omitted) in spans.into_iter().zip(start_omitted_flags) {
-        let key = extract_span_json_explicit_partition_key(&sp)
-            .filter(|k| !TraceId::parse_lossless(k).0.is_zero())
-            .unwrap_or_else(|| TraceId::new_random().to_hex());
+    let idem_key = extract_idempotency_key_header(req, fwd_hdrs);
+    let pin_trace_ids = state.multi_raft_router.is_some() || dual_write_target.is_some();
+    for (position, (mut sp, omitted)) in spans.into_iter().zip(start_omitted_flags).enumerate() {
+        let zero_key = zero_span_routing_key(
+            &original_spans[position],
+            pin_trace_ids,
+            idem_key.as_deref(),
+            position,
+        );
+        let pin_zero = pin_trace_ids && zero_key.is_some();
+        let key = zero_key.unwrap_or_else(|| extract_span_json_partition_key(&sp));
 
         // When live shard rebalancing dual-write is active, ensure both primary and target shards
         // receive identical concrete (trace_id, span_id) so idempotent backfill deduplicates 100%!
@@ -11523,9 +11562,9 @@ fn route_span_write(
         } else {
             false
         };
-        let needs_trace_id_pin = needs_dual || state.multi_raft_router.is_some();
+        let needs_trace_id_pin = needs_dual || state.multi_raft_router.is_some() || pin_zero;
         if needs_trace_id_pin && let JsonValue::Object(ref mut map) = sp {
-            if !has_nonzero_trace_id(map) {
+            if pin_zero || !has_nonzero_trace_id(map) {
                 map.insert("trace_id".into(), JsonValue::String(key.clone()));
             }
             if !has_nonzero_span_id(map, &["span_id", "id"]) {
@@ -49027,27 +49066,25 @@ mod lww_scope_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Three servers and a coordinator configured with an API key that has no role: spans whose
-    /// `trace_id` or `span_id`/`id` parses to zero through both `POST /api/v1/edge/sync` and
-    /// `POST /api/v1/spans/batch` get pinned to equal non-zero IDs on all three replicas, while
-    /// `"span_id":"0"` (and blank `span_id` with `"id":"0"`) stay intact as client ID `"0"`.
-    #[test]
-    fn coordinator_zero_span_ids_store_equal_ids_across_three_servers_with_roleless_key() {
-        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while !ok() {
-                assert!(Instant::now() < deadline, "timed out waiting for {what}");
-                thread::sleep(Duration::from_millis(25));
-            }
+    fn wait_for_zero_span_rows(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(25));
         }
+    }
 
+    fn with_zero_span_replicas(
+        key: &str,
+        role: Option<&str>,
+        check: impl FnOnce(&CoordinatorState, &[Arc<crate::engine::TrajectDb>]),
+    ) {
         let dir = std::env::temp_dir().join(format!(
             "coord_zero_ids_3srv_{}_{}",
             std::process::id(),
             SpanId::new_random().to_hex()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let roleless_key = "roleless-ingest-key";
         let mut nodes = Vec::new();
         let mut dbs = Vec::new();
         let mut srvs = Vec::new();
@@ -49055,7 +49092,7 @@ mod lww_scope_tests {
             let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
             db_cfg.auto_sketch_embeddings = false;
             db_cfg.async_secondary_indexing = false;
-            db_cfg.api_keys = vec![roleless_key.to_string()];
+            db_cfg.api_keys = vec![key.to_string()];
             let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
             srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
             let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
@@ -49076,7 +49113,7 @@ mod lww_scope_tests {
                 .collect();
             node.add_shard(0, peers, dbs[idx].clone(), None).unwrap();
         }
-        wait_until("a leader for shard 0", || {
+        wait_for_zero_span_rows("a leader for shard 0", || {
             nodes.iter().any(|n| {
                 n.shard_status(0)
                     .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
@@ -49101,15 +49138,74 @@ mod lww_scope_tests {
         ));
         let mut ring = ConsistentHashRing::new(64);
         ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
-        let coord = spawn_coordinator_with_config(
-            ring,
-            CoordinatorConfig::new("127.0.0.1:0")
-                .with_multi_raft_router(router)
-                .with_api_keys(&[roleless_key.to_string()]),
-        )
-        .unwrap();
-        let st = coord.state();
+        let mut config = CoordinatorConfig::new("127.0.0.1:0")
+            .with_multi_raft_router(router)
+            .with_api_keys(&[key.to_string()]);
+        if let Some(role) = role {
+            config = config.with_api_key_policies(vec![CoordinatorApiKeyPolicy::new(
+                role, key, false, true, BTreeMap::new(),
+            )]);
+        }
+        let coord = spawn_coordinator_with_config(ring, config).unwrap();
+        check(coord.state(), &dbs);
 
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(srvs);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_zero_span_ids_keep_project_rows_distinct_with_writer_role() {
+        let key = "test-writer";
+        with_zero_span_replicas(key, Some("writer"), |st, dbs| {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), key.into())]),
+                body: br#"[
+                    {"trace_id":"00000000-0000-0000-0000-000000000000","span_id":"00000000-0000-0000-0000-000000000000","project_id":"p1","name":"a"},
+                    {"trace_id":"00000000-0000-0000-0000-000000000000","span_id":"00000000-0000-0000-0000-000000000000","project_id":"p1","name":"b"}
+                ]"#.to_vec(),
+            };
+            let role = &st.resolve_caller_policy(&req).unwrap().unwrap().role;
+            assert!(st.can_use_direct_multiraft_write(&req, Some(role)));
+            let response = dispatch_coordinator(st, &req);
+            assert_eq!(response.status, 201, "{}", String::from_utf8_lossy(&response.body));
+            let sql = "SELECT name, trace_id, span_id FROM spans ORDER BY name";
+            wait_for_zero_span_rows("two rows on each replica", || {
+                dbs.iter().all(|db| db.query(sql).is_ok_and(|r| r.rows.len() == 2))
+            });
+            let rows = dbs[0].query(sql).unwrap().rows;
+            assert_eq!(rows[0][0].as_str(), Some("a"));
+            assert_eq!(rows[1][0].as_str(), Some("b"));
+            assert_ne!(rows[0][1], rows[1][1]);
+            for row in &rows {
+                let trace_id = TraceId::parse_lossless(row[1].as_str().unwrap()).0;
+                assert!(!trace_id.is_zero());
+                assert_ne!(trace_id, TraceId::parse_lossless("p1").0);
+            }
+            for db in &dbs[1..] {
+                assert_eq!(db.query(sql).unwrap().rows, rows);
+            }
+        });
+    }
+
+    /// Three servers and a coordinator configured with an API key that has no role: spans whose
+    /// `trace_id` or `span_id`/`id` parses to zero through both `POST /api/v1/edge/sync` and
+    /// `POST /api/v1/spans/batch` get pinned to equal non-zero IDs on all three replicas, while
+    /// `"span_id":"0"` (and blank `span_id` with `"id":"0"`) stay intact as client ID `"0"`.
+    #[test]
+    fn coordinator_zero_span_ids_store_equal_ids_across_three_servers_with_roleless_key() {
+        with_zero_span_replicas("roleless-ingest-key", None, check_roleless_zero_span_ids);
+    }
+
+    fn check_roleless_zero_span_ids(st: &CoordinatorState, dbs: &[Arc<crate::engine::TrajectDb>]) {
+        let roleless_key = "roleless-ingest-key";
         let post = |path: &str, body: &str| {
             let req = HttpRequest {
                 method: "POST".into(),
@@ -49168,7 +49264,7 @@ mod lww_scope_tests {
             "batch_blank_sid_zero_id",
             "batch_ctrl_sid_zero_str",
         ];
-        wait_until("all spans replicated to all three servers", || {
+        wait_for_zero_span_rows("all spans replicated to all three servers", || {
             dbs.iter().all(|db| {
                 db.query("SELECT count() FROM spans")
                     .is_ok_and(|r| r.rows[0][0].as_i64() == Some(all_names.len() as i64))
@@ -49225,14 +49321,6 @@ mod lww_scope_tests {
                 );
             }
         }
-
-        drop(coord);
-        for n in &nodes {
-            n.stop();
-        }
-        drop(srvs);
-        drop(dbs);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -64162,6 +64250,103 @@ mod edge_sync_idempotency_tests {
         assert_ne!(k_max_chunks, k_max_spans);
         assert_eq!(k_max_spans, k_max_spans_retry);
         assert_ne!(k_max_spans, k_max_spans_s1);
+    }
+
+    #[test]
+    fn pinned_zero_trace_ignores_project_for_each_span() {
+        let body = r#"[
+            {"trace_id":"00000000000000000000000000000000","project_id":"p1","name":"a"},
+            {"trace_id":"00000000000000000000000000000000","project_id":"p1","name":"b"}
+        ]"#;
+        let original = json::parse(body).unwrap();
+        let mut spans = original.as_array().unwrap().to_vec();
+        let keys = pin_edge_sync_span_ids(&mut spans, true, Some("batch-key"));
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        for (i, (span, key)) in spans.iter().zip(&keys).enumerate() {
+            let json = original.get_index(i).unwrap().to_canonical_string();
+            let expected = edge_sync_span_trace_id_for("batch-key", &json, i as u64);
+            assert_eq!(key, &expected.to_hex());
+            assert_eq!(span.get("trace_id").and_then(JsonValue::as_str), Some(key.as_str()));
+            assert!(!TraceId::parse_lossless(key).0.is_zero());
+            assert_eq!(span.get("project_id").and_then(|v| v.as_str()), Some("p1"));
+        }
+    }
+
+    #[test]
+    fn pinned_zero_project_uses_a_stable_key_for_retries() {
+        let body = r#"[
+            {"project_id":"00000000000000000000000000000000","name":"a"}
+        ]"#;
+        let run = || {
+            let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
+            let keys = pin_edge_sync_span_ids(&mut spans, true, Some("retry-key"));
+            (spans, keys)
+        };
+        let (first, first_keys) = run();
+        let (retry, retry_keys) = run();
+        assert_eq!(first, retry);
+        assert_eq!(first_keys, retry_keys);
+        assert!(!TraceId::parse_lossless(&first_keys[0]).0.is_zero());
+        assert_eq!(
+            first[0].get("trace_id").and_then(|v| v.as_str()),
+            Some(first_keys[0].as_str())
+        );
+    }
+
+    #[test]
+    fn plain_shards_deduplicate_zero_project_retry_with_idempotency_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "coord_zero_project_retry_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dbs = Vec::new();
+        let mut servers = Vec::new();
+        let mut ring = ConsistentHashRing::new(64);
+        for sid in 0..2u32 {
+            let mut cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(cfg).unwrap());
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+            dbs.push(db);
+            servers.push(srv);
+        }
+        let owner = ring.route(&TraceId::ZERO.to_hex()).unwrap().shard_id as usize;
+        let coord = spawn_coordinator(ring, "127.0.0.1:0").unwrap();
+        let body = br#"[{
+            "project_id":"00000000-0000-0000-0000-000000000000","name":"plain_zero_project"
+        }]"#;
+        for _ in 0..2 {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: String::new(),
+                headers: HashMap::from([(
+                    "idempotency-key".into(),
+                    "plain-zero-project-retry".into(),
+                )]),
+                body: body.to_vec(),
+            };
+            let resp = dispatch_coordinator(coord.state(), &req);
+            assert!(
+                (200..300).contains(&resp.status),
+                "retry request failed: HTTP {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        for (sid, db) in dbs.iter().enumerate() {
+            let rows = db.query("SELECT name FROM spans").unwrap().rows;
+            assert_eq!(rows.len(), usize::from(sid == owner), "shard {sid}");
+        }
+        drop(coord);
+        drop(servers);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
