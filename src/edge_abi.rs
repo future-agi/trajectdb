@@ -976,9 +976,11 @@ pub unsafe extern "C" fn traject_edge_prolly_children_json(
     }
 }
 
-/// Build an `EdgeSyncDelta` page for Prolly keys and their Merkle ancestors
+/// Build an `EdgeSyncDelta` page for the given Prolly keys
 /// (`chunk:<hex>`, `node:<hex>`, `span:<id>`, `mem:<id>`). Accepts either a JSON array of key
-/// strings or `{"keys":[...]}` / `{"needed_keys":[...]}`. Free with `traject_edge_free_str`.
+/// strings or `{"keys":[...]}` / `{"needed_keys":[...]}`. Merkle ancestors are sent only when the
+/// list names them; a partial list needs `"include_ancestors":true`. Free with
+/// `traject_edge_free_str`.
 ///
 /// # Safety
 /// `handle` must be a valid handle and `keys_json_ptr` readable for `keys_json_len` bytes.
@@ -1598,7 +1600,9 @@ fn build_delta_for_keys_json_from_val(db: &TrajectEdgeDb, val: &JsonValue) -> Re
         Some(obj) => opt_usize_checked(obj, "cursor", 0)?,
         None => 0,
     };
-    let page = db.build_sync_page_for_keys(&keys, cursor);
+    let include_ancestors =
+        val.get("include_ancestors").and_then(JsonValue::as_bool).unwrap_or(false);
+    let page = db.keyed_sync_page(&keys, cursor, include_ancestors);
     page.check_page()?;
     Ok(page.to_json())
 }

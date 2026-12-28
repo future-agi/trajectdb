@@ -1,6 +1,9 @@
 //! Peer sync: compaction roots and keyed Prolly deltas.
 
-use trajectdb::edge::TrajectEdgeDb;
+use trajectdb::edge::{EdgeSpanMeta, EdgeSyncDelta, TrajectEdgeDb};
+use trajectdb::edge_abi::{traject_edge_close, traject_edge_open_bytes};
+
+use crate::edge_exec::exec;
 
 fn compaction_root(db: &TrajectEdgeDb) -> [u8; 32] {
     db.compaction_prolly_summary().root_hash
@@ -75,4 +78,67 @@ fn compaction_root_does_not_depend_on_history() {
         }
     }
     assert_eq!(compaction_root(&a), compaction_root(&b));
+}
+
+const TURNS: usize = 1_000;
+
+/// Two stores with one span over `TURNS` turns, where `a` then adds a span with one more turn.
+fn conversation_and_one_new_turn() -> (TrajectEdgeDb, TrajectEdgeDb) {
+    let turns: Vec<(String, String)> =
+        (0..=TURNS).map(|i| ("user".to_string(), format!("turn {i}"))).collect();
+    let span = |id: &str| EdgeSpanMeta { span_id: Some(id.into()), ..Default::default() };
+    let mut a = TrajectEdgeDb::new();
+    a.ingest_messages("t", &turns[..TURNS], span("s1")).unwrap();
+    let b = a.clone();
+    a.ingest_messages("t", &turns, span("s2")).unwrap();
+    (a, b)
+}
+
+#[test]
+fn keyed_delta_for_one_new_turn_sends_one_node() {
+    let (a, mut b) = conversation_and_one_new_turn();
+    let diff = TrajectEdgeDb::prolly_reconcile_diff(&a.prolly_sync_tree(), &b.prolly_sync_tree());
+    assert_eq!(diff.missing_on_remote.len(), 3);
+    let delta = a.build_sync_delta_for_keys(&diff.missing_on_remote);
+    assert!(!delta.has_more);
+    assert_eq!(delta.merkle_nodes.len(), 1);
+    assert_eq!((delta.spans.len(), delta.chunks.len()), (1, 1));
+    b.apply_sync_delta(&delta).unwrap();
+    assert_eq!(b.stats().spans, 2);
+    assert_eq!(a.prolly_sync_summary().root_hash, b.prolly_sync_summary().root_hash);
+
+    // A complete list still fills an empty peer in one pass.
+    let mut empty = TrajectEdgeDb::new();
+    let all = TrajectEdgeDb::prolly_reconcile_diff(&a.prolly_sync_tree(), &empty.prolly_sync_tree());
+    let mut cursor = 0;
+    loop {
+        let page = a.build_sync_page_for_keys(&all.missing_on_remote, cursor);
+        empty.apply_sync_delta(&page).unwrap();
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor.unwrap();
+    }
+    assert_eq!(a.prolly_sync_summary().root_hash, empty.prolly_sync_summary().root_hash);
+}
+
+#[test]
+fn keyed_delta_include_ancestors_returns_the_full_chain() {
+    let (a, mut b) = conversation_and_one_new_turn();
+    let bytes = a.to_bytes().unwrap();
+    // SAFETY: `bytes` is readable for its length.
+    let h = unsafe { traject_edge_open_bytes(bytes.as_ptr(), bytes.len()) };
+    assert!(!h.is_null());
+    let page = |flag: &str| {
+        let req = format!(r#"{{"op":"build_sync_delta_for_keys","keys":["span:s2"]{flag}}}"#);
+        EdgeSyncDelta::from_json(&exec(h, &req).unwrap()).unwrap()
+    };
+    assert_eq!(page(r#","include_ancestors":true"#).merkle_nodes.len(), TURNS + 1);
+    let partial = page("");
+    assert!(partial.merkle_nodes.is_empty());
+    let err = b.apply_sync_delta(&partial).unwrap_err().to_string();
+    assert!(err.contains("sync span references missing Merkle head"), "{err}");
+    assert_eq!(b.stats().spans, 1);
+    // SAFETY: `h` is live and closed once.
+    unsafe { traject_edge_close(h) };
 }

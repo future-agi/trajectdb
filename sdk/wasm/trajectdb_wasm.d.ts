@@ -855,7 +855,12 @@ export class TrajectEdgeInstance {
 
   prollySyncSummary(): ProllySyncSummary;
   prollyChildrenForHashes(parentHashes: Iterable<string>): ProllyNodeDetail[];
-  buildSyncDeltaForKeys(neededKeys: Iterable<string>, cursor?: number): EdgeSyncDelta;
+  /** Set `includeAncestors` when `neededKeys` is not the full result of a reconciliation. */
+  buildSyncDeltaForKeys(
+    neededKeys: Iterable<string>,
+    cursor?: number,
+    includeAncestors?: boolean
+  ): EdgeSyncDelta;
   prollyReconcileWith(remoteInstance: TrajectEdgeInstance): ProllyReconcileResult;
 
   recordCompaction(req: EdgeCompactionRecordRequest | string): Record<string, unknown>;

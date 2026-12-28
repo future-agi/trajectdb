@@ -1,5 +1,7 @@
 //! Consolidated integration test harness: edge, embedded, and sensor suites.
 
+#[path = "support/edge_exec.rs"]
+mod edge_exec;
 #[path = "support/require.rs"]
 mod require;
 

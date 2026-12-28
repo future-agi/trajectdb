@@ -603,9 +603,18 @@ class TrajectEdge private constructor(
         return execJson("""{"op":"prolly_children_for_hashes","parent_hashes":[$hashes]}""")
     }
 
-    fun buildDeltaForKeysJson(keys: List<String>, cursor: Int = 0): String {
+    /**
+     * Page through a fixed set of Prolly keys. A Merkle node is sent only when the list names it,
+     * as the full result of a reconciliation does. A partial list needs [includeAncestors].
+     */
+    fun buildDeltaForKeysJson(
+        keys: List<String>,
+        cursor: Int = 0,
+        includeAncestors: Boolean = false,
+    ): String {
         val ks = keys.joinToString(",") { jsonStr(it) }
-        return execJson("""{"op":"build_sync_delta_for_keys","keys":[$ks],"cursor":$cursor}""")
+        val ancestors = if (includeAncestors) ""","include_ancestors":true""" else ""
+        return execJson("""{"op":"build_sync_delta_for_keys","keys":[$ks],"cursor":$cursor$ancestors}""")
     }
 
     fun syncManifest(): String = execJson("""{"op":"sync_manifest"}""")

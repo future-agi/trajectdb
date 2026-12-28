@@ -289,7 +289,7 @@ void traject_edge_close(TrajectEdgeHandle *handle);
  *   Replays skip identical spans. Conflicting IDs reject the page before writes.
  * - `"prolly_sync_summary"`               : `< 1 KiB` content-defined BLAKE3 Prolly-Tree root summary
  * - `"prolly_children_for_hashes"`        : Prolly-Tree internal children / leaf entries for at most 256 distinct hashes
- * - `"build_sync_delta_for_keys"`         : Emit a page of missing Prolly keys and Merkle ancestors
+ * - `"build_sync_delta_for_keys"`         : Emit a page of missing Prolly keys (a partial key list needs `"include_ancestors": true`)
  * - `"compaction_record"` / `"compaction_rehydrate"` / `"compaction_analyze"` : Context-Compaction ledger & dropped-entity forensics
  * - `"compaction_prolly_summary"` / `"compaction_export_delta"` / `"compaction_apply_delta"` : Prolly-Tree compaction delta sync
  * - `"flight_configure"` / `"flight_deploy_policy"` / `"flight_ingest_frame"` / `"flight_close_completed_clips"` / `"flight_flush_clips"` / `"flight_drain_clips"` / `"flight_ack_clip"` / `"flight_nack_clip"` / `"flight_stats"` : Encrypted Shadow-Mode Flight-Data-Recorder
@@ -332,10 +332,13 @@ char *traject_edge_prolly_children_json(
 );
 
 /**
- * Build a verified `EdgeSyncDelta` page for the requested Prolly keys and Merkle ancestors
+ * Build a verified `EdgeSyncDelta` page for the requested Prolly keys
  * (`chunk:<hex>`, `node:<hex>`, `span:<id>`, `mem:<id>`). Accepts a JSON array of key strings or
- * `{"keys": [...], "cursor": 0}` / `{"needed_keys": [...]}`. Follow `has_more` with the original
- * list and `next_cursor`. Free returned string with `traject_edge_free_str`.
+ * `{"keys": [...], "cursor": 0}` / `{"needed_keys": [...]}`. A Merkle node is sent only when the
+ * list names it, as the full result of a reconciliation does. For a partial list, add
+ * `"include_ancestors": true` to send all ancestors, or the receiver refuses the page. Follow
+ * `has_more` with the original list, the same option and `next_cursor`. Free returned string with
+ * `traject_edge_free_str`.
  */
 char *traject_edge_build_delta_for_keys_json(
     TrajectEdgeHandle *handle,
