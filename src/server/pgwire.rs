@@ -1168,6 +1168,9 @@ fn handle_pg_session(
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut in_error_state = false;
     let mut tx_state = PgTxState::Idle;
+    // A control-only exchange cannot change transaction state. Its ReadyForQuery
+    // must be sent while a concurrent writer still holds the store lock.
+    let mut refresh_tx = false;
 
     let session_start = Instant::now();
     'messages: loop {
@@ -1246,7 +1249,10 @@ fn handle_pg_session(
             b'S' => {
                 // Sync: exit error recovery state and emit ReadyForQuery
                 in_error_state = false;
-                if tx_state == PgTxState::Idle && db.in_transaction_in(&session_guard.session_id) {
+                if std::mem::take(&mut refresh_tx)
+                    && tx_state == PgTxState::Idle
+                    && db.in_transaction_in(&session_guard.session_id)
+                {
                     tx_state = PgTxState::InTx;
                 }
                 write_msg(&mut stream, b'Z', tx_state.wire_byte())?;
@@ -1268,6 +1274,7 @@ fn handle_pg_session(
                         if s.is_empty() {
                             continue;
                         }
+                        refresh_tx |= !pg_process_control(s);
                         let copy_norm =
                             normalize_pg_whitespace(&strip_pg_sql_comments(s)).to_ascii_uppercase();
                         if is_pg_copy_from_stdin(&copy_norm) {
@@ -1346,7 +1353,10 @@ fn handle_pg_session(
                         }
                     }
                 }
-                if tx_state == PgTxState::Idle && db.in_transaction_in(&session_guard.session_id) {
+                if std::mem::take(&mut refresh_tx)
+                    && tx_state == PgTxState::Idle
+                    && db.in_transaction_in(&session_guard.session_id)
+                {
                     tx_state = PgTxState::InTx;
                 }
                 write_msg(&mut stream, b'Z', tx_state.wire_byte())?;
@@ -1562,6 +1572,7 @@ fn handle_pg_session(
                                     }
                                 } else {
                                     cancel_flag.store(false, Ordering::SeqCst);
+                                    refresh_tx |= !pg_process_control(eval_sql);
                                     match exec_pg_sql(
                                         &db,
                                         eval_sql,
@@ -1735,6 +1746,7 @@ fn handle_pg_session(
                             }
                         }
                     } else {
+                    refresh_tx |= !pg_process_control(&portal.bound_sql);
                     match exec_pg_sql(
                         &db,
                         &portal.bound_sql,
@@ -4454,6 +4466,8 @@ fn is_traject_show_statement(p: &str) -> bool {
         || matches!(
             p,
             "databases"
+                | "processes"
+                | "processlist"
                 | "tables"
                 | "lineage"
                 | "views"
@@ -7403,6 +7417,18 @@ fn pg_unsupported_role_change(
     )
 }
 
+fn pg_process_control(sql: &str) -> bool {
+    let candidate = crate::server::routes::strip_leading_sql_comments_str(sql.trim());
+    if !["SHOW", "KILL", "EXPLAIN"]
+        .iter()
+        .any(|kw| candidate.get(..kw.len()).is_some_and(|p| p.eq_ignore_ascii_case(kw)))
+    {
+        return false;
+    }
+    crate::query::parser::parse_query(sql)
+        .is_ok_and(|stmt| crate::query::executor::is_local_process_control(&stmt))
+}
+
 fn exec_pg_sql(
     db: &TrajectDb,
     sql: &str,
@@ -7871,8 +7897,13 @@ fn exec_pg_sql(
     // or, in autocommit, the session's default read-only mode.
     // Decide from the engine transaction, not only the wire mirror, so a statement that
     // ended the engine transaction can never leave autocommit writes unguarded.
-    let engine_in_tx = db.in_transaction_in(ctx.session_id);
-    let tx_is_read_only = db.is_tx_read_only_in(ctx.session_id);
+    let process_control = pg_process_control(trimmed);
+    let engine_in_tx = if process_control {
+        *tx_state == PgTxState::InTx
+    } else {
+        db.in_transaction_in(ctx.session_id)
+    };
+    let tx_is_read_only = !process_control && db.is_tx_read_only_in(ctx.session_id);
     let read_only_request =
         default_read_only && (*tx_state == PgTxState::Idle || !engine_in_tx);
     // A Multi-Raft replica's own listener takes reads only. Besides the early keyword list, use
@@ -8046,7 +8077,7 @@ fn exec_pg_sql(
 
     drop(permit);
 
-    if *tx_state == PgTxState::InTx && !db.in_transaction_in(ctx.session_id) {
+    if !process_control && *tx_state == PgTxState::InTx && !db.in_transaction_in(ctx.session_id) {
         *tx_state = PgTxState::Idle;
         session_params.insert("transaction_read_only".into(), idle_ro.into());
     }
@@ -14375,7 +14406,7 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
 fn stmt_returns_rows(upper: &str) -> bool {
     [
         "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "ANALYZE", "DETECT", "CLUSTER",
-        "MINE", "RECALL", "DIFF", "FIND", "VERIFY", "EXECUTE", "REPLAY",
+        "MINE", "RECALL", "DIFF", "FIND", "VERIFY", "EXECUTE", "REPLAY", "KILL",
     ]
     .iter()
     .any(|kw| pg_starts_with_kw(upper, kw).is_some())
@@ -15971,6 +16002,13 @@ fn describe_statement_columns_detailed_with_params(
     if !stmt_returns_rows(&up) {
         return None;
     }
+    if up.starts_with("KILL QUERY ") {
+        return Some((
+            vec!["query_id".into(), "status".into()],
+            vec![OID_TEXT.into(), OID_TEXT.into()],
+            vec![true; 2],
+        ));
+    }
     if is_pg_typeinfo_tree_query(&up) {
         let (cols, oids) = pg_typeinfo_tree_description();
         let known = vec![true; cols.len()];
@@ -15983,6 +16021,25 @@ fn describe_statement_columns_detailed_with_params(
                 vec!["name".into(), "setting".into()],
                 vec![OID_TEXT.into(), OID_TEXT.into()],
                 vec![true, true],
+            ));
+        }
+        if matches!(p.as_str(), "processlist" | "processes") {
+            return Some((
+                vec![
+                    "query_id".into(),
+                    "user".into(),
+                    "query".into(),
+                    "elapsed".into(),
+                    "is_cancelled".into(),
+                ],
+                vec![
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_FLOAT8.into(),
+                    OID_BOOL.into(),
+                ],
+                vec![true; 5],
             ));
         }
         if p == "tree" || p.starts_with("tree ") {

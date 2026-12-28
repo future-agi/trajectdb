@@ -54,6 +54,8 @@ impl TrajectDb {
                 if self.merges_paused() || db.has_unfinished_span_deletes() {
                     return Ok(0);
                 }
+                #[cfg(test)]
+                self.pause_maintenance("optimize_spans_final");
                 let pins = self.branches.pinned_segment_refcounts();
                 let barriers = self.active_iceberg_watermark_barriers();
                 allow_reconcile &=
