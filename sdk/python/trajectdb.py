@@ -76,7 +76,23 @@ _current_trace_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVa
 _current_span_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "trajectdb_span_id", default=None
 )
-_current_step: contextvars.ContextVar[int] = contextvars.ContextVar(
+
+
+class _TraceSteps:
+    """Contexts copied into child tasks share the counter for their root trace."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def reserve(self) -> int:
+        with self._lock:
+            step = self._next
+            self._next += 1
+            return step
+
+
+_current_step: contextvars.ContextVar[Union[int, _TraceSteps]] = contextvars.ContextVar(
     "trajectdb_step", default=0
 )
 
@@ -261,7 +277,9 @@ class AmbiguousWriteError(RuntimeError):
     but retries were exhausted (e.g., repeated `409` in-flight conflicts or a
     transport error/timeout after sending the request).
 
-    Inspect `idempotency_key` to reconcile state or retry safely with the same key.
+    For ingest_span, ingest_spans, ingest_otlp_json, log_score and query, pass
+    the original idempotency_key only with the identical request while the server
+    still retains its receipt. Otherwise reconcile the operation before resubmitting.
     """
 
     def __init__(
@@ -589,7 +607,7 @@ class _SpanDeque(collections.deque):
 
 def _span_json_byte_len(span: Dict[str, Any]) -> Optional[int]:
     try:
-        return len(json.dumps(span).encode("utf-8"))
+        return len(json.dumps(span, allow_nan=False).encode("utf-8"))
     except Exception:
         return None
 
@@ -1117,22 +1135,22 @@ class BatchSpanProcessor:
             if can_split and self._stop.is_set() and self._shutdown_deadline is not None:
                 can_split = (self._shutdown_deadline - time.monotonic()) > 0.05
 
-            if isinstance(exc, TrajectHttpError) and exc.status == 413:
+            if isinstance(exc, TrajectHttpError) and exc.status in (400, 413, 422):
                 if can_split:
                     with self._state_lock:
                         if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
                             return "claimed"
                         self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
                     logger.warning(
-                        "TrajectDB BatchSpanProcessor splitting %d-span batch after HTTP 413",
-                        len(batch),
+                        "TrajectDB BatchSpanProcessor splitting %d-span batch after HTTP %d",
+                        len(batch), exc.status,
                     )
                     return "split"
                 return self._complete_failed_batch(
                     batch,
                     exc,
                     track_inflight=track_inflight,
-                    log_msg="TrajectDB BatchSpanProcessor payload too large (%d spans): %s",
+                    log_msg="TrajectDB BatchSpanProcessor rejected payload (%d spans): %s",
                 )
 
             exc_last_409 = isinstance(exc, AmbiguousWriteError) and (
@@ -1543,7 +1561,7 @@ class TrajectClient:
             data = (
                 bytes(payload)
                 if isinstance(payload, (bytes, bytearray))
-                else json.dumps(payload).encode("utf-8")
+                else json.dumps(payload, allow_nan=path != "/api/v1/spans/batch").encode("utf-8")
             )
         method_upper = method.upper()
         if method_upper == "POST":
@@ -1843,12 +1861,19 @@ class TrajectClient:
         content_type: str = "application/json",
         *,
         retry_only_explicit_retry_after: bool = False,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not re.fullmatch(r"[!-~]{1,256}", idempotency_key)
+        ):
+            raise ValueError("idempotency_key must contain 1 to 256 visible ASCII characters")
         _, _, raw = self._request_raw(
             method,
             path,
             payload,
             content_type=content_type,
+            idempotency_key=idempotency_key,
             retry_only_explicit_retry_after=retry_only_explicit_retry_after,
         )
         if not raw:
@@ -1870,14 +1895,20 @@ class TrajectClient:
     def stats(self) -> Dict[str, Any]:
         return self._req("GET", "/api/v1/stats")
 
-    def ingest_span(self, span: Dict[str, Any]) -> Dict[str, Any]:
-        return self._req("POST", "/api/v1/spans", span)
+    def ingest_span(
+        self, span: Dict[str, Any], *, idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._req("POST", "/api/v1/spans", span, idempotency_key=idempotency_key)
 
-    def ingest_spans(self, spans: List[Dict[str, Any]]) -> Dict[str, Any]:
-        return self._req("POST", "/api/v1/spans/batch", {"spans": spans})
+    def ingest_spans(
+        self, spans: List[Dict[str, Any]], *, idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._req("POST", "/api/v1/spans/batch", {"spans": spans}, idempotency_key=idempotency_key)
 
-    def ingest_otlp_json(self, otlp_payload: Dict[str, Any]) -> Dict[str, Any]:
-        return self._req("POST", "/v1/traces", otlp_payload)
+    def ingest_otlp_json(
+        self, otlp_payload: Dict[str, Any], *, idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._req("POST", "/v1/traces", otlp_payload, idempotency_key=idempotency_key)
 
     def ingest_wide_span(
         self,
@@ -1920,6 +1951,7 @@ class TrajectClient:
         span_id: Optional[str] = None,
         source: str = "HEURISTIC",
         rationale: str = "",
+        idempotency_key: Optional[str] = None,
         experiment_id: str = "",
         dataset_item_id: str = "",
     ) -> Dict[str, Any]:
@@ -1934,10 +1966,12 @@ class TrajectClient:
         }
         if span_id:
             body["span_id"] = span_id
-        return self._req("POST", "/api/v1/scores", body)
+        return self._req("POST", "/api/v1/scores", body, idempotency_key=idempotency_key)
 
-    def query(self, sql: str) -> Dict[str, Any]:
-        return self._req("POST", "/api/v1/query", {"query": sql})
+    def query(
+        self, sql: str, *, idempotency_key: Optional[str] = None
+    ) -> Dict[str, Any]:
+        return self._req("POST", "/api/v1/query", {"query": sql}, idempotency_key=idempotency_key)
 
     def query_arrow_chunks(self, sql: str, chunk_size: int = 65536) -> Iterator[bytes]:
         """Stream raw Apache Arrow IPC Stream chunks from `/api/v1/flight/query`."""
@@ -2783,7 +2817,7 @@ class TrajectClient:
             params.append(f"tenant_id={urllib.parse.quote(tenant_id, safe='')}")
         raw = self._req_bytes("GET", "/api/v1/alerts/stream?" + "&".join(params))
         events: List[Dict[str, Any]] = []
-        for line in raw.decode("utf-8", errors="replace").splitlines():
+        for line in re.split(r"\r\n?|\n", raw.decode("utf-8", errors="replace")):
             if line.startswith("data: "):
                 payload = line[6:].strip()
                 if payload:
@@ -3500,20 +3534,17 @@ class TrajectClient:
         dataset_item_id: str = "",
         input_messages: Optional[List[Dict[str, Any]]] = None,
         attributes: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[Dict[str, Any], str, str, bool, int]:
+    ) -> Tuple[Dict[str, Any], str, str, _TraceSteps]:
         messages = _snapshot(input_messages) if input_messages else None
         existing_tid = _current_trace_id.get()
         is_root_trace = not existing_tid
         tid = existing_tid or new_trace_id()
         parent = _current_span_id.get()
         sid = new_span_id()
-        if is_root_trace:
-            step = 0
-            next_step = 1
-        else:
-            step = _current_step.get()
-            _current_step.set(step + 1)
-            next_step = step + 1
+        steps = _current_step.get()
+        if is_root_trace or not isinstance(steps, _TraceSteps):
+            steps = _TraceSteps()
+        step = steps.reserve()
 
         rec: Dict[str, Any] = {
             "trace_id": tid,
@@ -3535,33 +3566,30 @@ class TrajectClient:
             rec["input_messages"] = messages
         if attributes:
             rec["attributes"] = dict(attributes)
-        return rec, tid, sid, is_root_trace, next_step
+        return rec, tid, sid, steps
 
     @staticmethod
     def _enter_span_step(
         tid: str,
         sid: str,
-        is_root_trace: bool,
-        step_val: int,
+        steps: _TraceSteps,
     ) -> Tuple[
         contextvars.Token[Optional[str]],
         contextvars.Token[Optional[str]],
-        Optional[contextvars.Token[int]],
+        Optional[contextvars.Token[Union[int, _TraceSteps]]],
     ]:
         t_tok = _current_trace_id.set(tid)
         s_tok = _current_span_id.set(sid)
-        step_tok = _current_step.set(step_val) if is_root_trace else None
+        # A generator can resume in a different context, even when it is a child.
+        step_tok = _current_step.set(steps) if _current_step.get() is not steps else None
         return t_tok, s_tok, step_tok
 
     @staticmethod
     def _exit_span_step(
         t_tok: contextvars.Token[Optional[str]],
         s_tok: contextvars.Token[Optional[str]],
-        step_tok: Optional[contextvars.Token[int]],
-        is_root_trace: bool,
-        step_val: int,
-    ) -> int:
-        next_step = _current_step.get() if is_root_trace else step_val
+        step_tok: Optional[contextvars.Token[Union[int, _TraceSteps]]],
+    ) -> None:
         for _var, _tok in (
             (_current_trace_id, t_tok),
             (_current_span_id, s_tok),
@@ -3575,7 +3603,6 @@ class TrajectClient:
                         "TrajectDB ContextVar reset skipped across context boundary: %s",
                         reset_exc,
                     )
-        return next_step
 
     @staticmethod
     def _is_clean_system_exit(exc: BaseException) -> bool:
@@ -3641,7 +3668,7 @@ class TrajectClient:
     ) -> Callable:
         @functools.wraps(fn)
         def gen_wrapper(*args, **kwargs):
-            rec, tid, sid, is_root_trace, gen_step = self._start_span_state(
+            rec, tid, sid, steps = self._start_span_state(
                 span_name,
                 kind=kind,
                 agent_name=agent_name,
@@ -3650,24 +3677,23 @@ class TrajectClient:
             )
             if capture_tool_args:
                 rec["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
-            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
             try:
                 inner = fn(*args, **kwargs)
             except BaseException as exc:
-                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._exit_span_step(t_tok, s_tok, step_tok)
                 self._record_span_exception(rec, exc)
                 self._export_span_record(span_name, rec)
                 raise
             else:
-                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._exit_span_step(t_tok, s_tok, step_tok)
 
             def _drive():
-                nonlocal gen_step
                 last_item = None
                 has_last_item = False
                 exported = False
                 try:
-                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                     try:
                         yielded = inner.send(None)
                     except StopIteration as stop:
@@ -3675,7 +3701,7 @@ class TrajectClient:
                             rec[result_field] = _safe_str(stop.value)
                         return stop.value
                     finally:
-                        gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                        self._exit_span_step(t_tok, s_tok, step_tok)
 
                     while True:
                         last_item = yielded
@@ -3683,15 +3709,11 @@ class TrajectClient:
                         try:
                             sent = yield yielded
                         except GeneratorExit:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 close_val = inner.close()
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                             if close_val is not None:
                                 rec[result_field] = _safe_str(close_val)
                             elif has_last_item and last_item is not None:
@@ -3700,9 +3722,7 @@ class TrajectClient:
                                 raise
                             return close_val
                         except BaseException as thrown:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 yielded = inner.throw(thrown)
                             except StopIteration as stop:
@@ -3712,13 +3732,9 @@ class TrajectClient:
                                     rec[result_field] = _safe_str(last_item)
                                 return stop.value
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                         else:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 yielded = inner.send(sent)
                             except StopIteration as stop:
@@ -3728,9 +3744,7 @@ class TrajectClient:
                                     rec[result_field] = _safe_str(last_item)
                                 return stop.value
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                 except GeneratorExit:
                     raise
                 except BaseException as exc:
@@ -3759,7 +3773,7 @@ class TrajectClient:
     ) -> Callable:
         @functools.wraps(fn)
         def async_gen_wrapper(*args, **kwargs):
-            rec, tid, sid, is_root_trace, gen_step = self._start_span_state(
+            rec, tid, sid, steps = self._start_span_state(
                 span_name,
                 kind=kind,
                 agent_name=agent_name,
@@ -3768,30 +3782,29 @@ class TrajectClient:
             )
             if capture_tool_args:
                 rec["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
-            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
             try:
                 inner = fn(*args, **kwargs)
             except BaseException as exc:
-                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._exit_span_step(t_tok, s_tok, step_tok)
                 self._record_span_exception(rec, exc)
                 self._export_span_record(span_name, rec)
                 raise
             else:
-                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._exit_span_step(t_tok, s_tok, step_tok)
 
             async def _drive():
-                nonlocal gen_step
                 last_item = None
                 has_last_item = False
                 exported = False
                 try:
-                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                     try:
                         yielded = await inner.asend(None)
                     except StopAsyncIteration:
                         return
                     finally:
-                        gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                        self._exit_span_step(t_tok, s_tok, step_tok)
 
                     while True:
                         last_item = yielded
@@ -3799,22 +3812,16 @@ class TrajectClient:
                         try:
                             sent = yield yielded
                         except GeneratorExit:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 await inner.aclose()
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                             if has_last_item and last_item is not None:
                                 rec[result_field] = _safe_str(last_item)
                             raise
                         except BaseException as thrown:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 yielded = await inner.athrow(thrown)
                             except StopAsyncIteration:
@@ -3822,13 +3829,9 @@ class TrajectClient:
                                     rec[result_field] = _safe_str(last_item)
                                 return
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                         else:
-                            t_tok, s_tok, step_tok = self._enter_span_step(
-                                tid, sid, is_root_trace, gen_step
-                            )
+                            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
                             try:
                                 yielded = await inner.asend(sent)
                             except StopAsyncIteration:
@@ -3836,9 +3839,7 @@ class TrajectClient:
                                     rec[result_field] = _safe_str(last_item)
                                 return
                             finally:
-                                gen_step = self._exit_span_step(
-                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
-                                )
+                                self._exit_span_step(t_tok, s_tok, step_tok)
                 except GeneratorExit:
                     raise
                 except BaseException as exc:
@@ -3875,7 +3876,7 @@ class TrajectClient:
         model answer in ``sp["output_text"]``, and assign
         ``sp["input_messages"] = ...`` inside the block to replace the prompt.
         """
-        rec, tid, sid, is_root_trace, next_step = self._start_span_state(
+        rec, tid, sid, steps = self._start_span_state(
             name,
             kind=kind,
             agent_name=agent_name,
@@ -3886,7 +3887,7 @@ class TrajectClient:
             input_messages=input_messages,
             attributes=attributes,
         )
-        t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, next_step)
+        t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, steps)
 
         try:
             yield rec
@@ -3899,7 +3900,7 @@ class TrajectClient:
             try:
                 self._export_span_record(name, rec)
             finally:
-                self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, next_step)
+                self._exit_span_step(t_tok, s_tok, step_tok)
 
     def trace_agent(self, agent_name: str, experiment_id: str = ""):
         """Trace a sync function, coroutine, sync generator, or async generator as an AGENT span.

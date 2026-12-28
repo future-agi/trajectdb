@@ -2439,17 +2439,6 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         rank_i = int(rank)
         world_i = int(world_size)
         epoch_i = int(epoch)
-        parsed_cur: Optional[Dict[str, Any]] = None
-        if cursor is not None:
-            parsed_cur = verify_cursor_token(cursor, signing_key=cursor_signing_key)
-            self._validate_cursor_binding(
-                parsed_cur,
-                tenant_id=tenant_id,
-                rank=rank_i,
-                world_size=world_i,
-                epoch=epoch_i,
-            )
-
         self.ring_path = ring_path
         self.endpoint = endpoint
         self.stream_bytes = bytes(stream_bytes) if stream_bytes is not None else None
@@ -2470,6 +2459,9 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self.shard_by_rank = bool(shard_by_rank)
         self._worker_info_override = _worker_info_override
 
+        parsed_cur = None
+        if cursor is not None:
+            parsed_cur = self._checked_cursor(cursor, tenant_id)
         self._cursor: Optional[str] = cursor
         self._cursor_epoch: int = epoch_i
         self._last_batch_seq: int = (
@@ -2479,15 +2471,12 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self._pending_priority_updates: List[Tuple[int, float]] = []
         self._state_lock = threading.Lock()
 
-    @staticmethod
-    def _validate_cursor_binding(
-        parsed_cur: Dict[str, Any],
-        *,
-        tenant_id: Optional[str],
-        rank: int,
-        world_size: int,
-        epoch: int,
-    ) -> None:
+    def _checked_cursor(self, cursor: str, tenant_id: Optional[str]) -> Dict[str, Any]:
+        parsed_cur = verify_cursor_token(cursor, signing_key=self._cursor_signing_key)
+        rank, world_size, epoch = self.rank, self.world_size, self.epoch
+        # HTTP requests use a separate server partition for each loader worker.
+        if self.endpoint and self.endpoint.startswith(("http://", "https://")):
+            _, _, rank, world_size = self._effective_worker()
         if tenant_id is not None and parsed_cur["tenant_id"] != tenant_id:
             raise ValueError(
                 f"cursor tenant_id {parsed_cur['tenant_id']!r} does not match dataset tenant_id {tenant_id!r}"
@@ -2504,6 +2493,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             raise ValueError(
                 f"cursor epoch {parsed_cur['epoch']} does not match dataset epoch {epoch}"
             )
+        return parsed_cur
 
     def set_epoch(self, epoch: int) -> None:
         """Advance to a new training epoch, resetting cursor/sequence resume state if epoch changed."""
@@ -2568,13 +2558,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         cursor = state.get("cursor")
         parsed_cur: Optional[Dict[str, Any]] = None
         if cursor is not None:
-            parsed_cur = verify_cursor_token(cursor, signing_key=self._cursor_signing_key)
-            self._validate_cursor_binding(
-                parsed_cur,
-                tenant_id=self.tenant_id,
-                rank=self.rank,
-                world_size=self.world_size,
-                epoch=self.epoch,
+            parsed_cur = self._checked_cursor(
+                cursor, self.tenant_id if self.tenant_id is not None else state_tenant
             )
         last_batch_seq = int(state.get("last_batch_seq", -1))
         if parsed_cur is not None:
@@ -2615,8 +2600,18 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             return res if isinstance(res, dict) else {"updated": len(validated_ids), "result": res}
 
         target_url = self.priority_endpoint
+        require_count = False
         if target_url is None and self.endpoint and self.endpoint.startswith(("http://", "https://")):
-            target_url = self.endpoint.rstrip("/") + "/priorities"
+            parts = urllib.parse.urlsplit(self.endpoint)
+            path = parts.path.rstrip("/")
+            stream = "/api/v1/training/grpo/stream"
+            if path.endswith(stream):
+                path = path[:-len(stream)] + "/api/v1/training/per/priorities"
+                require_count = True
+            else:
+                # Keep the existing convention for custom stream services.
+                path += "/priorities"
+            target_url = urllib.parse.urlunsplit(parts._replace(path=path, query="", fragment=""))
 
         if target_url is not None and target_url.startswith(("http://", "https://")):
             payload = json.dumps(
@@ -2642,6 +2637,12 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                         None,
                     )
                 raw = resp.read()
+                if require_count:
+                    result = json.loads(raw)
+                    count = result.get("updated_count") if isinstance(result, dict) else None
+                    if type(count) is not int or count != len(validated_ids):
+                        raise ValueError("PER response updated_count does not match the submitted updates")
+                    return result
                 if not raw:
                     return {"status": status, "updated": len(validated_ids)}
                 try:
@@ -3094,7 +3095,7 @@ class TrajectDbGrainSource:
 
 
 class RayReadTask:
-    """Ray Data-compatible `ReadTask` representing one deterministic rank partition."""
+    """Callable reader for one deterministic rank partition."""
 
     def __init__(
         self,
@@ -3112,7 +3113,10 @@ class RayReadTask:
 
 
 class TrajectDbRayDatasource:
-    """Ray Data-compatible partitioned block datasource (`get_read_tasks(parallelism)`).
+    """Manual partition readers (`get_read_tasks(parallelism)`).
+
+    Call each returned task directly or schedule it with a worker. This class
+    does not implement the Ray Data Datasource interface for read_datasource().
 
     Deterministically splits data across `rank = 0..parallelism`, `world_size = parallelism`
     with 0 duplicates and 0 omissions across all read tasks.
