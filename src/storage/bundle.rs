@@ -726,6 +726,30 @@ fn create_pack_temp(out_tdb: &Path, seq: &AtomicU64) -> Result<(PathBuf, File)> 
     )))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on the packing thread after all file lengths are recorded and before the first
+    /// file is read.
+    static BEFORE_PACK_READS_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct PackHookGuard;
+
+#[cfg(test)]
+impl Drop for PackHookGuard {
+    fn drop(&mut self) {
+        BEFORE_PACK_READS_HOOK.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_before_pack_reads(f: impl FnOnce() + 'static) -> PackHookGuard {
+    BEFORE_PACK_READS_HOOK.with_borrow_mut(|slot| *slot = Some(Box::new(f)));
+    PackHookGuard
+}
+
 fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
     let out_tdb = bundle.target();
     let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
@@ -763,6 +787,10 @@ fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
     let mut raw_stream = Vec::new();
     raw_stream.try_reserve_exact(capacity)
         .map_err(|e| DbError::ResourceExhausted(format!("allocating .tdb archive: {e}")))?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PACK_READS_HOOK.with_borrow_mut(Option::take) {
+        hook();
+    }
     for ((rel, path), len) in rel_files.iter().zip(lengths) {
         raw_stream.extend_from_slice(&(rel.len() as u16).to_le_bytes());
         raw_stream.extend_from_slice(rel.as_bytes());

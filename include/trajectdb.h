@@ -6,6 +6,8 @@
  *
  * Thread Safety:
  * - A `TrajectDbHandle*` is thread-safe for concurrent queries and writes.
+ * - On a `.tdb` handle, `trajectdb_save` waits for running calls and holds new calls until the
+ *   bundle is written. `trajectdb_close` must not overlap any other call on the handle.
  * - `trajectdb_last_error()` returns a thread-local UTF-8 error string valid until the next FFI call
  *   on the same thread.
  * - Every non-NULL `char*` returned by `trajectdb_*_json` MUST be freed with `trajectdb_free_string`.

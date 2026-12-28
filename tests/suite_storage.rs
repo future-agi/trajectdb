@@ -266,3 +266,5 @@ mod e2e_span_compaction_write_order_and_partial_merge;
 mod e2e_delete_spans_lww_merged;
 #[path = "e2e_custom_table_reads_alters_and_flush.rs"]
 mod e2e_custom_table_reads_alters_and_flush;
+#[path = "ffi_save_regression.rs"]
+mod ffi_save_regression;
