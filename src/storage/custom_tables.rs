@@ -9831,25 +9831,44 @@ fn strip_named_tuple_field(part: &str) -> Option<&str> {
     .then_some(rest)
 }
 
+/// Returns `true` when [`eval_default_expr`] reads wall-clock time or randomness
+/// (so different replicas can compute different values for the same row).
+pub fn is_volatile_default_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "now()"
+        || lower.starts_with("now(")
+        || lower.contains("tounixtimestamp64nano")
+        || lower.contains("tounixtimestamp64micro")
+        || lower.contains("tounixtimestamp64milli")
+        || strip_wrapper(trimmed, "now64").is_some()
+        || lower == "now64()"
+        || lower == "generateuuidv4()"
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
-/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
-pub fn eval_default_expr(expr: &str) -> JsonValue {
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal) using `now_ns`
+/// (Unix nanoseconds) for clock-based expressions.
+pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return JsonValue::Null;
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower == "now()" || lower.starts_with("now(") {
-        return JsonValue::Int((now_unix_nanos() / 1_000_000_000) as i64);
+        return JsonValue::Int((now_ns / 1_000_000_000) as i64);
     }
     if lower.contains("tounixtimestamp64nano") {
-        return JsonValue::Int(now_unix_nanos() as i64);
+        return JsonValue::Int(now_ns as i64);
     }
     if lower.contains("tounixtimestamp64micro") {
-        return JsonValue::Int((now_unix_nanos() / 1_000) as i64);
+        return JsonValue::Int((now_ns / 1_000) as i64);
     }
     if lower.contains("tounixtimestamp64milli") {
-        return JsonValue::Int((now_unix_nanos() / 1_000_000) as i64);
+        return JsonValue::Int((now_ns / 1_000_000) as i64);
     }
     if let Some(inner) = strip_wrapper(trimmed, "now64") {
         let precision = split_top_level_comma(inner)
@@ -9857,12 +9876,11 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
             .and_then(|p| p.trim().parse::<u8>().ok())
             .unwrap_or(9)
             .min(9);
-        let ns = now_unix_nanos();
         let divisor = 10u64.pow((9 - precision) as u32);
-        return JsonValue::Int((ns / divisor) as i64);
+        return JsonValue::Int((now_ns / divisor) as i64);
     }
     if lower == "now64()" {
-        return JsonValue::Int(now_unix_nanos() as i64);
+        return JsonValue::Int(now_ns as i64);
     }
     if lower == "generateuuidv4()" {
         let hex = TraceId::new_random().to_hex();
@@ -9899,6 +9917,12 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
         return JsonValue::Float(f);
     }
     JsonValue::String(trimmed.to_string())
+}
+
+/// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
+pub fn eval_default_expr(expr: &str) -> JsonValue {
+    eval_default_expr_at(expr, now_unix_nanos())
 }
 
 /// Column insertion position for [`CustomTableStore::add_column`].
@@ -13035,6 +13059,10 @@ pub struct CustomTableSchema {
     /// Per-`col_id` `write_seq` cutoffs recorded by `CLEAR COLUMN`: rows with
     /// `write_seq < cleared_seq` read as default/null.
     pub col_cleared_before_seq: BTreeMap<u32, u64>,
+    /// `col_id`s of columns modified from `JSON` (including `Nullable(JSON)`) to a
+    /// non-`JSON` type at or above [`crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE`],
+    /// so readers and filters still reconstruct shredded sub-columns from older segments.
+    pub json_fields_col_ids: BTreeSet<u32>,
     /// When `true` (default), undeclared top-level keys on `insert_rows` are
     /// preserved in the row & stored in `EXTRA_COL_ID` in `.ctseg`, and can be
     /// promoted into typed columns via `ADD COLUMN`.
@@ -13079,6 +13107,7 @@ impl CustomTableSchema {
             next_col_id: 1,
             dropped_col_ids: Vec::new(),
             col_cleared_before_seq: BTreeMap::new(),
+            json_fields_col_ids: BTreeSet::new(),
             allow_extra_columns: true,
             database: "default".to_string(),
             partition_by: None,
@@ -13177,6 +13206,11 @@ impl CustomTableSchema {
             }
         }
         for &id in self.col_cleared_before_seq.keys() {
+            if id > max_id && id < WRITE_SEQ_COL_ID {
+                max_id = id;
+            }
+        }
+        for &id in &self.json_fields_col_ids {
             if id > max_id && id < WRITE_SEQ_COL_ID {
                 max_id = id;
             }
@@ -13583,6 +13617,17 @@ impl CustomTableSchema {
             }
             m.insert("col_cleared_before_seq".into(), JsonValue::Object(cleared));
         }
+        if !self.json_fields_col_ids.is_empty() {
+            m.insert(
+                "json_fields_col_ids".into(),
+                JsonValue::Array(
+                    self.json_fields_col_ids
+                        .iter()
+                        .map(|&id| JsonValue::Int(id as i64))
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "allow_extra_columns".into(),
             JsonValue::Bool(self.allow_extra_columns),
@@ -13700,6 +13745,15 @@ impl CustomTableSchema {
                 }
             }
         }
+        let json_fields_col_ids: BTreeSet<u32> = v
+            .get("json_fields_col_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let allow_extra_columns = v
             .get("allow_extra_columns")
             .and_then(|x| x.as_bool())
@@ -13779,6 +13833,7 @@ impl CustomTableSchema {
             next_col_id,
             dropped_col_ids,
             col_cleared_before_seq,
+            json_fields_col_ids,
             allow_extra_columns,
             database,
             partition_by,
@@ -15650,7 +15705,15 @@ impl CustomTableTtlPlan {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
                     Some(e) => crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)
+                        crate::cluster::apply_level::with_worker_legacy_dotted_attr_row_path(
+                            true,
+                            || {
+                                crate::query::executor::eval_standalone_where_expr_checked(
+                                    e,
+                                    &row.data,
+                                )
+                            },
+                        )
                     })?,
                 };
                 if cond_ok {
@@ -18176,6 +18239,11 @@ impl CustomTableStore {
             .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
     }
 
+    /// Return `true` if a custom table with the exact name `name` already exists in any database.
+    pub(crate) fn has_table_exact(&self, name: &str) -> Result<bool> {
+        Ok(self.tables.lookup(name, false)?.is_some())
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(
@@ -18435,6 +18503,36 @@ impl CustomTableStore {
             guard.values().map(|s| s.schema.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Return `(name, table_uuid)` for every custom table, sorted by `(name, table_uuid)`,
+    /// without cloning full schemas.
+    pub(crate) fn table_name_uuids(&self) -> Result<Vec<(String, String)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String)> = guard
+            .values()
+            .map(|s| (s.schema.name.clone(), s.schema.table_uuid.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return `(table_uuid, schema_version)` for the already-resolved exact custom table name,
+    /// or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version_exact(
+        &self,
+        actual_name: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .get(actual_name)
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version)))
     }
 
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
@@ -22715,6 +22813,12 @@ impl CustomTableStore {
             CtTemporalKind::from_col_type(&state.schema.columns[idx].col_type)
         });
         let legacy_wide_topk = crate::cluster::apply_level::legacy_wide_int_topk_active();
+        let in_replicated_apply_scope = crate::cluster::apply_level::is_in_replicated_apply_scope();
+        #[cfg(test)]
+        let test_rows_compared: Option<Arc<AtomicUsize>> =
+            TEST_TOPK_ROWS_COMPARED.with(|c| c.borrow().clone());
+        #[cfg(test)]
+        let test_rows_compared_ref = test_rows_compared.as_deref();
         let order_wide = if legacy_wide_topk {
             CtWideIntKind::None
         } else {
@@ -22998,6 +23102,10 @@ impl CustomTableStore {
                 && !memtable_row_matches_plan(mr, &state.schema, &pred_plan)
             {
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(c) = test_rows_compared_ref {
+                c.fetch_add(1, AtomicOrdering::Relaxed);
             }
             let cleared = state
                 .schema
@@ -23491,6 +23599,7 @@ impl CustomTableStore {
             let ord_temporal_sorted_ok = !order_temporal_v2
                 || ord_entry.is_some_and(|e| seg_ord_col_is_level2_monotonic(e, order_tkind));
             let ord_wide_tail_ok = order_wide == CtWideIntKind::None
+                || !in_replicated_apply_scope
                 || ord_entry.is_some_and(|e| matches!(e.zone_map, Some(ZoneMapRange::Int { .. })));
 
             let sorted_tail_ok = all_non_null
@@ -23785,6 +23894,10 @@ impl CustomTableStore {
                                         .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                         .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                     let mut eval_row = |row_idx: usize| {
+                                        #[cfg(test)]
+                                        if let Some(c) = test_rows_compared_ref {
+                                            c.fetch_add(1, AtomicOrdering::Relaxed);
+                                        }
                                         let val_opt = if has_nulls && view.is_null_at(row_idx) {
                                             None
                                         } else if use_unpack {
@@ -24236,6 +24349,10 @@ impl CustomTableStore {
                                             .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                             .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                         for &row_idx in rows_in_tile {
+                                            #[cfg(test)]
+                                            if let Some(c) = test_rows_compared_ref {
+                                                c.fetch_add(1, AtomicOrdering::Relaxed);
+                                            }
                                             let bytes_opt = cursor.bytes_at(row_idx)?;
                                             let key = match bytes_opt {
                                                 None => TopKKey::Null,
@@ -24424,6 +24541,10 @@ impl CustomTableStore {
                                     .map(|(_, s)| s.load(AtomicOrdering::Relaxed))
                                     .unwrap_or(if desc { 0u64 } else { u64::MAX });
                                 let mut eval_row = |row_idx: usize| -> Result<()> {
+                                    #[cfg(test)]
+                                    if let Some(c) = test_rows_compared_ref {
+                                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                                    }
                                     let code_opt = code_reader.get(&view, row_idx, row_count);
                                     let key = match code_opt {
                                         None => TopKKey::Null,
@@ -24578,6 +24699,10 @@ impl CustomTableStore {
                             }
                             CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
                                 let mut eval_row = |row_idx: usize| {
+                                    #[cfg(test)]
+                                    if let Some(c) = test_rows_compared_ref {
+                                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                                    }
                                     let key = match view.f64_at(row_idx) {
                                         None => TopKKey::Null,
                                         Some(f) => {
@@ -24614,6 +24739,10 @@ impl CustomTableStore {
                             CtBlockView::Bool { .. } => {
                                 if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                                     let mut eval_row = |row_idx: usize| -> Result<()> {
+                                        #[cfg(test)]
+                                        if let Some(c) = test_rows_compared_ref {
+                                            c.fetch_add(1, AtomicOrdering::Relaxed);
+                                        }
                                         let val_opt = cur.val_at(row_idx)?;
                                         let key =
                                             TopKKey::from_raw_opt(val_opt, order_tkind, order_wide);
@@ -24638,6 +24767,10 @@ impl CustomTableStore {
                     } else if let Some(mut cur) = RawBlockCursor::parse(raw, row_count)? {
                         handled_fast = true;
                         for &row_idx in ord_surviving {
+                            #[cfg(test)]
+                            if let Some(c) = test_rows_compared_ref {
+                                c.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
                             let val_opt = cur.val_at(row_idx)?;
                             if !order_is_temporal
                                 && order_wide == CtWideIntKind::None
@@ -24684,6 +24817,10 @@ impl CustomTableStore {
                     bc_ref,
                 )?;
                 for ((_, row), &row_idx) in ord_rows.into_iter().zip(ord_surviving.iter()) {
+                    #[cfg(test)]
+                    if let Some(c) = test_rows_compared_ref {
+                        c.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     let v = row.get(&ord_def.name).unwrap_or(&JsonValue::Null);
                     let key = TopKKey::from_json(v, order_tkind, order_wide);
                     let loc = TopKLoc::Segment(seg_idx, row_idx);
@@ -27251,7 +27388,8 @@ impl CustomTableStore {
                 || (group_cols.len() == 1
                     && aggs.len() == 1
                     && matches!(aggs[0], CustomFastAgg::CountStar)
-                    && columnar_topk::is_count_star_desc_topk(top_k)))
+                    && columnar_topk::is_count_star_desc_topk(top_k)
+                    && !self.is_single_wide_int_group_key_in_order_by(table, group_cols, top_k)))
         {
             Some(64 * 1024 * 1024)
         } else if group_cols.len() == 2
@@ -27291,6 +27429,33 @@ impl CustomTableStore {
         )
     }
 
+    fn is_single_wide_int_group_key_in_order_by(
+        &self,
+        table: &str,
+        group_cols: &[String],
+        top_k: Option<&CtAggTopK>,
+    ) -> bool {
+        if crate::cluster::apply_level::legacy_wide_int_topk_active() || group_cols.len() != 1 {
+            return false;
+        }
+        let Some(tk) = top_k else {
+            return false;
+        };
+        if !tk
+            .order_by
+            .iter()
+            .any(|ok| ok.is_group_key && ok.index == 0)
+        {
+            return false;
+        }
+        let Ok(guard) = self.tables.get(table) else {
+            return false;
+        };
+        find_schema_col_index(&guard.schema, &group_cols[0]).is_some_and(|ci| {
+            CtWideIntKind::from_col_type(&guard.schema.columns[ci].col_type) != CtWideIntKind::None
+        })
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn aggregate_columnar_fast_multi_topk_with_having_and_span_inner(
         &self,
@@ -27306,6 +27471,7 @@ impl CustomTableStore {
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
+        let sum_avg_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
@@ -28010,6 +28176,13 @@ impl CustomTableStore {
             .iter()
             .map(|gc| col_idx_by_low[&gc.to_ascii_lowercase()])
             .collect();
+        let single_seg_top_k = top_k;
+        let top_k = if single_wide_int_group_key_in_order_by(eff_schema, &group_col_indices, top_k)
+        {
+            None
+        } else {
+            top_k
+        };
 
         // Zero-scan `.ctidx` pushdown for ungrouped `COUNT(*)`:
         // - Tier-0 single-term / pure-text queries hit `count_matches` with 0 `.ctseg` reads!
@@ -28156,6 +28329,7 @@ impl CustomTableStore {
                     kr_ref,
                     per_seg_workers,
                     bc_ref,
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     return Ok(None);
@@ -28575,11 +28749,12 @@ impl CustomTableStore {
                 &col_idx_by_low,
                 aggs,
                 true,
-                top_k,
+                single_seg_top_k,
                 Some(&mut pgm_tiles_skipped),
                 kr.as_ref(),
                 None,
                 Some(self.block_cache.as_ref()),
+                sum_avg_bool,
             )?;
             let Some(SegmentAggOut::FinalRows(rows)) = res_opt else {
                 return Ok(None);
@@ -28928,6 +29103,7 @@ impl CustomTableStore {
                     tk.limit,
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?
             {
                 note_columnar_accel_hit();
@@ -28954,6 +29130,7 @@ impl CustomTableStore {
                     tk.limit,
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?
             {
                 record_stats(pgm_sk);
@@ -29167,11 +29344,12 @@ impl CustomTableStore {
                 &col_idx_by_low,
                 aggs,
                 true,
-                top_k,
+                single_seg_top_k,
                 Some(&mut pgm_tiles_skipped),
                 kr.as_ref(),
                 None,
                 Some(self.block_cache.as_ref()),
+                sum_avg_bool,
             )?;
             let Some(SegmentAggOut::FinalRows(rows)) = res_opt else {
                 return Ok(None);
@@ -29273,6 +29451,7 @@ impl CustomTableStore {
                         kr_ref,
                         Some(per_seg_workers),
                         bc_ref,
+                        sum_avg_bool,
                     )?;
                     let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                         fb_ref.store(true, AtomicOrdering::Relaxed);
@@ -29348,6 +29527,7 @@ impl CustomTableStore {
                         &state.schema,
                         &col_idx_by_low,
                         accs,
+                        sum_avg_bool,
                     );
                 }
                 if mem_batch > 0 {
@@ -29414,6 +29594,7 @@ impl CustomTableStore {
                     kr.as_ref(),
                     None,
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     return Ok(None);
@@ -29526,6 +29707,8 @@ impl CustomTableStore {
                             {
                                 if let JsonValue::Int(iv) = v {
                                     accs[ai].add_int(*iv);
+                                } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                                    accs[ai].add_int(i64::from(*b));
                                 } else if let Some(num) = v.as_f64() {
                                     accs[ai].add_num(num);
                                 }
@@ -29859,6 +30042,7 @@ impl CustomTableStore {
 
         let guard = self.tables.get(table)?;
         let state = &*guard;
+        let sum_avg_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
@@ -30233,6 +30417,7 @@ impl CustomTableStore {
                         per_seg_workers,
                         bc_ref,
                         Some(sels),
+                        sum_avg_bool,
                     )?;
                     return Ok(seg_out.map(|g| (g, local_skipped)));
                 }
@@ -30253,6 +30438,7 @@ impl CustomTableStore {
                 per_seg_workers,
                 bc_ref,
                 None,
+                sum_avg_bool,
             )?;
             Ok(seg_out.map(|g| (g, local_skipped)))
         };
@@ -31017,6 +31203,8 @@ impl CustomTableStore {
                             {
                                 if let JsonValue::Int(iv) = v {
                                     accs[ai].add_int(*iv);
+                                } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                                    accs[ai].add_int(i64::from(*b));
                                 } else if let Some(num) = v.as_f64() {
                                     accs[ai].add_num(num);
                                 }
@@ -35324,6 +35512,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&col.name)?;
         let kr = self.key_ring_clone();
         if self
@@ -35404,6 +35593,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35529,6 +35719,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35554,10 +35745,19 @@ impl CustomTableStore {
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
+        let mark_json_fields =
+            matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json)
+                && !matches!(unwrap_custom_col_type_ct(&new_type), CustomColType::Json)
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
+                );
         col.col_type = new_type;
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;
+        }
+        if mark_json_fields {
+            state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
             let new_col_type = &state.schema.columns[idx].col_type;
@@ -35605,6 +35805,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -35729,6 +35930,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -36393,6 +36595,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(old_name)?;
         validate_identifier(new_name)?;
         self.ensure_not_unavailable(old_name, "RENAME TABLE")?;
@@ -39014,6 +39217,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39049,6 +39253,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39104,6 +39309,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39193,6 +39399,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39233,6 +39440,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39271,6 +39479,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39355,6 +39564,7 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
         clickhouse: bool,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let trimmed = ttl_expr.trim();
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39385,6 +39595,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39410,6 +39621,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let key_trimmed = key.trim();
         if key_trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39447,6 +39659,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -41545,6 +41758,45 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, Some(previous), staging_id)
     }
 
+    /// Re-persist the current in-memory catalog entry of `table` after an interrupted migration
+    /// `ALTER TABLE` action finishes on retry. Refuses when a configured master `KeyRing` is
+    /// locked so a plaintext catalog record is never written into an encrypted store.
+    pub(crate) fn repersist_catalog_entry(&self, table: &str) -> Result<()> {
+        let lease = self.tables.lease(table, false)?;
+        let guard = lease.edit(table)?;
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            guard.discard();
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        let res = self.persist_entry(&guard, None);
+        guard.discard();
+        res?;
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
+    }
+
+    /// Fail closed before taking a table lease or mutating in-memory schema state when the
+    /// configured master KeyRing is locked so catalog-writing ALTER operations never leave an
+    /// unpersisted schema change in memory on retry.
+    fn ensure_master_unlocked_for_catalog_persist(&self) -> Result<()> {
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn persist_entry_with_staging(
         &self,
         state: &TableState,
@@ -41555,6 +41807,11 @@ impl CustomTableStore {
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
@@ -41636,11 +41893,17 @@ impl CustomTableStore {
                 }
             }
         }
+        let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to checkpoint custom table catalog".into(),
+            ));
+        }
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
         self.catalog_log.checkpoint(
-            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
+            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", kr.as_ref(),
         )
     }
 }
@@ -44042,6 +44305,49 @@ fn finish_staged_rename_in(
     Ok(())
 }
 
+/// Returns `true` when `dir` folds ASCII letter case on path lookup (for example Windows NTFS
+/// without per-directory case sensitivity, or default macOS APFS). Performs no writes and works on
+/// read-only directories.
+fn dir_is_case_folding(dir: &Path) -> Result<bool> {
+    let mut names: Vec<String> = Vec::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Two distinct directory entries with the same ASCII-lowercase spelling can only coexist
+        // in a case-sensitive directory.
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return Ok(false);
+        }
+        names.push(name);
+    }
+    // Every entry has a unique ASCII-lowercase spelling, so toggling the first ASCII letter of any
+    // alphabetic entry produces a name absent from `read_dir`; if path lookup still finds it, the
+    // directory folds ASCII case.
+    for name in &names {
+        let mut alt = String::with_capacity(name.len());
+        let mut toggled = false;
+        for ch in name.chars() {
+            if !toggled && ch.is_ascii_alphabetic() {
+                alt.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+                toggled = true;
+            } else {
+                alt.push(ch);
+            }
+        }
+        if toggled {
+            return Ok(dir.join(alt).try_exists()?);
+        }
+    }
+    Ok(false)
+}
+
 /// Finish, at open and before any table loads, the file work of renames whose catalog record
 /// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
 /// log order, so a chain `a -> b`, `b -> c` is redone step by step.
@@ -44075,13 +44381,44 @@ fn recover_interrupted_renames(
     entries: &mut Vec<(CustomTableSchema, u64)>,
     unavailable: &mut HashMap<String, (String, JsonValue)>,
 ) -> Result<HashMap<String, String>> {
+    let case_folding = dir_is_case_folding(root_dir)?;
+    recover_interrupted_renames_with_case_folding(
+        root_dir,
+        pairs,
+        entries,
+        unavailable,
+        case_folding,
+    )
+}
+
+fn recover_interrupted_renames_with_case_folding(
+    root_dir: &Path,
+    pairs: &[super::catalog_log::ReplayedRename],
+    entries: &mut Vec<(CustomTableSchema, u64)>,
+    unavailable: &mut HashMap<String, (String, JsonValue)>,
+    case_folding: bool,
+) -> Result<HashMap<String, String>> {
+    let same_path_name = |a: &str, b: &str| {
+        if case_folding {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let path_key = |name: &str| -> String {
+        if case_folding {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
     let mut held: HashSet<String> = HashSet::new();
     let mut reserved: HashMap<String, String> = HashMap::new();
     let mut preserved_staging: HashSet<String> = HashSet::new();
     for (idx, rename) in pairs.iter().enumerate() {
         let from = rename.from.as_str();
         let to = rename.to.as_str();
-        if !rename.live || held.contains(from) || held.contains(to) {
+        if !rename.live || held.contains(&path_key(from)) || held.contains(&path_key(to)) {
             continue;
         }
         let later = &pairs[idx + 1..];
@@ -44091,19 +44428,23 @@ fn recover_interrupted_renames(
                 last = next.to.as_str();
             }
         }
-        let listed = |name: &str| {
-            entries.iter().any(|(s, _)| s.name == name)
-                || unavailable.contains_key(&name.to_ascii_lowercase())
-        };
-        if !listed(last) {
+        let last_listed = entries.iter().any(|(s, _)| s.name == last)
+            || unavailable.contains_key(&last.to_ascii_lowercase());
+        if !last_listed {
             // No catalog entry reaches these files any more; leave them alone.
             continue;
         }
-        let from_listed =
-            listed(from) || later.iter().any(|next| next.from == from || next.to == from);
+        // On a case-folding volume, a later table or rename whose name differs from `from` only in
+        // ASCII letter case aliases `from`'s on-disk paths and therefore owns them (the earlier
+        // rename had already moved its files before that later table could be created or renamed).
+        let from_listed = entries.iter().any(|(s, _)| same_path_name(&s.name, from))
+            || unavailable.contains_key(&from.to_ascii_lowercase())
+            || later
+                .iter()
+                .any(|next| same_path_name(&next.from, from) || same_path_name(&next.to, from));
         let mut keep_staging_on_conflict = false;
         let res = if let Some(expected_token) = rename.staging_id.as_deref() {
-            let later_onto_to = later.iter().any(|next| next.to == to);
+            let later_onto_to = later.iter().any(|next| same_path_name(&next.to, to));
             let staging_dir = rename_staging_dir_in(root_dir, to);
             let token_matches = !later_onto_to
                 && staging_dir.try_exists()?
@@ -44146,7 +44487,8 @@ fn recover_interrupted_renames(
                 }
             }
         } else if from_listed {
-            // A later table named `from` owns those paths.
+            // A later table named `from` (or aliasing `from` on a case-folding volume) owns those
+            // paths.
             continue;
         } else {
             // In-place (plaintext) renames never stage `.rename-<to>`.
@@ -44166,15 +44508,15 @@ fn recover_interrupted_renames(
                     unavailable.insert(last.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
                 }
                 if keep_staging_on_conflict {
-                    preserved_staging.insert(to.to_owned());
+                    preserved_staging.insert(path_key(to));
                 }
-                held.insert(from.to_owned());
-                held.insert(to.to_owned());
-                held.insert(last.to_owned());
+                held.insert(path_key(from));
+                held.insert(path_key(to));
+                held.insert(path_key(last));
                 // The paths of `from` (and of `to`, inside a chain) can hold the rows of `last`,
                 // and no catalog entry names them: reserve them against CREATE and RENAME.
                 for name in [from, to] {
-                    let catalogued = entries.iter().any(|(s, _)| s.name == name)
+                    let catalogued = entries.iter().any(|(s, _)| same_path_name(&s.name, name))
                         || unavailable.contains_key(&name.to_ascii_lowercase());
                     if !catalogued {
                         reserved.insert(name.to_ascii_lowercase(), last.to_owned());
@@ -44190,7 +44532,7 @@ fn recover_interrupted_renames(
         let Some(target) = file_name.to_str().and_then(|n| n.strip_prefix(".rename-")) else {
             continue;
         };
-        if preserved_staging.contains(target) || !entry.file_type()?.is_dir() {
+        if preserved_staging.contains(&path_key(target)) || !entry.file_type()?.is_dir() {
             continue;
         }
         // Any remaining `.rename-<target>` directory has no matching committed rename holding
@@ -44541,6 +44883,143 @@ mod rename_recovery_tests {
         assert_eq!(fs::read(ct_dir.join("a.wal")).unwrap(), b"rows of b");
         store.create_table(table("fresh").0, false).unwrap();
         drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `RENAME TABLE Events TO events_v2`, then `CREATE TABLE events`: on a case-folding volume,
+    /// `events` aliases `Events`'s on-disk paths, so reopening before a catalog checkpoint must
+    /// keep `events_v2` available rather than treating `events`'s files as an interrupted rename.
+    /// On a case-sensitive volume, `Events` and `events` are distinct paths so an interrupted
+    /// `Events -> events_v2` still moves `Events` when `events` is a separate table.
+    #[test]
+    fn case_folding_reused_source_name_keeps_renamed_table_available() {
+        // Case-folding volume: `Events` on disk aliases live catalog table `events`.
+        let root_cf = scratch("case_fold_reuse");
+        write_table_files(&root_cf, "Events", b"rows of events");
+        write_table_files(&root_cf, "events_v2", b"rows of events_v2");
+        let pairs = [pair("Events", "events_v2")];
+        let mut entries = vec![table("events"), table("events_v2")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_cf,
+            &pairs,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs::read(root_cf.join("Events").join("seg.bin")).unwrap(), b"rows of events");
+        assert_eq!(
+            fs::read(root_cf.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        let _ = fs::remove_dir_all(&root_cf);
+
+        // Case-sensitive volume: `Events` and `events` are separate directories; interrupted
+        // `Events -> events_v2` must still move `Events` to `events_v2` without touching `events`.
+        let root_cs = scratch("case_sens_reuse");
+        write_table_files(&root_cs, "Events", b"rows of events_v2");
+        if !dir_is_case_folding(&root_cs).unwrap() {
+            write_table_files(&root_cs, "events", b"rows of events");
+            let mut entries_cs = vec![table("events"), table("events_v2")];
+            let mut unavail_cs = HashMap::new();
+            let res_cs = recover_interrupted_renames_with_case_folding(
+                &root_cs,
+                &pairs,
+                &mut entries_cs,
+                &mut unavail_cs,
+                false,
+            )
+            .unwrap();
+            assert!(res_cs.is_empty(), "{res_cs:?}");
+            assert!(unavail_cs.is_empty(), "{unavail_cs:?}");
+            assert!(!root_cs.join("Events").exists());
+            assert_eq!(
+                fs::read(root_cs.join("events_v2").join("seg.bin")).unwrap(),
+                b"rows of events_v2"
+            );
+            assert_eq!(
+                fs::read(root_cs.join("events").join("seg.bin")).unwrap(),
+                b"rows of events"
+            );
+        }
+        let _ = fs::remove_dir_all(&root_cs);
+    }
+
+    /// Two-hop case change (`events -> events_tmp -> Events`) and chained case-reused rename
+    /// (`Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3`) recover cleanly on
+    /// case-folding volumes for both plaintext and encrypted renames.
+    #[test]
+    fn case_folding_two_hop_case_rename_and_chained_reuse_recover_cleanly() {
+        // 1. Completed plaintext + encrypted two-hop rename `events -> events_tmp -> Events`:
+        //    `events` on disk is actually the final `Events` directory and must not be moved back
+        //    to `events_tmp`.
+        let root_2hop = scratch("case_fold_2hop");
+        write_table_files(&root_2hop, "events", b"final Events rows");
+        let pairs_2hop = [
+            pair("events", "events_tmp"),
+            staged_pair("events_tmp", "Events", "tok-2hop"),
+        ];
+        let mut entries = vec![table("Events")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_2hop,
+            &pairs_2hop,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            fs::read(root_2hop.join("events").join("seg.bin")).unwrap(),
+            b"final Events rows"
+        );
+        assert!(!root_2hop.join("events_tmp").exists());
+        let _ = fs::remove_dir_all(&root_2hop);
+
+        // 2. `Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3` interrupted
+        //    before moving `events` to `events_v3`: first pair skips, second pair moves `events`.
+        let root_chain = scratch("case_fold_chain_reuse");
+        write_table_files(&root_chain, "events", b"rows of events_v3");
+        write_table_files(&root_chain, "events_v2", b"rows of events_v2");
+        let pairs_chain = [pair("Events", "events_v2"), pair("events", "events_v3")];
+        let mut entries_c = vec![table("events_v2"), table("events_v3")];
+        let mut unavailable_c = HashMap::new();
+        let reserved_c = recover_interrupted_renames_with_case_folding(
+            &root_chain,
+            &pairs_chain,
+            &mut entries_c,
+            &mut unavailable_c,
+            true,
+        )
+        .unwrap();
+        assert!(reserved_c.is_empty(), "{reserved_c:?}");
+        assert!(unavailable_c.is_empty(), "{unavailable_c:?}");
+        assert_eq!(entries_c.len(), 2);
+        assert!(!root_chain.join("events").exists());
+        assert_eq!(
+            fs::read(root_chain.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        assert_eq!(
+            fs::read(root_chain.join("events_v3").join("seg.bin")).unwrap(),
+            b"rows of events_v3"
+        );
+        let _ = fs::remove_dir_all(&root_chain);
+    }
+
+    #[test]
+    fn dir_is_case_folding_matches_filesystem_probe() {
+        let root = scratch("case_fold_probe");
+        fs::write(root.join("Probe"), b"1").unwrap();
+        let expected = root.join("probe").exists();
+        assert_eq!(dir_is_case_folding(&root).unwrap(), expected);
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -71506,6 +71985,36 @@ fn filter_segment_surviving_rows(
                         if active_indices.is_empty() {
                             return Ok(Vec::new());
                         }
+                        if schema.json_fields_col_ids.contains(&col_def.col_id)
+                            && seg.json_subcols.keys().any(|(pid, _)| *pid == col_def.col_id)
+                        {
+                            let mut req_names = HashSet::with_capacity(1);
+                            req_names.insert(col_def.name.clone());
+                            let mut local_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                            let rows = read_segment_rows_selected(
+                                file,
+                                seg,
+                                schema,
+                                &active_indices,
+                                Some(&req_names),
+                                false,
+                                &mut local_cache,
+                                key_ring,
+                                block_cache,
+                            )?;
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for ((_, row), row_idx) in rows.into_iter().zip(active_indices) {
+                                let effective = row.get(&col_def.name).unwrap_or(&JsonValue::Null);
+                                if group.ops.iter().all(|op| op.matches_json(effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                            continue;
+                        }
                         if !raw_cache.contains_key(&col_def.col_id)
                             && let Some(loaded) = read_ctseg_single_raw_block(
                                 file,
@@ -75880,14 +76389,12 @@ fn read_segment_rows_selected_ctx(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -78519,6 +79026,12 @@ impl BoundAggExpr {
     }
 }
 
+#[inline]
+fn is_sum_avg_bool_col(col_type: &CustomColType, view: &CtBlockView<'_>) -> bool {
+    matches!(unwrap_custom_col_type_ct(col_type), CustomColType::Bool)
+        || matches!(view, CtBlockView::Bool { .. })
+}
+
 enum BoundAggOp {
     CountStar,
     CountCol(usize),
@@ -78528,7 +79041,9 @@ enum BoundAggOp {
         dict_len: Option<usize>,
     },
     SumCol(usize),
+    SumBoolCol(usize),
     AvgCol(usize),
+    AvgBoolCol(usize),
     MinCol {
         view_idx: usize,
         dict_ranks: Option<Vec<u32>>,
@@ -78670,6 +79185,7 @@ impl TileAcc {
                 }
             }
             BoundAggOp::SumCol(_)
+            | BoundAggOp::SumBoolCol(_)
             | BoundAggOp::SumExpr(_)
             | BoundAggOp::SumByteLen(_)
             | BoundAggOp::SumCharLen(_) => TileAcc::Sum {
@@ -78679,6 +79195,7 @@ impl TileAcc {
                 any: false,
             },
             BoundAggOp::AvgCol(_)
+            | BoundAggOp::AvgBoolCol(_)
             | BoundAggOp::AvgExpr(_)
             | BoundAggOp::AvgByteLen(_)
             | BoundAggOp::AvgCharLen(_) => TileAcc::Avg {
@@ -78845,6 +79362,25 @@ impl TileAcc {
                     }
                 }
             }
+            BoundAggOp::SumBoolCol(vidx) => {
+                if let TileAcc::Sum {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    any,
+                } = self
+                    && let CtBlockView::Bool { null_bm, val_bm } = &views[*vidx]
+                    && null_bm.is_none_or(|bm| (bm[row >> 3] & (1u8 << (row & 7))) == 0)
+                {
+                    let iv = i128::from((val_bm[row >> 3] & (1u8 << (row & 7))) != 0);
+                    if *has_float {
+                        *float_sum += iv as f64;
+                    } else {
+                        *int_sum += iv;
+                    }
+                    *any = true;
+                }
+            }
             BoundAggOp::AvgCol(vidx) => {
                 if let TileAcc::Avg {
                     int_sum,
@@ -78872,6 +79408,25 @@ impl TileAcc {
                         *float_sum += num;
                         *count += 1;
                     }
+                }
+            }
+            BoundAggOp::AvgBoolCol(vidx) => {
+                if let TileAcc::Avg {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    count,
+                } = self
+                    && let CtBlockView::Bool { null_bm, val_bm } = &views[*vidx]
+                    && null_bm.is_none_or(|bm| (bm[row >> 3] & (1u8 << (row & 7))) == 0)
+                {
+                    let iv = i128::from((val_bm[row >> 3] & (1u8 << (row & 7))) != 0);
+                    if *has_float {
+                        *float_sum += iv as f64;
+                    } else {
+                        *int_sum += iv;
+                    }
+                    *count += 1;
                 }
             }
             BoundAggOp::MinCol {
@@ -83517,6 +84072,7 @@ fn execute_segment_ctidx_agg(
     key_ring: Option<&KeyRing>,
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     let row_count = seg.row_count as usize;
     let tile_rows = CT_TILE_ROWS;
@@ -84554,10 +85110,22 @@ fn execute_segment_ctidx_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -84907,6 +85475,7 @@ fn execute_segment_vectorized_agg(
     key_ring: Option<&KeyRing>,
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     crate::query::executor::check_active_query_limits()?;
     if !seg.text_indexes.is_empty()
@@ -84925,6 +85494,7 @@ fn execute_segment_vectorized_agg(
             key_ring,
             max_workers,
             block_cache,
+            sum_avg_bool,
         )? {
             return Ok(Some(res));
         }
@@ -85383,6 +85953,13 @@ fn execute_segment_vectorized_agg(
             return Ok(None);
         }
     }
+    let top_k = if single_wide_int_group_key_in_order_by(schema, group_col_indices, top_k)
+        && !views[group_view_indices[0]].is_int_col()
+    {
+        None
+    } else {
+        top_k
+    };
 
     let bound_pred = BoundTilePlan::bind_for_seg(pred_plan, &col_idx_to_view, &views, seg, schema);
     if bound_pred.always_false {
@@ -85747,10 +86324,22 @@ fn execute_segment_vectorized_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -93709,6 +94298,7 @@ fn execute_segment_time_bucket_agg(
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
     pre_sels: Option<Vec<Vec<u16>>>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     let empty_out = || {
         if finalize_direct {
@@ -94152,10 +94742,22 @@ fn execute_segment_time_bucket_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -96221,6 +96823,7 @@ fn fold_memtable_row_aggs(
     schema: &CustomTableSchema,
     col_idx_by_low: &CtFastHashMap<String, usize>,
     accs: &mut [CtGlobalAcc],
+    sum_avg_bool: bool,
 ) {
     for (ai, spec) in aggs.iter().enumerate() {
         match spec {
@@ -96260,6 +96863,8 @@ fn fold_memtable_row_aggs(
                 {
                     if let JsonValue::Int(iv) = v {
                         accs[ai].add_int(*iv);
+                    } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                        accs[ai].add_int(i64::from(*b));
                     } else if let Some(num) = v.as_f64() {
                         accs[ai].add_num(num);
                     }
@@ -97896,6 +98501,7 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     k_lim: usize,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     if ct_int_expr_legacy()
         || k_lim == 0
@@ -97913,9 +98519,21 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     for agg in aggs {
         match agg {
             CustomFastAgg::CountStar => agg_col_indices.push(None),
+            CustomFastAgg::SumCol(c) | CustomFastAgg::AvgCol(c) => {
+                let Some(&ci) = col_idx_by_low.get(&c.to_ascii_lowercase()) else {
+                    return Ok(None);
+                };
+                if sum_avg_bool
+                    && matches!(
+                        unwrap_custom_col_type_ct(&schema.columns[ci].col_type),
+                        CustomColType::Bool | CustomColType::Dynamic | CustomColType::Variant(_)
+                    )
+                {
+                    return Ok(None);
+                }
+                agg_col_indices.push(Some(ci));
+            }
             CustomFastAgg::CountCol(c)
-            | CustomFastAgg::SumCol(c)
-            | CustomFastAgg::AvgCol(c)
             | CustomFastAgg::MinCol(c)
             | CustomFastAgg::MaxCol(c) => {
                 let Some(&ci) = col_idx_by_low.get(&c.to_ascii_lowercase()) else {
@@ -98558,6 +99176,7 @@ fn try_multi_seg_unordered_limit_early_probe(
     k_lim: usize,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let mut probed_counts: CtFastHashMap<(i64, CtCanonicalKey), u64> =
         HashMap::with_capacity_and_hasher(k_lim.min(1024), CtBuildHasher::default());
@@ -98799,6 +99418,7 @@ fn try_multi_seg_unordered_limit_early_probe(
                     key_ring,
                     Some(per_seg_workers),
                     block_cache,
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     fb_ref.store(true, AtomicOrdering::Relaxed);
@@ -124307,6 +124927,35 @@ impl CtWideIntKind {
     }
 }
 
+#[inline]
+fn single_wide_int_group_key_in_order_by(
+    schema: &CustomTableSchema,
+    group_col_indices: &[usize],
+    top_k: Option<&CtAggTopK>,
+) -> bool {
+    if crate::cluster::apply_level::legacy_wide_int_topk_active() || group_col_indices.len() != 1 {
+        return false;
+    }
+    let Some(tk) = top_k else {
+        return false;
+    };
+    if !tk
+        .order_by
+        .iter()
+        .any(|ok| ok.is_group_key && ok.index == 0)
+    {
+        return false;
+    }
+    CtWideIntKind::from_col_type(&schema.columns[group_col_indices[0]].col_type)
+        != CtWideIntKind::None
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TOPK_ROWS_COMPARED: std::cell::RefCell<Option<Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TopKKey {
     Null,
@@ -126807,14 +127456,12 @@ fn read_segment_rows_evolved_opts(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             // Newly added column might promote a matching key from `__extra`!
@@ -127035,14 +127682,12 @@ where
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -131217,11 +131862,13 @@ pub(crate) fn scrub_custom_tables_dir(
         corruptions_found,
         &mut ignored_shredded,
         cancel,
+        None,
     )
 }
 
 /// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
 /// encryption key is recorded as retired in the authenticated erasure ledger.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scrub_custom_tables_dir_with_shredded(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
@@ -131230,7 +131877,15 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     corruptions_found: &mut Vec<String>,
     shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
+    let is_stopped = || {
+        cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+    };
+    if is_stopped() {
+        return true;
+    }
     let custom_root = data_dir.join("custom_tables");
     let entries = match fs::read_dir(&custom_root) {
         Ok(rd) => rd,
@@ -131279,7 +131934,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     root_items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (fname, path) in root_items {
-        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+        if is_stopped() {
             return true;
         }
         if fname.contains(".corrupt.") {
@@ -131372,7 +132027,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
 
         let schema_opt = schemas_by_table.get(&table_name);
         for (seg_id, seg_path) in ctsegs {
-            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            if is_stopped() {
                 return true;
             }
             *segments_checked += 1;
@@ -131448,12 +132103,20 @@ fn atomic_write_bytes_with_sync_dir(path: &Path, bytes: &[u8], do_sync_dir: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if do_sync_dir && let Some(parent) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }
@@ -148425,6 +149088,85 @@ mod compaction_rules_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn stored_ttl_keeps_dollar_reading() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let old_ts = now_secs() - 5 * DAY_SECS;
+        let after_expiry = secs_to_ns(old_ts + 2 * DAY_SECS);
+
+        let run_ttl_case = |label: &str,
+                            ttl_pred: &str,
+                            mode: Option<Option<u32>>,
+                            expected_left_id: i64| {
+            let dir = temp_dir(label);
+            let store = CustomTableStore::open(&dir).unwrap();
+            let mut schema = CustomTableSchema::new(
+                "ev",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::Int64),
+                    CustomColDef::new("data", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            schema.ttl = Some(format!("ts + INTERVAL 1 DAY DELETE WHERE {ttl_pred}"));
+            store.create_table(schema, false).unwrap();
+            let r1 = CustomRow::from([
+                ("id".into(), JsonValue::Int(1)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"$temp":"1"}"#).unwrap()),
+            ]);
+            let r2 = CustomRow::from([
+                ("id".into(), JsonValue::Int(2)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"temp":"1"}"#).unwrap()),
+            ]);
+            store.insert_rows("ev", vec![r1, r2]).unwrap();
+            let rep = match mode {
+                None => store.compact_table("ev").unwrap(),
+                Some(None) => with_raft_apply_compaction_entry_for_test(0, 10, after_expiry, true, || {
+                    store.compact_table("ev").unwrap()
+                }),
+                Some(Some(level)) => {
+                    with_raft_apply_compaction_entry_for_test(0, 10 + u64::from(level), after_expiry, true, || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        store.compact_table("ev").unwrap()
+                    })
+                }
+            };
+            assert_eq!(
+                rep.ttl_expired, 1,
+                "{label} ({ttl_pred}, mode={mode:?}): expected exactly 1 expired row"
+            );
+            let left = ids(store.scan_rows("ev", false).unwrap());
+            assert_eq!(
+                left,
+                vec![expected_left_id],
+                "{label} ({ttl_pred}, mode={mode:?}): unexpected surviving row IDs"
+            );
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        };
+
+        let modes = [
+            ("direct", None),
+            ("stamped_unstamped", Some(None)),
+            ("stamped_level_1", Some(Some(1u32))),
+            ("stamped_level_2", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH - 1))),
+            ("stamped_level_3", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH))),
+        ];
+        for (name, mode) in modes {
+            // `data->'$temp' = '1'` preserves the pre-level-3 reading (`temp` expires, `$temp` stays)
+            // at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_legacy_{name}"), "data->'$temp' = '1'", mode, 1);
+            // `data->'$.$temp' = '1'` explicitly targets `$temp` under both rules (`$temp` expires,
+            // `temp` stays) at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_root_{name}"), "data->'$.$temp' = '1'", mode, 2);
+        }
+    }
+
 }
 
 /// Two tables, `a_tbl` and `b_tbl`, each holding rows 1 and 2, in a new store under `dir/src`.
@@ -151706,23 +152448,41 @@ mod maintenance_io_concurrency_tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
         let s_w = Arc::clone(&store);
+        let confirmed = Arc::new(AtomicU64::new(0));
+        let c_w = Arc::clone(&confirmed);
         let writer = thread::spawn(move || {
             let mut n = 1i64;
             while !stop_w.load(AtomicOrdering::Relaxed) {
-                let _ = s_w.insert_rows("hot", vec![id_row(n)]);
+                if s_w.insert_rows("hot", vec![id_row(n)]).is_ok() {
+                    c_w.fetch_add(1, AtomicOrdering::Release);
+                }
                 n += 1;
             }
-            n - 1
         });
-        thread::sleep(Duration::from_millis(15));
+        // The upgrade has read the table once when this runs. It goes on only after two more
+        // writes were confirmed: the second one surely began after that reading.
+        let c_h = Arc::clone(&confirmed);
+        TDE_UPGRADE_REWRITE_IO.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let before = c_h.load(AtomicOrdering::Acquire);
+                let deadline = std::time::Instant::now() + HANG + HANG;
+                while c_h.load(AtomicOrdering::Acquire) < before + 2 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no write was confirmed while the upgrade was running"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })));
+        });
         let kr = KeyRing::new(1, [88u8; 32]);
         let kr_c = kr.clone();
         store
             .upgrade_to_tde_key_ring(move || Ok(kr_c))
             .expect("TDE upgrade must complete under continuous write load rather than returning Conflict");
         stop.store(true, AtomicOrdering::Relaxed);
-        let written = writer.join().unwrap();
-        assert!(written >= 1);
+        writer.join().unwrap();
+        assert!(confirmed.load(AtomicOrdering::Acquire) >= 2);
         assert!(!store.scan_rows("hot", false).unwrap().is_empty());
         drop(store);
         let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
@@ -159483,4 +160243,658 @@ mod fdbp_storage_compact_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn json_modify_column_below_level3_and_single_statement_recovery() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        for level in [1u32, 2u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_json_mod_lvl{level}_recover_{}",
+                crate::SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+                db.query(
+                    r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+                )
+                .unwrap();
+
+                // ALTER below level 3 must not mark json_fields_col_ids and must omit the key.
+                with_raft_apply_entry_for_test(1, 10, || {
+                    let _scope = ApplyLevelScope::enter(level);
+                    db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                });
+                let schema = db.custom_tables().describe_table("t").unwrap();
+                assert!(
+                    schema.json_fields_col_ids.is_empty(),
+                    "level {level} ALTER must leave json_fields_col_ids empty"
+                );
+                assert!(
+                    schema.to_json().get("json_fields_col_ids").is_none(),
+                    "empty json_fields_col_ids must be omitted from schema JSON"
+                );
+
+                // Reading at level 3 keeps v1.13.2 unmarked behavior (residual only).
+                with_raft_apply_entry_for_test(1, 11, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0][1], JsonValue::String(r#"{"list":[1,2]}"#.into()));
+                    assert_eq!(rows[1][1], JsonValue::String("{}".into()));
+                    let cnt = db
+                        .query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows;
+                    assert_eq!(cnt, vec![vec![JsonValue::Int(0)]]);
+                });
+
+                // Insert a newer row with non-canonical spacing while column is String.
+                db.query(r#"INSERT INTO t VALUES (3, '{"b": 2}')"#).unwrap();
+
+                // Single-statement recovery at level 3 marks the column without re-parsing newer text.
+                with_raft_apply_entry_for_test(1, 12, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    db.query("ALTER TABLE t MODIFY COLUMN j JSON, MODIFY COLUMN j String")
+                        .unwrap();
+                });
+                let recovered_schema = db.custom_tables().describe_table("t").unwrap();
+                let j_col_id = recovered_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "j")
+                    .unwrap()
+                    .col_id;
+                assert!(recovered_schema.json_fields_col_ids.contains(&j_col_id));
+
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(
+                    rows[2][1],
+                    JsonValue::String(r#"{"b": 2}"#.into()),
+                    "newer String row must keep its exact text"
+                );
+                assert_eq!(
+                    db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::Int(2)]]
+                );
+            }
+
+            // Reopen from disk and confirm recovered fields and newer text persist.
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(rows[2][1], JsonValue::String(r#"{"b": 2}"#.into()));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn json_modify_column_level3_replay_and_batched_scan_reader() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_json_mod_lvl3_replay_batched_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+            )
+            .unwrap();
+
+            // Run the same level-3 ALTER twice (simulating crash replay where the second run
+            // already sees String): json_fields_col_ids must retain the column mark.
+            with_raft_apply_entry_for_test(1, 20, || {
+                let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+            });
+            let schema = db.custom_tables().describe_table("t").unwrap();
+            let j_col_id = schema.columns.iter().find(|c| c.name == "j").unwrap().col_id;
+            assert!(schema.json_fields_col_ids.contains(&j_col_id));
+        }
+
+        // Restart and verify both normal queries and the third reader (`scan_rows_after_write_seq_batched`).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0][1],
+                JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+            );
+            assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+            assert_eq!(
+                db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+
+            let mut collected: Vec<(i64, JsonValue)> = Vec::new();
+            let mut batch_count = 0usize;
+            db.custom_tables()
+                .scan_rows_after_write_seq_batched("t", 0, None, 1, |batch| {
+                    batch_count += 1;
+                    assert_eq!(batch.len(), 1);
+                    let row = &batch[0].1;
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap();
+                    let j = row.get("j").cloned().unwrap_or(JsonValue::Null);
+                    collected.push((id, j));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(batch_count, 2);
+            collected.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                collected,
+                vec![
+                    (
+                        1,
+                        JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into()),
+                    ),
+                    (2, JsonValue::String(r#"{"n":2}"#.into())),
+                ]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sum_avg_stored_bool_custom_tables_all_fast_paths_and_apply_levels() {
+        let assert_near = |label: &str, v: &JsonValue, expected: f64| {
+            let got = v
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {v:?}"));
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{label}: expected {expected}, got {got} (raw={v:?})"
+            );
+        };
+
+        let dir = fdbp_tmp_dir("sum_avg_bool_ct_unit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_bool_paths",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("g", CustomColType::Int64),
+                CustomColDef::new("ts", CustomColType::Int64),
+                CustomColDef::new("ok", CustomColType::Bool),
+                CustomColDef::new(
+                    "opt_ok",
+                    CustomColType::Nullable(Box::new(CustomColType::Bool)),
+                ),
+                CustomColDef::new(
+                    "lc_ok",
+                    CustomColType::LowCardinality(Box::new(CustomColType::Bool)),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+
+        let make_row = |id: i64, g: i64, ts: i64, ok: bool, opt_ok: Option<bool>, lc_ok: bool| {
+            let mut r = CustomRow::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("g".into(), JsonValue::Int(g));
+            r.insert("ts".into(), JsonValue::Int(ts));
+            r.insert("ok".into(), JsonValue::Bool(ok));
+            r.insert(
+                "opt_ok".into(),
+                opt_ok.map_or(JsonValue::Null, JsonValue::Bool),
+            );
+            r.insert("lc_ok".into(), JsonValue::Bool(lc_ok));
+            r
+        };
+
+        // Batch 1 (unflushed first -> exercises inline memtable loop at multi_topk & keys_topk).
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(1, 10, 60, true, Some(true), true),
+                    make_row(2, 10, 65, true, Some(false), false),
+                    make_row(3, 10, 70, false, None, true),
+                ],
+            )
+            .unwrap();
+
+        let aggs = vec![
+            CustomFastAgg::SumCol("ok".into()),
+            CustomFastAgg::AvgCol("ok".into()),
+            CustomFastAgg::SumCol("opt_ok".into()),
+            CustomFastAgg::AvgCol("opt_ok".into()),
+            CustomFastAgg::SumCol("lc_ok".into()),
+            CustomFastAgg::AvgCol("lc_ok".into()),
+            CustomFastAgg::MedianCol("ok".into()),
+            CustomFastAgg::StddevCol {
+                col: "ok".into(),
+                is_std: true,
+                is_sample: true,
+            },
+        ];
+
+        // 1a. Direct (level 3) unflushed ungrouped & expression-grouped (`keys_topk`).
+        let un_direct = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(un_direct.len(), 1);
+        assert_eq!(un_direct[0].1[0], JsonValue::Int(2));
+        assert_near("unflushed avg(ok)", &un_direct[0].1[1], 2.0 / 3.0);
+        assert_eq!(un_direct[0].1[2], JsonValue::Int(1));
+        assert_near("unflushed avg(opt_ok)", &un_direct[0].1[3], 0.5);
+        assert_eq!(un_direct[0].1[4], JsonValue::Int(2));
+        assert_near("unflushed avg(lc_ok)", &un_direct[0].1[5], 2.0 / 3.0);
+        assert_eq!(un_direct[0].1[6], JsonValue::Null);
+        assert_eq!(un_direct[0].1[7], JsonValue::Null);
+
+        let keys_bucket = vec![CustomGroupKey::TimeBucketMinute("ts".into())];
+        let un_keys = store
+            .aggregate_columnar_fast_keys_topk_with_having(
+                "t_bool_paths",
+                false,
+                &[],
+                &keys_bucket,
+                &aggs,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(un_keys.len(), 1);
+        assert_eq!(un_keys[0].1[0], JsonValue::Int(2));
+        assert_near("unflushed keys avg(ok)", &un_keys[0].1[1], 2.0 / 3.0);
+        assert_eq!(un_keys[0].1[6], JsonValue::Null);
+
+        // 1b. Level 1 & Level 2 unflushed: preserve v1.13.2 (NULL for Bool SUM/AVG).
+        for lvl in [1u32, 2u32] {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+                .unwrap()
+                .unwrap();
+            for (ai, val) in res[0].1.iter().enumerate().take(6) {
+                assert_eq!(
+                    *val,
+                    JsonValue::Null,
+                    "unflushed level {lvl} agg {ai} must remain NULL"
+                );
+            }
+            let res_k = store
+                .aggregate_columnar_fast_keys_topk_with_having(
+                    "t_bool_paths",
+                    false,
+                    &[],
+                    &keys_bucket,
+                    &aggs,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(res_k[0].1[0], JsonValue::Null);
+            assert_eq!(res_k[0].1[1], JsonValue::Null);
+        }
+
+        // 2. Flush segment 1 -> single-segment flushed path (`execute_segment_vectorized_agg` &
+        //    `execute_segment_time_bucket_agg`).
+        store.flush_table("t_bool_paths").unwrap();
+        let fl_direct = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fl_direct[0].1[0], JsonValue::Int(2));
+        assert_near("flushed 1-seg avg(ok)", &fl_direct[0].1[1], 2.0 / 3.0);
+        assert_eq!(fl_direct[0].1[2], JsonValue::Int(1));
+        assert_near("flushed 1-seg avg(opt_ok)", &fl_direct[0].1[3], 0.5);
+        assert_eq!(fl_direct[0].1[4], JsonValue::Int(2));
+        assert_near("flushed 1-seg avg(lc_ok)", &fl_direct[0].1[5], 2.0 / 3.0);
+        assert_eq!(fl_direct[0].1[6], JsonValue::Null);
+        assert_eq!(fl_direct[0].1[7], JsonValue::Null);
+
+        let fl_keys = store
+            .aggregate_columnar_fast_keys_topk_with_having(
+                "t_bool_paths",
+                false,
+                &[],
+                &keys_bucket,
+                &aggs,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fl_keys[0].1[0], JsonValue::Int(2));
+        assert_near("flushed 1-seg keys avg(ok)", &fl_keys[0].1[1], 2.0 / 3.0);
+
+        for lvl in [1u32, 2u32] {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+                .unwrap()
+                .unwrap();
+            assert_eq!(res[0].1[0], JsonValue::Null);
+            assert_eq!(res[0].1[1], JsonValue::Null);
+            let res_k = store
+                .aggregate_columnar_fast_keys_topk_with_having(
+                    "t_bool_paths",
+                    false,
+                    &[],
+                    &keys_bucket,
+                    &aggs,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(res_k[0].1[0], JsonValue::Null);
+            assert_eq!(res_k[0].1[1], JsonValue::Null);
+        }
+
+        // 3. Flush segment 2 + insert unflushed batch 3 -> exercises multi-segment 32-shard path +
+        //    `fold_memtable_row_aggs` + all-NULL segment group.
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(4, 20, 120, false, None, false),
+                    make_row(5, 20, 125, true, Some(true), true),
+                    make_row(6, 30, 180, false, None, false),
+                ],
+            )
+            .unwrap();
+        store.flush_table("t_bool_paths").unwrap();
+
+        // Batch 3 stays in memtable while 2 segments exist on disk!
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(7, 10, 65, true, Some(true), true),
+                    make_row(8, 20, 125, false, Some(false), false),
+                ],
+            )
+            .unwrap();
+
+        let grp_cols = vec!["g".to_string()];
+        let multi_mem = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &grp_cols, &aggs)
+            .unwrap()
+            .unwrap();
+        let mut by_g: BTreeMap<i64, Vec<JsonValue>> = BTreeMap::new();
+        for (k, v) in multi_mem {
+            if let JsonValue::Int(gid) = k[0] {
+                by_g.insert(gid, v);
+            }
+        }
+        // g=10: ok=(true, true, false, true)=3/4; opt_ok=(true, false, NULL, true)=2/3
+        assert_eq!(by_g[&10][0], JsonValue::Int(3));
+        assert_near("multi+mem g=10 avg(ok)", &by_g[&10][1], 0.75);
+        assert_eq!(by_g[&10][2], JsonValue::Int(2));
+        assert_near("multi+mem g=10 avg(opt_ok)", &by_g[&10][3], 2.0 / 3.0);
+        // g=20: ok=(false, true, false)=1/3; opt_ok=(NULL, true, false)=1/2
+        assert_eq!(by_g[&20][0], JsonValue::Int(1));
+        assert_near("multi+mem g=20 avg(ok)", &by_g[&20][1], 1.0 / 3.0);
+        assert_eq!(by_g[&20][2], JsonValue::Int(1));
+        assert_near("multi+mem g=20 avg(opt_ok)", &by_g[&20][3], 0.5);
+        // g=30: ok=(false)=0/1; opt_ok=(NULL)=NULL
+        assert_eq!(by_g[&30][0], JsonValue::Int(0));
+        assert_near("multi+mem g=30 avg(ok)", &by_g[&30][1], 0.0);
+        assert_eq!(by_g[&30][2], JsonValue::Null);
+        assert_eq!(by_g[&30][3], JsonValue::Null);
+
+        // 4. Flush batch 3 -> 3 segments, empty memtable, unordered `LIMIT 2` over integer group
+        //    key: `try_multi_seg_unordered_limit_2phase_probe` must decline Bool SUM/AVG at level 3
+        //    so the general 32-shard path computes exact sums/avgs.
+        store.flush_table("t_bool_paths").unwrap();
+        let probe_aggs = vec![
+            CustomFastAgg::SumCol("ok".into()),
+            CustomFastAgg::AvgCol("ok".into()),
+        ];
+        let unordered_lim = CtAggTopK {
+            order_by: Vec::new(),
+            limit: 2,
+        };
+        let hits_before = columnar_accel_hits();
+        let probed = store
+            .aggregate_columnar_fast_multi_topk(
+                "t_bool_paths",
+                false,
+                &[],
+                &grp_cols,
+                &probe_aggs,
+                Some(&unordered_lim),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            columnar_accel_hits(),
+            hits_before,
+            "2-phase unordered LIMIT probe must decline Bool SUM/AVG when flag is on"
+        );
+        assert_eq!(probed.len(), 2);
+        for (k, v) in &probed {
+            let JsonValue::Int(gid) = k[0] else {
+                panic!("expected int group key, got {k:?}");
+            };
+            let (exp_s, exp_a) = match gid {
+                10 => (3, 0.75),
+                20 => (1, 1.0 / 3.0),
+                30 => (0, 0.0),
+                other => panic!("unexpected group {other}"),
+            };
+            assert_eq!(v[0], JsonValue::Int(exp_s), "2phase decline g={gid} sum");
+            assert_near(&format!("2phase decline g={gid} avg"), &v[1], exp_a);
+        }
+
+        // Level 3 under ReplicatedApplyGuard also returns exact sums/avgs (not NULL).
+        {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            let l3_res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &grp_cols, &probe_aggs)
+                .unwrap()
+                .unwrap();
+            assert_eq!(l3_res.len(), 3);
+            for (k, v) in &l3_res {
+                let JsonValue::Int(gid) = k[0] else {
+                    panic!("expected int group key");
+                };
+                let (exp_s, exp_a) = match gid {
+                    10 => (3, 0.75),
+                    20 => (1, 1.0 / 3.0),
+                    30 => (0, 0.0),
+                    other => panic!("unexpected group {other}"),
+                };
+                assert_eq!(v[0], JsonValue::Int(exp_s), "l3 g={gid} sum");
+                assert_near(&format!("l3 g={gid} avg"), &v[1], exp_a);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct TopkRowsComparedScope {
+        counter: Arc<AtomicUsize>,
+        prev: Option<Arc<AtomicUsize>>,
+    }
+
+    impl TopkRowsComparedScope {
+        fn enter() -> Self {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let prev =
+                TEST_TOPK_ROWS_COMPARED.with(|c| c.borrow_mut().replace(Arc::clone(&counter)));
+            Self { counter, prev }
+        }
+
+        fn count(&self) -> usize {
+            self.counter.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    impl Drop for TopkRowsComparedScope {
+        fn drop(&mut self) {
+            TEST_TOPK_ROWS_COMPARED.with(|c| {
+                *c.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    #[test]
+    fn wide_int_topk_scan_sorted_tail_compares_only_limit_rows() {
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_wide_int_topk_scan_100k_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_u64_100k (id UInt64, tag Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        const N: usize = 100_000;
+        for base in (0..N).step_by(5_000) {
+            let mut batch = Vec::with_capacity(5_000);
+            for i in base..(base + 5_000).min(N) {
+                let mut row = std::collections::BTreeMap::new();
+                let id = (i + 1) as i64;
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("tag".into(), JsonValue::Int(id * 10));
+                batch.push(row);
+            }
+            db.custom_tables().insert_rows("t_u64_100k", batch).unwrap();
+        }
+        db.query("OPTIMIZE TABLE t_u64_100k FINAL").unwrap();
+
+        let scope = TopkRowsComparedScope::enter();
+        let res = db
+            .query("SELECT id, tag FROM t_u64_100k ORDER BY id DESC LIMIT 10")
+            .unwrap();
+        let compared = scope.count();
+        drop(scope);
+
+        assert_eq!(res.rows.len(), 10);
+        for (pos, row) in res.rows.iter().enumerate() {
+            let expected_id = (N - pos) as i64;
+            assert_eq!(row[0], JsonValue::Int(expected_id));
+            assert_eq!(row[1], JsonValue::Int(expected_id * 10));
+        }
+        assert_eq!(
+            compared, 10,
+            "ORDER BY id DESC LIMIT 10 on 100,000 optimized UInt64 rows must compare only 10 rows"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wide_int_topk_scan_tie_break_replicated_vs_non_replicated() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_wide_int_topk_scan_tie_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE t_u64_tie (id UInt64, tag Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_u64_tie VALUES (1, 10), (2, 20), (100, 30), (100, 40)")
+            .unwrap();
+        db.query("OPTIMIZE TABLE t_u64_tie FINAL").unwrap();
+
+        // Confirm stored row order for the tied maximum id.
+        let stored = db
+            .query("SELECT id, tag FROM t_u64_tie WHERE id = 100")
+            .unwrap();
+        assert_eq!(
+            stored.rows,
+            vec![
+                vec![JsonValue::Int(100), JsonValue::Int(30)],
+                vec![JsonValue::Int(100), JsonValue::Int(40)],
+            ]
+        );
+
+        // Inside ApplyLevelScope::enter(3), replicated apply scans all 4 rows and picks the row
+        // stored first for deterministic tie-breaking.
+        let (rep_rows, rep_compared) = {
+            let _l3 = ApplyLevelScope::enter(3);
+            let scope = TopkRowsComparedScope::enter();
+            let res = db
+                .query("SELECT id, tag FROM t_u64_tie ORDER BY id DESC LIMIT 1")
+                .unwrap();
+            (res.rows, scope.count())
+        };
+        assert_eq!(
+            rep_rows,
+            vec![vec![JsonValue::Int(100), JsonValue::Int(30)]],
+            "inside ApplyLevelScope::enter(3), tied DESC LIMIT 1 must return the row stored first"
+        );
+        assert_eq!(
+            rep_compared, 4,
+            "inside ApplyLevelScope::enter(3), all 4 rows must be compared"
+        );
+
+        // Outside replicated apply, the sorted-tail shortcut compares only 1 row.
+        let (non_rep_rows, non_rep_compared) = {
+            let scope = TopkRowsComparedScope::enter();
+            let res = db
+                .query("SELECT id, tag FROM t_u64_tie ORDER BY id DESC LIMIT 1")
+                .unwrap();
+            (res.rows, scope.count())
+        };
+        assert_eq!(non_rep_rows.len(), 1);
+        assert_eq!(non_rep_rows[0][0], JsonValue::Int(100));
+        assert_eq!(
+            non_rep_compared, 1,
+            "outside replicated apply, sorted-tail DESC LIMIT 1 must compare only 1 row"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

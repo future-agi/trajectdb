@@ -66,18 +66,6 @@
     }
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
-    # Same platform check as install.sh: prebuilt Windows binaries exist for x86_64 only.
-    # PROCESSOR_ARCHITEW6432 holds the OS architecture when a 32-bit PowerShell runs on 64-bit Windows.
-    $arch = [System.Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
-    if ([string]::IsNullOrEmpty($arch)) {
-        $arch = [System.Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE')
-    }
-    if ($arch -ne 'AMD64') {
-        throw ("Prebuilt Windows binaries support windows-amd64 (got $arch). " +
-            'Build locally with: cargo build --locked --release --bin trajectdb')
-    }
-    $Platform = 'windows-amd64'
-
     $BaseUrl = Get-EnvOrDefault 'TRAJECTDB_DOWNLOAD_BASE_URL' "https://github.com/$Repo/releases/download/$Version"
     $BaseUrl = $BaseUrl.TrimEnd('/')
 
@@ -91,9 +79,10 @@
         # Run the new binary where it is before copying it, so a binary that does not start
         # never replaces a working trajectdb.exe in the install directory.
         # Native commands: read the exit code instead of letting stderr text stop the script.
+        $global:LASTEXITCODE = 1
         $ErrorActionPreference = 'Continue'
         $versionText = & $Source --version
-        $code = $LASTEXITCODE
+        $code = $global:LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($code -ne 0) {
             $hint = ''
@@ -129,22 +118,68 @@
         }
     }
 
-    # Local source build when requested, as in install.sh.
-    $here = (Get-Location).ProviderPath
-    $cargoToml = Join-Path $here 'Cargo.toml'
+    # Local source build when requested, handled before the prebuilt platform check so Windows
+    # ARM64 and other non-prebuilt hosts can build from source.
     $buildLocal = (Get-EnvOrDefault 'TRAJECTDB_BUILD_LOCAL' '0') -eq '1'
-    if ($buildLocal -and (Test-Path -LiteralPath $cargoToml -PathType Leaf) -and
-        (Select-String -LiteralPath $cargoToml -SimpleMatch 'name = "trajectdb"' -Quiet)) {
-        Write-Host '==> Building TrajectDB from local source (--locked --release)...'
-        $ErrorActionPreference = 'Continue'
-        & cargo build --locked --release --bin trajectdb
-        $code = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        if ($code -ne 0) {
-            throw "cargo build exited with code $code"
+    if ($buildLocal) {
+        $checkoutRoot = $null
+        $here = (Get-Location).ProviderPath
+        $hereCargo = Join-Path $here 'Cargo.toml'
+        if ((Test-Path -LiteralPath $hereCargo -PathType Leaf) -and
+            (Select-String -LiteralPath $hereCargo -SimpleMatch 'name = "trajectdb"' -Quiet)) {
+            $checkoutRoot = $here
+        } elseif (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+            $parentDir = Split-Path -Parent $PSScriptRoot
+            $scriptCargo = Join-Path $parentDir 'Cargo.toml'
+            if ((Test-Path -LiteralPath $scriptCargo -PathType Leaf) -and
+                (Select-String -LiteralPath $scriptCargo -SimpleMatch 'name = "trajectdb"' -Quiet)) {
+                $checkoutRoot = $parentDir
+            }
         }
-        $dest = Install-Binary (Join-Path $here 'target\release\trajectdb.exe')
+        if ([string]::IsNullOrEmpty($checkoutRoot)) {
+            throw 'TRAJECTDB_BUILD_LOCAL=1 requires a TrajectDB source checkout (Cargo.toml with name = "trajectdb" not found).'
+        }
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw 'TRAJECTDB_BUILD_LOCAL=1 requires cargo on PATH.'
+        }
+        $cargoTargetDir = Get-EnvOrDefault 'CARGO_TARGET_DIR' ''
+        if ($cargoTargetDir -ne '') {
+            if ([System.IO.Path]::IsPathRooted($cargoTargetDir)) {
+                $targetDir = $cargoTargetDir
+            } else {
+                $targetDir = Join-Path $checkoutRoot $cargoTargetDir
+            }
+        } else {
+            $targetDir = Join-Path $checkoutRoot 'target'
+        }
+        Write-Host '==> Building TrajectDB from local source (--locked --release)...'
+        Push-Location -LiteralPath $checkoutRoot
+        try {
+            $global:LASTEXITCODE = 1
+            $ErrorActionPreference = 'Continue'
+            & cargo build --locked --release --target-dir $targetDir --bin trajectdb
+            $code = $global:LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($code -ne 0) {
+                throw "cargo build failed (exit code $code)"
+            }
+        } finally {
+            Pop-Location
+        }
+        $builtExe = Join-Path $targetDir 'release\trajectdb.exe'
+        $dest = Install-Binary $builtExe
     } else {
+        # Same platform check as install.sh: prebuilt Windows binaries exist for x86_64 only.
+        # PROCESSOR_ARCHITEW6432 holds the OS architecture when a 32-bit PowerShell runs on 64-bit Windows.
+        $arch = [System.Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+        if ([string]::IsNullOrEmpty($arch)) {
+            $arch = [System.Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE')
+        }
+        if ($arch -ne 'AMD64') {
+            throw ("Prebuilt Windows binaries support windows-amd64 (got $arch). " +
+                'Build locally with: cargo build --locked --release --bin trajectdb')
+        }
+        $Platform = 'windows-amd64'
         $Archive = "trajectdb-$Version-$Platform.zip"
         $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('trajectdb-install-' + [System.Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $tmp | Out-Null

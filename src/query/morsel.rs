@@ -488,6 +488,7 @@ where
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let any_policy = crate::cluster::multi_raft::current_raft_apply_any_policy();
     let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
@@ -498,10 +499,12 @@ where
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
+    let leader_trial = crate::engine::active_leader_trial();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
+        let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
@@ -526,6 +529,10 @@ where
                                                                     crate::cluster::apply_level::with_forwarded_apply_level(
                                                                         fwd_level,
                                                                         || {
+                                                                            let _any_policy_guard =
+                                                                                crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(
+                                                                                    any_policy,
+                                                                                );
                                                                             crate::query::executor::with_join_exact_int_agg_legacy(
                                                                                 join_legacy,
                                                                                 || {
@@ -569,6 +576,7 @@ where
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let any_policy = crate::cluster::multi_raft::current_raft_apply_any_policy();
     let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
@@ -579,10 +587,12 @@ where
     let backtick_legacy = !crate::query::lexer::backtick_quoted_ident_enabled();
     let budget = crate::storage::custom_tables::current_ct_query_budget();
     let dict_apply = crate::cluster::apply_level::dict_worker_apply_context();
+    let leader_trial = crate::engine::active_leader_trial();
     let task = |idx: usize| {
         let _epoch_guard =
             crate::cluster::apply_level::LegacyEpochCompareScope::enter(legacy_epoch);
         let _budget_guard = crate::storage::custom_tables::enter_ct_query_budget(budget.clone());
+        let _leader_trial_guard = crate::engine::LeaderTrialGuard::enter_opt(leader_trial.clone());
         crate::cluster::apply_level::with_worker_apply_level_state(apply_state, || {
             crate::cluster::apply_level::with_worker_skip_eval_budget(skip_eval_budget, || {
                 crate::cluster::apply_level::with_worker_legacy_range_truncate(legacy_range, || {
@@ -607,6 +617,10 @@ where
                                                                     crate::cluster::apply_level::with_forwarded_apply_level(
                                                                         fwd_level,
                                                                         || {
+                                                                            let _any_policy_guard =
+                                                                                crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(
+                                                                                    any_policy,
+                                                                                );
                                                                             crate::query::executor::with_join_exact_int_agg_legacy(
                                                                                 join_legacy,
                                                                                 || {

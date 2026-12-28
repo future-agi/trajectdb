@@ -22,8 +22,13 @@
 //!   modify-delete conflicts before mutating any state, and resolves them atomically under
 //!   `FailOnConflict`, `SourceWins`, or `TargetWins`.
 //! - **GC-Safe Segment Pin Refcounting:** `pinned_segment_refcounts` and `is_segment_pinned`
-//!   prevent the compactor/retention GC from deleting any immutable `.tseg`/`.ctseg` segment
-//!   until the very last referencing branch is dropped.
+//!   prevent local compaction, tape archival, and non-manifest retention GC from deleting any
+//!   immutable `.tseg`/`.ctseg` segment until the last referencing branch is dropped; for segments
+//!   listed on a shared object-store manifest, `APPLY RETENTION` (outside replicated apply and at
+//!   apply level 3+, not in a single-server migration) replaces or retires a pinned segment when
+//!   every due living row is also due with hidden rows included and every locally hidden row is
+//!   either due with hidden rows included (for files past expiry) or erased in the purge ledger at
+//!   or above the segment's `max_lsn`.
 //! - **Crash-Safe Atomic KMS-Encrypted Persistence:** saves to `<data_dir>/branches/catalog.json`
 //!   using atomic temp-file + `sync_all` + rename + directory `sync_all`, encrypted under
 //!   KMS `TAE3`/AEAD with AAD `b"trajectdb:branch_catalog:v1"` whenever a `KeyRing` with a
@@ -2531,6 +2536,20 @@ impl BranchCatalog {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
+        // At LEVEL_REFUSALS_SHARED and above (and on standalone servers), check for an existing
+        // branch name before global and per-tenant branch count caps so a replay after creating
+        // the last allowed branch reports "already exists" (400) rather than quota reached (429).
+        // Below that level, preserve the earlier check order.
+        let key = (tenant_id.to_string(), name.to_string());
+        let check_exists_first = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+        );
+        if check_exists_first && g.branches.contains_key(&key) {
+            return Err(DbError::InvalidArgument(format!(
+                "branch '{name}' already exists for tenant '{tenant_id}'"
+            )));
+        }
+
         if g.branches.len() >= MAX_BRANCHES {
             return Err(DbError::ResourceExhausted(format!(
                 "branch limit reached (MAX_BRANCHES = {MAX_BRANCHES}); drop unused branches first"
@@ -2548,8 +2567,7 @@ impl BranchCatalog {
             )));
         }
 
-        let key = (tenant_id.to_string(), name.to_string());
-        if g.branches.contains_key(&key) {
+        if !check_exists_first && g.branches.contains_key(&key) {
             return Err(DbError::InvalidArgument(format!(
                 "branch '{name}' already exists for tenant '{tenant_id}'"
             )));
@@ -2723,6 +2741,21 @@ impl BranchCatalog {
             .filter(|m| tenant_filter.is_none_or(|t| m.tenant_id == t))
             .map(BranchMeta::summary)
             .collect()
+    }
+
+    /// Fallible listing of `(tenant_id, name, branch_id)` for all branches, sorted.
+    pub(crate) fn try_list_all_branch_keys(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String, [u8; 16])> = g
+            .branches
+            .values()
+            .map(|m| (m.tenant_id.clone(), m.name.clone(), m.branch_id))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     /// List active branches belonging to an ordered list of tenant keys (deduplicated by branch
@@ -3146,6 +3179,17 @@ impl BranchCatalog {
         let spans = if meta.overlay_spans.is_empty() && meta.tombstone_span_ids.is_empty() {
             base_spans.to_vec()
         } else {
+            let strip_cdc = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX,
+            );
+            let clone_overlay = |ov_span: &SpanRecord| -> SpanRecord {
+                let mut sp = ov_span.clone();
+                if strip_cdc {
+                    sp.attributes
+                        .retain(|_, v| !crate::engine::attr_contains_forged_cdc_prefix(v));
+                }
+                sp
+            };
             let tomb_set = resolved_tombstones(meta, base_spans.iter())?;
             let overlay_map: HashMap<&str, &SpanRecord> = meta
                 .overlay_spans
@@ -3162,7 +3206,7 @@ impl BranchCatalog {
                     continue;
                 }
                 if let Some((&ov_key, &ov_span)) = overlay_map.get_key_value(sid.as_str()) {
-                    out.push(ov_span.clone());
+                    out.push(clone_overlay(ov_span));
                     seen_overlay.insert(ov_key);
                     stats.overlay_spans_applied += 1;
                 } else {
@@ -3171,7 +3215,7 @@ impl BranchCatalog {
             }
             for (k, ov_span) in &meta.overlay_spans {
                 if !seen_overlay.contains(k.as_str()) && !tomb_set.contains(k.as_str()) {
-                    out.push(ov_span.clone());
+                    out.push(clone_overlay(ov_span));
                     stats.overlay_spans_applied += 1;
                 }
             }
@@ -4415,7 +4459,16 @@ impl BranchCatalog {
     /// Critical GC / Compactor safety guard: returns `true` if ANY active branch (across any
     /// tenant) currently pins immutable `.tseg`/`.ctseg` segment `seg_id`.
     ///
-    /// Compaction and retention MUST NOT delete `seg_id` while `is_segment_pinned(seg_id)` is `true`!
+    /// Local compaction, non-manifest retention, and tape archival MUST NOT delete local segment
+    /// `seg_id` while `is_segment_pinned(seg_id)` is `true`. For segments listed on a shared
+    /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+,
+    /// not in a single-server migration, which does not expire rows of pinned files) replaces or
+    /// retires a pinned segment through the shared manifest when every due living row is also due
+    /// with hidden rows included and every locally hidden row is either due with hidden rows
+    /// included (for files past expiry) or erased in the purge ledger at or above the segment's
+    /// `max_lsn` (otherwise local `.tdv` marks are written and the bucket object stays), because
+    /// branches read `main`'s live rows
+    /// rather than pinned manifest objects.
     #[inline]
     pub fn is_segment_pinned(&self, seg_id: u64) -> bool {
         self.inner
@@ -5080,5 +5133,148 @@ mod tests {
         assert_eq!(cat.branch_count(), 1, "failed persist must roll back in memory");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_resolve_branch_view_omits_reserved_cdc_prefixes_only_on_overlay_at_level_3() {
+        use crate::cluster::apply_level::{
+            with_forwarded_apply_level, ApplyLevelScope, LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX,
+        };
+
+        let cat = BranchCatalog::in_memory();
+        cat.create_branch("exp", Some(MAIN_BRANCH), "t1", 1, vec![], [0u8; 32], "")
+            .unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let base_only_sid = "00f067aa0ba90201";
+        let overridden_sid = "00f067aa0ba90202";
+        let overlay_new_sid = "00f067aa0ba90203";
+        let hex_a = "a".repeat(64);
+        let hex_1 = "1".repeat(64);
+        let str_ptr = format!("__tdb_cdc__:{hex_a}");
+        let json_ptr = format!("__tdb_cdc_json__:{hex_1}");
+
+        let mut base_only = sample_span(base_only_sid, tid, "base-only");
+        base_only
+            .attributes
+            .insert("x".into(), JsonValue::String(str_ptr.clone()));
+        base_only
+            .attributes
+            .insert("y".into(), JsonValue::String(json_ptr.clone()));
+
+        let base_overridden = sample_span(overridden_sid, tid, "base-orig");
+
+        let mut ov_override = sample_span(overridden_sid, tid, "ov-override");
+        ov_override
+            .attributes
+            .insert("x".into(), JsonValue::String(str_ptr.clone()));
+        ov_override
+            .attributes
+            .insert("keep".into(), JsonValue::String("v1".into()));
+        ov_override.attributes.insert(
+            "mid".into(),
+            JsonValue::String(format!("prefix {str_ptr}")),
+        );
+
+        let mut ov_new = sample_span(overlay_new_sid, tid, "ov-new");
+        ov_new
+            .attributes
+            .insert("x".into(), JsonValue::String(json_ptr.clone()));
+        ov_new
+            .attributes
+            .insert("keep".into(), JsonValue::String("v2".into()));
+
+        cat.write_spans_to_branch("exp", "t1", vec![ov_override, ov_new])
+            .unwrap();
+        let base = vec![base_only, base_overridden];
+
+        let check_stripped = |label: &str| {
+            let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
+            let b = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == base_only_sid)
+                .unwrap();
+            assert_eq!(
+                b.attributes.get("x").and_then(JsonValue::as_str),
+                Some(str_ptr.as_str()),
+                "{label}: base span __tdb_cdc__: pointer must stay untouched"
+            );
+            assert_eq!(
+                b.attributes.get("y").and_then(JsonValue::as_str),
+                Some(json_ptr.as_str()),
+                "{label}: base span __tdb_cdc_json__: pointer must stay untouched"
+            );
+
+            let o1 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overridden_sid)
+                .unwrap();
+            assert!(
+                !o1.attributes.contains_key("x"),
+                "{label}: overriding overlay span must omit __tdb_cdc__: attribute"
+            );
+            assert_eq!(o1.attributes.get("keep").and_then(JsonValue::as_str), Some("v1"));
+            assert_eq!(
+                o1.attributes.get("mid").and_then(JsonValue::as_str),
+                Some(format!("prefix {str_ptr}").as_str())
+            );
+
+            let o2 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overlay_new_sid)
+                .unwrap();
+            assert!(
+                !o2.attributes.contains_key("x"),
+                "{label}: new overlay span must omit __tdb_cdc_json__: attribute"
+            );
+            assert_eq!(o2.attributes.get("keep").and_then(JsonValue::as_str), Some("v2"));
+        };
+
+        // Outside replicated apply and at level 3 (direct and forwarded): stripped on overlay only.
+        check_stripped("direct");
+        {
+            let _scope = ApplyLevelScope::enter(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX);
+            check_stripped("level3-scoped");
+        }
+        with_forwarded_apply_level(Some(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX), || {
+            check_stripped("level3-forwarded");
+        });
+
+        // At levels 1 and 2 (direct and forwarded): stored overlay rows stay unchanged and keep x.
+        let check_retained = |label: &str| {
+            let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
+            let o1 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overridden_sid)
+                .unwrap();
+            assert_eq!(
+                o1.attributes.get("x").and_then(JsonValue::as_str),
+                Some(str_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc__: attribute"
+            );
+            let o2 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overlay_new_sid)
+                .unwrap();
+            assert_eq!(
+                o2.attributes.get("x").and_then(JsonValue::as_str),
+                Some(json_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc_json__: attribute"
+            );
+        };
+        for legacy_lvl in [1u32, 2u32] {
+            {
+                let _scope = ApplyLevelScope::enter(legacy_lvl);
+                check_retained(&format!("level {legacy_lvl} direct"));
+            }
+            with_forwarded_apply_level(Some(legacy_lvl), || {
+                check_retained(&format!("level {legacy_lvl} forwarded"));
+            });
+        }
     }
 }

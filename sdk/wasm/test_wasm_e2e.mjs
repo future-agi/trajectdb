@@ -29,6 +29,8 @@
  *  15. Atomic OPFS snapshot staging (`.tmp`/`.prev`), 0-byte & bad-header crash recovery / refusal
  *  16. Plaintext WAL-to-snapshot pairing (stale snapshot + post-checkpoint WAL, foreign WAL beside
  *      another snapshot) & `QuotaExceededError` recovery on `saveToOpfs` after `checkpoint()`
+ *  17. Storage & option hardening (OPFS close-time lock handoff during auto-flush, deleteFromOpfs
+ *      flush wait, IndexedDB strict durability, per-handle save queueing, strict option validation)
  */
 
 import assert from "node:assert/strict";
@@ -45,6 +47,7 @@ import {
   OpfsCheckpointError,
   OpfsSnapshotCorruptError,
 } from "./trajectdb_wasm.mjs";
+import { runWasmHardeningTests } from "./test_wasm_hardening.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -2616,6 +2619,14 @@ async function main() {
     "[PASS] 16. Plaintext WAL pairing & checkpoint quota recovery: stale snapshot + post-checkpoint WAL rejected, " +
     "foreign WAL beside populated/empty snapshot rejected, QuotaExceededError on saveToOpfs refuses orphaned " +
     "saveWalToOpfs with OpfsCheckpointError(OPFS_SNAPSHOT_REQUIRED) and preserves all committed rows"
+  );
+
+  // 17. WASM SDK & playground storage/option hardening regressions
+  await runWasmHardeningTests(runtime);
+  results.push(
+    "[PASS] 17. WASM SDK & playground hardening: option validation (incl. v1.13.2 false compat), " +
+    "OPFS close/auto-flush lock handoff, deleteFromOpfs flush drain, post-checkpoint write auto-flush, " +
+    "IndexedDB strict durability + lock + queued concurrent saves + external overwrite refusal"
   );
 
   const totalMs = (performance.now() - tStart).toFixed(1);

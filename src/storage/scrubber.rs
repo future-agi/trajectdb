@@ -138,8 +138,20 @@ pub fn scrub_directory_with_keyring_cancellable(
     key_ring: Option<aead::KeyRing>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (ScrubReport, bool) {
+    scrub_directory_with_keyring_cancellable_until(data_dir, key_ring, cancel, None)
+}
+
+/// Cancellable and deadline-bounded variant of [`scrub_directory_with_keyring`].
+/// Stops between files/sections when `cancel` becomes `true` or `deadline` is reached.
+pub fn scrub_directory_with_keyring_cancellable_until(
+    data_dir: &Path,
+    key_ring: Option<aead::KeyRing>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> (ScrubReport, bool) {
     let is_cancelled = || {
         cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
     };
     let mut rep = ScrubReport::default();
     if is_cancelled() {
@@ -823,6 +835,7 @@ pub fn scrub_directory_with_keyring_cancellable(
         key_ring.as_ref(),
         &mut rep.corruptions_found,
         cancel,
+        deadline,
     );
 
     // 4. Scrub Eval LSM .tsst files + cross-check eval_lsm/LSM_MANIFEST (bracketed pre/post reads)
@@ -1054,6 +1067,7 @@ pub fn scrub_directory_with_keyring_cancellable(
         &mut rep.corruptions_found,
         &mut rep.shredded_columns,
         cancel,
+        deadline,
     ) {
         return (rep, true);
     }
@@ -1154,6 +1168,7 @@ fn scrub_span_chunk_references(
     key_ring: Option<&aead::KeyRing>,
     corruptions: &mut Vec<String>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) {
     let mut seen_chunks: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_nodes: HashSet<[u8; 32]> = HashSet::new();
@@ -1161,7 +1176,9 @@ fn scrub_span_chunk_references(
     const MAX_REPORTED_PER_SCRUB: usize = 32;
 
     for seg_path in seg_paths {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
             return;
         }
         let seg_name = seg_path

@@ -13,7 +13,7 @@ use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::storage::materialized_views::{
     MaterializedViewCatalog, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
-    MvGroupKey, MvSourceTable, eval_mv_expr_on_span,
+    MvGroupKey, MvSourceTable, TimeBucketGranularity, eval_mv_expr_on_span,
 };
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -73,7 +73,7 @@ fn e2e_legacy_stored_mv_with_unsupported_filter_reported_on_open_show_system_and
             None,
             vec![MvGroupKey::Column("model".into())],
             Some(MvFilter::NotEquals {
-                field: "input_tokens % 2".into(),
+                field: "(input_tokens % 2)".into(),
                 value: "0".into(),
             }),
             vec![MvAggregateSpec {
@@ -310,6 +310,259 @@ fn e2e_legacy_stored_mv_with_unsupported_filter_reported_on_open_show_system_and
         rebuilt.rows,
         vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
     );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_stored_mv_space_attribute_keys_readable_and_stored_unsupported_forms_refused() {
+    let dir = make_temp_dir("stored_attr_keys_and_forms");
+
+    // 1. Initialize store so the catalog exists on disk.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open initial db");
+        db.flush().expect("flush initial db");
+    }
+
+    // 2. Persist stored definitions directly via MaterializedViewCatalog:
+    //    - 4 valid views using `time in queue` across filter field, group column, aliased
+    //      group expression (MvGroupKey::Expr), and time bucket column.
+    //    - 1 valid view using a plain key with a single quote (`user's score`).
+    //    - Refused views covering every unsupported stored expression form without outer parens.
+    let refused_forms: &[(&str, &str)] = &[
+        ("mv_refused_neg", "-(input_tokens)"),
+        ("mv_refused_not", "NOT is_error"),
+        ("mv_refused_is_null", "model IS NULL"),
+        ("mv_refused_is_not_null", "model IS NOT NULL"),
+        ("mv_refused_between", "input_tokens BETWEEN 1 AND 10"),
+        (
+            "mv_refused_not_between",
+            "input_tokens NOT BETWEEN 1 AND 10",
+        ),
+        (
+            "mv_refused_case",
+            "CASE model WHEN 'gpt-4' THEN 1 ELSE 0 END",
+        ),
+        ("mv_refused_date_lit", "DATE '2026-01-01'"),
+        (
+            "mv_refused_timestamp_lit",
+            "TIMESTAMP '2026-01-01 00:00:00'",
+        ),
+        (
+            "mv_refused_func_quote",
+            "tofloat64(attributes['user's score'])",
+        ),
+    ];
+
+    {
+        let cat = MaterializedViewCatalog::open(&dir).expect("open catalog");
+
+        let count_agg = || {
+            vec![MvAggregateSpec {
+                alias: "cnt".into(),
+                func: MvAggregateFunc::Count,
+                expr: "*".into(),
+                condition: None,
+            }]
+        };
+
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_tiq_filter",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("model".into())],
+                Some(MvFilter::GreaterThan {
+                    field: "time in queue".into(),
+                    value: 5.0,
+                }),
+                count_agg(),
+            ),
+            false,
+        )
+        .expect("persist mv_tiq_filter");
+
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_tiq_group_col",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("time in queue".into())],
+                None,
+                count_agg(),
+            ),
+            false,
+        )
+        .expect("persist mv_tiq_group_col");
+
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_tiq_group_expr",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Expr {
+                    expr: "time in queue".into(),
+                    alias: "q_time".into(),
+                }],
+                None,
+                count_agg(),
+            ),
+            false,
+        )
+        .expect("persist mv_tiq_group_expr");
+
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_tiq_time_bucket",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::TimeBucket {
+                    column: "time in queue".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "q_hour".into(),
+                }],
+                None,
+                count_agg(),
+            ),
+            false,
+        )
+        .expect("persist mv_tiq_time_bucket");
+
+        cat.create_mv(
+            MaterializedViewDef::new(
+                "mv_users_score_key",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("model".into())],
+                None,
+                vec![MvAggregateSpec {
+                    alias: "s".into(),
+                    func: MvAggregateFunc::Sum,
+                    expr: "user's score".into(),
+                    condition: None,
+                }],
+            ),
+            false,
+        )
+        .expect("persist mv_users_score_key");
+
+        for &(name, expr) in refused_forms {
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    name,
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Expr {
+                        expr: expr.into(),
+                        alias: "k".into(),
+                    }],
+                    None,
+                    count_agg(),
+                ),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("persist {name} failed: {e}"));
+        }
+
+        cat.flush().expect("flush catalog");
+    }
+
+    // 3. Reopen and verify all valid stored attribute-key views have no REBUILD mark and read cleanly,
+    //    while every unsupported stored form is flagged in SHOW VIEWS and refused on SELECT.
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen db");
+
+    let mut sp = sample_span("gpt-4", 10);
+    sp.attributes.insert(
+        "time in queue".into(),
+        JsonValue::Int(1_700_000_000_000_000_000),
+    );
+    sp.attributes
+        .insert("user's score".into(), JsonValue::Int(7));
+    db.ingest_spans(vec![sp]).expect("ingest span after reopen");
+
+    let show_views = db.query("SHOW VIEWS").expect("SHOW VIEWS");
+    let find_view_row = |name: &str| {
+        show_views
+            .rows
+            .iter()
+            .find(|r| r.first().and_then(|v| v.as_str()) == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {name} in SHOW VIEWS: {:?}", show_views.rows))
+    };
+
+    for valid_name in [
+        "mv_tiq_filter",
+        "mv_tiq_group_col",
+        "mv_tiq_group_expr",
+        "mv_tiq_time_bucket",
+        "mv_users_score_key",
+    ] {
+        let row = find_view_row(valid_name);
+        assert!(
+            !row[3]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .contains("REBUILD"),
+            "{valid_name} must not have a REBUILD mark in SHOW VIEWS, got {row:?}"
+        );
+    }
+
+    let r_filter = db
+        .query("SELECT model, countMerge(cnt) FROM mv_tiq_filter GROUP BY model")
+        .expect("read mv_tiq_filter after reopen");
+    assert_eq!(
+        r_filter.rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
+
+    let r_group_col = db
+        .query("SELECT `time in queue`, countMerge(cnt) FROM mv_tiq_group_col GROUP BY `time in queue`")
+        .expect("read mv_tiq_group_col after reopen");
+    assert_eq!(r_group_col.rows.len(), 1);
+    assert_eq!(r_group_col.rows[0][1], JsonValue::Int(1));
+
+    let r_group_expr = db
+        .query("SELECT q_time, countMerge(cnt) FROM mv_tiq_group_expr GROUP BY q_time")
+        .expect("read mv_tiq_group_expr after reopen");
+    assert_eq!(r_group_expr.rows.len(), 1);
+    assert_eq!(r_group_expr.rows[0][1], JsonValue::Int(1));
+
+    let r_time_bucket = db
+        .query("SELECT q_hour, countMerge(cnt) FROM mv_tiq_time_bucket GROUP BY q_hour")
+        .expect("read mv_tiq_time_bucket after reopen");
+    assert_eq!(r_time_bucket.rows.len(), 1);
+    assert_eq!(r_time_bucket.rows[0][1], JsonValue::Int(1));
+
+    let r_users_score = db
+        .query("SELECT model, sumMerge(s) FROM mv_users_score_key GROUP BY model")
+        .expect("read mv_users_score_key after reopen");
+    assert_eq!(r_users_score.rows.len(), 1);
+    assert_eq!(r_users_score.rows[0][0], JsonValue::String("gpt-4".into()));
+    assert_eq!(r_users_score.rows[0][1].as_f64(), Some(7.0));
+
+    for &(name, expr) in refused_forms {
+        let row = find_view_row(name);
+        assert!(
+            row[3]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .contains("REBUILD"),
+            "{name} ({expr}) must be marked REBUILD in SHOW VIEWS, got {row:?}"
+        );
+        let read_res = db.query(&format!("SELECT k, countMerge(cnt) FROM {name} GROUP BY k"));
+        assert!(
+            read_res.is_err(),
+            "{name} ({expr}) must be refused on SELECT, got {read_res:?}"
+        );
+        let msg = read_res.unwrap_err().to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("rebuild") || msg.contains("unsupported"),
+            "{name} ({expr}) error must explain unsupported/rebuild, got: {msg}"
+        );
+    }
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

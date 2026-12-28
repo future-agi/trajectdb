@@ -3543,3 +3543,3105 @@ fn test_09_multiraft_follower_restart_around_drop_table_keeps_catalogs_identical
     let _ = fs::remove_dir_all(&dir);
 }
 
+
+
+fn build_hs256_tenant_jwt(
+    secret: &str,
+    issuer: &str,
+    audience: &str,
+    sub: &str,
+    roles: &[&str],
+    tenant_id: Option<&str>,
+) -> String {
+    use trajectdb::crypto::blake3::hmac_sha256;
+
+    let hdr = r#"{"alg":"HS256","typ":"JWT"}"#;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut claims = BTreeMap::new();
+    claims.insert("iss".into(), JsonValue::String(issuer.into()));
+    claims.insert("aud".into(), JsonValue::String(audience.into()));
+    claims.insert("sub".into(), JsonValue::String(sub.into()));
+    claims.insert("iat".into(), JsonValue::Int(now_s - 5));
+    claims.insert("exp".into(), JsonValue::Int(now_s + 3600));
+    if let Some(first_role) = roles.first() {
+        claims.insert("role".into(), JsonValue::String((*first_role).into()));
+    }
+    claims.insert(
+        "roles".into(),
+        JsonValue::Array(roles.iter().map(|r| JsonValue::String((*r).into())).collect()),
+    );
+    if let Some(tid) = tenant_id {
+        claims.insert("tenant_id".into(), JsonValue::String(tid.into()));
+    }
+    let payload = JsonValue::Object(claims).to_canonical_string();
+    let signing_input = format!(
+        "{}.{}",
+        base64url_encode_nopad(hdr.as_bytes()),
+        base64url_encode_nopad(payload.as_bytes())
+    );
+    let sig = hmac_sha256(secret.as_bytes(), signing_input.as_bytes());
+    format!("{signing_input}.{}", base64url_encode_nopad(&sig))
+}
+
+fn expected_oidc_role_and_policy(
+    role_ident: &str,
+    can_write: bool,
+    col_norm: &str,
+    tenant: &str,
+) -> (String, String) {
+    let mut h = trajectdb::crypto::blake3::Blake3Hasher::new();
+    h.update(b"trajectdb-oidc-role-v1:");
+    h.update(role_ident.as_bytes());
+    h.update(b":");
+    h.update(if can_write { b"rw" } else { b"ro" });
+    h.update(b":");
+    h.update(col_norm.as_bytes());
+    h.update(b":");
+    h.update(tenant.as_bytes());
+    let short = trajectdb::codec::base64::hex_encode(&h.finalize())[..12].to_string();
+    (format!("oidc_{role_ident}_{short}"), format!("oidc_rls_{short}"))
+}
+
+fn raft_group_status_json(raft_addr: &str, shard_id: u32) -> Option<JsonValue> {
+    let (st, body) = http_req(
+        raft_addr,
+        "GET",
+        &format!("/raft/group/{shard_id}/status"),
+        &[],
+        None,
+    )
+    .ok()?;
+    if st != 200 {
+        return None;
+    }
+    json::parse(&body).ok()
+}
+
+fn query_sorted_rows(addr: &str, headers: &[(&str, &str)], sql: &str) -> Vec<String> {
+    let (st, body) = sql_exec(addr, headers, sql);
+    assert_eq!(st, 200, "SQL `{sql}` on {addr} failed HTTP {st}: {body}");
+    let v = json::parse(&body).expect("parse SQL JSON response");
+    let mut rows: Vec<String> = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .expect("rows array")
+        .iter()
+        .map(JsonValue::to_canonical_string)
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn test_10_oidc_role_in_log_entry_level3_all_scenarios() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tdb_oidc_log_entry_l3");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let oidc_secret = "tdb-oidc-l3-hs256-super-secret-32-bytes!";
+    let oidc_issuer = "https://idp.oidc-l3.local";
+    let oidc_aud = "trajectdb-oidc-l3";
+    let oidc_flags = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+        "--oidc-tenant-column",
+        "tenant_id",
+    ];
+
+    let spawn_shard = |idx: usize| -> ChildGuard {
+        let nid = idx + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "100",
+                "--multi-raft-election-timeout-ms",
+                "1000",
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC shard");
+        ChildGuard::new(child)
+    };
+
+    let mut shards: Vec<ChildGuard> = (0..3).map(&spawn_shard).collect();
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC coordinator"),
+    );
+
+    let wait_cluster_ready_l3 = || {
+        wait_until(
+            Duration::from_secs(15),
+            "3 OIDC replicas + coordinator healthy",
+            || {
+                http_addrs
+                    .iter()
+                    .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+                    && http_req(&coord_addr, "GET", "/health", &[], None)
+                        .is_ok_and(|(c, _)| c == 200)
+            },
+        );
+        wait_until(
+            Duration::from_secs(15),
+            "Multi-Raft leader elected and all 3 replicas at apply level 3",
+            || {
+                let mut has_leader = false;
+                for ra in &raft_addrs {
+                    let Some(st) = raft_group_status_json(ra, 0) else {
+                        return false;
+                    };
+                    if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                        && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                    {
+                        has_leader = true;
+                    }
+                    if st.get("apply_level").and_then(JsonValue::as_i64) != Some(3) {
+                        return false;
+                    }
+                }
+                has_leader
+            },
+        );
+    };
+    wait_cluster_ready_l3();
+
+    let admin_jwt = build_hs256_tenant_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "admin@oidc-l3.local",
+        &["platform_admin"],
+        None,
+    );
+    let admin_auth = format!("Bearer {admin_jwt}");
+    let admin_hdrs = [("Authorization", admin_auth.as_str())];
+
+    let tenant_auth = |sub: &str, tenant: &str| -> String {
+        format!(
+            "Bearer {}",
+            build_hs256_tenant_jwt(
+                oidc_secret,
+                oidc_issuer,
+                oidc_aud,
+                sub,
+                &["writer"],
+                Some(tenant),
+            )
+        )
+    };
+
+    let current_leader_idx = || -> (usize, u64) {
+        let mut found = None;
+        wait_until(Duration::from_secs(10), "leader known", || {
+            found = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                let st = raft_group_status_json(ra, 0)?;
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER") {
+                    let term = st.get("current_term").and_then(JsonValue::as_i64)? as u64;
+                    Some((i, term))
+                } else {
+                    None
+                }
+            });
+            found.is_some()
+        });
+        found.expect("leader")
+    };
+
+    let assert_all_identical = |label: &str, check_mv: bool| {
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+        for (i, (ha, ra)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+            let (rz, rz_body) = http_req(ha, "GET", "/readyz", &[], None).expect("readyz");
+            assert_eq!(rz, 200, "{label}: replica {i} halted (/readyz={rz}): {rz_body}");
+            let st = raft_group_status_json(ra, 0).expect("status");
+            assert!(
+                st.get("last_apply_error").is_none(),
+                "{label}: replica {i} has last_apply_error: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("apply_error_count").and_then(JsonValue::as_i64),
+                Some(0),
+                "{label}: replica {i} must have zero apply errors: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("snapshot_index").and_then(JsonValue::as_i64),
+                Some(0),
+                "{label}: replica {i} must not require a snapshot/full copy: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("apply_level").and_then(JsonValue::as_i64),
+                Some(3),
+                "{label}: replica {i} must stay at apply level 3"
+            );
+        }
+        let mut queries = vec![
+            "SHOW ROLES",
+            "SHOW POLICIES",
+            "SELECT trace_id, name FROM spans ORDER BY trace_id, name",
+            "SELECT trace_id, name, value FROM scores ORDER BY trace_id, name",
+            "SELECT id, tenant_id, note FROM oidc_items ORDER BY id",
+        ];
+        if check_mv {
+            queries.push("SELECT id, note FROM mv_customer ORDER BY id");
+        }
+        for sql in queries {
+            let rows_per_node: Vec<Vec<String>> = http_addrs
+                .iter()
+                .map(|addr| query_sorted_rows(addr, &admin_hdrs, sql))
+                .collect();
+            assert!(
+                rows_per_node.iter().all(|r| r == &rows_per_node[0]),
+                "{label}: `{sql}` diverged across replicas: {rows_per_node:?}"
+            );
+        }
+    };
+
+    // Setup custom table and seed one span for `beta`'s trace (as admin, before `beta` signs in).
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        "CREATE TABLE oidc_items (id Int64, tenant_id String, note String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "CREATE TABLE oidc_items failed: {body}");
+    let beta_trace = "0000000000000000000000000000b37a";
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &admin_hdrs,
+        Some(
+            format!(
+                r#"{{"trace_id":"{beta_trace}","span_id":"000000000000b371","name":"seed_beta","attributes":{{"tenant_id":"beta"}}}}"#
+            )
+            .as_bytes(),
+        ),
+    )
+    .expect("seed beta span");
+    assert!(st == 200 || st == 201, "seed beta span failed HTTP {st}: {body}");
+
+    // Case 1: First write of `acme` (span), `beta` (score), `o'neil=x` (SQL insert) -> 200.
+    let acme_auth = tenant_auth("acme@oidc-l3.local", "acme");
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", acme_auth.as_str())],
+        Some(
+            br#"{"trace_id":"0000000000000000000000000000ac01","span_id":"000000000000ac01","name":"acme_first","attributes":{"tenant_id":"acme"}}"#,
+        ),
+    )
+    .expect("acme first span");
+    assert!(st == 200 || st == 201, "acme first span failed HTTP {st}: {body}");
+
+    let beta_auth = tenant_auth("beta@oidc-l3.local", "beta");
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/scores",
+        &[("Authorization", beta_auth.as_str())],
+        Some(
+            format!(r#"{{"trace_id":"{beta_trace}","name":"beta_first","value":0.9}}"#).as_bytes(),
+        ),
+    )
+    .expect("beta first score");
+    assert!(
+        st == 200 || st == 201,
+        "beta first score failed HTTP {st}: {body}"
+    );
+
+    let oneil_auth = tenant_auth("oneil@oidc-l3.local", "o'neil=x");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &[("Authorization", oneil_auth.as_str())],
+        "INSERT INTO oidc_items (id, tenant_id, note) VALUES (1, 'o''neil=x', 'first_sql')",
+    );
+    assert_eq!(st, 200, "o'neil=x SQL insert failed HTTP {st}: {body}");
+    assert_all_identical("case1_first_writes", false);
+
+    // Case 2: Read on leader -> GRANT INSERT ON spans -> span 200;
+    // REVOKE ALL ON * -> read on leader -> GRANT INSERT ON spans -> span 200, score 403 and log_len unchanged.
+    let (gamma_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "gamma");
+    let gamma_auth = tenant_auth("gamma@oidc-l3.local", "gamma");
+    let (leader_idx, _) = current_leader_idx();
+    let (st, body) = sql_exec(
+        &http_addrs[leader_idx],
+        &[("Authorization", gamma_auth.as_str())],
+        "SELECT 1",
+    );
+    assert_eq!(st, 200, "gamma read on leader failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("GRANT INSERT ON spans TO {gamma_role}"),
+    );
+    assert_eq!(st, 200, "GRANT INSERT ON spans to gamma failed: {body}");
+    let gamma_trace = "00000000000000000000000000009a01";
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", gamma_auth.as_str())],
+        Some(
+            format!(
+                r#"{{"trace_id":"{gamma_trace}","span_id":"0000000000009a01","name":"gamma_span_1","attributes":{{"tenant_id":"gamma"}}}}"#
+            )
+            .as_bytes(),
+        ),
+    )
+    .expect("gamma span 1");
+    assert!(st == 200 || st == 201, "gamma span 1 failed HTTP {st}: {body}");
+    assert_all_identical("case2a_grant_span", false);
+
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("REVOKE ALL ON * FROM {gamma_role}"),
+    );
+    assert_eq!(st, 200, "REVOKE ALL ON * from gamma failed: {body}");
+    let ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_all_replicas_applied(&raft_addrs, 0, ci);
+    let (leader_idx, _) = current_leader_idx();
+    let _ = sql_exec(
+        &http_addrs[leader_idx],
+        &[("Authorization", gamma_auth.as_str())],
+        "SELECT 1",
+    );
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("GRANT INSERT ON spans TO {gamma_role}"),
+    );
+    assert_eq!(st, 200, "second GRANT INSERT ON spans to gamma failed: {body}");
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", gamma_auth.as_str())],
+        Some(
+            format!(
+                r#"{{"trace_id":"{gamma_trace}","span_id":"0000000000009a02","name":"gamma_span_2","attributes":{{"tenant_id":"gamma"}}}}"#
+            )
+            .as_bytes(),
+        ),
+    )
+    .expect("gamma span 2");
+    assert!(st == 200 || st == 201, "gamma span 2 after revoke+grant failed HTTP {st}: {body}");
+    let (leader_idx, _) = current_leader_idx();
+    let log_len_before = raft_group_status_json(&raft_addrs[leader_idx], 0)
+        .unwrap()
+        .get("log_len")
+        .and_then(JsonValue::as_i64)
+        .unwrap();
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/scores",
+        &[("Authorization", gamma_auth.as_str())],
+        Some(
+            format!(r#"{{"trace_id":"{gamma_trace}","name":"gamma_denied_score","value":0.1}}"#)
+                .as_bytes(),
+        ),
+    )
+    .expect("gamma denied score");
+    assert_eq!(st, 403, "gamma score must be 403 after narrow span grant: {body}");
+    let log_len_after = raft_group_status_json(&raft_addrs[leader_idx], 0)
+        .unwrap()
+        .get("log_len")
+        .and_then(JsonValue::as_i64)
+        .unwrap();
+    assert_eq!(
+        log_len_after, log_len_before,
+        "denied score must not append anything to the Raft log"
+    );
+    assert_all_identical("case2b_revoke_read_grant", false);
+
+    // Case 3: Read on A, move lead to B, REVOKE -> error & log_len unchanged; then span -> 200.
+    let (delta_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "delta");
+    let delta_auth = tenant_auth("delta@oidc-l3.local", "delta");
+    let (a_idx, term_a) = current_leader_idx();
+    let (st, body) = sql_exec(
+        &http_addrs[a_idx],
+        &[("Authorization", delta_auth.as_str())],
+        "SELECT 1",
+    );
+    assert_eq!(st, 200, "delta read on leader A failed: {body}");
+    // Stop leader A so one of the other replicas (B, which never saw delta's read) wins leadership,
+    // then bring A back up as a follower.
+    shards[a_idx].kill_now();
+    let mut elected_b = None;
+    wait_until(Duration::from_secs(12), "another replica B becomes leader", || {
+        elected_b = (0..3).find(|&i| {
+            i != a_idx
+                && raft_group_status_json(&raft_addrs[i], 0).is_some_and(|st| {
+                    st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                        && st.get("current_term").and_then(JsonValue::as_i64).unwrap_or(0) as u64
+                            > term_a
+                })
+        });
+        elected_b.is_some()
+    });
+    let b_idx = elected_b.expect("leader B");
+    shards[a_idx] = spawn_shard(a_idx);
+    wait_until(Duration::from_secs(12), "restarted A healthy", || {
+        http_req(&http_addrs[a_idx], "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    let ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_all_replicas_applied(&raft_addrs, 0, ci);
+    let log_len_before = raft_group_status_json(&raft_addrs[b_idx], 0)
+        .unwrap()
+        .get("log_len")
+        .and_then(JsonValue::as_i64)
+        .unwrap();
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("REVOKE ALL ON * FROM {delta_role}"),
+    );
+    assert!(
+        !(200..300).contains(&st),
+        "REVOKE on leader B without delta role must fail, got HTTP {st}: {body}"
+    );
+    assert!(
+        body.contains(&format!("role '{delta_role}' not found")),
+        "REVOKE refusal must preserve NotFound message: {body}"
+    );
+    let log_len_after = raft_group_status_json(&raft_addrs[b_idx], 0)
+        .unwrap()
+        .get("log_len")
+        .and_then(JsonValue::as_i64)
+        .unwrap();
+    assert_eq!(
+        log_len_after, log_len_before,
+        "refused REVOKE must not append anything to the Raft log"
+    );
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", delta_auth.as_str())],
+        Some(
+            br#"{"trace_id":"0000000000000000000000000000de01","span_id":"000000000000de01","name":"delta_span","attributes":{"tenant_id":"delta"}}"#,
+        ),
+    )
+    .expect("delta span");
+    assert!(st == 200 || st == 201, "delta span after failed revoke must succeed HTTP {st}: {body}");
+    assert_all_identical("case3_move_leader_revoke_then_span", false);
+
+    // Case 4: Migration 1 PREPARE g AS GRANT INSERT ON spans TO oidc_writer_<h>,
+    // customer reads on leader, Migration 2 EXECUTE g -> identical on all.
+    let (eps_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "epsilon");
+    let eps_auth = tenant_auth("epsilon@oidc-l3.local", "epsilon");
+    let mig1 = format!(
+        r#"{{"version":"oidc_m1","statements":["PREPARE g AS GRANT INSERT ON spans TO {eps_role}"]}}"#
+    );
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &admin_hdrs,
+        Some(mig1.as_bytes()),
+    )
+    .expect("migration 1");
+    assert_eq!(st, 200, "migration 1 PREPARE failed: {body}");
+    let (leader_idx, _) = current_leader_idx();
+    let (st, body) = sql_exec(
+        &http_addrs[leader_idx],
+        &[("Authorization", eps_auth.as_str())],
+        "SELECT 1",
+    );
+    assert_eq!(st, 200, "epsilon read on leader failed: {body}");
+    let mig2 = r#"{"version":"oidc_m2","statements":["EXECUTE g"]}"#;
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &admin_hdrs,
+        Some(mig2.as_bytes()),
+    )
+    .expect("migration 2");
+    assert_eq!(st, 200, "migration 2 EXECUTE failed: {body}");
+    assert_all_identical("case4_migration_prepare_execute", false);
+
+    // Case 5: Customer owns a materialized view -> DROP ROLE -> customer reads on leader ->
+    // admin runs REFRESH -> identical rows on all.
+    let (zeta_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "zeta");
+    let zeta_auth = tenant_auth("zeta@oidc-l3.local", "zeta");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &[("Authorization", zeta_auth.as_str())],
+        "INSERT INTO oidc_items (id, tenant_id, note) VALUES (10, 'zeta', 'v1')",
+    );
+    assert_eq!(st, 200, "zeta insert v1 failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &[("Authorization", zeta_auth.as_str())],
+        "CREATE MATERIALIZED VIEW mv_customer AS SELECT id, note FROM oidc_items ORDER BY id",
+    );
+    assert_eq!(st, 200, "zeta CREATE MATERIALIZED VIEW failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        "INSERT INTO oidc_items (id, tenant_id, note) VALUES (11, 'other', 'hidden'), (12, 'zeta', 'v2')",
+    );
+    assert_eq!(st, 200, "admin insert for mv refresh failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("DROP ROLE {zeta_role}"),
+    );
+    assert_eq!(st, 200, "DROP ROLE zeta failed: {body}");
+    let ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_all_replicas_applied(&raft_addrs, 0, ci);
+    let (leader_idx, _) = current_leader_idx();
+    let (st, body) = sql_exec(
+        &http_addrs[leader_idx],
+        &[("Authorization", zeta_auth.as_str())],
+        "SELECT 1",
+    );
+    assert_eq!(st, 200, "zeta read on leader after DROP ROLE failed: {body}");
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, "REFRESH MATERIALIZED VIEW mv_customer");
+    assert_eq!(st, 200, "admin REFRESH MATERIALIZED VIEW failed: {body}");
+    assert_all_identical("case5_mv_drop_read_refresh", true);
+    let mv_rows = query_sorted_rows(
+        &http_addrs[0],
+        &admin_hdrs,
+        "SELECT id, note FROM mv_customer ORDER BY id",
+    );
+    assert_eq!(
+        mv_rows,
+        vec![r#"{"id":10,"note":"v1"}"#.to_string(), r#"{"id":12,"note":"v2"}"#.to_string()],
+        "refreshed MV must contain only zeta's rows"
+    );
+
+    // Case 6: CREATE ROLE oidc_ops by hand -> GRANT for it; DROP POLICY then DROP ROLE of a customer -> 200 at level 3.
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, "CREATE ROLE oidc_ops");
+    assert_eq!(st, 200, "CREATE ROLE oidc_ops failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        "GRANT INSERT ON spans TO oidc_ops",
+    );
+    assert_eq!(st, 200, "GRANT INSERT ON spans TO oidc_ops failed: {body}");
+    let (eta_role, eta_pol) = expected_oidc_role_and_policy("writer", true, "tenant_id", "eta");
+    let eta_auth = tenant_auth("eta@oidc-l3.local", "eta");
+    let (leader_idx, _) = current_leader_idx();
+    let (st, body) = sql_exec(
+        &http_addrs[leader_idx],
+        &[("Authorization", eta_auth.as_str())],
+        "SELECT 1",
+    );
+    assert_eq!(st, 200, "eta read on leader failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("DROP POLICY {eta_pol}"),
+    );
+    assert_eq!(st, 200, "DROP POLICY eta failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("DROP ROLE {eta_role}"),
+    );
+    assert_eq!(st, 200, "DROP ROLE eta failed: {body}");
+    assert_all_identical("case6_manual_oidc_ops_and_drop_customer", true);
+    let roles0 = query_sorted_rows(&http_addrs[0], &admin_hdrs, "SHOW ROLES");
+    assert!(
+        roles0.iter().any(|r| r.contains("\"oidc_ops\"")),
+        "oidc_ops must exist: {roles0:?}"
+    );
+    assert!(
+        !roles0.iter().any(|r| r.contains(&eta_role)),
+        "dropped eta role must be absent: {roles0:?}"
+    );
+    let pols0 = query_sorted_rows(&http_addrs[0], &admin_hdrs, "SHOW POLICIES");
+    assert!(
+        !pols0.iter().any(|r| r.contains(&eta_pol)),
+        "dropped eta policy must be absent: {pols0:?}"
+    );
+
+    // Restart all 3 servers and verify roles, policies, and rows survive identically.
+    for s in &mut shards {
+        s.kill_now();
+    }
+    shards.clear();
+    shards = (0..3).map(&spawn_shard).collect();
+    wait_cluster_ready_l3();
+    assert_all_identical("after_restart", true);
+
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+/// Helper for level-3 `policy-only-on-leader` E2E tests: spawns a 3-server Multi-Raft shard with
+/// identical `--oidc-*` flags and a coordinator, waiting until all 3 replicas adopt apply level 3.
+struct PolicyOnLeaderCluster {
+    dir: PathBuf,
+    http_addrs: Vec<String>,
+    raft_addrs: Vec<String>,
+    coord_addr: String,
+    oidc_secret: String,
+    oidc_issuer: String,
+    oidc_aud: String,
+    shards: Vec<ChildGuard>,
+    _coord: ChildGuard,
+}
+
+impl PolicyOnLeaderCluster {
+    fn spawn(label: &str) -> Self {
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let dir = make_temp_dir(label);
+        let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+        let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+        let coord_addr = format!("127.0.0.1:{}", free_port());
+        let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+        let mr_spec = format!(
+            "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+            http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+        );
+        let oidc_secret = format!("tdb-pol-l3-{label}-hs256-secret-32-bytes!");
+        let oidc_issuer = format!("https://idp.{label}.local");
+        let oidc_aud = format!("trajectdb-{label}");
+
+        let spawn_one = |idx: usize| -> ChildGuard {
+            let nid = idx + 1;
+            let child = Command::new(bin)
+                .args([
+                    "serve",
+                    "--data",
+                    dir.join(format!("s{nid}")).to_str().unwrap(),
+                    "--bind",
+                    &http_addrs[idx],
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--wal-fsync-every",
+                    "1",
+                    "--multi-raft-shard-id",
+                    "0",
+                    "--multi-raft-node-id",
+                    &nid.to_string(),
+                    "--multi-raft-bind",
+                    &raft_addrs[idx],
+                    "--multi-raft-peers",
+                    &peers_spec,
+                    "--multi-raft-heartbeat-ms",
+                    "100",
+                    "--multi-raft-election-timeout-ms",
+                    "1000",
+                    "--oidc-issuer",
+                    &oidc_issuer,
+                    "--oidc-audience",
+                    &oidc_aud,
+                    "--oidc-hs256-secret",
+                    &oidc_secret,
+                    "--oidc-admin-roles",
+                    "platform_admin",
+                    "--oidc-write-roles",
+                    "writer",
+                    "--oidc-tenant-column",
+                    "tenant_id",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn OIDC shard");
+            ChildGuard::new(child)
+        };
+
+        let shards: Vec<ChildGuard> = (0..3).map(&spawn_one).collect();
+        let coord = ChildGuard::new(
+            Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    &coord_addr,
+                    "--workers",
+                    "8",
+                    "--drain-secs",
+                    "0",
+                    "--multi-raft-shards",
+                    &mr_spec,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn OIDC coordinator"),
+        );
+
+        let cluster = Self {
+            dir,
+            http_addrs,
+            raft_addrs,
+            coord_addr,
+            oidc_secret,
+            oidc_issuer,
+            oidc_aud,
+            shards,
+            _coord: coord,
+        };
+        cluster.wait_ready_l3();
+        cluster
+    }
+
+    fn restart_shard(&mut self, idx: usize) {
+        self.shards[idx].kill_now();
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let nid = idx + 1;
+        let peers_spec = format!(
+            "1={},2={},3={}",
+            self.raft_addrs[0], self.raft_addrs[1], self.raft_addrs[2]
+        );
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                self.dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &self.http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &self.raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "100",
+                "--multi-raft-election-timeout-ms",
+                "1000",
+                "--oidc-issuer",
+                &self.oidc_issuer,
+                "--oidc-audience",
+                &self.oidc_aud,
+                "--oidc-hs256-secret",
+                &self.oidc_secret,
+                "--oidc-admin-roles",
+                "platform_admin",
+                "--oidc-write-roles",
+                "writer",
+                "--oidc-tenant-column",
+                "tenant_id",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("respawn shard");
+        self.shards[idx] = ChildGuard::new(child);
+    }
+
+    fn wait_ready_l3(&self) {
+        wait_until(
+            Duration::from_secs(20),
+            "3 OIDC shards + coordinator healthy",
+            || {
+                self.http_addrs
+                    .iter()
+                    .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+                    && http_req(&self.coord_addr, "GET", "/health", &[], None)
+                        .is_ok_and(|(c, _)| c == 200)
+            },
+        );
+        wait_until(
+            Duration::from_secs(20),
+            "Multi-Raft leader elected and all 3 replicas at apply level 3",
+            || {
+                let mut has_leader = false;
+                for ra in &self.raft_addrs {
+                    let Some(st) = raft_group_status_json(ra, 0) else {
+                        return false;
+                    };
+                    if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                        && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                    {
+                        has_leader = true;
+                    }
+                    if st.get("apply_level").and_then(JsonValue::as_i64) != Some(3) {
+                        return false;
+                    }
+                }
+                has_leader
+            },
+        );
+    }
+
+    fn admin_auth(&self) -> String {
+        format!(
+            "Bearer {}",
+            build_hs256_tenant_jwt(
+                &self.oidc_secret,
+                &self.oidc_issuer,
+                &self.oidc_aud,
+                "admin@pol.local",
+                &["platform_admin"],
+                None,
+            )
+        )
+    }
+
+    fn tenant_auth(&self, sub: &str, tenant: &str) -> String {
+        format!(
+            "Bearer {}",
+            build_hs256_tenant_jwt(
+                &self.oidc_secret,
+                &self.oidc_issuer,
+                &self.oidc_aud,
+                sub,
+                &["writer"],
+                Some(tenant),
+            )
+        )
+    }
+
+    fn leader_idx(&self) -> usize {
+        let mut found = None;
+        wait_until(Duration::from_secs(15), "leader known", || {
+            found = self.raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                let st = raft_group_status_json(ra, 0)?;
+                (st.get("role").and_then(JsonValue::as_str) == Some("LEADER")).then_some(i)
+            });
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    fn follower_indices(&self) -> Vec<usize> {
+        let li = self.leader_idx();
+        (0..3).filter(|&i| i != li).collect()
+    }
+
+    fn assert_healthy_no_stop(&self, label: &str) {
+        let ci = max_raft_commit_index(&self.raft_addrs, 0);
+        wait_all_replicas_applied(&self.raft_addrs, 0, ci);
+        let mut err_counts = Vec::new();
+        for (i, (ha, ra)) in self.http_addrs.iter().zip(&self.raft_addrs).enumerate() {
+            let (rz, rz_body) = http_req(ha, "GET", "/readyz", &[], None).expect("readyz");
+            assert_eq!(rz, 200, "{label}: replica {i} halted (/readyz={rz}): {rz_body}");
+            let st = raft_group_status_json(ra, 0).expect("status");
+            assert!(
+                st.get("last_apply_error").is_none(),
+                "{label}: replica {i} has last_apply_error: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("snapshot_index").and_then(JsonValue::as_i64),
+                Some(0),
+                "{label}: replica {i} triggered snapshot repair: {}",
+                st.to_canonical_string()
+            );
+            err_counts.push(
+                st.get("apply_error_count")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(-1),
+            );
+        }
+        assert!(
+            err_counts.iter().all(|&c| c == err_counts[0]),
+            "{label}: apply_error_count diverged across replicas: {err_counts:?}"
+        );
+    }
+
+    fn propose_execute_ddl(&self, sql: &str, caller_role: &str) -> (u16, String) {
+        let mut cmd = BTreeMap::new();
+        cmd.insert("op".into(), JsonValue::String("execute_ddl".into()));
+        cmd.insert("sql".into(), JsonValue::String(sql.into()));
+        cmd.insert("caller_role".into(), JsonValue::String(caller_role.into()));
+        let mut req = BTreeMap::new();
+        req.insert("cmd".into(), JsonValue::Object(cmd));
+        req.insert("timeout_ms".into(), JsonValue::Int(10_000));
+        let body = JsonValue::Object(req).to_canonical_string();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let li = self.leader_idx();
+            let (st, resp) = http_req(
+                &self.raft_addrs[li],
+                "POST",
+                "/raft/group/0/propose",
+                &[],
+                Some(body.as_bytes()),
+            )
+            .expect("propose ExecuteDdl");
+            if st == 503 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            return (st, resp);
+        }
+    }
+
+    fn mcp_query(&self, headers: &[(&str, &str)], sql: &str) -> (u16, bool, String) {
+        let mut args = BTreeMap::new();
+        args.insert("query".into(), JsonValue::String(sql.into()));
+        let mut params = BTreeMap::new();
+        params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+        params.insert("arguments".into(), JsonValue::Object(args));
+        let mut body = BTreeMap::new();
+        body.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+        body.insert("id".into(), JsonValue::Int(1));
+        body.insert("method".into(), JsonValue::String("tools/call".into()));
+        body.insert("params".into(), JsonValue::Object(params));
+        let payload = JsonValue::Object(body).to_canonical_string();
+        let (st, resp) = http_req(
+            &self.coord_addr,
+            "POST",
+            "/mcp",
+            headers,
+            Some(payload.as_bytes()),
+        )
+        .expect("mcp post");
+        let parsed = json::parse(&resp).ok();
+        assert!(
+            parsed.as_ref().and_then(|v| v.get("error")).is_none(),
+            "unexpected JSON-RPC transport/guard error from /mcp: {resp}"
+        );
+        let is_error = parsed
+            .as_ref()
+            .and_then(|v| v.get("result")?.get("isError")?.as_bool())
+            .unwrap_or(false);
+        (st, is_error, resp)
+    }
+
+
+    fn propose_http_write(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String) {
+        let mut hdr_map = BTreeMap::new();
+        let default_ct = if path == "/" {
+            "text/plain"
+        } else {
+            "application/json"
+        };
+        hdr_map.insert("content-type".into(), JsonValue::String(default_ct.into()));
+        for (k, v) in headers {
+            hdr_map.insert(k.to_ascii_lowercase(), JsonValue::String((*v).into()));
+        }
+        let mut cmd = BTreeMap::new();
+        cmd.insert("op".into(), JsonValue::String("apply_local_http_write".into()));
+        cmd.insert("method".into(), JsonValue::String(method.into()));
+        cmd.insert("path".into(), JsonValue::String(path.into()));
+        cmd.insert("query".into(), JsonValue::String(String::new()));
+        cmd.insert(
+            "body_b64".into(),
+            JsonValue::String(trajectdb::codec::base64::base64_encode(body)),
+        );
+        cmd.insert("headers".into(), JsonValue::Object(hdr_map));
+        let mut req = BTreeMap::new();
+        req.insert("cmd".into(), JsonValue::Object(cmd));
+        req.insert("timeout_ms".into(), JsonValue::Int(10_000));
+        let payload = JsonValue::Object(req).to_canonical_string();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let li = self.leader_idx();
+            let (st, resp) = http_req(
+                &self.raft_addrs[li],
+                "POST",
+                "/raft/group/0/propose",
+                &[],
+                Some(payload.as_bytes()),
+            )
+            .expect("propose ApplyLocalHttpWrite");
+            if st == 503 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if st == 200
+                && let Ok(v) = json::parse(&resp)
+                && let Some(hs) = v.get("http_status").and_then(JsonValue::as_i64)
+            {
+                let hb = v
+                    .get("http_body_b64")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|s| trajectdb::codec::base64::base64_decode(s).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                return (hs as u16, hb);
+            }
+            return (st, resp);
+        }
+    }
+
+    fn normalized_branches(&self, shard_idx: usize, admin_hdrs: &[(&str, &str)]) -> Vec<String> {
+        query_sorted_rows(&self.http_addrs[shard_idx], admin_hdrs, "SHOW BRANCHES")
+            .into_iter()
+            .map(|r| {
+                if let Ok(JsonValue::Object(mut obj)) = json::parse(&r) {
+                    obj.remove("fork_seq");
+                    JsonValue::Object(obj).to_canonical_string()
+                } else {
+                    r
+                }
+            })
+            .collect()
+    }
+
+    fn normalized_views(&self, shard_idx: usize, admin_hdrs: &[(&str, &str)]) -> Vec<String> {
+        let mut rows: Vec<String> = query_sorted_rows(&self.http_addrs[shard_idx], admin_hdrs, "SHOW VIEWS")
+            .into_iter()
+            .map(|r| {
+                if let Ok(JsonValue::Object(mut obj)) = json::parse(&r) {
+                    obj.remove("last_refreshed_ns");
+                    JsonValue::Object(obj).to_canonical_string()
+                } else {
+                    r
+                }
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn sign_in_read_on(&self, shard_idx: usize, tenant_auth: &str) {
+        let (st, body) = sql_exec(
+            &self.http_addrs[shard_idx],
+            &[("Authorization", tenant_auth)],
+            "SELECT 1",
+        );
+        assert_eq!(st, 200, "OIDC read sign-in on shard {shard_idx} failed: {body}");
+    }
+}
+
+impl Drop for PolicyOnLeaderCluster {
+    fn drop(&mut self) {
+        for s in &mut self.shards {
+            s.kill_now();
+        }
+        self._coord.kill_now();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    #[derive(Clone, Copy)]
+    enum Placement {
+        LeaderOnly,
+        OneFollowerOnly,
+        LeaderAndOneFollower,
+        BothFollowers,
+        LoggedOtherRole,
+    }
+
+    let cases = [
+        ("leader_only", Placement::LeaderOnly, true),
+        ("one_follower_only", Placement::OneFollowerOnly, false),
+        ("leader_and_one_follower", Placement::LeaderAndOneFollower, true),
+        ("both_followers", Placement::BothFollowers, false),
+        ("logged_other_role", Placement::LoggedOtherRole, true),
+    ];
+
+    for (tag, placement, expect_refused) in cases {
+        let cluster = PolicyOnLeaderCluster::spawn(&format!("pol_{tag}"));
+        let admin_auth = cluster.admin_auth();
+        let admin_hdrs = [("Authorization", admin_auth.as_str())];
+
+        // Admin sets up Writer (mixed-case name on `leader_only` to verify case-insensitive
+        // caller_role matching too), grants, table `t`, seed span, and branch `b1`.
+        let role_name = if matches!(placement, Placement::LeaderOnly) {
+            "Writer"
+        } else {
+            "w"
+        };
+        let caller_low = role_name.to_ascii_lowercase();
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &admin_hdrs,
+            &format!("CREATE ROLE {role_name} WRITE API_KEY 'k_w'"),
+        );
+        assert_eq!(st, 200, "{tag}: CREATE ROLE failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &admin_hdrs,
+            &format!("GRANT ALL ON * TO {role_name}"),
+        );
+        assert_eq!(st, 200, "{tag}: GRANT ALL failed: {b}");
+        let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "CREATE BRANCH b1");
+        assert_eq!(st, 200, "{tag}: CREATE BRANCH b1 failed: {b}");
+        let w_hdrs = [("X-Api-Key", "k_w")];
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "CREATE TABLE t (id String) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "{tag}: CREATE TABLE t failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "CREATE TABLE t_plain (id String) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "{tag}: CREATE TABLE t_plain failed: {b}");
+
+        let seed_tid = "0102030405060708090a0b0c0d0e0f10";
+        let (st, b) = http_req(
+            &cluster.coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &admin_hdrs,
+            Some(
+                format!(
+                    r#"{{"trace_id":"{seed_tid}","span_id":"0102030405060708","name":"seed"}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .expect("seed span");
+        assert!(st == 200 || st == 201, "{tag}: seed span failed {st}: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            &format!(
+                "INSERT INTO t (id) VALUES ('{seed_tid}'), ('keep_row')"
+            ),
+        );
+        assert_eq!(st, 200, "{tag}: seed t failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            &format!(
+                "INSERT INTO t_plain (id) VALUES ('{seed_tid}'), ('keep_row')"
+            ),
+        );
+        assert_eq!(st, 200, "{tag}: seed t_plain failed: {b}");
+
+        // Prepare statements as `w` BEFORE the policy is placed so EXECUTE forms work cleanly.
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "PREPARE p_branch AS CREATE BRANCH alt_exec",
+        );
+        assert_eq!(st, 200, "{tag}: PREPARE p_branch failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "PREPARE p_mv AS CREATE MATERIALIZED VIEW mv_exec ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id",
+        );
+        assert_eq!(st, 200, "{tag}: PREPARE p_mv failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "PREPARE p_del_br AS DELETE FROM t WHERE id IN (SELECT trace_id FROM spans BRANCH b1)",
+        );
+        assert_eq!(st, 200, "{tag}: PREPARE p_del_br failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "PREPARE p_del_plain AS DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
+        );
+        assert_eq!(st, 200, "{tag}: PREPARE p_del_plain failed: {b}");
+
+        cluster.assert_healthy_no_stop(&format!("{tag}_before_policy"));
+
+        // Place policy according to matrix case.
+        let li = cluster.leader_idx();
+        let followers = cluster.follower_indices();
+        let acme_auth = cluster.tenant_auth("acme@pol.local", "acme");
+        match placement {
+            Placement::LeaderOnly => {
+                cluster.sign_in_read_on(li, &acme_auth);
+            }
+            Placement::OneFollowerOnly => {
+                cluster.sign_in_read_on(followers[0], &acme_auth);
+            }
+            Placement::LeaderAndOneFollower => {
+                cluster.sign_in_read_on(li, &acme_auth);
+                cluster.sign_in_read_on(followers[0], &acme_auth);
+            }
+            Placement::BothFollowers => {
+                cluster.sign_in_read_on(followers[0], &acme_auth);
+                cluster.sign_in_read_on(followers[1], &acme_auth);
+            }
+            Placement::LoggedOtherRole => {
+                let (st, b) = sql_exec(
+                    &cluster.coord_addr,
+                    &admin_hdrs,
+                    "CREATE ROLE other_r WRITE API_KEY 'k_other'",
+                );
+                assert_eq!(st, 200, "{tag}: CREATE ROLE other_r failed: {b}");
+                let (st, b) = sql_exec(
+                    &cluster.coord_addr,
+                    &admin_hdrs,
+                    "CREATE POLICY p_other ON spans FOR other_r USING (tenant_id = 'acme')",
+                );
+                assert_eq!(st, 200, "{tag}: CREATE POLICY p_other failed: {b}");
+            }
+        }
+
+        // Case 1: All 8 REST ingest routes by `w`.
+        let rest_cases: [(&str, String); 8] = [
+            (
+                "/api/v1/computer-use",
+                format!(r#"{{"trace_id":"{seed_tid}","action_type":"click","x":1,"y":2}}"#),
+            ),
+            (
+                "/api/v1/rl/signals",
+                format!(r#"{{"trace_id":"{seed_tid}","signal_id":"sig_{tag}","outcome_reward":1.0}}"#),
+            ),
+            (
+                "/api/v1/robotics/frames",
+                format!(r#"{{"trace_id":"{seed_tid}","frame_id":"rf_{tag}"}}"#),
+            ),
+            (
+                "/api/v1/robotics/plans",
+                format!(r#"{{"trace_id":"{seed_tid}","plan_id":"pl_{tag}","steps":["a"]}}"#),
+            ),
+            (
+                "/api/v1/voice/sessions",
+                format!(r#"{{"trace_id":"{seed_tid}","session_id":"vs_{tag}"}}"#),
+            ),
+            (
+                "/api/v1/voice/turns",
+                format!(r#"{{"trace_id":"{seed_tid}","turn_id":"vt_{tag}","spoken_text":"hi"}}"#),
+            ),
+            (
+                "/api/v1/media",
+                format!(
+                    r#"{{"trace_id":"{seed_tid}","modality":"audio","mime_type":"audio/wav","data_base64":"{}"}}"#,
+                    trajectdb::codec::base64::base64_encode(b"RIFFWAVE")
+                ),
+            ),
+            (
+                "/api/v1/media/tracks",
+                format!(
+                    r#"{{"trace_id":"{seed_tid}","track_id":"trk_{tag}","modality":"audio","codec":"pcm16","sample_rate_hz":16000}}"#
+                ),
+            ),
+        ];
+        for (path, body) in &rest_cases {
+            let (st, resp) = http_req(
+                &cluster.coord_addr,
+                "POST",
+                path,
+                &w_hdrs,
+                Some(body.as_bytes()),
+            )
+            .expect("rest write");
+            if expect_refused {
+                assert_eq!(st, 403, "{tag} REST {path} expected 403, got {st}: {resp}");
+            } else {
+                assert!(
+                    (200..300).contains(&st),
+                    "{tag} REST {path} expected 2xx, got {st}: {resp}"
+                );
+            }
+        }
+
+        // Case 2: CREATE BRANCH alt across `/api/v1/query`, `POST /`, EXECUTE, ExecuteDdl, MCP.
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "CREATE BRANCH alt_q");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH /api/v1/query: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH /api/v1/query: {st} {b}");
+        }
+        let (st, b) = http_req(
+            &cluster.coord_addr,
+            "POST",
+            "/",
+            &w_hdrs,
+            Some(b"CREATE BRANCH alt_ch"),
+        )
+        .expect("POST /");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH POST /: {st} {b}");
+        }
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "EXECUTE p_branch");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH EXECUTE: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH EXECUTE: {st} {b}");
+        }
+        let (st, b) = cluster.propose_execute_ddl("CREATE BRANCH alt_ddl", &caller_low);
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH ExecuteDdl: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH ExecuteDdl: {st} {b}");
+        }
+        let (st, is_err, b) = cluster.mcp_query(&w_hdrs, "CREATE BRANCH alt_mcp");
+        assert_eq!(st, 200, "{tag} CREATE BRANCH MCP HTTP status: {st} {b}");
+        assert_eq!(is_err, expect_refused, "{tag} CREATE BRANCH MCP isError: {b}");
+        // Direct-to-leader `POST /` (sent directly to the shard leader without coordinator rewrite).
+        let (st, b) =
+            cluster.propose_http_write("POST", "/", &w_hdrs, b"CREATE BRANCH alt_ch_dir");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH direct POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH direct POST /: {st} {b}");
+        }
+
+
+        // Case 3: CREATE MATERIALIZED VIEW across `/api/v1/query`, `POST /`, EXECUTE, ExecuteDdl, MCP.
+        let mv_sql = |name: &str| {
+            format!(
+                "CREATE MATERIALIZED VIEW {name} ENGINE = AggregatingMergeTree ORDER BY user_id AS SELECT user_id, count() AS n FROM spans GROUP BY user_id"
+            )
+        };
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, &mv_sql("mv_q"));
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV /api/v1/query: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV /api/v1/query: {st} {b}");
+        }
+        let (st, b) = http_req(
+            &cluster.coord_addr,
+            "POST",
+            "/",
+            &w_hdrs,
+            Some(mv_sql("mv_ch").as_bytes()),
+        )
+        .expect("POST / mv");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV POST /: {st} {b}");
+        }
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "EXECUTE p_mv");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV EXECUTE: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV EXECUTE: {st} {b}");
+        }
+        let (st, b) = cluster.propose_execute_ddl(&mv_sql("mv_ddl"), &caller_low);
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV ExecuteDdl: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV ExecuteDdl: {st} {b}");
+        }
+        let (st, is_err, b) = cluster.mcp_query(&w_hdrs, &mv_sql("mv_mcp"));
+        assert_eq!(st, 200, "{tag} CREATE MV MCP HTTP status: {st} {b}");
+        assert_eq!(is_err, expect_refused, "{tag} CREATE MV MCP isError: {b}");
+        let (st, b) = cluster.propose_http_write(
+            "POST",
+            "/",
+            &w_hdrs,
+            mv_sql("mv_ch_dir").as_bytes(),
+        );
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV direct POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV direct POST /: {st} {b}");
+        }
+
+
+        // Case 4: DELETE FROM t WHERE id IN (SELECT trace_id FROM spans) with X-TrajectDB-Branch: b1
+        // over HTTP, and `FROM spans BRANCH b1` over `POST /`, EXECUTE, ExecuteDdl, MCP.
+        let w_branch_hdrs = [("X-Api-Key", "k_w"), ("X-TrajectDB-Branch", "b1")];
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_branch_hdrs,
+            "DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)",
+        );
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 HTTP header: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 HTTP header: {st} {b}");
+        }
+        let del_br_sql = "DELETE FROM t WHERE id IN (SELECT trace_id FROM spans BRANCH b1)";
+        let (st, b) = http_req(
+            &cluster.coord_addr,
+            "POST",
+            "/",
+            &w_hdrs,
+            Some(del_br_sql.as_bytes()),
+        )
+        .expect("POST / del branch");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 POST / BRANCH b1: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 POST / BRANCH b1: {st} {b}");
+        }
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "EXECUTE p_del_br");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 EXECUTE BRANCH b1: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 EXECUTE BRANCH b1: {st} {b}");
+        }
+        let (st, b) = cluster.propose_execute_ddl(del_br_sql, &caller_low);
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 ExecuteDdl BRANCH b1: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 ExecuteDdl BRANCH b1: {st} {b}");
+        }
+        let (st, is_err, b) = cluster.mcp_query(&w_hdrs, del_br_sql);
+        assert_eq!(st, 200, "{tag} Case 4 MCP BRANCH b1 HTTP status: {st} {b}");
+        assert_eq!(is_err, expect_refused, "{tag} Case 4 MCP BRANCH b1 isError: {b}");
+        let (st, b) = cluster.propose_http_write("POST", "/", &w_hdrs, del_br_sql.as_bytes());
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 direct POST / BRANCH b1: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 direct POST / BRANCH b1: {st} {b}");
+        }
+
+
+        // Compare `t` directly across all 3 servers BEFORE any plain DELETEs run!
+        cluster.assert_healthy_no_stop(&format!("{tag}_after_case4_branch_deletes"));
+        let t_per_node: Vec<Vec<String>> = (0..3)
+            .map(|idx| {
+                query_sorted_rows(&cluster.http_addrs[idx], &admin_hdrs, "SELECT id FROM t ORDER BY id")
+            })
+            .collect();
+        assert!(
+            t_per_node.iter().all(|r| r == &t_per_node[0]),
+            "{tag}: `t` diverged right after branch-scoped DELETEs: {t_per_node:?}"
+        );
+        let expected_t_rows = if expect_refused { 2 } else { 1 };
+        assert_eq!(
+            t_per_node[0].len(),
+            expected_t_rows,
+            "{tag}: expected {expected_t_rows} row(s) in `t` right after branch-scoped DELETEs, got {:?}",
+            t_per_node[0]
+        );
+        assert_eq!(
+            t_per_node[0].iter().any(|r| r.contains(seed_tid)),
+            expect_refused,
+            "{tag}: seed row presence in `t` must match expect_refused={expect_refused}: {:?}",
+            t_per_node[0]
+        );
+
+        // Must pass before and after (on separate table `t_plain` so `t` stays untouched):
+        // EXECUTE with the header (prepared SQL has no BRANCH), plain ExecuteDdl, and plain MCP
+        // stay 200; MCP with X-TrajectDB-Branch through the coordinator forwards the header to
+        // `/api/v1/query` and matches `expect_refused`.
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_branch_hdrs, "EXECUTE p_del_plain");
+        assert_eq!(st, 200, "{tag} Case 4 header EXECUTE must stay 200: {st} {b}");
+        let (st, b) = cluster.propose_execute_ddl(
+            "DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
+            &caller_low,
+        );
+        assert_eq!(st, 200, "{tag} Case 4 plain ExecuteDdl must stay 200: {st} {b}");
+        let (st, is_err, b) = cluster.mcp_query(
+            &w_hdrs,
+            "DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
+        );
+        assert_eq!(st, 200, "{tag} Case 4 plain MCP HTTP status: {st} {b}");
+        assert!(!is_err, "{tag} Case 4 plain MCP must stay non-error: {b}");
+        let (st, is_err, b) = cluster.mcp_query(
+            &w_branch_hdrs,
+            "DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)",
+        );
+        assert_eq!(st, 200, "{tag} Case 4 header MCP HTTP status: {st} {b}");
+        assert_eq!(
+            is_err, expect_refused,
+            "{tag} Case 4 header MCP via coordinator isError: {b}"
+        );
+
+        // Extra statements: DIFF BRANCH main VS b1, PROVE TRACE, EXPLAIN CREATE BRANCH x, PROMOTE TO DATASET.
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "DIFF BRANCH main VS b1");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} DIFF BRANCH: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} DIFF BRANCH: {st} {b}");
+        }
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            &format!("PROVE TRACE '{seed_tid}'"),
+        );
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} PROVE TRACE: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} PROVE TRACE: {st} {b}");
+        }
+        let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "EXPLAIN CREATE BRANCH x");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} EXPLAIN CREATE BRANCH x: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} EXPLAIN CREATE BRANCH x: {st} {b}");
+        }
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_branch_hdrs,
+            "PROMOTE TO DATASET 'ds_pol' FROM TRACES",
+        );
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} PROMOTE TO DATASET with branch header: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} PROMOTE TO DATASET with branch header: {st} {b}");
+        }
+
+        // Verify zero stops and identical data across all 3 servers!
+        cluster.assert_healthy_no_stop(&format!("{tag}_after_ops"));
+
+        for query in [
+            "SHOW BRANCHES",
+            "SHOW VIEWS",
+            "SELECT id FROM t ORDER BY id",
+            "SELECT id FROM t_plain ORDER BY id",
+            "SELECT trace_id, action_type FROM computer_actions ORDER BY trace_id",
+            "SELECT signal_id FROM rl_signals ORDER BY signal_id",
+            "SELECT frame_id FROM sensor_frames ORDER BY frame_id",
+            "SELECT trace_id FROM media_assets ORDER BY trace_id",
+            "SELECT session_id FROM voice_sessions ORDER BY session_id",
+            "SELECT turn_id FROM voice_turns ORDER BY turn_id",
+            "SELECT track_id FROM media_tracks ORDER BY track_id",
+        ] {
+            let per_node: Vec<Vec<String>> = (0..3)
+                .map(|idx| {
+                    if query == "SHOW BRANCHES" {
+                        cluster.normalized_branches(idx, &admin_hdrs)
+                    } else if query == "SHOW VIEWS" {
+                        cluster.normalized_views(idx, &admin_hdrs)
+                    } else {
+                        query_sorted_rows(&cluster.http_addrs[idx], &admin_hdrs, query)
+                    }
+                })
+                .collect();
+            assert!(
+                per_node.iter().all(|r| r == &per_node[0]),
+                "{tag}: `{query}` diverged across replicas: {per_node:?}"
+            );
+            if expect_refused {
+                if query == "SHOW BRANCHES" {
+                    assert!(
+                        !per_node[0].iter().any(|r| r.contains("alt_")),
+                        "{tag}: refused alt_* branch stored: {:?}",
+                        per_node[0]
+                    );
+                } else if query == "SHOW VIEWS" {
+                    assert!(
+                        !per_node[0].iter().any(|r| r.contains("mv_")),
+                        "{tag}: refused mv_* view stored: {:?}",
+                        per_node[0]
+                    );
+                } else if query == "SELECT id FROM t ORDER BY id" {
+                    assert_eq!(
+                        per_node[0].len(),
+                        2,
+                        "{tag}: refused DELETEs must leave both rows in `t`: {:?}",
+                        per_node[0]
+                    );
+                } else if query == "SELECT id FROM t_plain ORDER BY id" {
+                    assert_eq!(
+                        per_node[0].len(),
+                        1,
+                        "{tag}: plain DELETEs must remove seed_tid from `t_plain`: {:?}",
+                        per_node[0]
+                    );
+                } else {
+                    assert!(
+                        per_node[0].is_empty(),
+                        "{tag}: refused REST row stored for `{query}`: {:?}",
+                        per_node[0]
+                    );
+                }
+            } else if query == "SHOW BRANCHES" {
+                for bn in [
+                    "alt_q",
+                    "alt_ch",
+                    "alt_ch_dir",
+                    "alt_exec",
+                    "alt_ddl",
+                    "alt_mcp",
+                ] {
+                    assert!(
+                        per_node[0].iter().any(|r| r.contains(bn)),
+                        "{tag}: expected branch {bn} everywhere: {:?}",
+                        per_node[0]
+                    );
+                }
+            } else if query == "SHOW VIEWS" {
+                for mvn in [
+                    "mv_q",
+                    "mv_ch",
+                    "mv_ch_dir",
+                    "mv_exec",
+                    "mv_ddl",
+                    "mv_mcp",
+                ] {
+                    assert!(
+                        per_node[0].iter().any(|r| r.contains(mvn)),
+                        "{tag}: expected MV {mvn} everywhere: {:?}",
+                        per_node[0]
+                    );
+                }
+            } else if query == "SELECT id FROM t ORDER BY id"
+                || query == "SELECT id FROM t_plain ORDER BY id"
+            {
+                assert_eq!(
+                    per_node[0].len(),
+                    1,
+                    "{tag}: allowed DELETEs must leave only keep_row in `{query}`: {:?}",
+                    per_node[0]
+                );
+            } else {
+                assert!(
+                    !per_node[0].is_empty(),
+                    "{tag}: expected REST row everywhere for `{query}`"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_12_policy_only_on_leader_failover_restart_migrations_and_redrop_oidc() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cluster = PolicyOnLeaderCluster::spawn("pol_edge");
+    let admin_auth = cluster.admin_auth();
+    let admin_hdrs = [("Authorization", admin_auth.as_str())];
+
+    let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "CREATE ROLE w WRITE API_KEY 'k_w'");
+    assert_eq!(st, 200, "CREATE ROLE w: {b}");
+    let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "GRANT ALL ON * TO w");
+    assert_eq!(st, 200, "GRANT ALL w: {b}");
+    let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "CREATE BRANCH b1");
+    assert_eq!(st, 200, "CREATE BRANCH b1: {b}");
+    let w_hdrs = [("X-Api-Key", "k_w")];
+
+    // 1. `w` owns `m` (`CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans BRANCH b1`).
+    //    Migrations `["DROP POLICY p", "REFRESH MATERIALIZED VIEW m"]` -> 200,
+    //    `["CREATE POLICY p ...", "REFRESH MATERIALIZED VIEW m"]` -> 403,
+    //    and `inverse_sqls: ["REFRESH MATERIALIZED VIEW m"]` with policy on leader only -> followers keep going.
+    let (st, b) = sql_exec(
+        &cluster.coord_addr,
+        &w_hdrs,
+        "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans BRANCH b1",
+    );
+    assert_eq!(st, 200, "w CREATE MATERIALIZED VIEW m failed: {b}");
+    let (st, b) = sql_exec(
+        &cluster.coord_addr,
+        &admin_hdrs,
+        "CREATE ROLE p_owner WRITE API_KEY 'k_powner'",
+    );
+    assert_eq!(st, 200, "CREATE ROLE p_owner: {b}");
+    let (st, b) = sql_exec(
+        &cluster.coord_addr,
+        &admin_hdrs,
+        "CREATE POLICY p ON spans FOR p_owner USING (tenant_id = 'acme')",
+    );
+    assert_eq!(st, 200, "CREATE POLICY p: {b}");
+
+    let mig_drop_refresh =
+        r#"{"version":"pol_m1","statements":["DROP POLICY p","REFRESH MATERIALIZED VIEW m"]}"#;
+    let (st, b) = http_req(
+        &cluster.coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &admin_hdrs,
+        Some(mig_drop_refresh.as_bytes()),
+    )
+    .expect("mig_drop_refresh");
+    assert_eq!(st, 200, "migration DROP POLICY + REFRESH expected 200, got {st}: {b}");
+    cluster.assert_healthy_no_stop("after_mig_drop_refresh");
+
+    let mig_create_refresh = r#"{"version":"pol_m2","statements":["CREATE POLICY p ON spans FOR p_owner USING (tenant_id = 'acme')","REFRESH MATERIALIZED VIEW m"]}"#;
+    let (st, b) = http_req(
+        &cluster.coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &admin_hdrs,
+        Some(mig_create_refresh.as_bytes()),
+    )
+    .expect("mig_create_refresh");
+    assert_eq!(st, 403, "migration CREATE POLICY + REFRESH expected 403, got {st}: {b}");
+    cluster.assert_healthy_no_stop("after_mig_create_refresh");
+
+    // Clean up durable `p`, then place an OIDC policy on the leader ONLY and verify via SHOW POLICIES.
+    let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "DROP POLICY p");
+    assert_eq!(st, 200, "DROP POLICY p failed: {st} {b}");
+    cluster.assert_healthy_no_stop("after_drop_policy_p");
+    let old_leader = cluster.leader_idx();
+    let followers = cluster.follower_indices();
+    let acme_auth = cluster.tenant_auth("acme@pol.local", "acme");
+    cluster.sign_in_read_on(old_leader, &acme_auth);
+    let leader_pols = query_sorted_rows(&cluster.http_addrs[old_leader], &admin_hdrs, "SHOW POLICIES");
+    assert_eq!(
+        leader_pols.len(),
+        1,
+        "leader must hold exactly 1 OIDC policy: {leader_pols:?}"
+    );
+    for &fi in &followers {
+        let f_pols = query_sorted_rows(&cluster.http_addrs[fi], &admin_hdrs, "SHOW POLICIES");
+        assert!(
+            f_pols.is_empty(),
+            "follower {fi} must hold 0 policies before failover test: {f_pols:?}"
+        );
+    }
+
+    // 2. Leader is lost after commit: take `f_down` offline before the refused write commits on
+    //    `old_leader` + `f_alive`, kill `old_leader` immediately so `f_down` NEVER hears from
+    //    `old_leader`, then bring `f_down` back while `old_leader` is STILL dead. Neither
+    //    `f_alive` nor `f_down` holds any policy or leader refusal record; `f_down` must apply
+    //    the entry solely from `any_policy: some_not_caller` without halting or snapshot copy!
+    let f_alive = followers[0];
+    let f_down = followers[1];
+    cluster.shards[f_down].kill_now();
+    let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "CREATE BRANCH alt_before_kill");
+    assert_eq!(st, 403, "refused CREATE BRANCH before leader kill: {st} {b}");
+    let refused_ci = raft_group_status_json(&cluster.raft_addrs[old_leader], 0)
+        .and_then(|v| v.get("commit_index").and_then(JsonValue::as_i64))
+        .expect("leader commit_index after refused CREATE BRANCH");
+    assert!(refused_ci > 0, "expected positive commit_index");
+
+    // Kill the old leader BEFORE bringing `f_down` back so `old_leader` can never send a
+    // shared refusal to `f_down`.
+    cluster.shards[old_leader].kill_now();
+    cluster.restart_shard(f_down);
+    let failover_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st_a = raft_group_status_json(&cluster.raft_addrs[f_alive], 0);
+        let st_d = raft_group_status_json(&cluster.raft_addrs[f_down], 0);
+        if let (Some(a), Some(d)) = (st_a.as_ref(), st_d.as_ref()) {
+            let has_leader = a.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                || d.get("role").and_then(JsonValue::as_str) == Some("LEADER");
+            let a_ok = a.get("last_applied").and_then(JsonValue::as_i64).unwrap_or(0) >= refused_ci;
+            let d_ok = d.get("last_applied").and_then(JsonValue::as_i64).unwrap_or(0) >= refused_ci;
+            if has_leader && a_ok && d_ok {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < failover_deadline,
+            "timed out waiting for f_alive({f_alive}) + f_down({f_down}) to elect leader and apply refused_ci={refused_ci}; st_a={st_a:?}, st_d={st_d:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    for (label, idx) in [("f_alive", f_alive), ("f_down", f_down)] {
+        let (rz, rz_body) =
+            http_req(&cluster.http_addrs[idx], "GET", "/readyz", &[], None).expect("readyz");
+        assert_eq!(
+            rz, 200,
+            "{label} halted (/readyz={rz}) applying refused entry with old_leader dead: {rz_body}"
+        );
+        let st = raft_group_status_json(&cluster.raft_addrs[idx], 0).expect("survivor status");
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "{label} has last_apply_error with old_leader dead: {}",
+            st.to_canonical_string()
+        );
+        assert_eq!(
+            st.get("snapshot_index").and_then(JsonValue::as_i64),
+            Some(0),
+            "{label} triggered snapshot copy applying refused entry with old_leader dead: {}",
+            st.to_canonical_string()
+        );
+    }
+
+    // Now also restart `old_leader` and verify all 3 servers are healthy at level 3.
+    cluster.restart_shard(old_leader);
+    cluster.wait_ready_l3();
+    cluster.assert_healthy_no_stop("after_leader_kill_and_follower_restart");
+
+    // Verify `alt_before_kill` is absent everywhere.
+    for addr in &cluster.http_addrs {
+        let rows = query_sorted_rows(addr, &admin_hdrs, "SHOW BRANCHES");
+        assert!(
+            !rows.iter().any(|r| r.contains("alt_before_kill")),
+            "refused branch must not exist after failover/restart: {rows:?}"
+        );
+    }
+
+    // 3. A customer whose policy an admin dropped signs in again and creates a branch,
+    //    by REST and MCP: 200 everywhere (together with level-3 OIDC role propagation).
+    let (cust_role, cust_pol) = expected_oidc_role_and_policy("writer", true, "tenant_id", "beta");
+    let beta_auth = cluster.tenant_auth("beta@pol.local", "beta");
+    let li = cluster.leader_idx();
+    cluster.sign_in_read_on(li, &beta_auth);
+    // Replicate one write so all replicas hold beta's role+policy, then admin drops beta's policy.
+    let (st, b) = http_req(
+        &cluster.coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", beta_auth.as_str())],
+        Some(br#"{"trace_id":"0000000000000000000000000000be01","span_id":"000000000000be01","name":"beta_seed","attributes":{"tenant_id":"beta"}}"#),
+    )
+    .expect("beta seed span");
+    assert!(st == 200 || st == 201, "beta seed span {st}: {b}");
+    let (st, b) = sql_exec(
+        &cluster.coord_addr,
+        &admin_hdrs,
+        &format!("DROP POLICY {cust_pol}"),
+    );
+    assert_eq!(st, 200, "DROP POLICY {cust_pol} failed: {b}");
+    cluster.assert_healthy_no_stop(&format!("after_drop_policy_{cust_role}"));
+
+    // Customer signs in again (on leader) and creates a branch by REST and by MCP -> 200 everywhere!
+    let li = cluster.leader_idx();
+    cluster.sign_in_read_on(li, &beta_auth);
+    let beta_hdrs = [("Authorization", beta_auth.as_str())];
+    let (st, b) = http_req(
+        &cluster.coord_addr,
+        "POST",
+        "/api/v1/branches",
+        &beta_hdrs,
+        Some(br#"{"name":"beta_rest_br"}"#),
+    )
+    .expect("beta REST create branch");
+    assert!(
+        st == 200 || st == 201,
+        "beta REST CREATE BRANCH after re-signin failed {st}: {b}"
+    );
+    let (st, is_err, b) = cluster.mcp_query(&beta_hdrs, "CREATE BRANCH beta_mcp_br");
+    assert_eq!(st, 200, "beta MCP CREATE BRANCH HTTP status: {st} {b}");
+    assert!(!is_err, "beta MCP CREATE BRANCH after re-signin must succeed: {b}");
+    cluster.assert_healthy_no_stop("after_beta_resignin_rest_and_mcp");
+
+    let branches_per_node: Vec<Vec<String>> = (0..3)
+        .map(|idx| cluster.normalized_branches(idx, &admin_hdrs))
+        .collect();
+    assert!(
+        branches_per_node.iter().all(|r| r == &branches_per_node[0]),
+        "branches diverged across replicas after beta re-signin: {branches_per_node:?}"
+    );
+    assert!(
+        branches_per_node[0].iter().any(|r| r.contains("beta_rest_br"))
+            && branches_per_node[0].iter().any(|r| r.contains("beta_mcp_br")),
+        "both beta branches must exist everywhere: {:?}",
+        branches_per_node[0]
+    );
+
+    // 4. Rollback `inverse_sqls: ["REFRESH MATERIALIZED VIEW m"]` with the policy on the leader
+    //    only (using a clean cluster with no durable policies on the two followers): the two
+    //    followers go on applying without stopping, as today (migrations carry no `any_policy`).
+    drop(cluster);
+    let rb_cluster = PolicyOnLeaderCluster::spawn("pol_rb");
+    let rb_admin_auth = rb_cluster.admin_auth();
+    let rb_admin_hdrs = [("Authorization", rb_admin_auth.as_str())];
+    let (st, b) = sql_exec(&rb_cluster.coord_addr, &rb_admin_hdrs, "CREATE ROLE w WRITE API_KEY 'k_w'");
+    assert_eq!(st, 200, "rb CREATE ROLE w: {b}");
+    let (st, b) = sql_exec(&rb_cluster.coord_addr, &rb_admin_hdrs, "GRANT ALL ON * TO w");
+    assert_eq!(st, 200, "rb GRANT ALL w: {b}");
+    let (st, b) = sql_exec(&rb_cluster.coord_addr, &rb_admin_hdrs, "CREATE BRANCH b1");
+    assert_eq!(st, 200, "rb CREATE BRANCH b1: {b}");
+    let (st, b) = sql_exec(
+        &rb_cluster.coord_addr,
+        &w_hdrs,
+        "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans BRANCH b1",
+    );
+    assert_eq!(st, 200, "rb CREATE MV m: {b}");
+    let (st, b) = http_req(
+        &rb_cluster.coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &rb_admin_hdrs,
+        Some(br#"{"version":"pol_rb_v1","statements":["SELECT 1"]}"#),
+    )
+    .expect("rb record v1");
+    assert_eq!(st, 200, "rb record v1: {b}");
+    rb_cluster.assert_healthy_no_stop("rb_before_leader_policy");
+
+    let rb_li = rb_cluster.leader_idx();
+    let rb_followers = rb_cluster.follower_indices();
+    let rb_acme_auth = rb_cluster.tenant_auth("acme@pol.local", "acme");
+    rb_cluster.sign_in_read_on(rb_li, &rb_acme_auth);
+    let ci_before_rb = max_raft_commit_index(&rb_cluster.raft_addrs, 0);
+
+    let rollback_body = r#"{"version":"pol_rb_v1","inverse_sqls":["REFRESH MATERIALIZED VIEW m"]}"#;
+    // The rollback may halt the leader (500 permission_denied on inverse) and time out the HTTP
+    // call, while committing the entry to the log; the two followers (without the policy) must
+    // apply the entry and keep going without stopping!
+    let _ = http_req(
+        &rb_cluster.coord_addr,
+        "POST",
+        "/api/v1/admin/migrations/rollback",
+        &rb_admin_hdrs,
+        Some(rollback_body.as_bytes()),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "both followers applied the rollback entry without stopping",
+        || {
+            rb_followers.iter().all(|&fi| {
+                let Some(st) = raft_group_status_json(&rb_cluster.raft_addrs[fi], 0) else {
+                    return false;
+                };
+                let applied = st.get("last_applied").and_then(JsonValue::as_i64).unwrap_or(0) as u64;
+                applied > ci_before_rb
+            })
+        },
+    );
+    for &fi in &rb_followers {
+        let (rz, rz_body) = http_req(&rb_cluster.http_addrs[fi], "GET", "/readyz", &[], None)
+            .expect("follower readyz");
+        assert_eq!(rz, 200, "follower {fi} must keep going on rollback refresh: {rz_body}");
+        let st = raft_group_status_json(&rb_cluster.raft_addrs[fi], 0).expect("follower status");
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "follower {fi} must have no apply error: {}",
+            st.to_canonical_string()
+        );
+        assert_eq!(
+            st.get("apply_error_count").and_then(JsonValue::as_i64),
+            Some(0),
+            "follower {fi} must have zero apply errors: {}",
+            st.to_canonical_string()
+        );
+    }
+}
+
+#[test]
+fn test_11_create_role_over_signin_role_level3_lockout_and_regrant() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tdb_create_role_over_signin_l3");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let oidc_secret = "tdb-create-role-l3-hs256-secret-32b!";
+    let oidc_issuer = "https://idp.cr-l3.local";
+    let oidc_aud = "trajectdb-cr-l3";
+    let oidc_flags = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+        "--oidc-tenant-column",
+        "tenant_id",
+    ];
+
+    let spawn_shard = |idx: usize| -> ChildGuard {
+        let nid = idx + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "100",
+                "--multi-raft-election-timeout-ms",
+                "1000",
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC shard");
+        ChildGuard(Some(child))
+    };
+
+    let shards: Vec<ChildGuard> = (0..3).map(spawn_shard).collect();
+    let coord = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC coordinator"),
+    ));
+
+    wait_until(Duration::from_secs(15), "3 OIDC replicas + coordinator healthy", || {
+        http_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+            && http_req(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(
+        Duration::from_secs(15),
+        "leader elected and all 3 replicas at apply level 3",
+        || {
+            let mut has_leader = false;
+            for ra in &raft_addrs {
+                let Some(st) = raft_group_status_json(ra, 0) else {
+                    return false;
+                };
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                    && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                {
+                    has_leader = true;
+                }
+                if st.get("apply_level").and_then(JsonValue::as_i64) != Some(3) {
+                    return false;
+                }
+            }
+            has_leader
+        },
+    );
+
+    let admin_jwt = build_hs256_tenant_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "admin@cr-l3.local",
+        &["platform_admin"],
+        None,
+    );
+    let admin_auth = format!("Bearer {admin_jwt}");
+    let admin_hdrs = [("Authorization", admin_auth.as_str())];
+
+    let tenant_auth = |tenant: &str| -> String {
+        format!(
+            "Bearer {}",
+            build_hs256_tenant_jwt(
+                oidc_secret,
+                oidc_issuer,
+                oidc_aud,
+                &format!("{tenant}@cr-l3.local"),
+                &["writer"],
+                Some(tenant),
+            )
+        )
+    };
+
+    let current_leader_idx = || -> (usize, u64) {
+        let mut found = None;
+        wait_until(Duration::from_secs(10), "leader known", || {
+            found = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                let st = raft_group_status_json(ra, 0)?;
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER") {
+                    let term = st.get("current_term").and_then(JsonValue::as_i64)? as u64;
+                    Some((i, term))
+                } else {
+                    None
+                }
+            });
+            found.is_some()
+        });
+        found.expect("leader")
+    };
+
+    let transfer_lead_to = |target_idx: usize| {
+        wait_until(
+            Duration::from_secs(15),
+            "target replica becomes leader",
+            || {
+                if let Some(st) = raft_group_status_json(&raft_addrs[target_idx], 0)
+                    && st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                {
+                    return true;
+                }
+                if let Some((cur_idx, cur_term)) = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                    let st = raft_group_status_json(ra, 0)?;
+                    if st.get("role").and_then(JsonValue::as_str) == Some("LEADER") {
+                        let term = st.get("current_term").and_then(JsonValue::as_i64)? as u64;
+                        Some((i, term))
+                    } else {
+                        None
+                    }
+                }) {
+                    let body = format!(
+                        r#"{{"term":{},"from_leader_id":{},"target_node_id":{}}}"#,
+                        cur_term,
+                        cur_idx + 1,
+                        target_idx + 1
+                    );
+                    let _ = http_req(
+                        &raft_addrs[target_idx],
+                        "POST",
+                        "/raft/group/0/timeout_now",
+                        &[("Content-Type", "application/json")],
+                        Some(body.as_bytes()),
+                    );
+                }
+                false
+            },
+        );
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+    };
+
+    let assert_roles_equal_and_healthy = |label: &str| {
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+        for (i, (ha, ra)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+            let (rz, rz_body) = http_req(ha, "GET", "/readyz", &[], None).expect("readyz");
+            assert_eq!(rz, 200, "{label}: replica {i} halted (/readyz={rz}): {rz_body}");
+            let st = raft_group_status_json(ra, 0).expect("status");
+            assert!(
+                st.get("last_apply_error").is_none(),
+                "{label}: replica {i} has last_apply_error: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("apply_error_count").and_then(JsonValue::as_i64),
+                Some(0),
+                "{label}: replica {i} apply_error_count != 0: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("apply_level").and_then(JsonValue::as_i64),
+                Some(3),
+                "{label}: replica {i} must stay at level 3"
+            );
+        }
+        let roles_per_node: Vec<Vec<String>> = http_addrs
+            .iter()
+            .map(|addr| query_sorted_rows(addr, &admin_hdrs, "SHOW ROLES"))
+            .collect();
+        assert!(
+            roles_per_node.iter().all(|r| r == &roles_per_node[0]),
+            "{label}: SHOW ROLES diverged across replicas: {roles_per_node:?}"
+        );
+    };
+
+    // Cover all four initial placements of the sign-in role: B only, A only, both, nowhere.
+    let placements: [(&str, &str, bool, bool, u32); 4] = [
+        ("b_only", "lock_b", false, true, 1),
+        ("a_only", "lock_a", true, false, 2),
+        ("both_ab", "lock_both", true, true, 3),
+        ("nowhere", "lock_none", false, false, 4),
+    ];
+
+    for (label, tenant, seed_a, seed_b, seq) in placements {
+        let (a_idx, _) = current_leader_idx();
+        let b_idx = (a_idx + 1) % 3;
+        let auth = tenant_auth(tenant);
+        let (role_name, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", tenant);
+
+        if seed_a {
+            let (st, body) = sql_exec(
+                &http_addrs[a_idx],
+                &[("Authorization", auth.as_str())],
+                "SELECT count(*) FROM spans",
+            );
+            assert_eq!(st, 200, "{label}: initial read on A failed: {body}");
+        }
+        if seed_b {
+            let (st, body) = sql_exec(
+                &http_addrs[b_idx],
+                &[("Authorization", auth.as_str())],
+                "SELECT count(*) FROM spans",
+            );
+            assert_eq!(st, 200, "{label}: initial read on B failed: {body}");
+        }
+
+        // Admin runs CREATE ROLE <role> without grants.
+        let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {role_name}"));
+        assert_eq!(st, 200, "{label}: CREATE ROLE failed: {body}");
+        assert_roles_equal_and_healthy(&format!("{label}_after_create"));
+
+        // Read and span get 403 on every node while A leads.
+        for (i, ha) in http_addrs.iter().enumerate() {
+            let (st, body) = sql_exec(
+                ha,
+                &[("Authorization", auth.as_str())],
+                "SELECT count(*) FROM spans",
+            );
+            assert_eq!(st, 403, "{label}: read on replica {i} must be 403, got {st}: {body}");
+        }
+        let denied_span = format!(
+            r#"{{"trace_id":"0000000000000000000000000000d{seq:03x}","span_id":"000000000000d{seq:03x}","name":"denied_{label}","attributes":{{"tenant_id":"{tenant}"}}}}"#
+        );
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", auth.as_str())],
+            Some(denied_span.as_bytes()),
+        )
+        .expect("denied span under A");
+        assert_eq!(st, 403, "{label}: span while A leads must be 403, got {st}: {body}");
+
+        // Move leadership to B and verify read and span still get 403 and nobody stops.
+        transfer_lead_to(b_idx);
+        let (st, body) = sql_exec(
+            &http_addrs[b_idx],
+            &[("Authorization", auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(st, 403, "{label}: read when B leads must be 403, got {st}: {body}");
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", auth.as_str())],
+            Some(denied_span.as_bytes()),
+        )
+        .expect("denied span under B");
+        assert_eq!(st, 403, "{label}: span when B leads must be 403, got {st}: {body}");
+        assert_roles_equal_and_healthy(&format!("{label}_when_b_leads"));
+
+        // Re-grant INSERT ON spans -> span is stored everywhere.
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &admin_hdrs,
+            &format!("GRANT INSERT ON spans TO {role_name}"),
+        );
+        assert_eq!(st, 200, "{label}: GRANT INSERT ON spans failed: {body}");
+        assert_roles_equal_and_healthy(&format!("{label}_after_grant"));
+
+        let trace_hex = format!("0000000000000000000000000000a{seq:03x}");
+        let span_hex = format!("000000000000a{seq:03x}");
+        let ok_span = format!(
+            r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"ok_{label}","attributes":{{"tenant_id":"{tenant}"}}}}"#
+        );
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", auth.as_str())],
+            Some(ok_span.as_bytes()),
+        )
+        .expect("allowed span after grant");
+        assert!(
+            st == 200 || st == 201,
+            "{label}: span after GRANT INSERT ON spans failed HTTP {st}: {body}"
+        );
+        assert_roles_equal_and_healthy(&format!("{label}_after_span"));
+
+        for (i, ha) in http_addrs.iter().enumerate() {
+            let rows = query_sorted_rows(
+                ha,
+                &admin_hdrs,
+                &format!("SELECT name FROM spans WHERE trace_id = '{trace_hex}'"),
+            );
+            assert_eq!(
+                rows,
+                vec![format!(r#"{{"name":"ok_{label}"}}"#)],
+                "{label}: span missing on replica {i}: {rows:?}"
+            );
+        }
+    }
+
+    drop(coord);
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tdb_create_role_over_signin_l2_step5");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    // Pre-seed all 3 shard directories at apply level 2 so TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1
+    // holds the cluster at level 2.
+    for nid in 1..=3 {
+        let shard0 = dir.join(format!("s{nid}")).join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard0).expect("create shard_0 dir");
+        fs::write(
+            shard0.join("apply_level.state"),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .expect("write apply_level.state = 2");
+    }
+
+    let oidc_secret = "tdb-create-role-l2-hs256-secret-32b!";
+    let oidc_issuer = "https://idp.cr-l2.local";
+    let oidc_aud = "trajectdb-cr-l2";
+    let oidc_flags = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+        "--oidc-tenant-column",
+        "tenant_id",
+    ];
+
+    let spawn_shard = |idx: usize, preserve_downgrade: bool| -> ChildGuard {
+        let nid = idx + 1;
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "serve",
+            "--data",
+            dir.join(format!("s{nid}")).to_str().unwrap(),
+            "--bind",
+            &http_addrs[idx],
+            "--workers",
+            "4",
+            "--drain-secs",
+            "0",
+            "--scrub-interval-secs",
+            "0",
+            "--wal-fsync-every",
+            "1",
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            &nid.to_string(),
+            "--multi-raft-bind",
+            &raft_addrs[idx],
+            "--multi-raft-peers",
+            &peers_spec,
+            "--multi-raft-heartbeat-ms",
+            "100",
+            "--multi-raft-election-timeout-ms",
+            "1000",
+        ])
+        .args(oidc_flags)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if preserve_downgrade {
+            cmd.env("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE", "1");
+        } else {
+            cmd.env_remove("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE");
+        }
+        ChildGuard(Some(cmd.spawn().expect("spawn OIDC shard")))
+    };
+
+    let mut shards: Vec<ChildGuard> = (0..3).map(|i| spawn_shard(i, true)).collect();
+    let coord = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC coordinator"),
+    ));
+
+    let wait_cluster_at_level = |want_level: i64| {
+        wait_until(Duration::from_secs(15), "3 OIDC replicas + coordinator healthy", || {
+            http_addrs
+                .iter()
+                .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+                && http_req(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+        wait_until(Duration::from_secs(15), "leader elected at expected apply level", || {
+            let mut has_leader = false;
+            for ra in &raft_addrs {
+                let Some(st) = raft_group_status_json(ra, 0) else {
+                    return false;
+                };
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                    && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                {
+                    has_leader = true;
+                }
+                if st.get("apply_level").and_then(JsonValue::as_i64) != Some(want_level) {
+                    return false;
+                }
+            }
+            has_leader
+        });
+    };
+    wait_cluster_at_level(2);
+
+    let admin_jwt = build_hs256_tenant_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "admin@cr-l2.local",
+        &["platform_admin"],
+        None,
+    );
+    let admin_auth = format!("Bearer {admin_jwt}");
+    let admin_hdrs = [("Authorization", admin_auth.as_str())];
+
+    let tenant_auth = |tenant: &str| -> String {
+        format!(
+            "Bearer {}",
+            build_hs256_tenant_jwt(
+                oidc_secret,
+                oidc_issuer,
+                oidc_aud,
+                &format!("{tenant}@cr-l2.local"),
+                &["writer"],
+                Some(tenant),
+            )
+        )
+    };
+
+    let current_leader_idx = || -> usize {
+        let mut found = None;
+        wait_until(Duration::from_secs(10), "leader known", || {
+            found = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                let st = raft_group_status_json(ra, 0)?;
+                (st.get("role").and_then(JsonValue::as_str) == Some("LEADER")).then_some(i)
+            });
+            found.is_some()
+        });
+        found.expect("leader")
+    };
+
+    let transfer_lead_to = |target_idx: usize| {
+        wait_until(
+            Duration::from_secs(15),
+            "target replica becomes leader",
+            || {
+                if let Some(st) = raft_group_status_json(&raft_addrs[target_idx], 0)
+                    && st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                {
+                    return true;
+                }
+                if let Some((cur_idx, cur_term)) = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                    let st = raft_group_status_json(ra, 0)?;
+                    if st.get("role").and_then(JsonValue::as_str) == Some("LEADER") {
+                        let term = st.get("current_term").and_then(JsonValue::as_i64)? as u64;
+                        Some((i, term))
+                    } else {
+                        None
+                    }
+                }) {
+                    let body = format!(
+                        r#"{{"term":{},"from_leader_id":{},"target_node_id":{}}}"#,
+                        cur_term,
+                        cur_idx + 1,
+                        target_idx + 1
+                    );
+                    let _ = http_req(
+                        &raft_addrs[target_idx],
+                        "POST",
+                        "/raft/group/0/timeout_now",
+                        &[("Content-Type", "application/json")],
+                        Some(body.as_bytes()),
+                    );
+                }
+                false
+            },
+        );
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+    };
+
+    let assert_roles_equal_and_not_halted = |label: &str, want_level: i64| {
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+        for (i, (ha, ra)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+            let (rz, rz_body) = http_req(ha, "GET", "/readyz", &[], None).expect("readyz");
+            assert_eq!(rz, 200, "{label}: replica {i} halted (/readyz={rz}): {rz_body}");
+            let st = raft_group_status_json(ra, 0).expect("status");
+            assert!(
+                st.get("last_apply_error").is_none(),
+                "{label}: replica {i} halted with last_apply_error: {}",
+                st.to_canonical_string()
+            );
+            assert_eq!(
+                st.get("apply_level").and_then(JsonValue::as_i64),
+                Some(want_level),
+                "{label}: replica {i} unexpected apply_level"
+            );
+        }
+        let roles_per_node: Vec<Vec<String>> = http_addrs
+            .iter()
+            .map(|addr| query_sorted_rows(addr, &admin_hdrs, "SHOW ROLES"))
+            .collect();
+        assert!(
+            roles_per_node.iter().all(|r| r == &roles_per_node[0]),
+            "{label}: SHOW ROLES diverged across replicas: {roles_per_node:?}"
+        );
+    };
+
+    // Case 1 (Level 2, role on B only): step 1 (`CREATE ROLE`, then `REVOKE ALL ON *`),
+    // then acme reads on B -> 403, SHOW ROLES equal, nobody stops.
+    let a_idx = current_leader_idx();
+    let b_idx = (a_idx + 1) % 3;
+    let c_idx = (a_idx + 2) % 3;
+    let acme_auth = tenant_auth("acme");
+    let (acme_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "acme");
+
+    let (st, body) = sql_exec(
+        &http_addrs[b_idx],
+        &[("Authorization", acme_auth.as_str())],
+        "SELECT count(*) FROM spans",
+    );
+    assert_eq!(st, 200, "level-2 acme initial read on B failed: {body}");
+
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {acme_role}"));
+    assert_eq!(st, 200, "level-2 CREATE ROLE acme failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("REVOKE ALL ON * FROM {acme_role}"),
+    );
+    assert_eq!(st, 200, "level-2 REVOKE ALL ON * acme failed: {body}");
+    assert_roles_equal_and_not_halted("l2_step1_acme", 2);
+
+    for attempt in 1..=2 {
+        let (st, body) = sql_exec(
+            &http_addrs[b_idx],
+            &[("Authorization", acme_auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(
+            st, 403,
+            "level-2 acme read #{attempt} on B must be 403 after step 1, got {st}: {body}"
+        );
+    }
+
+    // Case 2: Produce `SqlManaged` on A and C, `OidcScoped` on B, all with `GRANT INSERT ON spans`,
+    // for two tenants (`mixed` for solo `CREATE ROLE` with A leading then B leading, and `mixed_step5`
+    // for Step 5 recovery).
+    let mixed_auth = tenant_auth("mixed");
+    let (mixed_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "mixed");
+    let step5_auth = tenant_auth("mixed_step5");
+    let (step5_role, _) =
+        expected_oidc_role_and_policy("writer", true, "tenant_id", "mixed_step5");
+
+    for (label, auth, role_name) in [
+        ("mixed", &mixed_auth, &mixed_role),
+        ("mixed_step5", &step5_auth, &step5_role),
+    ] {
+        let (st, body) = sql_exec(
+            &http_addrs[b_idx],
+            &[("Authorization", auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(st, 200, "level-2 {label} initial read on B failed: {body}");
+
+        let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {role_name}"));
+        assert_eq!(st, 200, "level-2 CREATE ROLE {label} failed: {body}");
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &admin_hdrs,
+            &format!("REVOKE ALL ON * FROM {role_name}"),
+        );
+        assert_eq!(st, 200, "level-2 REVOKE ALL ON * {label} failed: {body}");
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &admin_hdrs,
+            &format!("GRANT INSERT ON spans TO {role_name}"),
+        );
+        assert_eq!(st, 200, "level-2 GRANT INSERT ON spans {label} failed: {body}");
+    }
+    assert_roles_equal_and_not_halted("l2_mixed_pre_upgrade", 2);
+
+    // Stop shards, verify exact mixed origins (`SqlManaged` on A & C, `OidcScoped` on B, all with
+    // `GRANT INSERT ON spans`), then restart without TRAJECTDB_RAFT_PRESERVE_DOWNGRADE to adopt level 3.
+    for s in &mut shards {
+        s.kill_now();
+    }
+    shards.clear();
+
+    for (idx, want_origin) in [
+        (a_idx, trajectdb::security::RoleOrigin::SqlManaged),
+        (b_idx, trajectdb::security::RoleOrigin::OidcScoped),
+        (c_idx, trajectdb::security::RoleOrigin::SqlManaged),
+    ] {
+        let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(
+            dir.join(format!("s{}", idx + 1)),
+        ))
+        .expect("open stopped shard DB to verify mixed role origins");
+        let roles = db.list_roles_with_origin().expect("list roles");
+        for role_name in [&mixed_role, &step5_role] {
+            let (role, origin) = roles
+                .iter()
+                .find(|(r, _)| r.role_name.eq_ignore_ascii_case(role_name))
+                .expect("mixed role must exist");
+            assert_eq!(*origin, want_origin, "replica {idx} role {role_name} origin mismatch");
+            assert!(
+                role.allows_write("spans"),
+                "replica {idx} role {role_name} must have GRANT INSERT ON spans"
+            );
+        }
+        drop(db);
+    }
+
+    shards = (0..3).map(|i| spawn_shard(i, false)).collect();
+    wait_cluster_at_level(3);
+
+    // Case 2a (Level 3, mixed state, A leads): ONLY `CREATE ROLE <mixed_role>` is refused before
+    // append, nothing changes anywhere, SHOW ROLES stays equal, /readyz stays 200, and a span of
+    // customer `mixed` is accepted alike whichever replica leads.
+    transfer_lead_to(a_idx);
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {mixed_role}"));
+    assert_eq!(
+        st, 400,
+        "A leads solo CREATE ROLE mixed must be refused with 400, got {st}: {body}"
+    );
+    assert!(
+        body.contains("already exists"),
+        "A leads solo CREATE ROLE mixed must say already exists: {body}"
+    );
+    assert_roles_equal_and_not_halted("l3_mixed_a_leads_refused", 3);
+
+    for (seq, leader_idx) in [a_idx, b_idx, c_idx].into_iter().enumerate() {
+        transfer_lead_to(leader_idx);
+        let trace_hex = format!("0000000000000000000000000000a0{seq:02x}");
+        let span_hex = format!("000000000000a0{seq:02x}");
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", mixed_auth.as_str())],
+            Some(
+                format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"mixed_kept_{seq}","attributes":{{"tenant_id":"mixed"}}}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .expect("mixed span after A-led refusal");
+        assert!(
+            st == 200 || st == 201,
+            "mixed span with leader={leader_idx} after A-led refusal must succeed, got HTTP {st}: {body}"
+        );
+        assert_roles_equal_and_not_halted(&format!("l3_mixed_kept_leader_{leader_idx}"), 3);
+        for (i, ha) in http_addrs.iter().enumerate() {
+            let rows = query_sorted_rows(
+                ha,
+                &admin_hdrs,
+                &format!("SELECT name FROM spans WHERE trace_id = '{trace_hex}'"),
+            );
+            assert_eq!(
+                rows,
+                vec![format!(r#"{{"name":"mixed_kept_{seq}"}}"#)],
+                "kept span missing on replica {i} (leader={leader_idx}): {rows:?}"
+            );
+        }
+    }
+
+    // Case 2b (Level 3, mixed state, B leads): ONLY `CREATE ROLE <mixed_role>` carries the leader's
+    // OidcScoped role, succeeds (200), empties `mixed` on all 3 replicas alike, keeps SHOW ROLES
+    // equal and /readyz 200, and a span of customer `mixed` is refused with 403 on all 3 alike.
+    transfer_lead_to(b_idx);
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {mixed_role}"));
+    assert_eq!(
+        st, 200,
+        "B leads solo CREATE ROLE mixed must succeed, got {st}: {body}"
+    );
+    assert_roles_equal_and_not_halted("l3_mixed_b_leads_emptied", 3);
+
+    for (seq, leader_idx) in [b_idx, a_idx, c_idx].into_iter().enumerate() {
+        transfer_lead_to(leader_idx);
+        let trace_hex = format!("0000000000000000000000000000b0{seq:02x}");
+        let span_hex = format!("000000000000b0{seq:02x}");
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", mixed_auth.as_str())],
+            Some(
+                format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"mixed_denied_{seq}","attributes":{{"tenant_id":"mixed"}}}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .expect("mixed span after B-led CREATE ROLE");
+        assert_eq!(
+            st, 403,
+            "mixed span with leader={leader_idx} after B-led CREATE ROLE must be refused with 403, got HTTP {st}: {body}"
+        );
+        let (rst, rbody) = sql_exec(
+            &http_addrs[leader_idx],
+            &[("Authorization", mixed_auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(
+            rst, 403,
+            "mixed read on replica {leader_idx} after B-led CREATE ROLE must be 403, got {rst}: {rbody}"
+        );
+        assert_roles_equal_and_not_halted(&format!("l3_mixed_denied_leader_{leader_idx}"), 3);
+    }
+
+    // Step 5 at level 3 on `mixed_step5`: DROP ROLE, CREATE ROLE, GRANT INSERT ON spans.
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("DROP ROLE {step5_role}"));
+    assert_eq!(st, 200, "step 5 DROP ROLE mixed_step5 failed: {body}");
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {step5_role}"));
+    assert_eq!(st, 200, "step 5 CREATE ROLE mixed_step5 failed: {body}");
+    let (st, body) = sql_exec(
+        &coord_addr,
+        &admin_hdrs,
+        &format!("GRANT INSERT ON spans TO {step5_role}"),
+    );
+    assert_eq!(st, 200, "step 5 GRANT INSERT ON spans mixed_step5 failed: {body}");
+    assert_roles_equal_and_not_halted("l3_after_step5", 3);
+
+    let mixed_trace = "000000000000000000000000000057e5";
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[("Authorization", step5_auth.as_str())],
+        Some(
+            format!(
+                r#"{{"trace_id":"{mixed_trace}","span_id":"00000000000057e5","name":"step5_ok","attributes":{{"tenant_id":"mixed_step5"}}}}"#
+            )
+            .as_bytes(),
+        ),
+    )
+    .expect("mixed_step5 span after step 5");
+    assert!(
+        st == 200 || st == 201,
+        "mixed_step5 span after step 5 failed HTTP {st}: {body}"
+    );
+    assert_roles_equal_and_not_halted("l3_after_step5_span", 3);
+
+    for (i, ha) in http_addrs.iter().enumerate() {
+        let rows = query_sorted_rows(
+            ha,
+            &admin_hdrs,
+            &format!("SELECT name FROM spans WHERE trace_id = '{mixed_trace}'"),
+        );
+        assert_eq!(
+            rows,
+            vec![r#"{"name":"step5_ok"}"#.to_string()],
+            "step 5 span missing on replica {i}: {rows:?}"
+        );
+    }
+
+    drop(coord);
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// E2E test for leader pre-append query trial at apply level 2:
+/// three `trajectdb serve` replicas pinned at apply level 2 with `--max-query-memory-mb 1` behind
+/// a `trajectdb coordinator`. A heavy replicated `DELETE` whose subquery exceeds 1 MiB is refused
+/// by the shard leader before appending to the Raft log (coordinator returns HTTP 429), all three
+/// servers stay ready (`/readyz` 200, zero apply errors), and a subsequent `INSERT` applies across
+/// all three replicas.
+#[test]
+fn e2e_leader_trial_refuses_heavy_delete_at_level_2_and_servers_stay_ready() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("leader_trial_l2");
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    // Pre-pin every server's shard 0 to apply level 2 and keep it there via
+    // `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1`.
+    let mut shards: Vec<ChildGuard> = Vec::with_capacity(3);
+    for idx in 0..3usize {
+        let nid = idx + 1;
+        let data_dir = dir.join(format!("s{nid}"));
+        let shard_dir = data_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).expect("create shard_0 dir");
+        fs::write(
+            shard_dir.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .expect("write level 2 apply_level.state");
+        let child = Command::new(bin)
+            .env("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE", "1")
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--max-query-memory-mb",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "100",
+                "--multi-raft-election-timeout-ms",
+                "1000",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn level-2 shard");
+        shards.push(ChildGuard::new(child));
+    }
+
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+
+    // Wait for coordinator and all 3 servers to be ready at apply level 2 with an elected leader.
+    wait_until(
+        Duration::from_secs(20),
+        "3 servers ready at apply level 2 with elected leader",
+        || {
+            if http_req(&coord_addr, "GET", "/readyz", &[], None)
+                .ok().map(|(st, _)| st)
+                != Some(200)
+            {
+                return false;
+            }
+            let mut has_leader = false;
+            for idx in 0..3usize {
+                if http_req(&http_addrs[idx], "GET", "/readyz", &[], None)
+                    .ok().map(|(st, _)| st)
+                    != Some(200)
+                {
+                    return false;
+                }
+                let Some(st) = raft_group_status_json(&raft_addrs[idx], 0) else {
+                    return false;
+                };
+                if st.get("apply_level").and_then(JsonValue::as_i64) != Some(2) {
+                    return false;
+                }
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                    && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                {
+                    has_leader = true;
+                }
+            }
+            has_leader
+        },
+    );
+
+    // Create target table and seed a row via coordinator.
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "CREATE TABLE t_lt (trace_id String) ENGINE = MergeTree ORDER BY trace_id",
+    );
+    assert_eq!(st, 200, "CREATE TABLE t_lt: {b}");
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "INSERT INTO t_lt (trace_id) VALUES ('keep_row')",
+    );
+    assert_eq!(st, 200, "initial INSERT: {b}");
+
+    // Ingest 4,500 spans with model = 'x' (4,500 * 256B = 1.15 MiB > 1 MiB limit), each its own trace.
+    const TOTAL_SPANS: usize = 4_500;
+    const BATCH: usize = 500;
+    for batch_start in (0..TOTAL_SPANS).step_by(BATCH) {
+        let mut items = Vec::with_capacity(BATCH);
+        for i in batch_start..(batch_start + BATCH).min(TOTAL_SPANS) {
+            let tid = format!("aa0000000000000000000000{:08x}", i + 1);
+            let sid = format!("{:016x}", i + 1);
+            let start_ns = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000;
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String(sid));
+            m.insert("name".into(), JsonValue::String(format!("sp_{i}")));
+            m.insert("model".into(), JsonValue::String("x".into()));
+            m.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
+            m.insert("end_ns".into(), JsonValue::Int((start_ns + 500) as i64));
+            items.push(JsonValue::Object(m));
+        }
+        let body = JsonValue::Array(items).to_canonical_string();
+        let (st, resp) = http_req(&coord_addr, "POST", "/api/v1/spans", &[], Some(body.as_bytes()))
+            .expect("POST /api/v1/spans");
+        assert!(st == 200 || st == 201, "span ingest batch {batch_start}: HTTP {st}: {resp}");
+    }
+
+    // Flush every replica so spans are flushed to columnar segments.
+    for addr in &http_addrs {
+        let (st, resp) = http_req(addr, "POST", "/api/v1/admin/flush", &[], None)
+            .expect("flush replica");
+        assert_eq!(st, 200, "flush {addr}: {resp}");
+    }
+
+    // Wait for all 3 replicas to apply the latest commit index.
+    let target_ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_until(Duration::from_secs(15), "all 3 replicas caught up before heavy DELETE", || {
+        raft_addrs.iter().all(|a| {
+            raft_group_status_json(a, 0)
+                .and_then(|st| st.get("last_applied").and_then(JsonValue::as_i64))
+                .unwrap_or(0) as u64
+                >= target_ci
+        })
+    });
+
+    // Issue the heavy replicated DELETE through the coordinator: must be refused with HTTP 429
+    // before anything is written to the Raft log.
+    let (st_del, body_del) = sql_exec(
+        &coord_addr,
+        &[],
+        "DELETE FROM t_lt WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')",
+    );
+    assert_eq!(
+        st_del, 429,
+        "coordinator must answer HTTP 429 on leader-trial refusal: {body_del}"
+    );
+    assert!(
+        body_del.contains("refused before the log, this attempt wrote nothing on this shard:"),
+        "expected leader-trial refusal text in 429 body: {body_del}"
+    );
+
+    // Subsequent INSERT succeeds and replicates to all 3 replicas.
+    let (st_ins, body_ins) = sql_exec(
+        &coord_addr,
+        &[],
+        "INSERT INTO t_lt (trace_id) VALUES ('after_refusal')",
+    );
+    assert_eq!(st_ins, 200, "INSERT after refusal must succeed: {body_ins}");
+
+    let post_ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_until(Duration::from_secs(15), "all 3 replicas apply post-refusal INSERT", || {
+        raft_addrs.iter().all(|a| {
+            raft_group_status_json(a, 0)
+                .and_then(|st| st.get("last_applied").and_then(JsonValue::as_i64))
+                .unwrap_or(0) as u64
+                >= post_ci
+        })
+    });
+
+    // All three servers remain ready at apply level 2 with zero apply errors and hold both rows.
+    for idx in 0..3usize {
+        let (rz, rz_body) =
+            http_req(&http_addrs[idx], "GET", "/readyz", &[], None).expect("readyz");
+        assert_eq!(rz, 200, "server {idx} must stay ready: {rz_body}");
+        let st = raft_group_status_json(&raft_addrs[idx], 0).expect("raft status");
+        assert_eq!(st.get("apply_level").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(
+            st.get("apply_error_count").and_then(JsonValue::as_i64),
+            Some(0),
+            "server {idx} must have 0 apply errors: {}",
+            st.to_canonical_string()
+        );
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "server {idx} must have no last_apply_error: {}",
+            st.to_canonical_string()
+        );
+        let (qst, qbody) = sql_exec(&http_addrs[idx], &[], "SELECT trace_id FROM t_lt ORDER BY trace_id");
+        assert_eq!(qst, 200, "server {idx} SELECT t_lt: {qbody}");
+        assert!(
+            qbody.contains("keep_row") && qbody.contains("after_refusal"),
+            "server {idx} missing expected rows: {qbody}"
+        );
+    }
+
+    drop(_coord);
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}

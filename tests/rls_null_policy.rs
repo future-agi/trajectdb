@@ -1889,3 +1889,176 @@ fn row_policy_prefilter_probe_preserves_fulltext_and_trajectory_hits_under_lww_a
         check(&db, "after flush");
     }
 }
+
+#[test]
+fn rls_policy_on_added_default_column_preserves_isolation() {
+    let dir = Temp::new("added-default-rls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'prod'")
+        .unwrap();
+
+    // Role 1: active RLS policy directly on `environment = 'prod'`.
+    // Must stay on today's behavior (missing `environment` is NOT exposed by the column DEFAULT).
+    db.query("CREATE ROLE env_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO env_scoped").unwrap();
+    db.query("CREATE POLICY pol_env ON spans FOR env_scoped USING (environment = 'prod')")
+        .unwrap();
+
+    // Role 2: active RLS policy on `project_id = 'acme'`.
+    // Filtering/grouping on `environment` must only ever see `acme`'s spans.
+    db.query("CREATE ROLE proj_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO proj_scoped").unwrap();
+    db.query("CREATE POLICY pol_proj ON spans FOR proj_scoped USING (project_id = 'acme')")
+        .unwrap();
+
+    let mk = |n: u8, project: &str, env: Option<&str>| {
+        let mut s = span(n, Some(JsonValue::String(project.into())));
+        s.output_text = format!("out-{n}");
+        if let Some(e) = env {
+            s.attributes
+                .insert("environment".into(), JsonValue::String(e.into()));
+        }
+        s
+    };
+    db.ingest_spans(vec![
+        mk(1, "acme", None),
+        mk(2, "acme", Some("prod")),
+        mk(3, "acme", Some("dev")),
+        mk(4, "beta", None),
+        mk(5, "beta", Some("prod")),
+    ])
+    .unwrap();
+
+    let check = |db: &TrajectDb, stage: &str, flushed: bool| {
+        // Positive control: unscoped superuser sees explicit + defaulted 'prod' (4 spans) on both ways.
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE environment = 'prod'", None),
+            JsonValue::Int(4),
+            "{stage}: unscoped fast way must see missing + explicit prod"
+        );
+        assert_eq!(
+            db.query_as_role("SELECT * FROM spans WHERE environment = 'prod'", None)
+                .unwrap()
+                .rows
+                .len(),
+            4,
+            "{stage}: unscoped row way must see missing + explicit prod"
+        );
+
+        // Role 1 (`env_scoped`): policy names `environment`, so `AddedDefaults` excludes it and
+        // the role sees the exact same rows as before (no role sees more on either path).
+        assert_eq!(
+            count(db, "SELECT count() FROM spans", Some("env_scoped")),
+            JsonValue::Int(2),
+            "{stage}: env_scoped count() must see only explicit prod spans"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE environment = 'prod'",
+                Some("env_scoped"),
+            ),
+            JsonValue::Int(2),
+            "{stage}: env_scoped fast filter must see only explicit prod spans"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE environment != 'dev'",
+                Some("env_scoped"),
+            ),
+            JsonValue::Int(2),
+            "{stage}: env_scoped fast != filter must see only explicit prod spans"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count(), any(output_text) FROM spans WHERE environment = 'prod'",
+                Some("env_scoped"),
+            ),
+            JsonValue::Int(2),
+            "{stage}: env_scoped payload agg must see only explicit prod spans"
+        );
+        let row_filtered_len = db
+            .query_as_role(
+                "SELECT * FROM spans WHERE environment = 'prod'",
+                Some("env_scoped"),
+            )
+            .unwrap()
+            .rows
+            .len();
+        assert_eq!(
+            row_filtered_len,
+            if flushed { 2 } else { 4 },
+            "{stage}: env_scoped row way filtered must match pre-change behavior (never expand on flushed prefilter)"
+        );
+
+        // Role 2 (`proj_scoped`): policy names `project_id = 'acme'`; `environment` filter and
+        // GROUP BY must only ever return `acme`'s spans.
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE environment = 'prod'",
+                Some("proj_scoped"),
+            ),
+            JsonValue::Int(2),
+            "{stage}: proj_scoped WHERE environment = 'prod' must return only acme spans (missing + prod)"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE environment != 'dev'",
+                Some("proj_scoped"),
+            ),
+            JsonValue::Int(2),
+            "{stage}: proj_scoped WHERE environment != 'dev' must return only acme spans"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE environment IS NULL",
+                Some("proj_scoped"),
+            ),
+            JsonValue::Int(0),
+            "{stage}: proj_scoped WHERE environment IS NULL must be 0"
+        );
+        let grp_all = db
+            .query_as_role(
+                "SELECT environment, count() FROM spans GROUP BY environment",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        let total_all: i64 = grp_all
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap())
+            .sum();
+        assert_eq!(
+            total_all, 3,
+            "{stage}: proj_scoped GROUP BY environment must count only acme's 3 spans: {:?}",
+            grp_all.rows
+        );
+        let grp_prod = db
+            .query_as_role(
+                "SELECT environment, count() FROM spans WHERE environment = 'prod' GROUP BY environment",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        let total_prod: i64 = grp_prod
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap())
+            .sum();
+        assert_eq!(
+            total_prod, 2,
+            "{stage}: proj_scoped WHERE environment = 'prod' GROUP BY environment must count only acme's 2 spans: {:?}",
+            grp_prod.rows
+        );
+    };
+
+    check(&db, "memtable", false);
+    db.flush().unwrap();
+    check(&db, "after flush", true);
+}

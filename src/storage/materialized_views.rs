@@ -65,6 +65,39 @@ pub const DEFAULT_MV_CHECKPOINT_EVERY: usize = 64;
 /// CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`). Entries are NEVER silently evicted:
 /// complete LWW tracking state is preserved unboundedly across RAM and disk.
 pub const SEEN_MEM_SPILL_THRESHOLD: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    static REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct RebuildSeenSpillThresholdGuard {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl Drop for RebuildSeenSpillThresholdGuard {
+    fn drop(&mut self) {
+        REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_rebuild_seen_spill_threshold(limit: usize) -> RebuildSeenSpillThresholdGuard {
+    let prev = REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.replace(Some(limit)));
+    RebuildSeenSpillThresholdGuard { prev }
+}
+
+#[inline]
+fn rebuild_seen_spill_threshold() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.get()) {
+        return limit;
+    }
+    SEEN_MEM_SPILL_THRESHOLD
+}
 const SEEN_SST_MAGIC: &[u8; 4] = b"TSST";
 const SEEN_SST_FOOTER_MAGIC: &[u8; 4] = b"TEND";
 const SEEN_SST_VERSION: u32 = 1;
@@ -1380,7 +1413,9 @@ pub struct MaterializedViewDef {
     pub const_array_joins: Vec<(String, Vec<String>)>,
     /// Declared missing-key value defaults for `Map(K, V)` columns on custom source tables
     /// (keyed by lowercase column name, e.g. `""` for `Map(String, String)`, `0` for `Map(String, Int64)`).
-    pub map_col_defaults: BTreeMap<String, JsonValue>,
+    /// `None` marks a view created by v1.13.2 or at apply level 1 or 2 so it keeps v1.13.2
+    /// map-key grouping rules until rebuilt.
+    pub map_col_defaults: Option<BTreeMap<String, JsonValue>>,
 }
 
 const CUSTOM_MV_TENANT_COLS: &[&str] = &[
@@ -1485,7 +1520,7 @@ impl MaterializedViewDef {
             tenant_scope: None,
             rls_filters: Vec::new(),
             const_array_joins: Vec::new(),
-            map_col_defaults: BTreeMap::new(),
+            map_col_defaults: None,
         }
     }
 
@@ -1495,7 +1530,7 @@ impl MaterializedViewDef {
     }
 
     pub fn with_map_col_defaults(mut self, defaults: BTreeMap<String, JsonValue>) -> Self {
-        self.map_col_defaults = defaults;
+        self.map_col_defaults = Some(defaults);
         self
     }
 
@@ -1506,6 +1541,21 @@ impl MaterializedViewDef {
         self.const_array_joins
             .iter()
             .fold(1usize, |acc, (_, vals)| acc.saturating_mul(vals.len()))
+    }
+
+    pub(crate) fn seen_lookup_combinations(&self) -> Option<usize> {
+        if self.const_array_joins.is_empty() {
+            return None;
+        }
+        let count = self.const_array_join_expansion_count();
+        if count == 1
+            && !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_MV_ONE_VALUE_ARRAY_JOIN,
+            )
+        {
+            return None;
+        }
+        Some(count)
     }
 
     pub(crate) fn const_array_join_combinations(&self) -> Vec<Vec<(String, String)>> {
@@ -1894,17 +1944,17 @@ impl MaterializedViewDef {
         for gk in &self.group_by_keys {
             match gk {
                 MvGroupKey::Column(c) => {
-                    if let Some(reason) = validate_mv_expr_str_static(c, 0) {
+                    if let Some(reason) = validate_mv_operand_static(c) {
                         return Some(format!("GROUP BY column '{}': {reason}", c));
                     }
                 }
                 MvGroupKey::TimeBucket { column, .. } => {
-                    if let Some(reason) = validate_mv_expr_str_static(column, 0) {
+                    if let Some(reason) = validate_mv_operand_static(column) {
                         return Some(format!("time bucket '{}': {reason}", column));
                     }
                 }
                 MvGroupKey::Expr { expr, alias } => {
-                    if let Some(reason) = validate_mv_expr_str_static(expr, 0) {
+                    if let Some(reason) = validate_mv_operand_static(expr) {
                         return Some(format!("GROUP BY expression '{}': {reason}", alias));
                     }
                 }
@@ -1914,7 +1964,7 @@ impl MaterializedViewDef {
         for agg in &self.aggregates {
             let trimmed = agg.expr.trim();
             if !matches!(trimmed, "" | "*" | "1")
-                && let Some(reason) = validate_mv_expr_str_static(trimmed, 0)
+                && let Some(reason) = validate_mv_operand_static(trimmed)
             {
                 return Some(format!("aggregate '{}': {reason}", agg.alias));
             }
@@ -1925,7 +1975,7 @@ impl MaterializedViewDef {
             }
             match &agg.func {
                 MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
-                    if let Some(reason) = validate_mv_expr_str_static(arg_expr, 0) {
+                    if let Some(reason) = validate_mv_operand_static(arg_expr) {
                         return Some(format!("aggregate '{}' arg: {reason}", agg.alias));
                     }
                 }
@@ -1997,10 +2047,10 @@ impl MaterializedViewDef {
                 ),
             );
         }
-        if !self.map_col_defaults.is_empty() {
+        if let Some(ref map_col_defaults) = self.map_col_defaults {
             m.insert(
                 "map_col_defaults".into(),
-                JsonValue::Object(self.map_col_defaults.clone()),
+                JsonValue::Object(map_col_defaults.clone()),
             );
         }
         JsonValue::Object(m)
@@ -2080,12 +2130,14 @@ impl MaterializedViewDef {
                 }
             }
         }
-        let mut map_col_defaults = BTreeMap::new();
-        if let Some(obj) = v.get("map_col_defaults").and_then(|x| x.as_object()) {
-            for (k, val) in obj {
-                map_col_defaults.insert(k.to_ascii_lowercase(), val.clone());
-            }
-        }
+        let map_col_defaults = v
+            .get("map_col_defaults")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, val)| (k.to_ascii_lowercase(), val.clone()))
+                    .collect::<BTreeMap<String, JsonValue>>()
+            });
         Ok(Self {
             name,
             source_table,
@@ -3294,8 +3346,7 @@ impl SeenSpanRecord {
     }
 }
 
-pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
-    let lk = span.lww_key();
+pub(crate) fn encode_span_lww_key_parts(lk: &crate::model::span::SpanLwwKey) -> Vec<u8> {
     let t = lk.tenant_scope.as_bytes();
     let r = lk.raw_span_id.as_deref().unwrap_or("").as_bytes();
     let mut out = Vec::with_capacity(4 + t.len() + 16 + 8 + 4 + r.len());
@@ -3306,6 +3357,10 @@ pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
     out.extend_from_slice(&(r.len() as u32).to_le_bytes());
     out.extend_from_slice(r);
     out
+}
+
+pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
+    encode_span_lww_key_parts(&span.lww_key())
 }
 
 fn decode_legacy_seen_key_str(key_str: &str) -> Vec<u8> {
@@ -4274,7 +4329,11 @@ impl SeenSpanStore {
         self.mem.insert(key, rec);
     }
 
-    fn lookup_for_mv(&self, spans: &[Span], expansion_count: usize) -> SeenLookup {
+    fn lookup_for_mv(
+        &self,
+        spans: &[Span],
+        seen_lookup_combinations: Option<usize>,
+    ) -> SeenLookup {
         let mut keys = HashSet::new();
         if !self.runs.is_empty() {
             for span in spans {
@@ -4282,18 +4341,21 @@ impl SeenSpanStore {
                     continue;
                 }
                 let base_key = encode_span_lww_key(span);
-                if expansion_count <= 1 {
-                    if !self.mem.contains_key(&base_key) {
-                        keys.insert(base_key);
+                match seen_lookup_combinations {
+                    None => {
+                        if !self.mem.contains_key(&base_key) {
+                            keys.insert(base_key);
+                        }
                     }
-                } else {
-                    for idx in 0..expansion_count {
-                        let mut k = Vec::with_capacity(base_key.len() + 5);
-                        k.extend_from_slice(&base_key);
-                        k.push(0xFE);
-                        k.extend_from_slice(&(idx as u32).to_le_bytes());
-                        if !self.mem.contains_key(&k) {
-                            keys.insert(k);
+                    Some(count) => {
+                        for idx in 0..count {
+                            let mut k = Vec::with_capacity(base_key.len() + 5);
+                            k.extend_from_slice(&base_key);
+                            k.push(0xFE);
+                            k.extend_from_slice(&(idx as u32).to_le_bytes());
+                            if !self.mem.contains_key(&k) {
+                                keys.insert(k);
+                            }
                         }
                     }
                 }
@@ -6760,7 +6822,10 @@ impl MaterializedViewCatalog {
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        scan: impl FnOnce(
+            &mut dyn FnMut(crate::engine::lww_tombstones::SpanRebuildInput<'_>) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let _io_guard = self
             .io_lock
@@ -6802,26 +6867,137 @@ impl MaterializedViewCatalog {
             }
             Ok(())
         };
+        let spill_threshold = rebuild_seen_spill_threshold().max(1);
+        let array_join_counts: Vec<Option<usize>> = replacements
+            .iter()
+            .map(|fresh| {
+                (!fresh.def.const_array_joins.is_empty())
+                    .then(|| fresh.def.const_array_join_combinations().len())
+            })
+            .collect();
+        let any_plain = array_join_counts.iter().any(Option::is_none);
+        let max_aj_combos = array_join_counts.iter().flatten().copied().max().unwrap_or(0);
         let empty = HashMap::new();
+        let mut prior_seen: HashMap<Vec<u8>, SeenSpanRecord> = HashMap::new();
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
-        scan(&mut |batch| {
-            for fresh in &mut replacements {
-                // The scan emits each LWW winner once, including tombstone
-                // watermarks. No lookups against earlier spills are necessary.
-                for span in batch {
-                    fresh.ingest_span_tracked(
-                        span,
-                        &empty,
-                        &mut groups,
-                        &mut seen,
-                        canonical_mode,
-                    );
-                    groups.clear();
-                    seen.clear();
-                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
-                        spill(fresh)?;
+        scan(&mut |input| {
+            if replacements.is_empty() {
+                return Ok(());
+            }
+            match input {
+                crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: batch,
+                    prior_marks,
+                } => {
+                    let prefetched = if let Some(marks) = prior_marks
+                        && !marks.is_empty()
+                    {
+                        prior_seen.clear();
+                        for (key, &version) in marks {
+                            if !crate::engine::lww_tombstones::view_uses_mark(key)
+                                || (key.trace_id == TraceId::ZERO && key.span_id == SpanId::ZERO)
+                            {
+                                continue;
+                            }
+                            let base_key = encode_span_lww_key_parts(key);
+                            let rec = SeenSpanRecord {
+                                version,
+                                is_deleted: true,
+                                has_full_contribs: true,
+                                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                                pricing_hash: None,
+                                group_key: String::new(),
+                                contribs: Vec::new(),
+                            };
+                            if any_plain {
+                                prior_seen.insert(base_key.clone(), rec.clone());
+                            }
+                            for idx in 0..max_aj_combos {
+                                let mut k = Vec::with_capacity(base_key.len() + 5);
+                                k.extend_from_slice(&base_key);
+                                k.push(0xFE);
+                                k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                prior_seen.insert(k, rec.clone());
+                            }
+                        }
+                        if prior_seen.is_empty() {
+                            &empty
+                        } else {
+                            &prior_seen
+                        }
+                    } else {
+                        &empty
+                    };
+                    for fresh in &mut replacements {
+                        // Delete marks arrive before the scan, and the scan emits each surviving
+                        // LWW winner once. Any active eligible delete mark for a span in this
+                        // batch is supplied in `prior_marks` (with any constant `ARRAY JOIN`
+                        // expansion suffix) so `ingest_span_tracked` sees the prior delete record
+                        // even when earlier marks already spilled out of `seen_store.mem`.
+                        for span in batch {
+                            fresh.ingest_span_tracked(
+                                span,
+                                prefetched,
+                                &mut groups,
+                                &mut seen,
+                                canonical_mode,
+                            );
+                            groups.clear();
+                            seen.clear();
+                            if fresh.seen_store.mem_len() >= spill_threshold {
+                                spill(fresh)?;
+                            }
+                        }
+                    }
+                }
+                crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(marks) => {
+                    let encoded_marks: Vec<(Vec<u8>, u64)> = marks
+                        .iter()
+                        .filter(|(key, _)| {
+                            crate::engine::lww_tombstones::view_uses_mark(key)
+                                && (key.trace_id != TraceId::ZERO || key.span_id != SpanId::ZERO)
+                        })
+                        .map(|(key, version)| (encode_span_lww_key_parts(key), *version))
+                        .collect();
+                    if encoded_marks.is_empty() {
+                        return Ok(());
+                    }
+                    for (fresh, &aj_count) in
+                        replacements.iter_mut().zip(array_join_counts.iter())
+                    {
+                        for (base_key, version) in &encoded_marks {
+                            let rec = SeenSpanRecord {
+                                version: *version,
+                                is_deleted: true,
+                                has_full_contribs: true,
+                                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                                pricing_hash: None,
+                                group_key: String::new(),
+                                contribs: Vec::new(),
+                            };
+                            match aj_count {
+                                None => {
+                                    fresh.seen_store.insert_mem(base_key.clone(), rec);
+                                    if fresh.seen_store.mem_len() >= spill_threshold {
+                                        spill(fresh)?;
+                                    }
+                                }
+                                Some(combos) => {
+                                    for idx in 0..combos {
+                                        let mut k = Vec::with_capacity(base_key.len() + 5);
+                                        k.extend_from_slice(base_key);
+                                        k.push(0xFE);
+                                        k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                        fresh.seen_store.insert_mem(k, rec.clone());
+                                        if fresh.seen_store.mem_len() >= spill_threshold {
+                                            spill(fresh)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7486,6 +7662,32 @@ impl MaterializedViewCatalog {
         Ok(low != name && idx.by_name.contains_key(&low))
     }
 
+    /// Check whether an incremental materialized view with this exact name is registered
+    /// (`by_name`, never a `TO <target_table>` target and without case folding).
+    pub(crate) fn has_mv_by_exact_name(&self, name: &str) -> Result<bool> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 || is_reserved_table_name(name) {
+            return Ok(false);
+        }
+        let idx = self
+            .defs_index_cache
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.by_name.contains_key(name))
+    }
+
+    /// Look up an incremental materialized view definition by exact MV name (`by_name`,
+    /// never a `TO <target_table>` target and without case folding).
+    pub(crate) fn get_mv_by_exact_name(&self, name: &str) -> Result<Option<MaterializedViewDef>> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 || is_reserved_table_name(name) {
+            return Ok(None);
+        }
+        let idx = self
+            .defs_index_cache
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.by_name.get(name).map(|def| (**def).clone()))
+    }
+
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
     #[inline]
     pub fn has_spans_mvs(&self) -> bool {
@@ -7780,7 +7982,7 @@ impl MaterializedViewCatalog {
                 return Ok(0);
             }
             mv.seen_store
-                .lookup_for_mv(spans, mv.def.const_array_join_expansion_count())
+                .lookup_for_mv(spans, mv.def.seen_lookup_combinations())
         };
         let prefetched = match lookup.read(kr) {
             Ok(entries) => entries,
@@ -10214,6 +10416,9 @@ trait RowAccessor {
     fn map_missing_default(&self, _col: &str) -> Option<JsonValue> {
         None
     }
+    fn keeps_v1132_map_rules(&self) -> bool {
+        false
+    }
 }
 
 struct MvDefRowAccessor<'a> {
@@ -10244,10 +10449,14 @@ impl RowAccessor for MvDefRowAccessor<'_> {
         let bare = low.rsplit('.').next().unwrap_or(&low);
         self.def
             .map_col_defaults
-            .get(&low)
-            .or_else(|| self.def.map_col_defaults.get(bare))
+            .as_ref()
+            .and_then(|defaults| defaults.get(&low).or_else(|| defaults.get(bare)))
             .cloned()
             .or_else(|| self.inner.map_missing_default(col))
+    }
+
+    fn keeps_v1132_map_rules(&self) -> bool {
+        self.def.map_col_defaults.is_none()
     }
 }
 
@@ -10944,7 +11153,9 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
-                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+                    || (!row.is_span_row() && row.keeps_v1132_map_rules())
+                {
                     let bare = col.rsplit('.').next().unwrap_or(col);
                     if matches!(
                         bare.to_ascii_lowercase().as_str(),
@@ -11188,7 +11399,7 @@ fn validate_mv_filter_static(flt: &MvFilter) -> Option<String> {
         | MvFilter::GreaterThan { field: f, .. }
         | MvFilter::GreaterOrEqual { field: f, .. }
         | MvFilter::LessThan { field: f, .. }
-        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_expr_str_static(f, 0),
+        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_operand_static(f),
         MvFilter::And(items) | MvFilter::Or(items) => {
             items.iter().find_map(validate_mv_filter_static)
         }
@@ -11215,6 +11426,78 @@ fn validate_mv_condition_str_static(raw: &str, depth: usize) -> Option<String> {
         }
     }
     validate_mv_expr_str_static(s, depth + 1)
+}
+
+/// Returns `true` when `raw` matches a stored SQL expression form emitted without outer
+/// parentheses that would otherwise pass [`mv_expr_is_column_lookup`]. Keywords are matched in
+/// uppercase only, as stored.
+fn is_stored_unsupported_mv_operand_form(raw: &str) -> bool {
+    if raw.starts_with("-(") && raw.ends_with(')') {
+        return true;
+    }
+    if raw
+        .strip_prefix("NOT ")
+        .is_some_and(|rest| !rest.trim().is_empty())
+    {
+        return true;
+    }
+    if raw
+        .strip_suffix(" IS NULL")
+        .is_some_and(|lhs| !lhs.trim().is_empty())
+        || raw
+            .strip_suffix(" IS NOT NULL")
+            .is_some_and(|lhs| !lhs.trim().is_empty())
+    {
+        return true;
+    }
+    if [" NOT BETWEEN ", " BETWEEN "].iter().any(|kw| {
+        raw.split_once(kw).is_some_and(|(lhs, rest)| {
+            !lhs.trim().is_empty()
+                && rest
+                    .split_once(" AND ")
+                    .is_some_and(|(low, high)| !low.trim().is_empty() && !high.trim().is_empty())
+        })
+    }) {
+        return true;
+    }
+    if raw
+        .strip_prefix("CASE ")
+        .and_then(|rest| rest.strip_suffix(" END"))
+        .is_some_and(|body| !body.trim().is_empty())
+    {
+        return true;
+    }
+    if raw
+        .strip_prefix("DATE ")
+        .or_else(|| raw.strip_prefix("TIMESTAMP "))
+        .is_some_and(|lit| lit.len() >= 2 && lit.starts_with('\'') && lit.ends_with('\''))
+    {
+        return true;
+    }
+    if raw.ends_with(')')
+        && raw.contains('\'')
+        && raw.find('(').is_some_and(|open| {
+            let name = &raw[..open];
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    {
+        return true;
+    }
+    false
+}
+
+/// Statically validate a whole stored MV operand (group key, time bucket column, aggregate
+/// argument, argMin/argMax argument, or filter field). Bare attribute keys that resolve via
+/// column/attribute lookup are accepted unless they match an unsupported stored SQL form;
+/// all other inputs fall through to [`validate_mv_expr_str_static`].
+fn validate_mv_operand_static(raw: &str) -> Option<String> {
+    if mv_expr_is_column_lookup(raw) && !is_stored_unsupported_mv_operand_form(raw) {
+        return None;
+    }
+    validate_mv_expr_str_static(raw, 0)
 }
 
 fn validate_mv_expr_str_static(raw: &str, depth: usize) -> Option<String> {
@@ -12519,7 +12802,10 @@ mod tests {
                     done.send((fenced, rows, scored)).unwrap();
                 });
                 during = Some(result.recv_timeout(Duration::from_secs(5)));
-                update(&[kept])
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: &[kept],
+                    prior_marks: None,
+                })
             }).unwrap();
             assert_eq!(during.unwrap().unwrap(), (true, 0, 1));
         });
@@ -13435,5 +13721,351 @@ mod tests {
                 "expected Unsupported for `{bad}`, got {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn seen_lookup_combinations_respects_array_join_and_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_MV_ONE_VALUE_ARRAY_JOIN};
+
+        let make_def = |joins: Vec<(String, Vec<String>)>| {
+            MaterializedViewDef::new(
+                "mv_aj",
+                MvSourceTable::Spans,
+                Some("mv_aj_t".into()),
+                vec![MvGroupKey::Column("k".into())],
+                None,
+                vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "*")],
+            )
+            .with_const_array_joins(joins)
+        };
+        let plain = make_def(Vec::new());
+        let one_list = make_def(vec![("k".into(), vec!["x".into()])]);
+        let two_single_lists = make_def(vec![
+            ("k1".into(), vec!["x".into()]),
+            ("k2".into(), vec!["y".into()]),
+        ]);
+        let two_values = make_def(vec![("k".into(), vec!["x".into(), "y".into()])]);
+
+        // Outside a shard: level-3 semantics apply immediately.
+        assert_eq!(plain.seen_lookup_combinations(), None);
+        assert_eq!(one_list.seen_lookup_combinations(), Some(1));
+        assert_eq!(two_single_lists.seen_lookup_combinations(), Some(1));
+        assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+
+        // Levels 1 and 2 keep plain-key lookup for 1 combination; level 3 switches to Some(1).
+        for lvl in [1u32, 2u32] {
+            let _scope = ApplyLevelScope::enter(lvl);
+            assert_eq!(plain.seen_lookup_combinations(), None);
+            assert_eq!(one_list.seen_lookup_combinations(), None);
+            assert_eq!(two_single_lists.seen_lookup_combinations(), None);
+            assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+        }
+        {
+            let _scope = ApplyLevelScope::enter(LEVEL_MV_ONE_VALUE_ARRAY_JOIN);
+            assert_eq!(plain.seen_lookup_combinations(), None);
+            assert_eq!(one_list.seen_lookup_combinations(), Some(1));
+            assert_eq!(two_single_lists.seen_lookup_combinations(), Some(1));
+            assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+        }
+    }
+
+    #[test]
+    fn rebuild_span_views_partial_where_miss_matches_before_and_after_mark_spill() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let make_span = |tid: TraceId, sid: SpanId, model: &str, ver: i64, del: bool| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "req".into(),
+                model: model.into(),
+                cost_usd: 1.0,
+                start_ns: 1_760_000_040_000_000_000,
+                end_ns: 1_760_000_040_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("_version".into(), JsonValue::Int(ver));
+            sp.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(del));
+            sp
+        };
+
+        let count_seen_ssts = |states_dir: &Path, view_name: &str| -> usize {
+            let prefix = format!("{view_name}.seen.");
+            fs::read_dir(states_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name().to_str().is_some_and(|n| {
+                        n.starts_with(&prefix) && n.ends_with(".sst")
+                    })
+                })
+                .count()
+        };
+
+        for (label, spill_limit, extra_marks, expect_multi_runs) in [
+            ("before_first_spill", 64usize, 0usize, false),
+            ("after_first_spill", 2usize, 5usize, true),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "trajectdb_mv_rebuild_mark_spill_{}_{}_{}",
+                label,
+                std::process::id(),
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let mut cfg = DbConfig::new(&root);
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model                  AS SELECT model, count() AS n FROM spans WHERE model = 'a' GROUP BY model",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k)                  AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k                  WHERE model = 'a' GROUP BY model, k",
+            )
+            .unwrap();
+            db.query(
+                "CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model WHERE model = 'a' METRICS COUNT",
+            )
+            .unwrap();
+
+            let t1 = TraceId::new_random();
+            let t2 = TraceId::new_random();
+            let s_id = SpanId::new_random();
+            let b_id = SpanId::new_random();
+
+            let mut seed = vec![
+                make_span(t1, s_id, "a", 1, false),
+                make_span(t2, b_id, "b", 1, false),
+            ];
+            let mut extra_ids = Vec::with_capacity(extra_marks);
+            for _ in 0..extra_marks {
+                let ft = TraceId::new_random();
+                let fs_id = SpanId::new_random();
+                extra_ids.push((ft, fs_id));
+                seed.push(make_span(ft, fs_id, "a", 1, false));
+            }
+            db.ingest_spans(seed).unwrap();
+            db.query("FLUSH").unwrap();
+
+            // Delete S (and filler spans in the spilled case) at version 2 via LWW dedup path so
+            // active delete marks live in lww_tombstones.
+            let mut dels = vec![make_span(t1, s_id, "a", 2, true)];
+            for &(ft, fs_id) in &extra_ids {
+                dels.push(make_span(ft, fs_id, "a", 2, true));
+            }
+            db.ingest_spans_lww(dels).unwrap();
+
+            // Send S at version 4 as a partial row (omitted fields, model = 'b') so the version 2
+            // delete mark remains active while S v4 fails the view's `WHERE model = 'a'`.
+            let s_v4_json = crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"req","model":"b","start_ns":1760000040000000000,"_version":4,"is_deleted":false}}"#,
+                t1.to_hex(),
+                s_id.to_hex()
+            ))
+            .unwrap();
+            let s_v4_partial = Span::from_json(&s_v4_json).unwrap();
+            assert!(
+                s_v4_partial.has_incomplete_partial_mask(),
+                "{label}: partial v4 span must keep an incomplete PartialSpanMask"
+            );
+            db.ingest_spans(vec![s_v4_partial]).unwrap();
+
+            {
+                let _spill_guard = with_rebuild_seen_spill_threshold(spill_limit);
+                db.query(&format!("PURGE TRACE '{}'", t2.to_hex())).unwrap();
+            }
+
+            let v_ssts = count_seen_ssts(&root.join("mv_states"), "v");
+            let aj_ssts = count_seen_ssts(&root.join("mv_states"), "v_aj");
+            if expect_multi_runs {
+                assert!(
+                    v_ssts >= 2,
+                    "{label}: expected delete marks to spill before scan (found {v_ssts} .sst runs for v)"
+                );
+                assert!(
+                    aj_ssts >= 2,
+                    "{label}: expected delete marks to spill before scan (found {aj_ssts} .sst runs for v_aj)"
+                );
+            } else {
+                assert_eq!(
+                    v_ssts, 1,
+                    "{label}: expected delete mark to stay in memory before final spill for v"
+                );
+                assert_eq!(
+                    aj_ssts, 1,
+                    "{label}: expected delete mark to stay in memory before final spill for v_aj"
+                );
+            }
+
+            // Late S at version 3 with model = 'a' must be ignored because version 4 replaced the
+            // version 2 delete mark regardless of whether the mark stayed in memory or spilled.
+            let late_s_v3 = make_span(t1, s_id, "a", 3, false);
+            db.ingest_spans(vec![late_s_v3.clone()]).unwrap();
+
+            assert!(
+                db.query("SELECT model, n FROM v ORDER BY model")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: v must have total 0 for model 'a' after late v3"
+            );
+            assert!(
+                db.query("SELECT model, k, n FROM v_aj ORDER BY model, k")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: v_aj must have total 0 for model 'a' after late v3"
+            );
+            assert!(
+                db.query_rollup_view("r", "", None, None)
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: rollup r must have total 0 for model 'a' after late v3"
+            );
+
+            drop(db);
+
+            let reopened = TrajectDb::open(cfg).unwrap();
+            reopened.ingest_spans(vec![late_s_v3]).unwrap();
+            assert!(
+                reopened
+                    .query("SELECT model, n FROM v ORDER BY model")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened v must stay 0 for model 'a'"
+            );
+            assert!(
+                reopened
+                    .query("SELECT model, k, n FROM v_aj ORDER BY model, k")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened v_aj must stay 0 for model 'a'"
+            );
+            assert!(
+                reopened
+                    .query_rollup_view("r", "", None, None)
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened rollup r must stay 0 for model 'a'"
+            );
+            drop(reopened);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn validate_mv_operand_static_accepts_attribute_keys_and_refuses_stored_sql_forms() {
+        for key in [
+            "time in queue",
+            "end user",
+            "cpu %",
+            "p95 latency (ms)",
+            "user,role",
+            "a::b",
+            "user's score",
+            "not ready",
+            "status is null",
+            "time between calls and retries",
+            "case study end",
+            "date '2026-01-01'",
+            "timestamp '2026-01-01 00:00:00'",
+            "score (user's)",
+        ] {
+            assert_eq!(
+                validate_mv_operand_static(key),
+                None,
+                "plain attribute key `{key}` must be accepted as a whole operand"
+            );
+        }
+
+        for bad in [
+            "(input_tokens % 2)",
+            "-(input_tokens)",
+            "NOT is_error",
+            "model IS NULL",
+            "model IS NOT NULL",
+            "input_tokens BETWEEN 1 AND 10",
+            "input_tokens NOT BETWEEN 1 AND 10",
+            "CASE model WHEN 'gpt-4' THEN 1 ELSE 0 END",
+            "DATE '2026-01-01'",
+            "TIMESTAMP '2026-01-01 00:00:00'",
+            "tofloat64(attributes['user's score'])",
+            "toFloat64(cpu %)",
+            "if(input_tokens % 2 != 0, 'odd', 'even')",
+        ] {
+            assert!(
+                validate_mv_operand_static(bad).is_some(),
+                "stored unsupported expression `{bad}` must remain refused"
+            );
+        }
+
+        // Verify all six whole-operand positions in MaterializedViewDef::unsupported_eval_reason
+        // accept a bare key such as `time in queue` and refuse stored unsupported forms.
+        let ok_def = MaterializedViewDef::new(
+            "mv_ok_all_six",
+            MvSourceTable::Spans,
+            None,
+            vec![
+                MvGroupKey::Column("time in queue".into()),
+                MvGroupKey::TimeBucket {
+                    column: "end time".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "end_hr".into(),
+                },
+                MvGroupKey::Expr {
+                    expr: "p95 latency (ms)".into(),
+                    alias: "p95_lat".into(),
+                },
+            ],
+            Some(MvFilter::GreaterThan {
+                field: "cpu %".into(),
+                value: 5.0,
+            }),
+            vec![
+                MvAggregateSpec {
+                    alias: "s".into(),
+                    func: MvAggregateFunc::Sum,
+                    expr: "user's score".into(),
+                    condition: None,
+                },
+                MvAggregateSpec {
+                    alias: "latest_role".into(),
+                    func: MvAggregateFunc::ArgMax {
+                        arg_expr: "a::b".into(),
+                    },
+                    expr: "user,role".into(),
+                    condition: None,
+                },
+            ],
+        );
+        assert_eq!(ok_def.unsupported_eval_reason(), None);
+
+        let bad_argmax_def = MaterializedViewDef::new(
+            "mv_bad_argmax",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec {
+                alias: "latest_role".into(),
+                func: MvAggregateFunc::ArgMax {
+                    arg_expr: "DATE '2026-01-01'".into(),
+                },
+                expr: "model".into(),
+                condition: None,
+            }],
+        );
+        assert!(bad_argmax_def.unsupported_eval_reason().is_some());
     }
 }

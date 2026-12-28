@@ -15,7 +15,8 @@
 set -euo pipefail
 
 BIN="${TRAJECTDB_BIN:-./target/release/trajectdb}"
-WORK_DIR="${SOAK_DIR:-$(mktemp -d /tmp/trajectdb_soak_XXXXXX)}"
+WORK_DIR=""
+OWNED_WORK_DIR=0
 PIDS=()
 
 cleanup() {
@@ -36,16 +37,24 @@ cleanup() {
   for p in "${PIDS[@]:-}"; do
     kill -KILL "$p" 2>/dev/null || true
   done
-  if [[ "${KEEP_SOAK_DIR:-0}" != "1" ]]; then
+  if [[ "$OWNED_WORK_DIR" -eq 1 && -n "$WORK_DIR" && "${KEEP_SOAK_DIR:-0}" != "1" ]]; then
     rm -rf "$WORK_DIR" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT
 
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: TrajectDB binary not found at $BIN (run 'cargo build --release' first)" >&2
   exit 1
 fi
+
+if [[ -n "${SOAK_DIR:-}" ]]; then
+  mkdir -p "$SOAK_DIR"
+  WORK_DIR="$(mktemp -d "${SOAK_DIR%/}/trajectdb_soak_XXXXXX")"
+else
+  WORK_DIR="$(mktemp -d /tmp/trajectdb_soak_XXXXXX)"
+fi
+OWNED_WORK_DIR=1
+trap cleanup EXIT
 
 echo "==> Starting TrajectDB Multi-Node SIGKILL Recovery Smoke Test in $WORK_DIR"
 mkdir -p "$WORK_DIR/obj" "$WORK_DIR/s0" "$WORK_DIR/s1" "$WORK_DIR/s2" "$WORK_DIR/comp_scratch"

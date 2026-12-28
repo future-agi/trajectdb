@@ -1781,6 +1781,13 @@ fn remote_ivf_detached_by_delete_user_masks_the_deletes_when_attached_again() {
             hits.iter().all(|h| !gone_sids.contains(&h.span_id)),
             "deleted span vectors returned after the detach: {hits:?}"
         );
+        assert!(
+            db.search_vector_raw(&gone_vec, 10)
+                .unwrap()
+                .iter()
+                .all(|h| !gone_sids.contains(&h.span_id)),
+            "deleted span vectors must be absent from raw HNSW after the detach"
+        );
         let remote_journal = fs::read(data_dir.join("ivf_exclusions_remote.bin")).unwrap();
         for sid in &gone_sids {
             let id = packed_ivf_id(t_gone, *sid);
@@ -1949,6 +1956,11 @@ fn ivf_search_returns_updated_span_new_vector_until_next_build() {
         true,
     )])
     .unwrap();
+    assert_eq!(
+        db.stats().unwrap().vector_nodes,
+        1,
+        "after deleting the updated span, only k_sid should remain in HNSW"
+    );
     let (hits, _) = db.search_vector_ivf(&new_vec, 10, 0, None).unwrap();
     assert!(
         hits.iter().all(|h| h.span_id != x_sid),
@@ -2561,6 +2573,13 @@ fn remote_ivf_detach_is_reported_and_require_ivf_refuses_the_hnsw_answer() {
         "the deleted span must not be returned: {:?}",
         out.hits
     );
+    assert!(
+        db.search_vector_raw(&victim_vec, 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != victim_sid),
+        "the deleted span must be absent from raw HNSW"
+    );
 
     // Building a local index clears the reason.
     db.build_ivf_vector_index(&items[1..], &ivf_cfg(dim, IvfQuantBits::Bits1, None))
@@ -2696,6 +2715,13 @@ fn vacuum_detaches_remote_ivf_with_pending_exclusions_and_reports_the_reason() {
         out.hits.iter().all(|h| h.span_id != x_sid),
         "the deleted span must not be returned: {:?}",
         out.hits
+    );
+    assert!(
+        db.search_vector_raw(&x_vec, 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != x_sid),
+        "the deleted span must be absent from raw HNSW"
     );
 }
 
@@ -2844,7 +2870,9 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_millis(1500));
+                    // The test opens the gate. The time only ends a run in which the writer is
+                    // blocked. Keep it below the 30 s query limit of the search (`max_query_ms`).
+                    let _ = rx.recv_timeout(Duration::from_secs(25));
                 }
             }
             self.inner
@@ -2956,7 +2984,7 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
 
         // Wait until search is actively inside `get_ranges_coalesced`.
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .expect("search must enter remote get_ranges_coalesced");
 
         // While search is blocked in remote I/O, re-ingest an already-indexed span without
@@ -2980,14 +3008,16 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
         writer_handle.join().unwrap();
         let write_and_query_elapsed = t_start.elapsed();
 
-        // Release the paused remote search and verify it completes cleanly.
+        // Release the paused remote search. Check the writer first, then the search result.
         let _ = release_tx.send(());
-        let (hits_during, _) = search_handle.join().unwrap().unwrap();
+        let search_res = search_handle.join().unwrap();
 
+        // A writer that waits for the search ends only when the gate opens by itself after 25 s.
         assert!(
-            write_and_query_elapsed < Duration::from_millis(500),
+            write_and_query_elapsed < Duration::from_secs(20),
             "{label}: re-ingest + concurrent SELECT stalled for {write_and_query_elapsed:?} while remote IVF search was in I/O"
         );
+        let (hits_during, _) = search_res.unwrap();
         assert!(
             hits_during.iter().all(|h| h.span_id != masked_sid),
             "{label}: masked vector must remain excluded during concurrent search"

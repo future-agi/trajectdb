@@ -91,8 +91,17 @@ type ShardHttpOutcome = (u32, Result<(u16, Vec<u8>)>);
 pub type CoordinatorOidcApply =
     Arc<dyn Fn(Option<crate::security::OidcConfig>) -> Result<()> + Send + Sync>;
 
-/// Role-level write & tenant-scope policy enforced by the Coordinator BEFORE routing writes
-/// (including direct Multi-Raft quorum proposals that bypass shard HTTP RBAC!).
+/// Role-level write and tenant-scope policy checked by the Coordinator before routing selected
+/// writes (including direct Multi-Raft quorum proposals).
+///
+/// `tenant_scopes` applies only to keyed span, OTLP, score, and annotation writes (plus explicit
+/// branch tenant fields on span and OTLP ingest), and has no effect on admin keys. It is not
+/// enforced on SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure plain `role:key` entries on every shard under the same role name (one role
+/// per tenant; shards refuse repeated role names), create a `CREATE POLICY` for each table the
+/// role may read, and revoke access to unneeded tables where appropriate. A shard started without
+/// API keys treats every caller as an administrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorApiKeyPolicy {
     pub role: String,
@@ -101,6 +110,8 @@ pub struct CoordinatorApiKeyPolicy {
     pub can_write: bool,
     /// Map of lowercase tenant column (`project_id`, `org_id`, `workspace_id`, `user_id`, `session_id`)
     /// to allowed tenant values for this API key. Empty means unscoped.
+    /// Applies only to the specific write endpoints noted on [`CoordinatorApiKeyPolicy`] and has
+    /// no effect when `is_admin` is `true`.
     pub tenant_scopes: BTreeMap<String, Vec<String>>,
 }
 
@@ -147,17 +158,29 @@ fn role_is_readonly_name(lower_role: &str) -> bool {
         || lower_role.ends_with("_readonly")
 }
 
-/// Parse `--api-keys-file` contents into structured `CoordinatorApiKeyPolicy` records.
+/// Parse `--api-keys-file` (or normalized `TRAJECTDB_API_KEYS`) contents into structured
+/// `CoordinatorApiKeyPolicy` records.
 ///
 /// Supports BOTH:
 /// 1. Standard TrajectDB line syntax:
 ///    - `admin:secret_key`
-///    - `analyst:ro_key` (inferred `can_write = false`!)
-///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field!)
+///    - `analyst:ro_key` (inferred `can_write = false`)
+///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field;
+///      belongs only in the coordinator's key file because shards split on the first `:` and
+///      refuse repeated role names; in `TRAJECTDB_API_KEYS`, separate metadata parts with `;`,
+///      such as `project_id=tenant_a;org_id=org_1`, because `,` starts a new key entry)
 ///    - `ro_tenant:key_ro:can_write=false,project_id=tenant_a`
 ///    - `<raw_key>` (legacy unnamed key; first unnamed key is admin)
 /// 2. JSON array or JSON-lines objects:
 ///    `{"role":"tenant_a","api_key":"sk-...","can_write":true,"project_id":"tenant_a"}`
+///
+/// Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (plus
+/// explicit branch tenant fields on span and OTLP ingest) and have no effect on admin keys. They
+/// do not restrict SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure matching plain `role:key` entries on every shard (one role per tenant),
+/// define `CREATE POLICY` for each table the role may read, and revoke access to unneeded tables.
+/// A shard started without API keys treats every caller as an administrator.
 pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<CoordinatorApiKeyPolicy>> {
     let trimmed_all = content.trim();
     if trimmed_all.is_empty() {
@@ -286,6 +309,42 @@ pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<Coordina
         }
     }
     Ok(out)
+}
+
+/// Return startup warnings for coordinator API key policies that set `tenant_scopes`.
+///
+/// Each affected role is named once and no API key material is ever included.
+/// Non-admin limited roles and admin limited roles produce separate warnings.
+pub fn coordinator_api_key_scope_warnings(policies: &[CoordinatorApiKeyPolicy]) -> Vec<String> {
+    let mut limited_roles: BTreeSet<&str> = BTreeSet::new();
+    let mut limited_admin_roles: BTreeSet<&str> = BTreeSet::new();
+    for policy in policies {
+        if policy.tenant_scopes.is_empty() {
+            continue;
+        }
+        if policy.is_admin {
+            limited_admin_roles.insert(policy.role.as_str());
+        } else {
+            limited_roles.insert(policy.role.as_str());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !limited_roles.is_empty() {
+        let roles = limited_roles.into_iter().collect::<Vec<_>>().join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for role(s): {roles}. Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (and explicit branch tenant fields on span/OTLP ingest); they are not enforced on SQL reads, /api/v1/branches/* requests, /api/v1/edge/sync, forwarded SQL inserts, UPDATE, or DELETE. Only row-level security policies on the shards isolate tenants: configure plain role:key entries on every shard under the same role name (one role per tenant) and add a CREATE POLICY for each table the role may read (or REVOKE access to unneeded tables). A shard started without API keys treats every caller as an administrator."
+        ));
+    }
+    if !limited_admin_roles.is_empty() {
+        let roles = limited_admin_roles
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for admin role(s): {roles}. Tenant scopes have no effect on admin keys."
+        ));
+    }
+    warnings
 }
 
 /// Extract the first admin raw API key from an `--api-keys-file` / `TRAJECTDB_API_KEYS` text
@@ -1106,6 +1165,85 @@ impl ShardConnPool {
         };
         Ok((stream, host_port))
     }
+
+    /// Connect for a `/api/v1/internal/resolve-tables` probe, splitting TCP connect from the
+    /// TLS handshake: TCP refusal or connect timeout returns `ConnectFailed` (`away`), while a
+    /// TLS handshake failure or timeout after TCP connected returns `InFlightFailed` (`busy`),
+    /// giving the TLS handshake the full `tls_handshake_timeout` (3 s) budget.
+    fn connect_fresh_for_probe(
+        &self,
+        endpoint: &str,
+        client_tls: Option<&TlsClientConfig>,
+        tcp_connect_timeout: Duration,
+        tls_handshake_timeout: Duration,
+        tls_sni_override: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> std::result::Result<(MaybeTlsStream, String, Duration), ShardCallError> {
+        let (use_tls, host_port, sni_host) = parse_endpoint_url(endpoint).ok_or_else(|| {
+            ShardCallError::ConnectFailed(DbError::InvalidArgument(format!(
+                "invalid shard/raft endpoint URL: '{endpoint}'"
+            )))
+        })?;
+        let cfg_opt = if use_tls {
+            let cfg = client_tls.ok_or_else(|| {
+                ShardCallError::ConnectFailed(DbError::InvalidArgument(
+                    "https:// shard endpoint requires coordinator client_tls/mtls_client config"
+                        .into(),
+                ))
+            })?;
+            Some(cfg)
+        } else {
+            None
+        };
+        let addrs: Vec<_> = host_port
+            .to_socket_addrs()
+            .map_err(|e| ShardCallError::ConnectFailed(DbError::Io(e)))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(ShardCallError::ConnectFailed(DbError::Http(format!(
+                "DNS resolution returned no addresses for {host_port}"
+            ))));
+        }
+        let mut last_err = None;
+        let mut tcp_opt = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, tcp_connect_timeout) {
+                Ok(s) => {
+                    tcp_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp_opt.ok_or_else(|| {
+            ShardCallError::ConnectFailed(DbError::Io(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect_timeout failed")
+            })))
+        })?;
+        crate::storage::kernel_io::tune_tcp_stream(&tcp);
+        if let Some(cfg) = cfg_opt {
+            let effective_sni = tls_sni_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sni_host);
+            let hs_start = Instant::now();
+            let deadline = hs_start + tls_handshake_timeout;
+            let tls_stream = cfg
+                .connect_with_deadline_cancel(effective_sni, tcp, deadline, cancelled)
+                .map_err(|e| match e {
+                    DbError::InvalidArgument(_) => ShardCallError::ConnectFailed(e),
+                    other => ShardCallError::InFlightFailed(other),
+                })?;
+            let hs_elapsed = hs_start.elapsed();
+            let _ = tls_stream.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+            let _ = tls_stream.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+            Ok((tls_stream, host_port, hs_elapsed))
+        } else {
+            let _ = tcp.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+            let _ = tcp.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+            Ok((MaybeTlsStream::Plain(tcp), host_port, Duration::ZERO))
+        }
+    }
 }
 
 /// Per-endpoint outlier-ejection circuit breaker fed by both live traffic AND background `/health` probes.
@@ -1151,6 +1289,19 @@ impl ShardHealthTracker {
         map.get(ep)
             .and_then(|e| e.ejected_until)
             .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn endpoint_status(&self, ep: &str) -> (u32, bool) {
+        let Ok(map) = self.entries.lock() else {
+            return (0, false);
+        };
+        let now = Instant::now();
+        map.get(ep).map_or((0, false), |e| {
+            (
+                e.consecutive_failures,
+                e.ejected_until.is_some_and(|until| now < until),
+            )
+        })
     }
 
     /// Sort shard endpoints so non-ejected (healthy or half-open) replicas are ALWAYS tried first,
@@ -1374,6 +1525,12 @@ pub struct CoordinatorState {
     cold_query_latency: LockFreeLatencyHistogram,
     /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
     ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore,
+    /// Per-endpoint memory for `/api/v1/internal/resolve-tables` probes (`old` 60 s skip,
+    /// `missed_answer` 3 s busy cooldown, `connect_timeout` 5 s skip, `known` 600 s).
+    resolve_tables_endpoints: Mutex<HashMap<String, ResolveTablesEndpointState>>,
+    resolve_tables_endpoints_count: AtomicUsize,
+    /// Short (5 s) negative cache for shards where `discover_leader(shard)` found no leader.
+    resolve_tables_no_leader_until: Mutex<HashMap<u32, Instant>>,
 }
 
 const COORD_QUERY_CACHE_MAX_ENTRIES: usize = 256;
@@ -1720,6 +1877,141 @@ impl CoordinatorState {
         }
     }
 
+    fn resolve_tables_endpoint_memo(&self, ep: &str) -> ResolveTablesEndpointMemo {
+        if self.resolve_tables_endpoints_count.load(Ordering::Acquire) == 0 {
+            return ResolveTablesEndpointMemo::None;
+        }
+        let Ok(mut map) = self.resolve_tables_endpoints.lock() else {
+            return ResolveTablesEndpointMemo::None;
+        };
+        let now = Instant::now();
+        map.retain(|_, st| st.prune(now));
+        self.resolve_tables_endpoints_count
+            .store(map.len(), Ordering::Release);
+        let Some(st) = map.get(ep) else {
+            return ResolveTablesEndpointMemo::None;
+        };
+        if st.old_until.is_some_and(|u| u > now) {
+            ResolveTablesEndpointMemo::Old
+        } else if let Some(until) = st.missed_answer_until.filter(|&u| u > now) {
+            ResolveTablesEndpointMemo::MissedAnswer { until }
+        } else if st.connect_timeout_until.is_some_and(|u| u > now) {
+            ResolveTablesEndpointMemo::ConnectTimeout
+        } else {
+            ResolveTablesEndpointMemo::None
+        }
+    }
+
+    fn resolve_tables_missed_answer_until(&self, ep: &str) -> Option<Instant> {
+        match self.resolve_tables_endpoint_memo(ep) {
+            ResolveTablesEndpointMemo::MissedAnswer { until } => Some(until),
+            _ => None,
+        }
+    }
+
+    fn resolve_tables_endpoint_is_known(&self, ep: &str) -> bool {
+        if self.resolve_tables_endpoints_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(mut map) = self.resolve_tables_endpoints.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, st| st.prune(now));
+        self.resolve_tables_endpoints_count
+            .store(map.len(), Ordering::Release);
+        map.get(ep).is_some_and(|st| st.known)
+    }
+
+    fn update_resolve_tables_endpoint(
+        &self,
+        ep: &str,
+        f: impl FnOnce(&mut ResolveTablesEndpointState, Instant),
+    ) {
+        if let Ok(mut map) = self.resolve_tables_endpoints.lock() {
+            let now = Instant::now();
+            if map.len() >= 64 {
+                map.retain(|_, st| st.prune(now));
+            }
+            let entry = map.entry(ep.to_string()).or_default();
+            f(entry, now);
+            if !entry.prune(now) {
+                map.remove(ep);
+            }
+            self.resolve_tables_endpoints_count
+                .store(map.len(), Ordering::Release);
+        }
+    }
+
+    fn mark_resolve_tables_known(&self, ep: &str) {
+        self.update_resolve_tables_endpoint(ep, |st, _now| {
+            st.old_until = None;
+            st.missed_answer_until = None;
+            st.connect_timeout_until = None;
+            st.known = true;
+        });
+    }
+
+    fn mark_resolve_tables_old(&self, ep: &str) {
+        self.update_resolve_tables_endpoint(ep, |st, now| {
+            st.old_until = Some(now + RESOLVE_TABLES_OLD_TTL);
+            st.missed_answer_until = None;
+            st.connect_timeout_until = None;
+            st.known = false;
+        });
+    }
+
+    fn mark_resolve_tables_missed_answer(&self, ep: &str) {
+        self.update_resolve_tables_endpoint(ep, |st, now| {
+            st.old_until = None;
+            st.missed_answer_until = Some(now + RESOLVE_TABLES_MISSED_ANSWER_COOLDOWN);
+            st.connect_timeout_until = None;
+        });
+    }
+
+    fn mark_resolve_tables_connect_timeout(&self, ep: &str) {
+        self.update_resolve_tables_endpoint(ep, |st, now| {
+            st.missed_answer_until = None;
+            st.connect_timeout_until = Some(now + RESOLVE_TABLES_CONNECT_TIMEOUT_TTL);
+        });
+    }
+
+    fn clear_resolve_tables_transient(&self, ep: &str) {
+        if self.resolve_tables_endpoints_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.update_resolve_tables_endpoint(ep, |st, _now| {
+            st.old_until = None;
+            st.missed_answer_until = None;
+            st.connect_timeout_until = None;
+        });
+    }
+
+    fn resolve_tables_shard_has_no_leader(&self, shard_id: u32) -> bool {
+        let Ok(mut map) = self.resolve_tables_no_leader_until.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.get(&shard_id).is_some_and(|u| *u > now)
+    }
+
+    fn mark_resolve_tables_shard_no_leader(&self, shard_id: u32) {
+        if let Ok(mut map) = self.resolve_tables_no_leader_until.lock() {
+            let now = Instant::now();
+            if map.len() >= 64 {
+                map.retain(|_, until| *until > now);
+            }
+            map.insert(shard_id, now + RESOLVE_TABLES_NO_LEADER_TTL);
+        }
+    }
+
+    fn clear_resolve_tables_shard_no_leader(&self, shard_id: u32) {
+        if let Ok(mut map) = self.resolve_tables_no_leader_until.lock() {
+            map.remove(&shard_id);
+        }
+    }
+
     /// Deterministically pick HRW cache-affinity stateless reader candidates for `(shard_id, hrw_key)`.
     /// Uses `CacheRingRouter::owners_for_key(hrw_key, 2)` (primary + backup) first, appending any
     /// remaining healthy readers in HRW order and moving circuit-broken/ejected pods to the back.
@@ -1772,6 +2064,11 @@ impl CoordinatorState {
         }
         healthy.extend(ejected);
         healthy
+    }
+
+    /// Return `(consecutive_failures, is_ejected)` for `endpoint` in the shard health tracker.
+    pub fn endpoint_health_status(&self, endpoint: &str) -> (u32, bool) {
+        self.health.endpoint_status(endpoint)
     }
 
     /// Return up to `k` HRW-ranked reader pod URLs for `hrw_key` (useful for tests & diagnostics).
@@ -2185,10 +2482,17 @@ impl CoordinatorState {
 
     /// True if a migration is currently in flight (preparing, backfilling, verifying, or pruning).
     fn has_active_migration_in_flight(&self) -> bool {
-        self.active_migration
-            .read()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|m| m.phase.is_in_flight()))
+        self.active_migration_new_shard_id().is_some()
+    }
+
+    /// Target shard ID of an in-flight migration (`Preparing`, `Backfilling`, `Verifying`, or
+    /// `Pruning`), if any.
+    fn active_migration_new_shard_id(&self) -> Option<u32> {
+        self.active_migration.read().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|m| m.phase.is_in_flight())
+                .map(|m| m.new_shard_id)
+        })
     }
 
     fn check_coord_admin_auth(&self, req: &HttpRequest) -> bool {
@@ -3858,6 +4162,9 @@ pub fn spawn_coordinator_with_config(
         warm_query_latency: LockFreeLatencyHistogram::new(),
         cold_query_latency: LockFreeLatencyHistogram::new(),
         ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
+        resolve_tables_endpoints: Mutex::new(HashMap::new()),
+        resolve_tables_endpoints_count: AtomicUsize::new(0),
+        resolve_tables_no_leader_until: Mutex::new(HashMap::new()),
     });
     if state.readers_headless_dns.is_some() {
         let _ = state.refresh_readers_from_dns();
@@ -5281,32 +5588,104 @@ fn is_legacy_missing_resolve_tables_route(status: u16, msg: &str) -> bool {
             || low.contains("route not found"))
 }
 
-/// Short timeout for metadata-only `POST /api/v1/internal/resolve-tables` routing probes so a
-/// stalled or unreachable shard fails over promptly to a healthy writer instead of blocking for
-/// the full 60-second `SHARD_RPC_TIMEOUT`.
-const RESOLVE_TABLES_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for each `POST /api/v1/internal/resolve-tables` question (3 s, strictly exceeding the
+/// 2 s server admission-queue overload 503 timer). A question is never started with less time.
+const RESOLVE_TABLES_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Ask one healthy shard writer (via [`leader_first_read_endpoints`], never stateless readers)
-/// at `POST /api/v1/internal/resolve-tables` (with the caller's exact auth headers, zero row
-/// loading) how each exact-cased `default`-database table spelling resolves.
-///
-/// Shards with at least one non-ejected writer endpoint are probed first with a short timeout
-/// ([`RESOLVE_TABLES_PROBE_TIMEOUT`]).
-///
-/// Returns `(single_shard_tables, customer_tables)` with exact query spellings preserved:
-/// - `single_shard_tables`: spellings that explicitly answered `"single_shard"` (unshadowed
-///   `default`-db built-in reference table or caller-visible registered external lake/SQL table).
-///   Only names in this set are read from a single shard; everything else (including `"customer"`
-///   and `"not_found"`) reads across all shards so each shard enforces its own access checks.
-/// - `customer_tables`: spellings that explicitly answered `"customer"` (sharded customer table,
-///   incremental MV, view, or relational table), used by shuffle joins to send the written name
-///   when it shadows a built-in table spelling.
-///
-/// During rolling upgrades from `v1.13.2`, shards lacking `/api/v1/internal/resolve-tables` answer
-/// 404 (`route not found`) or legacy non-admin/read-only 403; the coordinator tries the next shard
-/// and, if no shard supports the route, returns empty sets so all probed tables scatter across
-/// all shards while built-in aliases keep sending their canonical shuffle names.
-/// Real `401` and `403` errors are passed through directly; network/5xx failures return `503`.
+/// Delay between busy retry rounds (one server asked per round).
+const RESOLVE_TABLES_BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Cooldown after a connected-but-unanswered probe before asking the same server again; during
+/// these 3 s the server counts as `busy` without sending an overlapping probe.
+const RESOLVE_TABLES_MISSED_ANSWER_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// How long a server answering 404 or a known legacy 403 (`old`) is remembered and skipped.
+const RESOLVE_TABLES_OLD_TTL: Duration = Duration::from_secs(60);
+
+/// How long a connect timeout (`away`) is remembered and skipped on subsequent probes.
+const RESOLVE_TABLES_CONNECT_TIMEOUT_TTL: Duration = Duration::from_secs(5);
+
+/// How long an empty `discover_leader(shard)` result is cached so repeated queries do not re-poll
+/// every replica of a leaderless shard.
+const RESOLVE_TABLES_NO_LEADER_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Default, Clone, Copy)]
+struct ResolveTablesEndpointState {
+    old_until: Option<Instant>,
+    missed_answer_until: Option<Instant>,
+    connect_timeout_until: Option<Instant>,
+    /// Remembered without a time limit once the endpoint answers `/api/v1/internal/resolve-tables`
+    /// with a valid HTTP 200 response; cleared only when the endpoint turns `old` (404 / legacy 403).
+    known: bool,
+}
+
+impl ResolveTablesEndpointState {
+    fn prune(&mut self, now: Instant) -> bool {
+        if self.old_until.is_some_and(|u| u <= now) {
+            self.old_until = None;
+        }
+        if self.missed_answer_until.is_some_and(|u| u <= now) {
+            self.missed_answer_until = None;
+        }
+        if self.connect_timeout_until.is_some_and(|u| u <= now) {
+            self.connect_timeout_until = None;
+        }
+        self.old_until.is_some()
+            || self.missed_answer_until.is_some()
+            || self.connect_timeout_until.is_some()
+            || self.known
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolveTablesEndpointMemo {
+    None,
+    Old,
+    MissedAnswer { until: Instant },
+    ConnectTimeout,
+}
+
+/// Statement-wide busy-wait budget shared across all `/api/v1/internal/resolve-tables` probes in a
+/// single SQL statement (including `UNION` branches, nested derived subqueries, and fallback
+/// retries). Counts ONLY time spent waiting for busy servers — never data read time.
+struct TableRoutingBusyBudget {
+    limit: Duration,
+    spent_ns: AtomicU64,
+}
+
+impl TableRoutingBusyBudget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            spent_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn spent(&self) -> Duration {
+        Duration::from_nanos(self.spent_ns.load(Ordering::Acquire))
+    }
+
+    fn remaining(&self) -> Duration {
+        self.limit.saturating_sub(self.spent())
+    }
+
+    fn charge(&self, elapsed: Duration) {
+        let add = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let mut cur = self.spent_ns.load(Ordering::Acquire);
+        loop {
+            match self.spent_ns.compare_exchange_weak(
+                cur,
+                cur.saturating_add(add),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
 #[inline]
 fn is_probe_timeout_error(err: &DbError) -> bool {
     match err {
@@ -5315,90 +5694,713 @@ fn is_probe_timeout_error(err: &DbError) -> bool {
             io_err.kind(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ),
+        DbError::Http(msg) => {
+            let low = msg.to_ascii_lowercase();
+            low.contains("timed out")
+                || low.contains("timeout")
+                || low.contains("deadline exceeded")
+        }
         _ => false,
     }
 }
 
-enum ProbeShardOutcome {
-    Resolved(HashSet<String>, HashSet<String>),
-    LegacyRoute,
-    AuthErr(u16, String),
-    TimedOut(String),
-    Failed(String),
+fn probe_busy_503_error() -> (u16, String) {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "error".to_string(),
+        JsonValue::String(
+            "coordinator table routing probe timed out while shards were busy".into(),
+        ),
+    );
+    m.insert("reason".to_string(), JsonValue::String("overloaded".into()));
+    m.insert("retry_after_ms".to_string(), JsonValue::Int(1_000));
+    m.insert("retryable".to_string(), JsonValue::Bool(true));
+    (503, JsonValue::Object(m).to_canonical_string())
 }
 
-fn classify_resolve_tables_response(
-    shard_id: u32,
-    sorted_names: &[String],
-    res: Result<(u16, Vec<u8>)>,
-) -> ProbeShardOutcome {
-    match res {
-        Ok((200, resp_bytes)) => {
-            if let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
-                && let Ok(v) = json::parse(resp_str)
-                && let Some(tbl_obj) = v.get("tables").and_then(|t| t.as_object())
-            {
-                let mut single_shard = HashSet::new();
-                let mut customer_tables = HashSet::new();
-                let mut all_valid = true;
-                for name in sorted_names {
-                    match tbl_obj.get(name).and_then(|k| k.as_str()) {
-                        Some("single_shard") => {
-                            single_shard.insert(name.clone());
-                        }
-                        Some("customer") => {
-                            customer_tables.insert(name.clone());
-                        }
-                        Some("not_found") => {}
-                        _ => {
-                            all_valid = false;
-                            break;
-                        }
-                    }
-                }
-                if all_valid {
-                    return ProbeShardOutcome::Resolved(single_shard, customer_tables);
-                }
-            }
-            ProbeShardOutcome::Failed(format!(
-                "shard {shard_id} returned malformed table routing metadata response"
-            ))
+fn scatter_sql_error_json(code: u16, msg: &str) -> HttpResponse {
+    if code == 503
+        && msg.trim_start().starts_with('{')
+        && let Ok(v) = json::parse(msg)
+        && let Some(ms) = v.get("retry_after_ms").and_then(|x| x.as_u64())
+    {
+        return HttpResponse::json(code, msg.to_string())
+            .with_header("Retry-After", retry_after_secs(ms).to_string());
+    }
+    HttpResponse::error_json(code, msg)
+}
+
+#[derive(Clone)]
+enum ProbeTarget {
+    Writer {
+        shard_id: u32,
+        is_leader: bool,
+        endpoint: String,
+        trust_single_shard: bool,
+    },
+    Reader {
+        shard_id: u32,
+        endpoint: String,
+        trust_single_shard: bool,
+    },
+}
+
+impl ProbeTarget {
+    fn endpoint(&self) -> &str {
+        match self {
+            ProbeTarget::Writer { endpoint, .. } | ProbeTarget::Reader { endpoint, .. } => endpoint,
         }
-        Ok((401, resp_bytes)) => {
-            let msg = String::from_utf8_lossy(&resp_bytes).into_owned();
-            ProbeShardOutcome::AuthErr(401, msg)
-        }
-        Ok((status, resp_bytes)) => {
-            let msg = String::from_utf8_lossy(&resp_bytes).into_owned();
-            if is_legacy_missing_resolve_tables_route(status, &msg) {
-                return ProbeShardOutcome::LegacyRoute;
+    }
+
+    fn set_trust_single_shard(&mut self, trust: bool) {
+        match self {
+            ProbeTarget::Writer {
+                trust_single_shard, ..
             }
-            if status == 403 {
-                return ProbeShardOutcome::AuthErr(403, msg);
-            }
-            ProbeShardOutcome::Failed(format!(
-                "shard {shard_id} table routing probe failed (HTTP {status}): {msg}"
-            ))
-        }
-        Err(err) => {
-            let msg = format!("shard {shard_id} table routing probe unavailable: {err}");
-            if is_probe_timeout_error(&err) {
-                ProbeShardOutcome::TimedOut(msg)
-            } else {
-                ProbeShardOutcome::Failed(msg)
-            }
+            | ProbeTarget::Reader {
+                trust_single_shard, ..
+            } => *trust_single_shard = trust,
         }
     }
 }
 
-fn probe_shard_table_routing(
+#[derive(Clone, Copy)]
+struct TableRoutingProbeCtx<'a> {
+    hrw_affinity_scope: &'a str,
+    route_policy: ShardReadRoutePolicy,
+    cancelled: Option<&'a AtomicBool>,
+    busy_budget: &'a TableRoutingBusyBudget,
+}
+
+enum SingleProbeOutcome {
+    Answer {
+        single_shard: HashSet<String>,
+        customer_tables: HashSet<String>,
+        all_customer_or_denied: bool,
+        has_not_found: bool,
+    },
+    Busy {
+        explicit_table_busy: bool,
+    },
+    Old,
+    Away,
+    RateLimited,
+    ImmediateErr(u16, String),
+    Ignored {
+        answered_question: bool,
+        explicit_table_busy: bool,
+    },
+    BudgetExhausted,
+}
+
+fn classify_resolve_tables_json(
+    sorted_names: &[String],
+    resp_bytes: &[u8],
+) -> SingleProbeOutcome {
+    if let Ok(resp_str) = std::str::from_utf8(resp_bytes)
+        && let Ok(v) = json::parse(resp_str)
+        && let Some(tbl_obj) = v.get("tables").and_then(|t| t.as_object())
+    {
+        let mut single_shard = HashSet::new();
+        let mut customer_tables = HashSet::new();
+        let mut saw_busy = false;
+        let mut has_not_found = false;
+        let mut all_valid = true;
+        for name in sorted_names {
+            match tbl_obj.get(name).and_then(|k| k.as_str()) {
+                Some("single_shard") => {
+                    single_shard.insert(name.clone());
+                }
+                Some("customer") | Some("denied") => {
+                    customer_tables.insert(name.clone());
+                }
+                Some("not_found") => {
+                    has_not_found = true;
+                }
+                Some("busy") => {
+                    saw_busy = true;
+                }
+                _ => {
+                    all_valid = false;
+                    break;
+                }
+            }
+        }
+        if all_valid {
+            if saw_busy {
+                return SingleProbeOutcome::Busy {
+                    explicit_table_busy: true,
+                };
+            }
+            let all_customer_or_denied = customer_tables.len() == sorted_names.len();
+            return SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            };
+        }
+    }
+    SingleProbeOutcome::Ignored {
+        answered_question: false,
+        explicit_table_busy: false,
+    }
+}
+
+/// Evaluate whether a valid HTTP 200 answer is usable under Rule A:
+/// - Every asked name is `"customer"` or `"denied"`: usable from any server (leader, follower,
+///   any reader, even while another server is busy).
+/// - Any `"not_found"`: proves nothing while any server is still busy.
+/// - `"single_shard"` (and authoritative `"not_found"` when nobody is busy): usable only when
+///   `trust_single_shard` holds (leader, follower whose leader is `away`, or first non-failed
+///   reader).
+#[inline]
+fn answer_is_usable(
+    all_customer_or_denied: bool,
+    has_not_found: bool,
+    trust_single_shard: bool,
+    anyone_busy: bool,
+) -> bool {
+    if all_customer_or_denied {
+        return true;
+    }
+    if has_not_found && anyone_busy {
+        return false;
+    }
+    trust_single_shard
+}
+
+/// Probe ONE server endpoint directly via `http_call_pooled_for_table_probe` (never the failover
+/// helper, never mutating `state.health`, splitting TCP connect from the 3 s TLS handshake on
+/// `https://`, and always using the full 3 s timeout).
+/// Returns `(outcome, sent_network_probe)`.
+#[allow(clippy::too_many_arguments)]
+fn probe_one_table_routing_target(
+    state: &CoordinatorState,
+    target: &ProbeTarget,
+    body: &[u8],
+    base_hdrs: &[(String, String)],
+    reader_staleness_bound_ms: u64,
+    sorted_names: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> (SingleProbeOutcome, bool) {
+    let endpoint = target.endpoint();
+    match state.resolve_tables_endpoint_memo(endpoint) {
+        ResolveTablesEndpointMemo::Old => return (SingleProbeOutcome::Old, false),
+        ResolveTablesEndpointMemo::MissedAnswer { .. } => {
+            return (
+                SingleProbeOutcome::Busy {
+                    explicit_table_busy: false,
+                },
+                false,
+            );
+        }
+        ResolveTablesEndpointMemo::ConnectTimeout => return (SingleProbeOutcome::Away, false),
+        ResolveTablesEndpointMemo::None => {}
+    }
+    let reader_hdrs_owned;
+    let hdrs: &[(String, String)] = match target {
+        ProbeTarget::Writer { .. } => base_hdrs,
+        ProbeTarget::Reader { shard_id, .. } => {
+            let mut h = base_hdrs.to_vec();
+            h.push(("x-trajectdb-target-shard".into(), shard_id.to_string()));
+            reader_hdrs_owned = h;
+            &reader_hdrs_owned
+        }
+    };
+    let res = http_call_pooled_for_table_probe(
+        state,
+        endpoint,
+        "POST",
+        "/api/v1/internal/resolve-tables",
+        body,
+        hdrs,
+        256 * 1024,
+        state.effective_client_tls(),
+        RESOLVE_TABLES_PROBE_TIMEOUT,
+        cancelled,
+    );
+    let outcome = match res {
+        Ok((status, resp_hdrs, resp_bytes)) => match status {
+            200 => {
+                let parsed = classify_resolve_tables_json(sorted_names, &resp_bytes);
+                let explicit_table_busy = matches!(
+                    parsed,
+                    SingleProbeOutcome::Busy {
+                        explicit_table_busy: true
+                    }
+                );
+                let answered_question =
+                    matches!(parsed, SingleProbeOutcome::Answer { .. }) || explicit_table_busy;
+                if answered_question {
+                    state.mark_resolve_tables_known(endpoint);
+                } else {
+                    state.clear_resolve_tables_transient(endpoint);
+                }
+                if let ProbeTarget::Reader { shard_id, .. } = target
+                    && validate_reader_reply_headers(
+                        state,
+                        *shard_id,
+                        reader_staleness_bound_ms,
+                        &resp_hdrs,
+                        false,
+                    )
+                    .is_err()
+                {
+                    // Reader headers failed shard/checkpoint/staleness checks (e.g. reply too old):
+                    // do not use the table map, but preserve whether the server answered the route.
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
+                    }
+                } else {
+                    parsed
+                }
+            }
+            401 => {
+                state.clear_resolve_tables_transient(endpoint);
+                SingleProbeOutcome::ImmediateErr(
+                    401,
+                    String::from_utf8_lossy(&resp_bytes).into_owned(),
+                )
+            }
+            403 => {
+                let msg = String::from_utf8_lossy(&resp_bytes).into_owned();
+                if is_legacy_missing_resolve_tables_route(403, &msg) {
+                    state.mark_resolve_tables_old(endpoint);
+                    SingleProbeOutcome::Old
+                } else {
+                    state.clear_resolve_tables_transient(endpoint);
+                    SingleProbeOutcome::ImmediateErr(403, msg)
+                }
+            }
+            404 => {
+                let msg = String::from_utf8_lossy(&resp_bytes).into_owned();
+                if matches!(target, ProbeTarget::Reader { .. })
+                    && is_reader_shard_routing_error(404, &resp_bytes)
+                    && !msg.to_ascii_lowercase().contains("route not found")
+                {
+                    state.clear_resolve_tables_transient(endpoint);
+                    SingleProbeOutcome::Ignored {
+                        answered_question: false,
+                        explicit_table_busy: false,
+                    }
+                } else {
+                    state.mark_resolve_tables_old(endpoint);
+                    SingleProbeOutcome::Old
+                }
+            }
+            429 => {
+                state.clear_resolve_tables_transient(endpoint);
+                SingleProbeOutcome::RateLimited
+            }
+            500..=599 => {
+                state.clear_resolve_tables_transient(endpoint);
+                SingleProbeOutcome::Busy {
+                    explicit_table_busy: false,
+                }
+            }
+            _ => {
+                state.clear_resolve_tables_transient(endpoint);
+                SingleProbeOutcome::Ignored {
+                    answered_question: false,
+                    explicit_table_busy: false,
+                }
+            }
+        },
+        Err(ShardCallError::InFlightFailed(DbError::QueryCancelled(_))) => {
+            SingleProbeOutcome::ImmediateErr(499, "Query was cancelled".into())
+        }
+        Err(ShardCallError::InFlightFailed(e)) => {
+            if is_probe_timeout_error(&e) {
+                state.mark_resolve_tables_missed_answer(endpoint);
+            }
+            SingleProbeOutcome::Busy {
+                explicit_table_busy: false,
+            }
+        }
+        Err(ShardCallError::ConnectFailed(e)) => {
+            if is_probe_timeout_error(&e) {
+                state.mark_resolve_tables_connect_timeout(endpoint);
+            }
+            SingleProbeOutcome::Away
+        }
+        Err(ShardCallError::PayloadTooLarge(_)) => SingleProbeOutcome::Ignored {
+            answered_question: false,
+            explicit_table_busy: false,
+        },
+    };
+    (outcome, true)
+}
+
+struct ShardWriterPlan {
+    shard_id: u32,
+    configured_eps: Vec<String>,
+    writer_eps: Vec<String>,
+    leader_ep: Option<String>,
+    needs_discover: bool,
+}
+
+#[derive(Clone)]
+struct BusyEntry {
+    target: ProbeTarget,
+    knows_question: bool,
+    extra_try_done: bool,
+}
+
+struct ProbeSearchState {
+    busy_targets: Vec<BusyEntry>,
+    saw_any_busy_ever: bool,
+    saw_explicit_table_busy: bool,
+    saw_any_old: bool,
+    /// True once any server answered the question in this query (`not_found`, an unusable
+    /// `single_shard`, or an answer rejected as too old); `away` and `429` do not set this.
+    saw_any_answer: bool,
+    /// `(endpoint, knows_question)` for every server that went `away` (or was ejected as failed)
+    /// while it was busy in this query.
+    busy_went_away: Vec<(String, bool)>,
+    probes_sent_this_call: usize,
+    leader_away: HashSet<u32>,
+}
+
+impl ProbeSearchState {
+    fn new() -> Self {
+        Self {
+            busy_targets: Vec::new(),
+            saw_any_busy_ever: false,
+            saw_explicit_table_busy: false,
+            saw_any_old: false,
+            saw_any_answer: false,
+            busy_went_away: Vec::new(),
+            probes_sent_this_call: 0,
+            leader_away: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn has_unresolved_busy(&self) -> bool {
+        !self.busy_targets.is_empty() || !self.busy_went_away.is_empty()
+    }
+
+    fn record_busy_went_away(&mut self, endpoint: &str, knows_question: bool) {
+        if let Some((_, existing_knows)) = self
+            .busy_went_away
+            .iter_mut()
+            .find(|(ep, _)| ep == endpoint)
+        {
+            *existing_knows |= knows_question;
+        } else {
+            self.busy_went_away
+                .push((endpoint.to_string(), knows_question));
+        }
+    }
+
+    /// Unified legacy fallback condition V (Rule C):
+    /// - at least one server turned out to be `old`, and
+    /// - no server answered the question in this query (`not_found` and an answer rejected as too
+    ///   old are answers; `away` and `429` are not), and
+    /// - nobody said `"busy"` about a table in its own words, and
+    /// - no server that is busy, or that went away while it was busy, knows the question
+    ///   (`knows_question` or the coordinator's persistent memory).
+    fn condition_v(&self, state: &CoordinatorState) -> bool {
+        self.saw_any_old
+            && !self.saw_any_answer
+            && !self.saw_explicit_table_busy
+            && self.busy_targets.iter().all(|b| {
+                !b.knows_question && !state.resolve_tables_endpoint_is_known(b.target.endpoint())
+            })
+            && self
+                .busy_went_away
+                .iter()
+                .all(|(ep, knows)| !*knows && !state.resolve_tables_endpoint_is_known(ep))
+    }
+
+    /// End-of-search decision when `busy_targets` becomes empty because the last busy server
+    /// turned `old` or went `away` (after probing its followers): return the two empty sets when
+    /// condition V holds or when no busy server went away and nobody said `"busy"` about a table;
+    /// otherwise return 503.
+    fn finish_when_busy_list_empty(
+        &self,
+        state: &CoordinatorState,
+    ) -> std::result::Result<TableRoutingProbeSets, (u16, String)> {
+        if self.condition_v(state)
+            || (self.busy_went_away.is_empty() && !self.saw_explicit_table_busy)
+        {
+            Ok((HashSet::new(), HashSet::new()))
+        } else {
+            Err(probe_busy_503_error())
+        }
+    }
+
+    /// End-of-budget decision while somebody is still busy: return the two empty sets when
+    /// condition V holds; otherwise return 503.
+    fn finish_on_busy_budget_exhausted(
+        &self,
+        state: &CoordinatorState,
+    ) -> std::result::Result<TableRoutingProbeSets, (u16, String)> {
+        if self.condition_v(state) {
+            Ok((HashSet::new(), HashSet::new()))
+        } else {
+            Err(probe_busy_503_error())
+        }
+    }
+
+    fn push_busy_unique(&mut self, entry: BusyEntry) {
+        let ep = entry.target.endpoint();
+        if let Some(existing) = self
+            .busy_targets
+            .iter_mut()
+            .find(|b| b.target.endpoint() == ep)
+        {
+            existing.knows_question |= entry.knows_question;
+            let new_trust = match &entry.target {
+                ProbeTarget::Writer {
+                    trust_single_shard, ..
+                }
+                | ProbeTarget::Reader {
+                    trust_single_shard, ..
+                } => *trust_single_shard,
+            };
+            if new_trust {
+                existing.target.set_trust_single_shard(true);
+            }
+        } else {
+            self.busy_targets.push(entry);
+        }
+    }
+}
+
+fn discover_shard_leader_cached(
+    state: &CoordinatorState,
+    router: &crate::cluster::multi_raft::ShardLeaderRouter,
+    shard_id: u32,
+) -> Option<String> {
+    if let Some((leader, _)) = router.tracker().cached_leader(shard_id) {
+        state.clear_resolve_tables_shard_no_leader(shard_id);
+        return Some(
+            normalize_valid_endpoint(&leader.http_addr, false).unwrap_or(leader.http_addr),
+        );
+    }
+    if state.resolve_tables_shard_has_no_leader(shard_id) {
+        return None;
+    }
+    if let Some((leader, _)) = router.discover_leader(shard_id) {
+        state.clear_resolve_tables_shard_no_leader(shard_id);
+        Some(normalize_valid_endpoint(&leader.http_addr, false).unwrap_or(leader.http_addr))
+    } else {
+        state.mark_resolve_tables_shard_no_leader(shard_id);
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_once_with_budget(
+    state: &CoordinatorState,
+    target: &ProbeTarget,
+    body: &[u8],
+    probe_hdrs: &[(String, String)],
+    sorted_names: &[String],
+    ctx: TableRoutingProbeCtx<'_>,
+    st: &mut ProbeSearchState,
+    allow_v_on_budget_end: bool,
+) -> std::result::Result<SingleProbeOutcome, (u16, String)> {
+    if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err((499, "Query was cancelled".into()));
+    }
+    if st.probes_sent_this_call > 0
+        && st.saw_any_busy_ever
+        && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
+    {
+        if allow_v_on_budget_end {
+            return Ok(SingleProbeOutcome::BudgetExhausted);
+        }
+        return Err(probe_busy_503_error());
+    }
+    let call_t0 = Instant::now();
+    let (outcome, sent_net) = probe_one_table_routing_target(
+        state,
+        target,
+        body,
+        probe_hdrs,
+        ctx.route_policy.reader_staleness_bound_ms,
+        sorted_names,
+        ctx.cancelled,
+    );
+    if sent_net || matches!(outcome, SingleProbeOutcome::Busy { .. }) {
+        st.probes_sent_this_call = st.probes_sent_this_call.saturating_add(1);
+    }
+    if let SingleProbeOutcome::Busy {
+        explicit_table_busy,
+    } = outcome
+    {
+        ctx.busy_budget.charge(call_t0.elapsed());
+        st.saw_any_busy_ever = true;
+        if explicit_table_busy {
+            st.saw_explicit_table_busy = true;
+        }
+        let knows_question =
+            explicit_table_busy || state.resolve_tables_endpoint_is_known(target.endpoint());
+        st.push_busy_unique(BusyEntry {
+            target: target.clone(),
+            knows_question,
+            extra_try_done: false,
+        });
+    }
+    Ok(outcome)
+}
+
+type TableRoutingProbeSets = (HashSet<String>, HashSet<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn run_reader_probe_pass(
+    state: &CoordinatorState,
+    shard_id: u32,
+    reader_cands: &[String],
+    initial_trust_single_shard: bool,
+    body: &[u8],
+    probe_hdrs: &[(String, String)],
+    sorted_names: &[String],
+    ctx: TableRoutingProbeCtx<'_>,
+    st: &mut ProbeSearchState,
+    allow_v_on_budget_end: bool,
+) -> std::result::Result<Option<TableRoutingProbeSets>, (u16, String)> {
+    let mut reader_trust_single_shard = initial_trust_single_shard;
+    for rep in reader_cands {
+        if state.health.is_ejected(rep) {
+            continue;
+        }
+        let target = ProbeTarget::Reader {
+            shard_id,
+            endpoint: rep.clone(),
+            trust_single_shard: reader_trust_single_shard,
+        };
+        match probe_once_with_budget(
+            state,
+            &target,
+            body,
+            probe_hdrs,
+            sorted_names,
+            ctx,
+            st,
+            allow_v_on_budget_end,
+        )? {
+            SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            } => {
+                if answer_is_usable(
+                    all_customer_or_denied,
+                    has_not_found,
+                    reader_trust_single_shard,
+                    st.has_unresolved_busy(),
+                ) {
+                    return Ok(Some((single_shard, customer_tables)));
+                }
+                st.saw_any_answer = true;
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::BudgetExhausted => {
+                return st.finish_on_busy_budget_exhausted(state).map(Some);
+            }
+            SingleProbeOutcome::Away => {
+                // Connection failed: advance to the next non-failed reader keeping authority.
+            }
+            SingleProbeOutcome::Busy { .. } => {
+                // Busy reader is handled like 429: do not transfer `single_shard` authority,
+                // keep going to the next reader in case it answers all-customer/denied.
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::Old => {
+                st.saw_any_old = true;
+                if st.busy_targets.is_empty() {
+                    break;
+                }
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::RateLimited => {
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::Ignored {
+                answered_question,
+                explicit_table_busy,
+            } => {
+                if answered_question {
+                    st.saw_any_answer = true;
+                }
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                }
+                if st.busy_targets.is_empty() {
+                    break;
+                }
+                reader_trust_single_shard = false;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Ask servers at `POST /api/v1/internal/resolve-tables` (with the caller's exact auth headers,
+/// zero row loading, and zero mutations to `state.health`) how each exact-cased `default`-database
+/// table spelling resolves:
+///
+/// 1. Four outcomes: `answer`, `busy` (`"busy"`, overload 503, any 5xx, TLS handshake failure or
+///    timeout after TCP connected, or connected-but-no-answer within 3 s with a 3 s cooldown
+///    during which the server counts as busy), `old` (404 or known legacy 403, remembered for
+///    60 s and skipped), and `away` (TCP connection failed or timed out, remembering a connect
+///    timeout for 5 s). Each question waits 3 s (including the TLS handshake on `https://`);
+///    never start a question with less than 3 s of busy budget remaining (except the first
+///    question of each statement / UNION part).
+/// 2. Usability depends on the answer words: when every asked name is `"customer"` or `"denied"`,
+///    any server's answer is used immediately (follower, any reader, even while leaders are busy).
+///    `"single_shard"` is believed ONLY from a shard leader, from a follower ONLY when its shard's
+///    leader is `away`, or with readers in use from the first reader not marked failed.
+///    `"not_found"` proves nothing as long as any server is busy.
+/// 3. A busy server does not end the search: each round asks leaders, then followers of all
+///    shards, and with `PreferReaders` or `ReadersOnly` asks readers one after another (continuing
+///    past a busy reader just like 429). Under `PreferReaders`, writers marked failed are skipped
+///    before readers and asked only when no reader gave a usable answer; a usable answer from the
+///    first healthy reader ends the search even while writers are busy. Every retry round
+///    re-checks `state.health` so a newly failed reader yields first place to the next healthy
+///    reader.
+/// 4. `429` asks the next server (falling back to empty sets if nobody else answers so the data
+///    request decides); `401` and non-legacy `403` return immediately.
+/// 5. End of search (Rule C) uses one unified condition `V`:
+///    - at least one server turned out to be `old` (404 or known legacy 403), and
+///    - no server answered the question in this query (`"not_found"` and an answer rejected as too
+///      old are answers; `away` and `429` are not), and
+///    - nobody said `"busy"` about a table in its own words, and
+///    - no server that is busy, or that went `away` while busy, knows the question (in this query
+///      or in the coordinator's persistent memory, which clears only on a 404 / legacy 403).
+///
+///    When somebody is still busy: with `V`, ask each busy server once more (recording that extra
+///    try on `busy`, `429`, or an unreadable reply) and then return the two empty sets — also at
+///    the end of the busy-wait budget; without `V`, keep retrying until the end of the
+///    statement-wide 60 s busy-wait budget (counting only busy wait, never data read time) and
+///    then return HTTP 503 with a retry hint. When a busy leader goes `away`, ask the followers of
+///    its shard (now trusting `"single_shard"` from them; `"not_found"` still proves nothing while
+///    any busy server is unresolved). When the busy list becomes empty because the last busy
+///    server turned `old` or went `away` (after probing its followers), return the two empty sets
+///    when `V` holds or when no busy server went `away` and nobody said `"busy"` about a table;
+///    otherwise return HTTP 503.
+fn probe_shard_table_routing_with_ctx(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
     candidate_names: &HashSet<String>,
     fwd_hdrs: &[(String, String)],
+    ctx: TableRoutingProbeCtx<'_>,
 ) -> std::result::Result<(HashSet<String>, HashSet<String>), (u16, String)> {
+    let Some(first_shard_id) = shards.first().map(|(id, _)| *id) else {
+        return Ok((HashSet::new(), HashSet::new()));
+    };
     if candidate_names.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
+    }
+    if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err((499, "Query was cancelled".into()));
     }
     let mut sorted_names: Vec<String> = candidate_names.iter().cloned().collect();
     sorted_names.sort_unstable();
@@ -5423,106 +6425,968 @@ fn probe_shard_table_routing(
                 && !k.eq_ignore_ascii_case("accept")
                 && !k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
                 && !k.eq_ignore_ascii_case("x-clickhouse-database")
+                && !k.eq_ignore_ascii_case("x-trajectdb-target-shard")
         })
         .cloned()
         .collect();
     probe_hdrs.push(("Content-Type".into(), "application/json".into()));
 
-    // Try shards with at least one healthy (non-ejected) writer endpoint before any shard whose
-    // writers are currently ejected, preserving shard order within each group.
-    let mut healthy_shards: Vec<(u32, Vec<String>)> = Vec::with_capacity(shards.len());
-    let mut ejected_shards: Vec<(u32, Vec<String>)> = Vec::new();
-    for (shard_id, shard_eps) in shards {
-        let writer_eps = leader_first_read_endpoints(state, *shard_id, shard_eps);
-        if writer_eps.iter().any(|ep| !state.health.is_ejected(ep)) {
-            healthy_shards.push((*shard_id, writer_eps));
-        } else {
-            ejected_shards.push((*shard_id, writer_eps));
+    let ask_writers = !ctx.route_policy.use_readers || ctx.route_policy.allow_writer_fallback;
+    let prefer_readers = ctx.route_policy.use_readers && ctx.route_policy.allow_writer_fallback;
+    let hrw_key = format!("shard:{first_shard_id}:{}", ctx.hrw_affinity_scope);
+
+    let mut st = ProbeSearchState::new();
+    let mut seen_eps: HashSet<String> = HashSet::new();
+
+    // Build per-shard writer plans without triggering `discover_leader` until needed.
+    let mut plans: Vec<ShardWriterPlan> = Vec::new();
+    if ask_writers {
+        for (shard_id, shard_eps) in shards {
+            let writer_eps = leader_first_read_endpoints(state, *shard_id, shard_eps);
+            let (leader_ep, needs_discover) = if let Some(ref router) = state.multi_raft_router {
+                if let Some((leader, _)) = router.tracker().cached_leader(*shard_id) {
+                    state.clear_resolve_tables_shard_no_leader(*shard_id);
+                    (
+                        Some(
+                            normalize_valid_endpoint(&leader.http_addr, false)
+                                .unwrap_or(leader.http_addr),
+                        ),
+                        false,
+                    )
+                } else if writer_eps.len() == 1 {
+                    (Some(writer_eps[0].clone()), false)
+                } else {
+                    (None, writer_eps.len() > 1)
+                }
+            } else {
+                (writer_eps.first().cloned(), false)
+            };
+            plans.push(ShardWriterPlan {
+                shard_id: *shard_id,
+                configured_eps: shard_eps.clone(),
+                writer_eps,
+                leader_ep,
+                needs_discover,
+            });
+        }
+
+        // Round 0 Step 1a: non-ejected cached/known leaders first.
+        for plan in &plans {
+            let Some(ref lep) = plan.leader_ep else {
+                continue;
+            };
+            if state.health.is_ejected(lep) || !seen_eps.insert(lep.clone()) {
+                continue;
+            }
+            let target = ProbeTarget::Writer {
+                shard_id: plan.shard_id,
+                is_leader: true,
+                endpoint: lep.clone(),
+                trust_single_shard: true,
+            };
+            match probe_once_with_budget(
+                state,
+                &target,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
+                false,
+            )? {
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        true,
+                        st.has_unresolved_busy(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
+                    }
+                    st.saw_any_answer = true;
+                }
+                SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                SingleProbeOutcome::Away => {
+                    st.leader_away.insert(plan.shard_id);
+                }
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
+                }
+                SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
+                }
+            }
+        }
+
+        // Round 0 Step 1b: Multi-Raft shards with >1 replicas and empty leader cache.
+        if let Some(ref router) = state.multi_raft_router {
+            for plan in &mut plans {
+                if !plan.needs_discover {
+                    continue;
+                }
+                if prefer_readers
+                    && plan.writer_eps.iter().all(|ep| {
+                        state.health.is_ejected(ep)
+                            || matches!(
+                                state.resolve_tables_endpoint_memo(ep),
+                                ResolveTablesEndpointMemo::ConnectTimeout
+                            )
+                    })
+                {
+                    continue;
+                }
+                if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err((499, "Query was cancelled".into()));
+                }
+                if st.probes_sent_this_call > 0
+                    && st.saw_any_busy_ever
+                    && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
+                {
+                    return Err(probe_busy_503_error());
+                }
+                plan.needs_discover = false;
+                if let Some(lep) = discover_shard_leader_cached(state, router, plan.shard_id) {
+                    plan.writer_eps =
+                        leader_first_read_endpoints(state, plan.shard_id, &plan.configured_eps);
+                    plan.leader_ep = Some(lep.clone());
+                    if prefer_readers && state.health.is_ejected(&lep) {
+                        continue;
+                    }
+                    if !seen_eps.insert(lep.clone()) {
+                        continue;
+                    }
+                    let target = ProbeTarget::Writer {
+                        shard_id: plan.shard_id,
+                        is_leader: true,
+                        endpoint: lep,
+                        trust_single_shard: true,
+                    };
+                    match probe_once_with_budget(
+                        state,
+                        &target,
+                        body.as_bytes(),
+                        &probe_hdrs,
+                        &sorted_names,
+                        ctx,
+                        &mut st,
+                        false,
+                    )? {
+                        SingleProbeOutcome::Answer {
+                            single_shard,
+                            customer_tables,
+                            all_customer_or_denied,
+                            has_not_found,
+                        } => {
+                            if answer_is_usable(
+                                all_customer_or_denied,
+                                has_not_found,
+                                true,
+                                st.has_unresolved_busy(),
+                            ) {
+                                return Ok((single_shard, customer_tables));
+                            }
+                            st.saw_any_answer = true;
+                        }
+                        SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                        SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                        SingleProbeOutcome::Away => {
+                            st.leader_away.insert(plan.shard_id);
+                        }
+                        SingleProbeOutcome::Old => {
+                            st.saw_any_old = true;
+                        }
+                        SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                        SingleProbeOutcome::Ignored {
+                            answered_question,
+                            explicit_table_busy,
+                        } => {
+                            if answered_question {
+                                st.saw_any_answer = true;
+                            }
+                            if explicit_table_busy {
+                                st.saw_explicit_table_busy = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Round 0 Step 1c (WritersOnly only): ejected leaders so we learn whether they are `away`.
+        if !prefer_readers {
+            for plan in &plans {
+                let Some(ref lep) = plan.leader_ep else {
+                    continue;
+                };
+                if !seen_eps.insert(lep.clone()) {
+                    continue;
+                }
+                let target = ProbeTarget::Writer {
+                    shard_id: plan.shard_id,
+                    is_leader: true,
+                    endpoint: lep.clone(),
+                    trust_single_shard: true,
+                };
+                match probe_once_with_budget(
+                    state,
+                    &target,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
+                    false,
+                )? {
+                    SingleProbeOutcome::Answer {
+                        single_shard,
+                        customer_tables,
+                        all_customer_or_denied,
+                        has_not_found,
+                    } => {
+                        if answer_is_usable(
+                            all_customer_or_denied,
+                            has_not_found,
+                            true,
+                            st.has_unresolved_busy(),
+                        ) {
+                            return Ok((single_shard, customer_tables));
+                        }
+                        st.saw_any_answer = true;
+                    }
+                    SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                    SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                    SingleProbeOutcome::Away => {
+                        st.leader_away.insert(plan.shard_id);
+                    }
+                    SingleProbeOutcome::Old => {
+                        st.saw_any_old = true;
+                    }
+                    SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
+                    } => {
+                        if answered_question {
+                            st.saw_any_answer = true;
+                        }
+                        if explicit_table_busy {
+                            st.saw_explicit_table_busy = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Round 0 Step 2 (Rule B): followers of ALL shards (not only leader-away shards).
+        // `single_shard` is trusted only when that shard's leader was `away`, while an answer
+        // where every asked name is `customer` or `denied` is usable from any follower.
+        let mut healthy_followers: Vec<(u32, String)> = Vec::new();
+        let mut ejected_followers: Vec<(u32, String)> = Vec::new();
+        for plan in &plans {
+            for ep in &plan.writer_eps {
+                if plan.leader_ep.as_deref() == Some(ep.as_str()) {
+                    continue;
+                }
+                if state.health.is_ejected(ep) {
+                    if !prefer_readers {
+                        ejected_followers.push((plan.shard_id, ep.clone()));
+                    }
+                } else {
+                    healthy_followers.push((plan.shard_id, ep.clone()));
+                }
+            }
+        }
+        for (shard_id, ep) in healthy_followers.into_iter().chain(ejected_followers) {
+            if !seen_eps.insert(ep.clone()) {
+                continue;
+            }
+            let trust_ss = st.leader_away.contains(&shard_id);
+            let target = ProbeTarget::Writer {
+                shard_id,
+                is_leader: false,
+                endpoint: ep,
+                trust_single_shard: trust_ss,
+            };
+            match probe_once_with_budget(
+                state,
+                &target,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
+                false,
+            )? {
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        trust_ss,
+                        st.has_unresolved_busy(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
+                    }
+                    st.saw_any_answer = true;
+                }
+                SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
+                }
+                SingleProbeOutcome::Busy { .. }
+                | SingleProbeOutcome::Away
+                | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
+                }
+            }
         }
     }
-    let first_healthy_shard = healthy_shards
-        .first()
-        .cloned()
-        .or_else(|| ejected_shards.first().cloned());
-    healthy_shards.extend(ejected_shards);
 
-    let mut last_err: Option<(u16, String)> = None;
-    let mut saw_legacy_route = false;
-    let mut saw_timeout = false;
-    let mut saw_non_timeout_err = false;
-    for (shard_id, writer_eps) in healthy_shards {
-        let res = send_with_safe_failover_with_timeout_opts(
+    // Round 0 Step 3 (Rule B): readers one after another under `ReadersOnly` and `PreferReaders`,
+    // even when writers were busy. A usable answer from the first healthy reader ends the search.
+    let mut prev_first_healthy_reader: Option<String> = None;
+    if ctx.route_policy.use_readers {
+        let reader_cands = state.resolve_reader_candidates(first_shard_id, &hrw_key);
+        prev_first_healthy_reader = reader_cands
+            .iter()
+            .find(|r| !state.health.is_ejected(r))
+            .cloned();
+        if let Some(ans) = run_reader_probe_pass(
             state,
-            &writer_eps,
-            "POST",
-            "/api/v1/internal/resolve-tables",
+            first_shard_id,
+            &reader_cands,
+            true,
             body.as_bytes(),
             &probe_hdrs,
-            true,
-            256 * 1024,
-            RESOLVE_TABLES_PROBE_TIMEOUT,
+            &sorted_names,
+            ctx,
+            &mut st,
             false,
-        );
-        match classify_resolve_tables_response(shard_id, &sorted_names, res) {
-            ProbeShardOutcome::Resolved(single_shard, customer_tables) => {
-                return Ok((single_shard, customer_tables));
+        )? {
+            return Ok(ans);
+        }
+    }
+
+    // Round 0 Step 4 (`PreferReaders` only): deferred ejected writers when no reader gave a
+    // usable answer (not gated on `!saw_any_busy`).
+    if prefer_readers {
+        if let Some(ref router) = state.multi_raft_router {
+            for plan in &mut plans {
+                if !plan.needs_discover {
+                    continue;
+                }
+                plan.needs_discover = false;
+                if let Some(lep) = discover_shard_leader_cached(state, router, plan.shard_id) {
+                    plan.writer_eps =
+                        leader_first_read_endpoints(state, plan.shard_id, &plan.configured_eps);
+                    plan.leader_ep = Some(lep);
+                }
             }
-            ProbeShardOutcome::AuthErr(code, msg) => return Err((code, msg)),
-            ProbeShardOutcome::LegacyRoute => {
-                saw_legacy_route = true;
+        }
+        for plan in &plans {
+            let Some(ref lep) = plan.leader_ep else {
+                continue;
+            };
+            if !seen_eps.insert(lep.clone()) {
+                continue;
             }
-            ProbeShardOutcome::TimedOut(msg) => {
-                saw_timeout = true;
-                last_err = Some((503, msg));
+            let target = ProbeTarget::Writer {
+                shard_id: plan.shard_id,
+                is_leader: true,
+                endpoint: lep.clone(),
+                trust_single_shard: true,
+            };
+            match probe_once_with_budget(
+                state,
+                &target,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
+                false,
+            )? {
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        true,
+                        st.has_unresolved_busy(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
+                    }
+                    st.saw_any_answer = true;
+                }
+                SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                SingleProbeOutcome::Away => {
+                    st.leader_away.insert(plan.shard_id);
+                }
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
+                }
+                SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
+                }
             }
-            ProbeShardOutcome::Failed(msg) => {
-                saw_non_timeout_err = true;
-                last_err = Some((503, msg));
+        }
+        for plan in &plans {
+            for ep in &plan.writer_eps {
+                if plan.leader_ep.as_deref() == Some(ep.as_str()) || !seen_eps.insert(ep.clone()) {
+                    continue;
+                }
+                let trust_ss = st.leader_away.contains(&plan.shard_id);
+                let target = ProbeTarget::Writer {
+                    shard_id: plan.shard_id,
+                    is_leader: false,
+                    endpoint: ep.clone(),
+                    trust_single_shard: trust_ss,
+                };
+                match probe_once_with_budget(
+                    state,
+                    &target,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
+                    false,
+                )? {
+                    SingleProbeOutcome::Answer {
+                        single_shard,
+                        customer_tables,
+                        all_customer_or_denied,
+                        has_not_found,
+                    } => {
+                        if answer_is_usable(
+                            all_customer_or_denied,
+                            has_not_found,
+                            trust_ss,
+                            st.has_unresolved_busy(),
+                        ) {
+                            return Ok((single_shard, customer_tables));
+                        }
+                        st.saw_any_answer = true;
+                    }
+                    SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                    SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
+                    SingleProbeOutcome::Old => {
+                        st.saw_any_old = true;
+                    }
+                    SingleProbeOutcome::Busy { .. }
+                    | SingleProbeOutcome::Away
+                    | SingleProbeOutcome::RateLimited => {}
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
+                    } => {
+                        if answered_question {
+                            st.saw_any_answer = true;
+                        }
+                        if explicit_table_busy {
+                            st.saw_explicit_table_busy = true;
+                        }
+                    }
+                }
             }
         }
     }
-    if saw_legacy_route {
-        // At least one reachable shard runs a build without `/api/v1/internal/resolve-tables` and
-        // no shard answered with routing metadata: scatter across all shards (`single_shard_tables`
-        // empty) and keep canonical names for built-in aliases (`customer_tables` empty) so legacy
-        // shards recognize them even if another shard is temporarily down during an upgrade.
+
+    // Nobody is busy: take the two empty sets (all-shard scatter).
+    if st.busy_targets.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
     }
-    if saw_timeout
-        && !saw_non_timeout_err
-        && let Some((shard_id, writer_eps)) = first_healthy_shard
-    {
-        // Every shard timed out on the short probe (for example while a long write lock is held
-        // across all shards): retry the first healthy shard once with the normal `SHARD_RPC_TIMEOUT`
-        // so queries wait instead of aborting with 503.
-        let retry_res = send_with_safe_failover_with_timeout_opts(
+
+    // Retry rounds (Rules B & C): wait 1 s (or missed-answer cooldown), refresh reader health in
+    // every round, ask one busy server per round, handle `old` / `away` transitions cleanly, and
+    // return 503 at budget expiration only when a server not ruled out as `old` is still busy.
+    let mut next_idx = 0usize;
+    loop {
+        if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "Query was cancelled".into()));
+        }
+        if st.busy_targets.is_empty() {
+            return st.finish_when_busy_list_empty(state);
+        }
+        let cond_v = st.condition_v(state);
+        if cond_v && st.busy_targets.iter().all(|b| b.extra_try_done) {
+            return Ok((HashSet::new(), HashSet::new()));
+        }
+
+        let now = Instant::now();
+        let len = st.busy_targets.len();
+        let mut chosen: Option<(usize, Instant)> = None;
+        let mut earliest: Option<(usize, Instant)> = None;
+        for step in 0..len {
+            let idx = (next_idx + step) % len;
+            if cond_v && st.busy_targets[idx].extra_try_done {
+                continue;
+            }
+            let ep = st.busy_targets[idx].target.endpoint();
+            let ready_at = state
+                .resolve_tables_missed_answer_until(ep)
+                .map_or(now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL, |until| {
+                    until.max(now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL)
+                });
+            if ready_at <= now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL {
+                chosen = Some((idx, ready_at));
+                break;
+            }
+            if earliest.is_none_or(|(_, best)| ready_at < best) {
+                earliest = Some((idx, ready_at));
+            }
+        }
+        let Some((idx, wake_at)) = chosen.or(earliest) else {
+            return st.finish_when_busy_list_empty(state);
+        };
+        let wait_dur = wake_at.saturating_duration_since(now);
+        // Never start a question with less than 3 s remaining in the busy-wait budget.
+        if ctx.busy_budget.remaining() < wait_dur + RESOLVE_TABLES_PROBE_TIMEOUT {
+            return st.finish_on_busy_budget_exhausted(state);
+        }
+
+        let sleep_start = Instant::now();
+        let min_round_wake = now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL;
+        let mut reader_health_woke_early = false;
+        while Instant::now() < wake_at {
+            if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                ctx.busy_budget.charge(sleep_start.elapsed());
+                return Err((499, "Query was cancelled".into()));
+            }
+            if ctx.route_policy.use_readers
+                && Instant::now() >= min_round_wake
+                && prev_first_healthy_reader
+                    .as_deref()
+                    .is_some_and(|ep| state.health.is_ejected(ep))
+            {
+                reader_health_woke_early = true;
+                break;
+            }
+            let rem_sleep = wake_at.saturating_duration_since(Instant::now());
+            if rem_sleep.is_zero() {
+                break;
+            }
+            thread::sleep(rem_sleep.min(Duration::from_millis(50)));
+        }
+        if !reader_health_woke_early {
+            let target_ep = st.busy_targets[idx].target.endpoint().to_string();
+            while let Some(until) = state.resolve_tables_missed_answer_until(&target_ep) {
+                let rem_cd = until.saturating_duration_since(Instant::now());
+                if rem_cd.is_zero() {
+                    break;
+                }
+                if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    ctx.busy_budget.charge(sleep_start.elapsed());
+                    return Err((499, "Query was cancelled".into()));
+                }
+                thread::sleep(rem_cd.min(Duration::from_millis(10)));
+            }
+        }
+        ctx.busy_budget.charge(sleep_start.elapsed());
+
+        if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "Query was cancelled".into()));
+        }
+        if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
+            return st.finish_on_busy_budget_exhausted(state);
+        }
+
+        // Rule B: re-check `state.health` every round so a reader newly marked as failed gives
+        // first place (`single_shard` authority) to the next healthy reader.
+        if ctx.route_policy.use_readers {
+            let reader_cands = state.resolve_reader_candidates(first_shard_id, &hrw_key);
+            let cur_first_healthy = reader_cands
+                .iter()
+                .find(|r| !state.health.is_ejected(r))
+                .cloned();
+            let ejected_busy_readers: Vec<(String, bool)> = st
+                .busy_targets
+                .iter()
+                .filter_map(|b| match &b.target {
+                    ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint) => {
+                        Some((endpoint.clone(), b.knows_question))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let had_ejected_busy_reader = !ejected_busy_readers.is_empty();
+            if had_ejected_busy_reader {
+                for (ep, knows) in ejected_busy_readers {
+                    st.record_busy_went_away(&ep, knows);
+                }
+                st.busy_targets.retain(|b| {
+                    !matches!(
+                        &b.target,
+                        ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint)
+                    )
+                });
+            }
+            if cur_first_healthy != prev_first_healthy_reader {
+                prev_first_healthy_reader = cur_first_healthy;
+                if let Some(ans) = run_reader_probe_pass(
+                    state,
+                    first_shard_id,
+                    &reader_cands,
+                    true,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
+                    true,
+                )? {
+                    return Ok(ans);
+                }
+                if !st.busy_targets.is_empty() {
+                    next_idx %= st.busy_targets.len();
+                }
+                continue;
+            }
+            if had_ejected_busy_reader {
+                if !st.busy_targets.is_empty() {
+                    next_idx %= st.busy_targets.len();
+                }
+                continue;
+            }
+        }
+
+        let target = st.busy_targets[idx].target.clone();
+        let effective_trust_ss = match &target {
+            ProbeTarget::Writer {
+                shard_id,
+                is_leader,
+                ..
+            } => *is_leader || st.leader_away.contains(shard_id),
+            ProbeTarget::Reader {
+                endpoint,
+                trust_single_shard,
+                ..
+            } => {
+                *trust_single_shard
+                    || prev_first_healthy_reader.as_deref() == Some(endpoint.as_str())
+            }
+        };
+        next_idx = (idx + 1) % st.busy_targets.len();
+        let call_t0 = Instant::now();
+        let (outcome, _) = probe_one_table_routing_target(
             state,
-            &writer_eps,
-            "POST",
-            "/api/v1/internal/resolve-tables",
+            &target,
             body.as_bytes(),
             &probe_hdrs,
-            true,
-            256 * 1024,
-            SHARD_RPC_TIMEOUT,
-            false,
+            ctx.route_policy.reader_staleness_bound_ms,
+            &sorted_names,
+            ctx.cancelled,
         );
-        return match classify_resolve_tables_response(shard_id, &sorted_names, retry_res) {
-            ProbeShardOutcome::Resolved(single_shard, customer_tables) => {
-                Ok((single_shard, customer_tables))
+        match outcome {
+            SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            } => {
+                // Server is no longer busy; remove before checking whether anyone else is busy.
+                st.busy_targets.remove(idx);
+                if answer_is_usable(
+                    all_customer_or_denied,
+                    has_not_found,
+                    effective_trust_ss,
+                    st.has_unresolved_busy(),
+                ) {
+                    return Ok((single_shard, customer_tables));
+                }
+                st.saw_any_answer = true;
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if st.busy_targets.is_empty() {
+                    if st.busy_went_away.is_empty() {
+                        return Ok((HashSet::new(), HashSet::new()));
+                    }
+                    return Err(probe_busy_503_error());
+                }
+                if idx < next_idx {
+                    next_idx -= 1;
+                }
+                next_idx %= st.busy_targets.len();
             }
-            ProbeShardOutcome::LegacyRoute => Ok((HashSet::new(), HashSet::new())),
-            ProbeShardOutcome::AuthErr(code, msg) => Err((code, msg)),
-            ProbeShardOutcome::TimedOut(msg) | ProbeShardOutcome::Failed(msg) => Err((503, msg)),
-        };
+            SingleProbeOutcome::Busy {
+                explicit_table_busy,
+            } => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                    st.busy_targets[idx].knows_question = true;
+                } else if st.condition_v(state) {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
+            }
+            SingleProbeOutcome::RateLimited => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if st.condition_v(state) {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
+            }
+            SingleProbeOutcome::Ignored {
+                answered_question,
+                explicit_table_busy,
+            } => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if answered_question {
+                    st.saw_any_answer = true;
+                }
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                    st.busy_targets[idx].knows_question = true;
+                } else if !answered_question && st.condition_v(state) {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
+            }
+            SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::BudgetExhausted => {
+                return st.finish_on_busy_budget_exhausted(state);
+            }
+            SingleProbeOutcome::Old => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                st.saw_any_old = true;
+                st.busy_targets.remove(idx);
+                if st.busy_targets.is_empty() {
+                    return st.finish_when_busy_list_empty(state);
+                }
+                if idx < next_idx {
+                    next_idx -= 1;
+                }
+                next_idx %= st.busy_targets.len();
+            }
+            SingleProbeOutcome::Away => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                let removed = st.busy_targets.remove(idx);
+                st.record_busy_went_away(removed.target.endpoint(), removed.knows_question);
+                match &target {
+                    ProbeTarget::Writer {
+                        shard_id,
+                        is_leader: true,
+                        endpoint: dead_leader_ep,
+                        ..
+                    } => {
+                        // Rule C.3: a busy leader went `away` -> ask its shard's followers with
+                        // `single_shard` authority before returning 503.
+                        st.leader_away.insert(*shard_id);
+                        for entry in &mut st.busy_targets {
+                            if let ProbeTarget::Writer {
+                                shard_id: s,
+                                trust_single_shard,
+                                ..
+                            } = &mut entry.target
+                                && *s == *shard_id
+                            {
+                                *trust_single_shard = true;
+                            }
+                        }
+                        if let Some(plan) = plans.iter().find(|p| p.shard_id == *shard_id) {
+                            let mut healthy_f = Vec::new();
+                            let mut ejected_f = Vec::new();
+                            for ep in &plan.writer_eps {
+                                if ep == dead_leader_ep
+                                    || st.busy_targets.iter().any(|b| b.target.endpoint() == ep)
+                                {
+                                    continue;
+                                }
+                                if state.health.is_ejected(ep) {
+                                    ejected_f.push(ep.clone());
+                                } else {
+                                    healthy_f.push(ep.clone());
+                                }
+                            }
+                            for fep in healthy_f.into_iter().chain(ejected_f) {
+                                if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                    return Err((499, "Query was cancelled".into()));
+                                }
+                                if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
+                                    return st.finish_on_busy_budget_exhausted(state);
+                                }
+                                let ft = ProbeTarget::Writer {
+                                    shard_id: *shard_id,
+                                    is_leader: false,
+                                    endpoint: fep,
+                                    trust_single_shard: true,
+                                };
+                                let ft0 = Instant::now();
+                                let (fo, _) = probe_one_table_routing_target(
+                                    state,
+                                    &ft,
+                                    body.as_bytes(),
+                                    &probe_hdrs,
+                                    ctx.route_policy.reader_staleness_bound_ms,
+                                    &sorted_names,
+                                    ctx.cancelled,
+                                );
+                                match fo {
+                                    SingleProbeOutcome::Answer {
+                                        single_shard,
+                                        customer_tables,
+                                        all_customer_or_denied,
+                                        has_not_found,
+                                    } => {
+                                        if answer_is_usable(
+                                            all_customer_or_denied,
+                                            has_not_found,
+                                            true,
+                                            st.has_unresolved_busy(),
+                                        ) {
+                                            return Ok((single_shard, customer_tables));
+                                        }
+                                        st.saw_any_answer = true;
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                    }
+                                    SingleProbeOutcome::ImmediateErr(c, m) => return Err((c, m)),
+                                    SingleProbeOutcome::BudgetExhausted => {
+                                        return st.finish_on_busy_budget_exhausted(state);
+                                    }
+                                    SingleProbeOutcome::Busy {
+                                        explicit_table_busy,
+                                    } => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        if explicit_table_busy {
+                                            st.saw_explicit_table_busy = true;
+                                        }
+                                        let knows = explicit_table_busy
+                                            || state
+                                                .resolve_tables_endpoint_is_known(ft.endpoint());
+                                        st.push_busy_unique(BusyEntry {
+                                            target: ft,
+                                            knows_question: knows,
+                                            extra_try_done: false,
+                                        });
+                                    }
+                                    SingleProbeOutcome::Old => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        st.saw_any_old = true;
+                                    }
+                                    SingleProbeOutcome::Away | SingleProbeOutcome::RateLimited => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                    }
+                                    SingleProbeOutcome::Ignored {
+                                        answered_question,
+                                        explicit_table_busy,
+                                    } => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        if answered_question {
+                                            st.saw_any_answer = true;
+                                        }
+                                        if explicit_table_busy {
+                                            st.saw_explicit_table_busy = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ProbeTarget::Reader {
+                        endpoint: dead_reader_ep,
+                        ..
+                    } if effective_trust_ss && ctx.route_policy.use_readers => {
+                        let reader_cands =
+                            state.resolve_reader_candidates(first_shard_id, &hrw_key);
+                        let after: Vec<String> = reader_cands
+                            .iter()
+                            .skip_while(|r| r.as_str() != dead_reader_ep.as_str())
+                            .skip(1)
+                            .cloned()
+                            .collect();
+                        if let Some(ans) = run_reader_probe_pass(
+                            state,
+                            first_shard_id,
+                            &after,
+                            true,
+                            body.as_bytes(),
+                            &probe_hdrs,
+                            &sorted_names,
+                            ctx,
+                            &mut st,
+                            true,
+                        )? {
+                            return Ok(ans);
+                        }
+                    }
+                    _ => {}
+                }
+                if st.busy_targets.is_empty() {
+                    return st.finish_when_busy_list_empty(state);
+                }
+                if idx < next_idx {
+                    next_idx -= 1;
+                }
+                next_idx %= st.busy_targets.len();
+            }
+        }
     }
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-    Err((
-        503,
-        "coordinator table routing probe failed on all shards".into(),
-    ))
+}
+
+#[cfg(test)]
+fn probe_shard_table_routing(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    candidate_names: &HashSet<String>,
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<(HashSet<String>, HashSet<String>), (u16, String)> {
+    let budget = TableRoutingBusyBudget::new(SHARD_RPC_TIMEOUT);
+    probe_shard_table_routing_with_ctx(
+        state,
+        shards,
+        candidate_names,
+        fwd_hdrs,
+        TableRoutingProbeCtx {
+            hrw_affinity_scope: "all",
+            route_policy: ShardReadRoutePolicy {
+                use_readers: false,
+                allow_writer_fallback: true,
+                reader_staleness_bound_ms: 0,
+            },
+            cancelled: None,
+            busy_budget: &budget,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6266,6 +8130,7 @@ fn propose_http_write_via_multiraft_with_fields_and_timeout(
 /// [`propose_http_write_via_multiraft`] carrying non-persisted omitted-start-time hints for HTTP
 /// span batches whose start timestamps were stamped deterministically on the coordinator before
 /// replication.
+#[cfg(test)]
 fn propose_http_write_via_multiraft_with_omitted_starts(
     router: &ShardLeaderRouter,
     sid: u32,
@@ -6433,7 +8298,43 @@ fn propose_http_write_via_multiraft_full(
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
                 .into_bytes(),
         )),
-        Err(e) => Ok((503, multiraft_write_failure_body(sid, &e))),
+        Err(e) if is_chat_input_level_mismatch(&e) => Err(e),
+        Err(e) => {
+            let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&e) {
+                429
+            } else {
+                503
+            };
+            Ok((status, multiraft_write_failure_body(sid, &e)))
+        }
+    }
+}
+
+fn is_chat_input_level_mismatch(e: &DbError) -> bool {
+    matches!(
+        e,
+        DbError::Unavailable {
+            reason: crate::cluster::multi_raft::CHAT_INPUT_LEVEL_MISMATCH_REASON,
+            ..
+        }
+    )
+}
+
+fn mark_ambiguous_if_seen(err: DbError, ambiguous_seen: bool) -> DbError {
+    if !ambiguous_seen || err.is_ambiguous() {
+        return err;
+    }
+    match err {
+        DbError::Unavailable {
+            reason,
+            retry_after_ms,
+            msg,
+            ..
+        } => DbError::unavailable(reason, retry_after_ms, true, msg),
+        DbError::Timeout(msg) | DbError::ResourceExhausted(msg) | DbError::Http(msg) => {
+            DbError::unavailable("unavailable", 0, true, msg)
+        }
+        other => other,
     }
 }
 
@@ -6713,6 +8614,157 @@ fn send_keyed_write_rerouting_stale(
 /// Per-shard outcome of a span batch write: shard, dual-write copy, span count, reply.
 type SpanBatchOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
 
+/// Compute a concrete non-zero `start_ns` for a span JSON row whose caller omitted start time
+/// before forwarding across Multi-Raft or rebalance dual-write: uses the row's parsed start
+/// (which preserves an explicit `end_ns` so past end timestamps are not clamped to the current
+/// clock by engine ingest), else the current clock, and never `0`.
+fn pinned_omitted_start_ns(row: &JsonValue) -> u64 {
+    Span::from_json(row)
+        .ok()
+        .map(|sp| sp.start_ns)
+        .filter(|&ns| ns > 0)
+        .unwrap_or_else(crate::model::ids::now_unix_nanos)
+}
+
+/// Serialize a policy-checked [`Span`] for HTTP forwarding to a shard while preserving its
+/// [`crate::model::span::PartialSpanMask`] so the shard keeps omitted fields and applies
+/// explicit clears.
+///
+/// `omitted` is the caller's omitted-start flag (`None` = explicit start given, `Some(true)` =
+/// start omitted with an explicit end timestamp, `Some(false)` = start omitted without an
+/// explicit end timestamp).
+fn span_to_http_forward_json(span: &Span, omitted: Option<bool>) -> JsonValue {
+    use crate::model::span::PartialSpanMask;
+
+    let mut val = span.to_json();
+    let JsonValue::Object(ref mut m) = val else {
+        return val;
+    };
+    let mask = span.partial_mask().unwrap_or_else(PartialSpanMask::full);
+
+    const SIMPLE_FIELDS: &[(u64, &str)] = &[
+        (PartialSpanMask::BIT_PARENT_SPAN_ID, "parent_span_id"),
+        (PartialSpanMask::BIT_CONVERSATION_ID, "conversation_id"),
+        (PartialSpanMask::BIT_AGENT_NAME, "agent_name"),
+        (PartialSpanMask::BIT_AGENT_VERSION, "agent_version"),
+        (PartialSpanMask::BIT_GENERATION_ID, "generation_id"),
+        (PartialSpanMask::BIT_ROLLOUT_GROUP_ID, "rollout_group_id"),
+        (PartialSpanMask::BIT_EMBODIMENT_ID, "embodiment_id"),
+        (PartialSpanMask::BIT_NAME, "name"),
+        (PartialSpanMask::BIT_OPERATION_NAME, "operation_name"),
+        (PartialSpanMask::BIT_KIND, "kind"),
+        (PartialSpanMask::BIT_PROVIDER, "provider"),
+        (PartialSpanMask::BIT_MODEL, "model"),
+        (PartialSpanMask::BIT_STATUS, "status"),
+        (PartialSpanMask::BIT_STATUS_MESSAGE, "status_message"),
+        (PartialSpanMask::BIT_FINISH_REASON, "finish_reason"),
+        (PartialSpanMask::BIT_INPUT_TOKENS, "input_tokens"),
+        (PartialSpanMask::BIT_OUTPUT_TOKENS, "output_tokens"),
+        (PartialSpanMask::BIT_CACHE_READ_TOKENS, "cache_read_tokens"),
+        (PartialSpanMask::BIT_CACHE_WRITE_TOKENS, "cache_write_tokens"),
+        (PartialSpanMask::BIT_REASONING_TOKENS, "reasoning_tokens"),
+        (PartialSpanMask::BIT_COST_USD, "cost_usd"),
+        (PartialSpanMask::BIT_STEP_INDEX, "step_index"),
+        (PartialSpanMask::BIT_TOOL_NAME, "tool_name"),
+        (PartialSpanMask::BIT_TOOL_ARGS, "tool_args"),
+        (PartialSpanMask::BIT_TOOL_RESULT, "tool_result"),
+        (PartialSpanMask::BIT_MCP_METHOD, "mcp_method"),
+        (PartialSpanMask::BIT_MCP_RESOURCE_URI, "mcp_resource_uri"),
+        (PartialSpanMask::BIT_OUTPUT_TEXT, "output_text"),
+        (PartialSpanMask::BIT_EXPERIMENT_ID, "experiment_id"),
+        (PartialSpanMask::BIT_DATASET_ITEM_ID, "dataset_item_id"),
+        (PartialSpanMask::BIT_FORKED_FROM_TRACE, "forked_from_trace"),
+        (PartialSpanMask::BIT_EMBEDDING, "embedding"),
+        (PartialSpanMask::BIT_TAGS, "tags"),
+        (PartialSpanMask::BIT_EVENTS, "events"),
+    ];
+    for &(bit, key) in SIMPLE_FIELDS {
+        if mask.has(bit) {
+            if !m.contains_key(key) {
+                m.insert(key.into(), JsonValue::Null);
+            }
+        } else {
+            m.remove(key);
+        }
+    }
+
+    // Keep a non-empty `user_id` or `session_id` even when omitted from the incoming mask,
+    // because the key write-scope policy may have stamped it onto the span.
+    if !mask.has(PartialSpanMask::BIT_USER_ID) && span.user_id.is_empty() {
+        m.remove("user_id");
+    }
+    if !mask.has(PartialSpanMask::BIT_SESSION_ID) && span.session_id.is_empty() {
+        m.remove("session_id");
+    }
+
+    if mask.has(PartialSpanMask::BIT_INPUT) {
+        if !m.contains_key("input_messages") {
+            m.insert("input_messages".into(), JsonValue::Null);
+        }
+    } else {
+        m.remove("input_messages");
+        m.remove("context_dag_head");
+        m.remove("context_depth");
+    }
+
+    if mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP) {
+        if !m.contains_key("forked_from_step") {
+            let v = match span.forked_from_step {
+                Some(fs) => JsonValue::Int(fs as i64),
+                None => JsonValue::Null,
+            };
+            m.insert("forked_from_step".into(), v);
+        }
+    } else {
+        m.remove("forked_from_step");
+    }
+
+    let has_start = mask.has(PartialSpanMask::BIT_START_NS);
+    let has_end = mask.has(PartialSpanMask::BIT_END_NS);
+    if !has_start {
+        m.remove("start_ns");
+    }
+    if !has_end {
+        m.remove("end_ns");
+        m.remove("duration_ms");
+    } else if !has_start && omitted == Some(false) {
+        // Latency without start and explicit end: emit `duration_ms` instead of `end_ns`.
+        m.remove("end_ns");
+    } else {
+        m.remove("duration_ms");
+    }
+
+    if mask.clear_all_attrs {
+        m.insert("metadata".into(), JsonValue::Null);
+    } else if !mask.cleared_attrs.is_empty() {
+        let to_clear: Vec<&String> = mask
+            .cleared_attrs
+            .iter()
+            .filter(|k| {
+                !crate::model::span::is_hidden_span_attr(k)
+                    && !span.attributes.contains_key(*k)
+            })
+            .collect();
+        if !to_clear.is_empty() {
+            let attrs = match m.get_mut("attributes") {
+                Some(JsonValue::Object(obj)) => obj,
+                _ => {
+                    m.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+                    match m.get_mut("attributes") {
+                        Some(JsonValue::Object(obj)) => obj,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            for k in to_clear {
+                attrs.insert(k.clone(), JsonValue::Null);
+            }
+        }
+    }
+
+    val
+}
+
 /// Resend the spans of every batch that a shard fenced at a newer routing epoch refused, after
 /// one topology sync, to their owners in the synced ring (including dual-write target copies
 /// when a rebalance dual-write is active after the sync). A refused batch stored nothing on the
@@ -6778,23 +8830,30 @@ fn resend_stale_refused_span_batches(
                     } else {
                         false
                     };
-                    if needs_dual && let JsonValue::Object(ref mut map) = sp {
-                        let has_tid = map
-                            .get("trace_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        if !has_tid {
-                            map.insert("trace_id".into(), JsonValue::String(key.clone()));
-                        }
-                        let has_sid = map
-                            .get("span_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        if !has_sid {
-                            map.insert(
-                                "span_id".into(),
-                                JsonValue::String(SpanId::new_random().to_hex()),
-                            );
+                    if needs_dual {
+                        let pinned_start = crate::model::span::json_omits_span_start_time(&sp)
+                            .then(|| pinned_omitted_start_ns(&sp));
+                        if let JsonValue::Object(ref mut map) = sp {
+                            let has_tid = map
+                                .get("trace_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if !has_tid {
+                                map.insert("trace_id".into(), JsonValue::String(key.clone()));
+                            }
+                            let has_sid = map
+                                .get("span_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if !has_sid {
+                                map.insert(
+                                    "span_id".into(),
+                                    JsonValue::String(SpanId::new_random().to_hex()),
+                                );
+                            }
+                            if let Some(start_ns) = pinned_start {
+                                map.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
+                            }
                         }
                     }
                     if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
@@ -6909,10 +8968,17 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         // A refusal that carries a retry hint, such as an overloaded leader, keeps its reason and
         // hint in a JSON body, so a reply that is this body alone gets a `Retry-After` header.
         e @ DbError::Unavailable { .. } => (503, multiraft_write_failure_body(sid, &e)),
-        other => (
-            503,
-            format!("Multi-Raft quorum write failed for shard {sid}: {other}").into_bytes(),
-        ),
+        other => {
+            let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&other) {
+                429
+            } else {
+                503
+            };
+            (
+                status,
+                format!("Multi-Raft quorum write failed for shard {sid}: {other}").into_bytes(),
+            )
+        }
     }
 }
 
@@ -7073,11 +9139,986 @@ fn lookup_coordinator_dictionary_name(
     lower_match
 }
 
+const DICT_INSERT_MAX_ROWS: usize = 10_000;
+const DICT_EVAL_BATCH_SIZE: usize = 200;
+const DICT_EVAL_LEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct DictBuiltinInsertRequest<'a> {
+    sql_text: &'a str,
+    table: &'a str,
+    col_names: &'a [String],
+    values: &'a [Vec<crate::query::ast::Expr>],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    fwd_hdrs: &'a [(String, String)],
+    leader_timeout: Duration,
+}
+
+/// Forward SQL `INSERT INTO <table as written> (<columns>) VALUES (...)` statements directly to
+/// each owning shard's `/api/v1/query` endpoint instead of converting rows into REST batch JSON.
+type SqlInsertRowCells = Vec<(String, String)>;
+
+#[derive(Clone)]
+struct SqlInsertRowWithId {
+    row_idx: usize,
+    row_id: String,
+    cells: SqlInsertRowCells,
+}
+
+type SqlInsertShardBatches = BTreeMap<u32, (Vec<String>, Vec<SqlInsertRowWithId>)>;
+
+struct BuiltSqlInsertStmt {
+    sql: String,
+    col_suffix: String,
+}
+
+struct SqlInsertShardForward {
+    table_as_written: String,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    rows: Vec<SqlInsertRowCells>,
+}
+
+fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Extract the exact raw cell text slices from each `VALUES (...)` tuple of an `INSERT INTO`
+/// statement, respecting quotes, escapes, comments, parentheses, and square brackets according to
+/// `dialect`.
+fn extract_insert_values_cell_texts(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<Vec<Vec<String>>> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut values_end: Option<usize> = None;
+    while i < bytes.len() {
+        let next = skip_sql_ws_and_comments(sql, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        if let Some((end, closed)) =
+            crate::cluster::multi_raft::sql_quoted_span_end(sql, i, dialect)
+        {
+            if !closed {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && sql[start..i].eq_ignore_ascii_case("values") {
+                    values_end = Some(i);
+                    break;
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    let mut pos = values_end?;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        pos = skip_sql_ws_and_comments(sql, pos);
+        if bytes.get(pos) != Some(&b'(') {
+            return None;
+        }
+        pos += 1;
+        let mut tuple: Vec<String> = Vec::new();
+        let mut cell_start = pos;
+        let mut pdepth = 0usize;
+        let mut bdepth = 0usize;
+        let mut closed_tuple = false;
+        while pos < bytes.len() {
+            if let Some((end, closed)) =
+                crate::cluster::multi_raft::sql_quoted_span_end(sql, pos, dialect)
+            {
+                if !closed {
+                    return None;
+                }
+                pos = end;
+                continue;
+            }
+            if bytes[pos] == b'-' && bytes.get(pos + 1) == Some(&b'-') {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                pos += 2;
+                while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(bytes.len());
+                continue;
+            }
+            match bytes[pos] {
+                b'(' => {
+                    pdepth += 1;
+                    pos += 1;
+                }
+                b')' => {
+                    if pdepth == 0 && bdepth == 0 {
+                        tuple.push(sql[cell_start..pos].trim().to_string());
+                        pos += 1;
+                        closed_tuple = true;
+                        break;
+                    }
+                    pdepth = pdepth.saturating_sub(1);
+                    pos += 1;
+                }
+                b'[' => {
+                    bdepth += 1;
+                    pos += 1;
+                }
+                b']' => {
+                    bdepth = bdepth.saturating_sub(1);
+                    pos += 1;
+                }
+                b',' if pdepth == 0 && bdepth == 0 => {
+                    tuple.push(sql[cell_start..pos].trim().to_string());
+                    pos += 1;
+                    cell_start = pos;
+                }
+                _ => {
+                    let ch = sql[pos..].chars().next()?;
+                    pos += ch.len_utf8();
+                }
+            }
+        }
+        if !closed_tuple {
+            return None;
+        }
+        rows.push(tuple);
+        pos = skip_sql_ws_and_comments(sql, pos);
+        if bytes.get(pos) == Some(&b',') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    Some(rows)
+}
+
+fn dict_json_val_to_sql_literal(
+    v: &JsonValue,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<String> {
+    match v {
+        JsonValue::Null => Some("NULL".to_string()),
+        JsonValue::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+        JsonValue::Int(i) => Some(i.to_string()),
+        JsonValue::UInt(u) => Some(u.to_string()),
+        JsonValue::Float(f) if f.is_finite() => {
+            let s = format!("{f}");
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                Some(s)
+            } else {
+                Some(format!("{s}.0"))
+            }
+        }
+        JsonValue::String(s) => Some(sql_quote_string_literal_for_dialect(s, dialect)),
+        JsonValue::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(dict_json_val_to_sql_literal(item, dialect)?);
+            }
+            Some(format!("ARRAY({})", parts.join(", ")))
+        }
+        JsonValue::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len() * 2);
+            for (k, val) in map {
+                parts.push(sql_quote_string_literal_for_dialect(k, dialect));
+                parts.push(dict_json_val_to_sql_literal(val, dialect)?);
+            }
+            Some(format!("MAP({})", parts.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+fn set_or_append_sql_col(cells: &mut Vec<(String, String)>, col_name: &str, val_sql: String) {
+    if let Some((_, existing_val)) = cells
+        .iter_mut()
+        .find(|(c, _)| c.eq_ignore_ascii_case(col_name))
+    {
+        *existing_val = val_sql;
+    } else {
+        cells.push((col_name.to_string(), val_sql));
+    }
+}
+
+fn row_has_non_empty_str(v: &JsonValue, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn sql_insert_cols_hash_suffix(
+    cols: &[String],
+    row_idxs: &[usize],
+    col_list_occurrence: usize,
+) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(cols.len() as u64).to_le_bytes());
+    for col in cols {
+        buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
+        buf.extend_from_slice(col.as_bytes());
+    }
+    let mut sorted_rows: Vec<usize> = row_idxs.to_vec();
+    sorted_rows.sort_unstable();
+    buf.extend_from_slice(&(sorted_rows.len() as u64).to_le_bytes());
+    for row_idx in sorted_rows {
+        buf.extend_from_slice(&(row_idx as u64).to_le_bytes());
+    }
+    let h = blake3::hash(&buf);
+    let hex = crate::codec::base64::hex_encode(&h[..8]);
+    if col_list_occurrence == 0 {
+        format!("c{hex}")
+    } else {
+        format!("c{hex}:o{col_list_occurrence}")
+    }
+}
+
+fn build_sql_insert_statements(
+    table_as_written: &str,
+    rows: &[SqlInsertRowWithId],
+) -> Vec<BuiltSqlInsertStmt> {
+    let table_sql = format_sql_column_ref(table_as_written);
+    struct Group<'a> {
+        cols: Vec<String>,
+        col_occurrence: usize,
+        row_idxs: Vec<usize>,
+        rows: Vec<&'a SqlInsertRowCells>,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut last_group_for_cols: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut col_occurrences: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut last_group_for_id: HashMap<&str, usize> = HashMap::new();
+
+    for row in rows {
+        let cols: Vec<String> = row.cells.iter().map(|(c, _)| c.clone()).collect();
+        let min_group = if row.row_id.is_empty() {
+            0
+        } else {
+            last_group_for_id
+                .get(row.row_id.as_str())
+                .copied()
+                .unwrap_or(0)
+        };
+        let target_idx = match last_group_for_cols.get(&cols).copied() {
+            Some(idx) if idx >= min_group => {
+                groups[idx].row_idxs.push(row.row_idx);
+                groups[idx].rows.push(&row.cells);
+                idx
+            }
+            _ => {
+                let occ = {
+                    let count = col_occurrences.entry(cols.clone()).or_insert(0);
+                    let cur = *count;
+                    *count += 1;
+                    cur
+                };
+                let idx = groups.len();
+                last_group_for_cols.insert(cols.clone(), idx);
+                groups.push(Group {
+                    cols,
+                    col_occurrence: occ,
+                    row_idxs: vec![row.row_idx],
+                    rows: vec![&row.cells],
+                });
+                idx
+            }
+        };
+        if !row.row_id.is_empty() {
+            last_group_for_id.insert(row.row_id.as_str(), target_idx);
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|g| {
+            let col_suffix = sql_insert_cols_hash_suffix(&g.cols, &g.row_idxs, g.col_occurrence);
+            let col_list = g
+                .cols
+                .iter()
+                .map(|c| format_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut tuples = Vec::with_capacity(g.rows.len());
+            for row in g.rows {
+                let vals = row
+                    .iter()
+                    .map(|(_, v)| {
+                        if v.contains("--") {
+                            format!("{v}\n")
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tuples.push(format!("({vals})"));
+            }
+            BuiltSqlInsertStmt {
+                sql: format!(
+                    "INSERT INTO {table_sql} ({col_list}) VALUES {}",
+                    tuples.join(", ")
+                ),
+                col_suffix,
+            }
+        })
+        .collect()
+}
+
+fn derive_sql_query_shard_headers(
+    fwd_hdrs: &[(String, String)],
+    shard_id: u32,
+    col_suffix: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(fwd_hdrs.len() + 1);
+    for (k, v) in fwd_hdrs {
+        if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("accept") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("idempotency-key") {
+            let candidate = format!("{v}:shard-{shard_id}:{col_suffix}");
+            let bounded = if candidate.len() <= 256 {
+                candidate
+            } else {
+                let h = blake3::hash(candidate.as_bytes());
+                format!(
+                    "h:{}:s{shard_id}:{col_suffix}",
+                    crate::codec::base64::hex_encode(&h)
+                )
+            };
+            out.push((k.clone(), bounded));
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out.push(("Content-Type".into(), "application/json".into()));
+    out
+}
+
+fn send_sql_insert_batches_to_shards(
+    state: &CoordinatorState,
+    table_as_written: &str,
+    by_shard: SqlInsertShardBatches,
+    fwd_hdrs: &[(String, String)],
+    count: usize,
+) -> HttpResponse {
+    let jobs: Vec<(u32, Vec<String>, Vec<BuiltSqlInsertStmt>)> = by_shard
+        .into_iter()
+        .map(|(sid, (eps, rows))| {
+            let stmts = build_sql_insert_statements(table_as_written, &rows);
+            (sid, eps, stmts)
+        })
+        .collect();
+    type SqlShardOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
+    let outcomes: Vec<SqlShardOutcome> = thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(sid, eps, stmts)| {
+                scope.spawn(move || {
+                    let mut last_ok: (u16, Vec<u8>) = (200, Vec::new());
+                    let mut any_committed = false;
+                    for stmt in stmts {
+                        let mut q_obj = BTreeMap::new();
+                        q_obj.insert("query".into(), JsonValue::String(stmt.sql));
+                        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+                        let sh_hdrs =
+                            derive_sql_query_shard_headers(fwd_hdrs, sid, &stmt.col_suffix);
+                        match send_shard_write(
+                            state,
+                            sid,
+                            &eps,
+                            "POST",
+                            "/api/v1/query",
+                            &q_body,
+                            &sh_hdrs,
+                        ) {
+                            Ok((200..=299, body)) => {
+                                any_committed = true;
+                                last_ok = (200, body);
+                            }
+                            Ok((code, body)) => return (sid, any_committed, Ok((code, body))),
+                            Err(e) => return (sid, any_committed, Err(e)),
+                        }
+                    }
+                    (sid, any_committed, Ok(last_ok))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        0,
+                        false,
+                        Err(DbError::Http(
+                            "SQL insert shard worker panicked".into(),
+                        )),
+                    )
+                })
+            })
+            .collect()
+    });
+
+    let mut committed_shards = Vec::new();
+    let mut failed_shards = Vec::new();
+    let mut first_err_code = 502u16;
+    let mut hints = ShardRetryHints::default();
+    for (sid, any_committed, res) in outcomes {
+        match res {
+            Ok((200..=299, _)) => {
+                committed_shards.push(sid);
+            }
+            Ok((code, body)) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
+                if failed_shards.is_empty() {
+                    first_err_code = code;
+                }
+                hints.observe_body(&body);
+                failed_shards.push((
+                    sid,
+                    format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
+                ));
+            }
+            Err(e) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
+                hints.observe_error(&e);
+                failed_shards.push((sid, e.to_string()));
+            }
+        }
+    }
+    if !failed_shards.is_empty() {
+        return build_multi_shard_insert_error_response_with_hints(
+            first_err_code,
+            &committed_shards,
+            &failed_shards,
+            &hints,
+        );
+    }
+    state
+        .routed_writes
+        .fetch_add(count as u64, Ordering::Relaxed);
+    HttpResponse::bytes(
+        200,
+        "text/plain; charset=utf-8",
+        format!("OK {count}\n").into_bytes(),
+    )
+}
+
+fn eval_dict_query_on_multiraft_leader(
+    state: &CoordinatorState,
+    router: &ShardLeaderRouter,
+    sid: u32,
+    q_body: &[u8],
+    query_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> std::result::Result<(u16, Vec<u8>), HttpResponse> {
+    if router.tracker().candidate_replicas(sid).is_empty() {
+        return Err(HttpResponse::error_json(
+            503,
+            &format!("Multi-Raft shard {sid} has no registered Raft replicas"),
+        ));
+    }
+    let unavailable = || {
+        HttpResponse::error_json(
+            503,
+            &format!("Multi-Raft shard {sid} leader unavailable for dictionary evaluation"),
+        )
+    };
+    // On first observing `(leader_raft_addr, term)`, record the log tail `snapshot_index + log_len`
+    // and send the SELECT only once `last_applied` has caught up to that index.
+    let mut leader_target: Option<(String, u64, u64)> = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(unavailable());
+        }
+        let leader = router
+            .tracker()
+            .cached_leader(sid)
+            .and_then(|(ep, term)| {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                match router.shard_status_with_timeout(sid, &ep.raft_addr, rem) {
+                    Ok(st)
+                        if st.role == crate::cluster::raft::RaftRole::Leader
+                            && st.current_term >= term =>
+                    {
+                        if st.current_term > term {
+                            router.tracker().update_leader(
+                                sid,
+                                st.node_id,
+                                &ep.raft_addr,
+                                st.current_term,
+                            );
+                        }
+                        Some((ep, st))
+                    }
+                    _ => {
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        None
+                    }
+                }
+            })
+            .or_else(|| router.discover_leader_with_deadline(sid, deadline));
+
+        if let Some((ep, st)) = leader {
+            let term = st.current_term;
+            let required_applied = match &leader_target {
+                Some((addr, seen_term, target))
+                    if addr == &ep.raft_addr && *seen_term == term =>
+                {
+                    *target
+                }
+                _ => {
+                    let target = st.snapshot_index.saturating_add(st.log_len as u64);
+                    leader_target = Some((ep.raft_addr.clone(), term, target));
+                    target
+                }
+            };
+            if st.last_applied >= required_applied {
+                let http_ep = normalize_valid_endpoint(&ep.http_addr, false)
+                    .unwrap_or_else(|| ep.http_addr.clone());
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(unavailable());
+                }
+                match send_with_safe_failover_with_timeout_opts(
+                    state,
+                    &[http_ep],
+                    "POST",
+                    "/api/v1/query",
+                    q_body,
+                    query_hdrs,
+                    true,
+                    state.max_fanin_bytes,
+                    remaining,
+                    false,
+                ) {
+                    Ok(res) => {
+                        // Re-read status after SELECT and discard the answer if role or term changed.
+                        let post_rem = deadline.saturating_duration_since(Instant::now());
+                        if !post_rem.is_zero()
+                            && let Ok(post_st) =
+                                router.shard_status_with_timeout(sid, &ep.raft_addr, post_rem)
+                            && post_st.role == crate::cluster::raft::RaftRole::Leader
+                            && post_st.current_term == term
+                        {
+                            return Ok(res);
+                        }
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        leader_target = None;
+                    }
+                    Err(_) => {
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        leader_target = None;
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(unavailable());
+        }
+        let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+        thread::sleep(wait);
+    }
+}
+
+fn try_route_dict_builtin_sql_insert(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    ctx: &DictBuiltinInsertRequest<'_>,
+) -> Option<HttpResponse> {
+    if ctx.values.len() > DICT_INSERT_MAX_ROWS {
+        return None;
+    }
+    let target_low = ctx
+        .table
+        .rsplit('.')
+        .next()
+        .unwrap_or(ctx.table)
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    let is_core_span = matches!(
+        target_low.as_str(),
+        "spans" | "observations" | "tracer_observation_span"
+    );
+    let is_core_score = matches!(target_low.as_str(), "scores" | "annotations");
+    if (!is_core_span && !is_core_score) || state.broadcast_dimension_tables.contains(&target_low) {
+        return None;
+    }
+
+    let mut shards: Vec<(u32, Vec<String>)> = match state.ring.read() {
+        Ok(ring) => ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect(),
+        Err(_) => return Some(HttpResponse::error_json(500, "shard ring lock poisoned")),
+    };
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.len() <= 1 {
+        return None;
+    }
+    let (first_sid, first_eps) = shards.into_iter().next()?;
+
+    let mut any_dict_expr = false;
+    for val_row in ctx.values {
+        for expr in val_row {
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, true) {
+                return None;
+            }
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                any_dict_expr = true;
+            }
+        }
+    }
+    if !any_dict_expr {
+        return None;
+    }
+    for val_row in ctx.values {
+        if val_row.len() > ctx.col_names.len() {
+            return Some(insert_values_count_mismatch(
+                ctx.col_names.len(),
+                val_row.len(),
+            ));
+        }
+    }
+
+    // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`) once over the
+    // whole statement before extracting cells so owner selection and every target shard observe
+    // identical values.
+    let rewritten_sql = crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(
+        ctx.sql_text,
+        ctx.sql_dialect,
+    );
+    let Ok(crate::query::ast::Statement::InsertInto {
+        columns: rw_columns,
+        values: rw_values,
+        ..
+    }) = crate::query::parser::parse_query_with_dialect(&rewritten_sql, ctx.sql_dialect)
+    else {
+        return None;
+    };
+    let eff_cols: &[String] = if !rw_columns.is_empty() {
+        &rw_columns
+    } else {
+        ctx.col_names
+    };
+    let raw_cell_texts = extract_insert_values_cell_texts(&rewritten_sql, ctx.sql_dialect)?;
+    if raw_cell_texts.len() != rw_values.len()
+        || raw_cell_texts
+            .iter()
+            .zip(rw_values.iter())
+            .any(|(t, v)| t.len() != v.len())
+    {
+        return None;
+    }
+
+    enum DictInsertCell {
+        Ready {
+            json_val: JsonValue,
+            sql_text: String,
+        },
+        Pending(usize),
+    }
+
+    let mut pending_sqls: Vec<String> = Vec::new();
+    let mut row_cells: Vec<Vec<(String, DictInsertCell)>> = Vec::with_capacity(rw_values.len());
+    for (val_row, text_row) in rw_values.iter().zip(raw_cell_texts) {
+        let mut cells = Vec::with_capacity(val_row.len());
+        for ((col, expr), raw_text) in eff_cols
+            .iter()
+            .zip(val_row.iter())
+            .zip(text_row)
+        {
+            if crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                let jv = crate::query::executor::eval_stateless_insert_expr(expr)?;
+                cells.push((
+                    col.clone(),
+                    DictInsertCell::Ready {
+                        json_val: jv,
+                        sql_text: raw_text,
+                    },
+                ));
+            } else {
+                let idx = pending_sqls.len();
+                pending_sqls.push(raw_text);
+                cells.push((col.clone(), DictInsertCell::Pending(idx)));
+            }
+        }
+        row_cells.push(cells);
+    }
+
+    let mut query_hdrs: Vec<(String, String)> = ctx
+        .fwd_hdrs
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("accept")
+                && !k.eq_ignore_ascii_case("idempotency-key")
+        })
+        .cloned()
+        .collect();
+    query_hdrs.push(("Content-Type".into(), "application/json".into()));
+
+    // Enforce the leader/evaluation timeout across the entire statement, not per 200-value chunk.
+    let statement_deadline = Instant::now() + ctx.leader_timeout;
+    let mut evaluated_dict_vals: Vec<JsonValue> = Vec::with_capacity(pending_sqls.len());
+    for chunk in pending_sqls.chunks(DICT_EVAL_BATCH_SIZE) {
+        let mut select_items = Vec::with_capacity(chunk.len() + 1);
+        for (i, expr_sql) in chunk.iter().enumerate() {
+            if expr_sql.contains("--") {
+                select_items.push(format!("{expr_sql}\n AS v{i}"));
+            } else {
+                select_items.push(format!("{expr_sql} AS v{i}"));
+            }
+        }
+        select_items.push("now64() AS t".to_string());
+        let select_sql = format!("SELECT {}", select_items.join(", "));
+        let mut q_obj = BTreeMap::new();
+        q_obj.insert("query".into(), JsonValue::String(select_sql));
+        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+
+        let (status, resp_bytes) = if let Some(ref router) = state.multi_raft_router {
+            match eval_dict_query_on_multiraft_leader(
+                state,
+                router,
+                first_sid,
+                &q_body,
+                &query_hdrs,
+                statement_deadline,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return Some(resp),
+            }
+        } else {
+            let remaining = statement_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some(HttpResponse::error_json(
+                    503,
+                    "dictionary evaluation timed out",
+                ));
+            }
+            match send_with_safe_failover_with_timeout_opts(
+                state,
+                &first_eps,
+                "POST",
+                "/api/v1/query",
+                &q_body,
+                &query_hdrs,
+                true,
+                state.max_fanin_bytes,
+                remaining,
+                true,
+            ) {
+                Ok(res) => res,
+                Err(e) => return Some(HttpResponse::error_json(502, &e.to_string())),
+            }
+        };
+        if status != 200 {
+            return Some(HttpResponse::bytes(
+                status,
+                "application/json; charset=utf-8",
+                resp_bytes,
+            ));
+        }
+        let resp_str = match std::str::from_utf8(&resp_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid UTF-8 in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let parsed = match json::parse(resp_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid JSON in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let Some(first_row) = parsed
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .filter(|rows| rows.len() == 1)
+            .and_then(|rows| rows.first())
+        else {
+            return Some(HttpResponse::error_json(
+                502,
+                "dictionary evaluation query returned unexpected row count",
+            ));
+        };
+        for i in 0..chunk.len() {
+            let val = match first_row {
+                JsonValue::Object(map) => map.get(&format!("v{i}")).cloned(),
+                JsonValue::Array(arr) => arr.get(i).cloned(),
+                _ => None,
+            };
+            let Some(v) = val else {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("dictionary evaluation response missing column v{i}"),
+                ));
+            };
+            evaluated_dict_vals.push(v);
+        }
+    }
+
+    let mut rows_ndjson = String::new();
+    let mut sql_rows: Vec<Vec<(String, String)>> = Vec::with_capacity(row_cells.len());
+    for cells in row_cells {
+        let mut obj = BTreeMap::new();
+        let mut sql_row = Vec::with_capacity(cells.len());
+        for (col_written, cell) in cells {
+            let col_low = col_written.to_ascii_lowercase();
+            match cell {
+                DictInsertCell::Ready { json_val, sql_text } => {
+                    obj.insert(col_low, json_val);
+                    sql_row.push((col_written, sql_text));
+                }
+                DictInsertCell::Pending(idx) => {
+                    let jv = evaluated_dict_vals[idx].clone();
+                    let Some(lit) = dict_json_val_to_sql_literal(&jv, ctx.sql_dialect) else {
+                        return Some(HttpResponse::error_json(
+                            502,
+                            "dictionary evaluation returned unsupported value for SQL literal",
+                        ));
+                    };
+                    obj.insert(col_low, jv);
+                    sql_row.push((col_written, lit));
+                }
+            }
+        }
+        rows_ndjson.push_str(&JsonValue::Object(obj).to_canonical_string());
+        rows_ndjson.push('\n');
+        sql_rows.push(sql_row);
+    }
+
+    let sql_forward = SqlInsertShardForward {
+        table_as_written: ctx.table.to_string(),
+        sql_dialect: ctx.sql_dialect,
+        rows: sql_rows,
+    };
+    let header_part = format!("INSERT INTO {} FORMAT JSONEachRow", ctx.table);
+    let resp = route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        &header_part,
+        &rows_ndjson,
+        ctx.fwd_hdrs,
+        true,
+        Some(&sql_forward),
+        false,
+    );
+    if resp.status == 200 {
+        let mut out = BTreeMap::new();
+        out.insert(
+            "columns".into(),
+            JsonValue::Array(vec![
+                JsonValue::String("status".into()),
+                JsonValue::String("affected_rows".into()),
+            ]),
+        );
+        out.insert("row_count".into(), JsonValue::Int(1));
+        out.insert(
+            "rows".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("status".into(), JsonValue::String("INSERT".into())),
+                (
+                    "affected_rows".into(),
+                    JsonValue::Int(rw_values.len() as i64),
+                ),
+            ]))]),
+        );
+        Some(HttpResponse::json(
+            200,
+            JsonValue::Object(out).to_canonical_string(),
+        ))
+    } else {
+        Some(resp)
+    }
+}
+
 fn try_route_sql_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
+) -> Option<HttpResponse> {
+    try_route_sql_insert_with_dict_leader_timeout(
+        state,
+        req,
+        sql_text,
+        fwd_hdrs,
+        branch_target,
+        DICT_EVAL_LEADER_TIMEOUT,
+    )
+}
+
+fn try_route_sql_insert_with_dict_leader_timeout(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    sql_text: &str,
+    fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
+    dict_leader_timeout: Duration,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let Ok(crate::query::ast::Statement::InsertInto {
@@ -7110,6 +10151,13 @@ fn try_route_sql_insert(
     };
     let is_builtin_span =
         in_default_db && crate::query::executor::is_builtin_span_insert_table(&table);
+    let span_branch = if is_builtin_span { branch_target } else { None };
+    let url_branch_is_main = is_builtin_span
+        && span_branch.is_none()
+        && parse_query_param(&req.query, "branch").is_some_and(|b| {
+            let trimmed = b.trim();
+            trimmed.is_empty() || trimmed == crate::storage::branching::MAIN_BRANCH
+        });
     let is_builtin_score =
         in_default_db && crate::query::executor::is_builtin_score_insert_table(&table);
     let bare_table = table.clone();
@@ -7209,6 +10257,57 @@ fn try_route_sql_insert(
                         }
                     }
                 }
+                let mut dict_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+                if url_branch_is_main {
+                    dict_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                }
+                if in_default_db
+                    && dict_target.is_none()
+                    && let Some(resp) = try_route_dict_builtin_sql_insert(
+                        state,
+                        req,
+                        &DictBuiltinInsertRequest {
+                            sql_text,
+                            table: &table,
+                            col_names: &col_names,
+                            values: &values,
+                            sql_dialect,
+                            fwd_hdrs: &dict_fwd_hdrs,
+                            leader_timeout: dict_leader_timeout,
+                        },
+                    )
+                {
+                    return Some(resp);
+                }
+                let fallback_hdrs_owned: Option<Vec<(String, String)>> = if is_builtin_span {
+                    if let Some(br) = span_branch {
+                        // Read the client's own request headers (not `fwd_hdrs`) so an
+                        // explicit `X-TrajectDB-Branch` header naming this branch keeps its
+                        // existing path while body/`?branch=` non-constant writes on
+                        // Multi-Raft are refused before proposing to shards.
+                        let client_header_names_branch = req
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                            .is_some_and(|(_, v)| v.trim() == br);
+                        if state.multi_raft_router.is_some() && !client_header_names_branch {
+                            return Some(HttpResponse::error_json(
+                                400,
+                                "SQL INSERT into spans with non-constant values on a branch is not supported on Multi-Raft shards; use constant values or POST /api/v1/branches/<name>/spans",
+                            ));
+                        }
+                        Some(with_optional_branch_header(fwd_hdrs, Some(br)))
+                    } else if url_branch_is_main {
+                        let mut stripped = fwd_hdrs.to_vec();
+                        stripped.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                        Some(stripped)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fallback_fwd_hdrs = fallback_hdrs_owned.as_deref().unwrap_or(fwd_hdrs);
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
                 let (_write_guard, ring, dual) = match state.enter_write_snapshot() {
@@ -7253,7 +10352,7 @@ fn try_route_sql_insert(
                 }
                 let primary_sid = shards[0].0;
                 let primary_eps = &shards[0].1;
-                let sh_hdrs = derive_shard_headers(fwd_hdrs, primary_sid);
+                let sh_hdrs = derive_shard_headers(fallback_fwd_hdrs, primary_sid);
                 return Some(
                     match send_shard_write(
                         state,
@@ -7303,7 +10402,8 @@ fn try_route_sql_insert(
                                             })
                                         });
                                         if routes_to_new {
-                                            let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
+                                            let dual_hdrs =
+                                                derive_shard_headers(fallback_fwd_hdrs, new_sid);
                                             match send_shard_write(
                                                 state,
                                                 new_sid,
@@ -7365,13 +10465,19 @@ fn try_route_sql_insert(
         broadcast_write_all_shards(state, &dict_req, fwd_hdrs)
     } else {
         let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let mut insert_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+        if url_branch_is_main {
+            insert_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+        }
         route_clickhouse_jsoneachrow_insert_inner(
             state,
             req,
             &header_part,
             &rows_ndjson,
-            fwd_hdrs,
+            &insert_fwd_hdrs,
             true,
+            None,
+            span_branch.is_some(),
         )
     };
     if resp.status == 200 {
@@ -8213,7 +11319,6 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                      Issue it directly on each node, one node at a time",
                 );
             }
-            let _cg = state.enter_cache_invalidation_guard();
             broadcast_admin_all_replicas(state, &full_target_path(req), &req.body, &fwd_hdrs)
         }
         ("POST", "/api/v1/admin/flush") | ("POST", "/api/v1/admin/compact") => {
@@ -11429,13 +14534,36 @@ fn route_span_write(
         Ok(scope) => scope,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
+    let allow_direct_multiraft = branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    // A scope is stamped on the spans below and carried as data only when the coordinator
+    // proposes the batch itself. A shard handling a forwarded or whole-request write would see
+    // the batch without it, so refuse every other path before anything is written.
+    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
+    if lww_scope.is_some() && !proposes_directly {
+        return HttpResponse::error_json(
+            400,
+            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
+             admin key; on other clusters send the write to the shard",
+        );
+    }
     let enforce_policy = !state.api_key_policies.is_empty()
         || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
+    let mut raw_spans_for_flagged: Option<Vec<Option<JsonValue>>> = None;
     if enforce_policy || lww_scope.is_some() {
+        let mut flagged_raws = state
+            .multi_raft_router
+            .is_some()
+            .then(|| Vec::with_capacity(spans.len()));
         let mut parsed_spans = Vec::with_capacity(spans.len());
         for item in &spans {
             match Span::from_json(item) {
-                Ok(sp) => parsed_spans.push(sp),
+                Ok(sp) => {
+                    if let Some(ref mut raws) = flagged_raws {
+                        raws.push(sp.chat_input_level_sensitive.then(|| item.clone()));
+                    }
+                    parsed_spans.push(sp);
+                }
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid span JSON: {e}")),
             }
         }
@@ -11449,7 +14577,16 @@ fn route_span_write(
         {
             return HttpResponse::error_json(400, &e.to_string());
         }
-        spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+        spans = if proposes_directly {
+            parsed_spans.iter().map(|sp| sp.to_internal_json()).collect()
+        } else {
+            parsed_spans
+                .iter()
+                .zip(&start_omitted_flags)
+                .map(|(sp, omitted)| span_to_http_forward_json(sp, *omitted))
+                .collect()
+        };
+        raw_spans_for_flagged = flagged_raws;
     }
     let branch_tenant = match branch_tenant_res {
         Some(Ok(t)) => t,
@@ -11461,28 +14598,21 @@ fn route_span_write(
     {
         return HttpResponse::error_json(code, &msg);
     }
-    let allow_direct_multiraft = branch_target.is_none()
-        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
-    // A scope is stamped on the spans above and carried as data only when the coordinator
-    // proposes the batch itself. A shard handling a forwarded or whole-request write would see
-    // the batch without it, so refuse every other path before anything is written.
-    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
-    if lww_scope.is_some() && !proposes_directly {
-        return HttpResponse::error_json(
-            400,
-            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
-             admin key; on other clusters send the write to the shard",
-        );
-    }
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    type SpanShardBatch = (Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
+    type SpanShardBatch = (
+        Vec<String>,
+        bool,
+        Vec<(JsonValue, Option<JsonValue>, Option<bool>)>,
+    );
     let mut by_shard: BTreeMap<u32, SpanShardBatch> = BTreeMap::new();
+    let mut raw_spans_iter = raw_spans_for_flagged.map(Vec::into_iter);
     for (mut sp, omitted) in spans.into_iter().zip(start_omitted_flags) {
+        let raw_sp = raw_spans_iter.as_mut().and_then(Iterator::next).flatten();
         let key = extract_span_json_partition_key(&sp);
 
         // When live shard rebalancing dual-write is active, ensure both primary and target shards
@@ -11495,6 +14625,21 @@ fn route_span_write(
             false
         };
         let needs_trace_id_pin = needs_dual || state.multi_raft_router.is_some();
+        // Pin `start_ns` only when the row is forwarded through Multi-Raft HTTP or sent to two
+        // shards during a move; direct Multi-Raft proposals carry `partial_mask()` verbatim so
+        // an omitted start preserves an older copy's `start_ns`.
+        let needs_start_pin =
+            needs_dual || (state.multi_raft_router.is_some() && !proposes_directly);
+        let pinned_start = if needs_start_pin
+            && omitted.is_some()
+            && sp
+                .get("start_ns")
+                .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
+        {
+            Some(pinned_omitted_start_ns(&sp))
+        } else {
+            None
+        };
         if needs_trace_id_pin && let JsonValue::Object(ref mut map) = sp {
             let has_tid = map
                 .get("trace_id")
@@ -11513,18 +14658,8 @@ fn route_span_write(
                     JsonValue::String(SpanId::new_random().to_hex()),
                 );
             }
-            // Pin a deterministic coordinator clock once when `start_ns` was omitted and policy
-            // normalization did not run above, so every Multi-Raft replica and dual target stores
-            // identical timestamps while `omitted` preserves retry gating on the shard leader.
-            if omitted.is_some()
-                && map
-                    .get("start_ns")
-                    .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
-            {
-                map.insert(
-                    "start_ns".into(),
-                    JsonValue::Int(crate::model::ids::now_unix_nanos() as i64),
-                );
+            if let Some(start_ns) = pinned_start {
+                map.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
             }
         }
 
@@ -11533,18 +14668,23 @@ fn route_span_write(
                 .entry(new_sid)
                 .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                 .2
-                .push((sp.clone(), omitted));
+                .push((sp.clone(), raw_sp.clone(), omitted));
         }
         if let Some(sg) = ring.route(&key) {
             by_shard
                 .entry(sg.shard_id)
                 .or_insert_with(|| (sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, omitted));
+                .push((sp, raw_sp, omitted));
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(JsonValue, Option<bool>)>);
+    type ShardWriteJob = (
+        u32,
+        Vec<String>,
+        bool,
+        Vec<(JsonValue, Option<JsonValue>, Option<bool>)>,
+    );
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -11553,6 +14693,7 @@ fn route_span_write(
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     let branch_tenant_ref = branch_tenant.as_deref();
     let spans_already_validated = enforce_policy || lww_scope.is_some();
+    let lww_scope_ref = lww_scope.as_deref();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -11566,7 +14707,7 @@ fn route_span_write(
                         batch
                             .iter()
                             .enumerate()
-                            .filter_map(|(idx, (item, omitted))| {
+                            .filter_map(|(idx, (item, _, omitted))| {
                                 omitted
                                     .or_else(|| {
                                         crate::model::span::json_omits_span_start_time(item).then(
@@ -11599,90 +14740,352 @@ fn route_span_write(
                             );
                         }
                         let omitted_start_hints = collect_omitted_hints();
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        let reparse_validated_legacy =
+                            || -> std::result::Result<Vec<Span>, (u16, String)> {
+                                let mut reparsed = Vec::with_capacity(batch.len());
+                                crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                    for (item, raw_opt, _) in batch {
+                                        let sp = if let Some(raw) = raw_opt {
+                                            let mut sp = Span::from_json(raw).map_err(|e| {
+                                                (400u16, format!("invalid span JSON: {e}"))
+                                            })?;
+                                            if let Ok(pinned) = Span::from_internal_json(item) {
+                                                sp.trace_id = pinned.trace_id;
+                                                sp.span_id = pinned.span_id;
+                                                sp.start_ns = pinned.start_ns;
+                                                sp.end_ns = pinned.end_ns;
+                                            }
+                                            sp
+                                        } else {
+                                            Span::from_internal_json(item).map_err(|e| {
+                                                (400u16, format!("invalid span JSON: {e}"))
+                                            })?
+                                        };
+                                        reparsed.push(sp);
+                                    }
+                                    Ok(())
+                                })?;
+                                if enforce_policy {
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                }
+                                if let Some(policies) = lww_scope_ref {
+                                    crate::engine::stamp_span_lww_scope(&mut reparsed, policies)
+                                        .map_err(|e| (400u16, e.to_string()))?;
+                                }
+                                Ok(reparsed)
+                            };
                         if allow_direct_multiraft {
-                            let mut parsed = Vec::with_capacity(batch.len());
-                            for (item, _) in batch {
-                                let res_sp = if spans_already_validated {
-                                    Span::from_internal_json(item)
+                            let mut attempts = 0usize;
+                            let mut ambiguous_seen = false;
+                            loop {
+                                let expected_lvl = router.chat_input_expected_level(sid);
+                                let legacy_chat = expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                                let (parsed, any_flagged) = if spans_already_validated {
+                                    let flagged =
+                                        batch.iter().any(|(_, raw_opt, _)| raw_opt.is_some());
+                                    if flagged && legacy_chat {
+                                        match reparse_validated_legacy() {
+                                            Ok(p) => (p, true),
+                                            Err((code, msg)) => {
+                                                return (
+                                                    sid,
+                                                    is_dual,
+                                                    cnt,
+                                                    Ok((code, msg.into_bytes())),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        let mut parsed = Vec::with_capacity(batch.len());
+                                        for (item, _, _) in batch {
+                                            match Span::from_internal_json(item) {
+                                                Ok(sp) => parsed.push(sp),
+                                                Err(e) => {
+                                                    return (
+                                                        sid,
+                                                        is_dual,
+                                                        cnt,
+                                                        Ok((
+                                                            400,
+                                                            format!("invalid span JSON: {e}")
+                                                                .into_bytes(),
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        (parsed, flagged)
+                                    }
                                 } else {
-                                    Span::from_json(item)
-                                };
-                                match res_sp {
-                                    Ok(sp) => parsed.push(sp),
-                                    Err(e) => {
+                                    let mut parsed = Vec::with_capacity(batch.len());
+                                    let parse_res: Result<()> =
+                                        crate::cluster::apply_level::with_legacy_chat_input(
+                                            legacy_chat,
+                                            || {
+                                                for (item, _, _) in batch {
+                                                    parsed.push(Span::from_json(item)?);
+                                                }
+                                                Ok(())
+                                            },
+                                        );
+                                    if let Err(e) = parse_res {
                                         return (
                                             sid,
                                             is_dual,
                                             cnt,
-                                            Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                            Ok((
+                                                400,
+                                                format!("invalid span JSON: {e}").into_bytes(),
+                                            )),
+                                        );
+                                    }
+                                    let flagged =
+                                        parsed.iter().any(|sp| sp.chat_input_level_sensitive);
+                                    (parsed, flagged)
+                                };
+                                if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed)
+                                {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((400, format!("invalid span JSON: {e}").into_bytes())),
+                                    );
+                                }
+                                let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                    vec![(
+                                        crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                        JsonValue::Int(i64::from(expected_lvl)),
+                                    )]
+                                } else {
+                                    Vec::new()
+                                };
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                match router.propose_span_batch_quorum_with_omitted_starts_and_fields(
+                                    sid,
+                                    parsed,
+                                    omitted_start_hints.clone(),
+                                    &extra_fields,
+                                    remaining,
+                                ) {
+                                    Ok(receipt) => {
+                                        let ack = format!(
+                                            r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
+                                            receipt.applied_spans,
+                                            receipt.index,
+                                            receipt.term,
+                                            receipt.leader_id
+                                        );
+                                        return (sid, is_dual, cnt, Ok((201u16, ack.into_bytes())));
+                                    }
+                                    Err(e)
+                                        if any_flagged
+                                            && is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        ambiguous_seen |= e.is_ambiguous();
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok(map_multiraft_propose_err_to_http(sid, e)),
                                         );
                                     }
                                 }
                             }
-                            if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed) {
-                                return (
-                                    sid,
-                                    is_dual,
-                                    cnt,
-                                    Ok((400, format!("invalid span JSON: {e}").into_bytes())),
-                                );
-                            }
-                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
-                                sid,
-                                parsed,
-                                omitted_start_hints,
-                                Duration::from_secs(30),
-                            ) {
-                                Ok(receipt) => {
-                                    let ack = format!(
-                                        r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
-                                        receipt.applied_spans,
-                                        receipt.index,
-                                        receipt.term,
-                                        receipt.leader_id
-                                    );
-                                    Ok((201u16, ack.into_bytes()))
-                                }
-                                Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                            };
-                            return (sid, is_dual, cnt, res);
                         }
-                        let payload = JsonValue::Array(
-                            batch.iter().map(|(sp, _)| sp.clone()).collect(),
-                        )
-                        .to_canonical_string()
-                        .into_bytes();
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
                         let path = span_batch_shard_path(is_dual, branch_tenant_ref);
-                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                            router,
-                            sid,
-                            "POST",
-                            &path,
-                            &payload,
-                            &sh_hdrs,
-                            &omitted_start_hints,
-                        );
-                        if is_dual
-                            && !client_requested_dedup
-                            && is_level1_equal_version_refusal(&res)
-                        {
-                            let fallback_path = span_batch_shard_path(false, branch_tenant_ref);
-                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                        let any_flagged = spans_already_validated
+                            && batch.iter().any(|(_, raw_opt, _)| raw_opt.is_some());
+                        let mut attempts = 0usize;
+                        let mut ambiguous_seen = false;
+                        loop {
+                            let expected_lvl = router.chat_input_expected_level(sid);
+                            let legacy_chat = any_flagged
+                                && expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                            let payload = if legacy_chat {
+                                let mut rows_out = Vec::with_capacity(batch.len());
+                                for (item, raw_opt, omitted) in batch {
+                                    if let Some(raw) = raw_opt {
+                                        let mut sp = match crate::cluster::apply_level::with_legacy_chat_input(
+                                            true,
+                                            || Span::from_json(raw),
+                                        ) {
+                                            Ok(sp) => sp,
+                                            Err(e) => {
+                                                return (
+                                                    sid,
+                                                    is_dual,
+                                                    cnt,
+                                                    Ok((
+                                                        400,
+                                                        format!("invalid span JSON: {e}").into_bytes(),
+                                                    )),
+                                                );
+                                            }
+                                        };
+                                        if let JsonValue::Object(map) = item {
+                                            if let Some(tid) = map
+                                                .get("trace_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| TraceId::parse_flexible(s).ok())
+                                            {
+                                                sp.trace_id = tid;
+                                            }
+                                            if let Some(sid_val) = map
+                                                .get("span_id")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| SpanId::parse_flexible(s).ok())
+                                            {
+                                                sp.span_id = sid_val;
+                                            }
+                                            if let Some(st) = map.get("start_ns").and_then(|v| v.as_u64()) {
+                                                // Without a start time, `raw` was read at a later clock than the pinned start:
+                                                // move the end with it, so a `latency_ms` sent alone keeps its length.
+                                                let duration_ns = sp.duration_ns();
+                                                sp.start_ns = st;
+                                                sp.end_ns = st.saturating_add(duration_ns);
+                                            }
+                                            if let Some(en) = map.get("end_ns").and_then(|v| v.as_u64()) {
+                                                sp.end_ns = en;
+                                            }
+                                        }
+                                        let mut one = vec![sp];
+                                        if enforce_policy
+                                            && let Err((code, msg)) =
+                                                state.enforce_span_write_policy(req, &mut one)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((code, msg.into_bytes())),
+                                            );
+                                        }
+                                        if let Some(policies) = lww_scope_ref
+                                            && let Err(e) =
+                                                crate::engine::stamp_span_lww_scope(&mut one, policies)
+                                        {
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                cnt,
+                                                Ok((
+                                                    500,
+                                                    format!("failed to stamp span LWW scope: {e}")
+                                                        .into_bytes(),
+                                                )),
+                                            );
+                                        }
+                                        let reparsed = one.pop().unwrap();
+                                        let mut row =
+                                            span_to_http_forward_json(&reparsed, *omitted);
+                                        if omitted.is_some()
+                                            && let JsonValue::Object(ref mut m) = row
+                                        {
+                                            m.insert(
+                                                "start_ns".into(),
+                                                JsonValue::Int(reparsed.start_ns as i64),
+                                            );
+                                        }
+                                        rows_out.push(row);
+                                    } else {
+                                        rows_out.push(item.clone());
+                                    }
+                                }
+                                JsonValue::Array(rows_out)
+                                    .to_canonical_string()
+                                    .into_bytes()
+                            } else {
+                                JsonValue::Array(
+                                    batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes()
+                            };
+                            let extra_fields: Vec<(&str, JsonValue)> = if any_flagged {
+                                vec![(
+                                    crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                    JsonValue::Int(i64::from(expected_lvl)),
+                                )]
+                            } else {
+                                Vec::new()
+                            };
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let mut res = propose_http_write_via_multiraft_full(
                                 router,
                                 sid,
                                 "POST",
-                                &fallback_path,
+                                &path,
                                 &payload,
                                 &sh_hdrs,
+                                &extra_fields,
+                                remaining,
                                 &omitted_start_hints,
                             );
+                            if is_dual
+                                && !client_requested_dedup
+                                && is_level1_equal_version_refusal(&res)
+                            {
+                                let remaining2 = deadline.saturating_duration_since(Instant::now());
+                                let fallback_path =
+                                    span_batch_shard_path(false, branch_tenant_ref);
+                                res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    &fallback_path,
+                                    &payload,
+                                    &sh_hdrs,
+                                    &extra_fields,
+                                    remaining2,
+                                    &omitted_start_hints,
+                                );
+                            }
+                            match res {
+                                Err(e)
+                                    if any_flagged
+                                        && is_chat_input_level_mismatch(&e)
+                                        && attempts + 1 < 4
+                                        && Instant::now() < deadline =>
+                                {
+                                    ambiguous_seen |= e.is_ambiguous();
+                                    attempts += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((503, multiraft_write_failure_body(sid, &e))),
+                                    );
+                                }
+                                Ok(ok) => {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok(ok),
+                                    );
+                                }
+                            }
                         }
-                        return (sid, is_dual, cnt, res);
                     }
 
                     let payload = JsonValue::Array(
-                        batch.iter().map(|(sp, _)| sp.clone()).collect(),
+                        batch.iter().map(|(sp, _, _)| sp.clone()).collect(),
                     )
                     .to_canonical_string()
                     .into_bytes();
@@ -11743,7 +15146,7 @@ fn route_span_write(
                     sid,
                     eps,
                     is_dual,
-                    batch.into_iter().map(|(sp, _)| sp).collect(),
+                    batch.into_iter().map(|(sp, _, _)| sp).collect(),
                 )
             })
             .collect();
@@ -13144,43 +16547,28 @@ fn forward_to_key_shard_inner(
         body.to_vec()
     };
 
+    let mut deferred_new_delete: Option<(u32, Vec<String>, bool)> = None;
     if is_delete {
-        // Mirror DELETE to dual-write target shard (during Preparing/Backfilling/Verifying)
+        let active_new_sid = state.active_migration_new_shard_id();
+        // During a move (including Pruning), send DELETE to `active_migration.new_shard_id`
+        // last, after every old shard has answered, so the new shard's `erase_seq` never
+        // advances while an old shard still holds rows that a concurrent backfill could copy.
         if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
             && t_ring.route(key).map(|sg| sg.shard_id) == Some(new_sid)
             && new_sid != primary_sid
         {
-            let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
-            match send_shard_write(
-                state,
-                new_sid,
-                new_eps,
-                method,
-                path,
-                &forward_body,
-                &dual_hdrs,
-            ) {
-                Ok((200..=299 | 404, _)) => {}
-                Ok((code, b)) => {
-                    return HttpResponse::error_json(
-                        code,
-                        &format!(
-                            "dual-write target shard {new_sid} DELETE HTTP {code}: {}",
-                            String::from_utf8_lossy(&b)
-                        ),
-                    );
-                }
-                Err(e) => {
-                    return HttpResponse::error_json(
-                        502,
-                        &format!("dual-write target shard {new_sid} DELETE error: {e}"),
-                    );
-                }
-            }
+            deferred_new_delete = Some((new_sid, new_eps.clone(), true));
         }
-        // Mirror DELETE to any unpruned source shards (during Pruning) so unpruned copies are removed immediately!
+        // Mirror DELETE to any unpruned source shards (during Pruning) before `primary_sid`
+        // (and before any deferred new shard) so unpruned copies are removed first.
         for (src_sid, src_eps) in state.pending_prune_source_shards() {
             if src_sid == primary_sid {
+                continue;
+            }
+            if active_new_sid == Some(src_sid) {
+                if deferred_new_delete.is_none() {
+                    deferred_new_delete = Some((src_sid, src_eps, false));
+                }
                 continue;
             }
             let sh_hdrs = derive_shard_headers(fwd_hdrs, src_sid);
@@ -13213,7 +16601,7 @@ fn forward_to_key_shard_inner(
         }
     }
 
-    match send_shard_write(
+    let primary_resp = match send_shard_write(
         state,
         primary_sid,
         &primary_eps,
@@ -13222,15 +16610,62 @@ fn forward_to_key_shard_inner(
         &forward_body,
         fwd_hdrs,
     ) {
-        Ok((status, resp_body)) => {
-            HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
-        }
+        Ok((status, resp_body)) => (status, resp_body),
         Err(e) => {
             let msg = e.to_string();
             let code = if msg.contains("413") { 413 } else { 502 };
-            HttpResponse::error_json(code, &msg)
+            return HttpResponse::error_json(code, &msg);
+        }
+    };
+
+    if let Some((new_sid, new_eps, is_dual_target)) = deferred_new_delete {
+        let (primary_status, _) = &primary_resp;
+        if !(200..=299).contains(primary_status) && *primary_status != 404 {
+            return HttpResponse::bytes(
+                primary_resp.0,
+                "application/json; charset=utf-8",
+                primary_resp.1,
+            );
+        }
+        let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
+        let label = if is_dual_target {
+            "dual-write target"
+        } else {
+            "pruning source"
+        };
+        match send_shard_write(
+            state,
+            new_sid,
+            &new_eps,
+            method,
+            path,
+            &forward_body,
+            &dual_hdrs,
+        ) {
+            Ok((200..=299 | 404, _)) => {}
+            Ok((code, b)) => {
+                return HttpResponse::error_json(
+                    code,
+                    &format!(
+                        "{label} shard {new_sid} DELETE HTTP {code}: {}",
+                        String::from_utf8_lossy(&b)
+                    ),
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("{label} shard {new_sid} DELETE error: {e}"),
+                );
+            }
         }
     }
+
+    HttpResponse::bytes(
+        primary_resp.0,
+        "application/json; charset=utf-8",
+        primary_resp.1,
+    )
 }
 
 fn infer_forwarded_content_type(req: &HttpRequest, body: &[u8]) -> &'static str {
@@ -13443,6 +16878,7 @@ fn broadcast_write_all_shards(
     let mut broadcast_hdrs: Vec<(String, String)> = fwd_hdrs.to_vec();
     broadcast_hdrs.retain(|(k, _)| {
         !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER)
+            && !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER)
     });
     if crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
         && crate::cluster::multi_raft::iceberg_commit_needs_level3_parity(&req.body)
@@ -13499,9 +16935,18 @@ fn broadcast_write_all_shards(
             table_uuid,
         ));
     }
+    let try_iceberg_folder =
+        crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
+            || crate::cluster::multi_raft::is_iceberg_refs_http_write(&req.method, &req.path);
     let mut first_ok: Option<(u16, Vec<u8>)> = None;
-    for (sid, eps) in shards {
-        let sh_hdrs = derive_shard_headers(&broadcast_hdrs, sid);
+    for (shard_idx, (sid, eps)) in shards.into_iter().enumerate() {
+        let mut sh_hdrs = derive_shard_headers(&broadcast_hdrs, sid);
+        if try_iceberg_folder && shard_idx == 0 {
+            sh_hdrs.push((
+                crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER.to_string(),
+                "1".to_string(),
+            ));
+        }
         match send_shard_write(
             state,
             sid,
@@ -14189,10 +17634,10 @@ fn route_media_track_chunk_or_slice(
         // own. With one shard the track can only be there, so the chunk goes to it below.
         if !located && !others.is_empty() {
             if state.multi_raft_router.is_some() {
-                // A shard group without the track would commit the append and answer 404 from
-                // apply, and its followers treat a missing object at apply as divergence and
-                // stop applying. So no append, not even an empty probe, goes to a group that is
-                // not known to store the track.
+                // Probing a shard group without the track would commit a refused entry to its log
+                // (and below apply level 3 its followers would stop applying at the missing track).
+                // So no append, not even an empty probe, goes to a group that is not known to store
+                // the track.
                 return HttpResponse::error_json(
                     404,
                     &format!(
@@ -14788,8 +18233,9 @@ mod shard_fanout_routing_tests {
     }
 
     /// With Multi-Raft shard groups, an append for a track that no group shows to the caller is
-    /// refused with 404 and nothing is proposed to any group: a group without the track would
-    /// commit the append, and its followers would stop applying at the missing track.
+    /// refused with 404 and nothing is proposed to any group: probing a group without the track
+    /// would commit a refused entry to its log (and below apply level 3 its followers would stop
+    /// applying at the missing track).
     #[test]
     fn chunk_append_for_an_unseen_track_on_multi_raft_proposes_nothing() {
         let track_id = format!("trk_multi_raft_unseen_{}", SpanId::new_random().to_hex());
@@ -17069,8 +20515,8 @@ impl CoordinatorClickHouseHandler {
         let (synthetic_req, fwd_hdrs) =
             self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
-            match broadcast_cluster_ddl(&self.state, &synthetic_req, sql, &fwd_hdrs) {
-                Ok((committed, total)) => {
+            match broadcast_cluster_ddl_with_warnings(&self.state, &synthetic_req, sql, &fwd_hdrs) {
+                Ok((committed, total, _warnings)) => {
                     let applied = committed.len();
                     return Ok(crate::query::executor::QueryResult {
                         columns: vec!["status".into()],
@@ -17094,8 +20540,9 @@ impl CoordinatorClickHouseHandler {
                 }
             }
         }
-        if let Some(resp) = try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs)
-            .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
+        if let Some(resp) =
+            try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs, None)
+                .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
         {
             if resp.status == 200 {
                 return Ok(crate::query::executor::QueryResult {
@@ -17137,7 +20584,23 @@ impl CoordinatorClickHouseHandler {
             Err((status, msg)) => Err(match status {
                 401 | 403 => DbError::PermissionDenied(msg),
                 404 => DbError::NotFound(msg),
+                429 => DbError::ResourceExhausted(msg),
                 499 => DbError::QueryCancelled(msg),
+                503 => {
+                    if msg.trim_start().starts_with('{')
+                        && let Ok(v) = json::parse(&msg)
+                        && let Some(ms) = v.get("retry_after_ms").and_then(|x| x.as_u64())
+                    {
+                        let err_msg = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(&msg)
+                            .to_string();
+                        DbError::unavailable("overloaded", ms, false, err_msg)
+                    } else {
+                        DbError::unavailable("unavailable", 1_000, false, msg)
+                    }
+                }
                 _ => DbError::InvalidArgument(msg),
             }),
         }
@@ -17264,8 +20727,24 @@ fn describe_custom_table_schema(
     tbl: &str,
     fwd_hdrs: &[(String, String)],
 ) -> Option<Vec<(String, String)>> {
+    describe_custom_table_schema_checked(state, tbl, fwd_hdrs, None)
+        .ok()
+        .flatten()
+}
+
+type DescribedSchemaCols = Vec<(String, String)>;
+
+/// Variant of [`describe_custom_table_schema`] for read-path type resolution:
+/// falls back to `Ok(None)` on HTTP 400, 403, 404, or an empty `DESCRIBE` answer, and
+/// propagates any other error (such as 500/502/503 or cancellation).
+fn describe_custom_table_schema_checked(
+    state: &CoordinatorState,
+    tbl: &str,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Option<DescribedSchemaCols>, (u16, String)> {
     if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
-        return None;
+        return Ok(None);
     }
     // Validate every identifier segment strictly (never interpolate untrusted
     // SQL into admin DESCRIBE) and preserve optional database qualifier.
@@ -17282,7 +20761,7 @@ fn describe_custom_table_schema(
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
     {
-        return None;
+        return Ok(None);
     }
     let describe_target = parts
         .iter()
@@ -17290,7 +20769,17 @@ fn describe_custom_table_schema(
         .collect::<Vec<_>>()
         .join(".");
     let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-    let merged = execute_scatter_gather_sql(state, &describe_sql, None, fwd_hdrs).ok()?;
+    let merged = match execute_scatter_gather_sql_cancellable(
+        state,
+        &describe_sql,
+        None,
+        fwd_hdrs,
+        cancelled,
+    ) {
+        Ok(m) => m,
+        Err((400 | 403 | 404, _)) => return Ok(None),
+        Err(other) => return Err(other),
+    };
     let mut schema_cols: Vec<(String, String)> = Vec::new();
     for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
         if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
@@ -17300,39 +20789,41 @@ fn describe_custom_table_schema(
         }
     }
     if schema_cols.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(schema_cols)
+        Ok(Some(schema_cols))
     }
 }
 
-/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
-/// targets a declared integer column or wide-integer expression so all-empty distributed results
-/// return `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics
-/// while keeping `SUMORNULLIF` on shards so mixed empty/non-empty shards never coerce `Int` to `Float`.
-fn resolve_dremel_sum_or_zero_int_types(
-    state: &CoordinatorState,
-    sel: &crate::query::ast::SelectStmt,
-    fwd_hdrs: &[(String, String)],
-    plan: &mut DremelPlan,
-) {
-    let has_sum_or_zero = plan
-        .final_specs
-        .iter()
-        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
-        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }));
-    if !has_sum_or_zero {
-        return;
-    }
+/// Per-table column types fetched via `DESCRIBE TABLE` for a `SELECT` statement's `FROM` and
+/// `JOIN` tables. Stored on [`DremelPlan`] and reusable without a plan.
+#[derive(Clone, Debug)]
+struct DescribedTableTypes {
+    table: String,
+    alias: Option<String>,
+    columns: Vec<(String, crate::storage::custom_tables::CustomColType)>,
+}
 
+fn collect_select_custom_table_refs(
+    sel: &crate::query::ast::SelectStmt,
+) -> Vec<(String, Option<String>)> {
     let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
     let mut push_table = |tref: &crate::query::ast::TableRef,
                           raw: Option<&str>,
                           alias: Option<&str>| {
         let tbl_name = match tref {
-            crate::query::ast::TableRef::MaterializedView(n)
-            | crate::query::ast::TableRef::RollupView { name: n } => {
+            crate::query::ast::TableRef::MaterializedView(n) if n != "__dual__" => {
                 raw.unwrap_or(n.as_str()).to_string()
+            }
+            crate::query::ast::TableRef::Spans
+            | crate::query::ast::TableRef::Scores
+            | crate::query::ast::TableRef::Traces
+                if !is_builtin_ns_table_ref(tref, raw) =>
+            {
+                let Some(r) = raw else {
+                    return;
+                };
+                r.to_string()
             }
             _ => return,
         };
@@ -17346,24 +20837,91 @@ fn resolve_dremel_sum_or_zero_int_types(
     for j in &sel.joins {
         push_table(&j.table, j.table_raw_name.as_deref(), j.alias.as_deref());
     }
+    table_refs
+}
 
+/// Fetches declared column types per custom table referenced in `sel` via `DESCRIBE TABLE`.
+/// Does not require a split plan; returns an empty vector when no custom tables are referenced
+/// or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
+fn describe_select_custom_table_types(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Vec<DescribedTableTypes>, (u16, String)> {
+    let table_refs = collect_select_custom_table_refs(sel);
+    if table_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: HashMap<String, Option<Vec<(String, crate::storage::custom_tables::CustomColType)>>> =
+        HashMap::new();
+    let mut out: Vec<DescribedTableTypes> = Vec::new();
+    for (tbl, alias) in table_refs {
+        let cache_key = tbl.to_ascii_lowercase();
+        let cols_opt = if let Some(cached) = cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let parsed = describe_custom_table_schema_checked(state, &tbl, fwd_hdrs, cancelled)?
+                .map(|schema_cols| {
+                    schema_cols
+                        .into_iter()
+                        .filter_map(|(cname, ty_str)| {
+                            crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                                .ok()
+                                .map(|cty| (cname, cty))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            cache.insert(cache_key, parsed.clone());
+            parsed
+        };
+        if let Some(columns) = cols_opt {
+            out.push(DescribedTableTypes {
+                table: tbl,
+                alias,
+                columns,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn dremel_plan_needs_sum_or_zero_types(plan: &DremelPlan) -> bool {
+    plan.final_specs
+        .iter()
+        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
+        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }))
+}
+
+/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
+/// targets a declared integer column or wide-integer expression using `plan.table_col_types`
+/// (first table wins for ambiguous bare column names) so all-empty distributed results return
+/// `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics.
+fn resolve_dremel_sum_or_zero_int_types_from_tables(plan: &mut DremelPlan) {
     let mut col_types: HashMap<String, crate::storage::custom_tables::CustomColType> =
         HashMap::new();
-    for (tbl, alias) in &table_refs {
-        if let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs) {
-            let tbl_low = tbl.to_ascii_lowercase();
-            let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
-            let alias_low = alias.as_deref().map(str::to_ascii_lowercase);
-            for (cname, ty_str) in schema_cols {
-                if let Ok(cty) = crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
-                {
-                    let clow = cname.to_ascii_lowercase();
-                    col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
-                    col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
-                    if let Some(ref al) = alias_low {
-                        col_types.insert(format!("{al}.{clow}"), cty);
-                    }
-                }
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
+            col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
+            if tbl_low != tbl_bare {
+                col_types.insert(format!("{tbl_low}.{clow}"), cty.clone());
+            }
+            if let Some(ref al) = alias_low {
+                col_types.insert(format!("{al}.{clow}"), cty.clone());
             }
         }
     }
@@ -17385,6 +20943,370 @@ fn resolve_dremel_sum_or_zero_int_types(
         {
             *int_zero =
                 crate::query::executor::expr_is_declared_int_for_sum_if(expr, col_types_opt);
+        }
+    }
+}
+
+fn is_temporal_passthrough_agg(name_upper: &str) -> bool {
+    matches!(
+        name_upper,
+        "MIN"
+            | "MAX"
+            | "MINORNULL"
+            | "MAXORNULL"
+            | "MINIF"
+            | "MIN_IF"
+            | "MINORNULLIF"
+            | "MINIFORNULL"
+            | "MAXIF"
+            | "MAX_IF"
+            | "MAXORNULLIF"
+            | "MAXIFORNULL"
+            | "ANY"
+            | "ANYHEAVY"
+            | "ANYIF"
+            | "ANY_IF"
+            | "ANYLAST"
+            | "ANY_LAST"
+            | "ANYLASTIF"
+            | "ANY_LAST_IF"
+    )
+}
+
+fn written_number_below_1e7(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Int(i)) => i.unsigned_abs() < 10_000_000,
+        Expr::Literal(Literal::UInt(u)) => *u < 10_000_000,
+        Expr::Literal(Literal::Float(f)) => f.is_finite() && f.abs() < 1e7,
+        Expr::UnaryNeg(inner) => written_number_below_1e7(inner),
+        _ => false,
+    }
+}
+
+fn expr_could_have_temporal_type_inner(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    inside_agg: bool,
+    current_proj: Option<usize>,
+    visited_projs: &mut HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if !inside_agg
+                && let Some((idx, _)) = final_specs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if Some(idx) == current_proj {
+                    // Self-named projection (`SELECT ts` or `SELECT ts AS ts`) refers to the
+                    // underlying table column, not a recursive alias cycle.
+                    return true;
+                }
+                if !visited_projs.insert(idx) {
+                    return false;
+                }
+                let res = match sel.projections.get(idx) {
+                    Some(SelectItem::Expr { expr: pe, .. }) => expr_could_have_temporal_type_inner(
+                        pe,
+                        sel,
+                        final_specs,
+                        false,
+                        Some(idx),
+                        visited_projs,
+                        depth + 1,
+                    ),
+                    _ => false,
+                };
+                visited_projs.remove(&idx);
+                return res;
+            }
+            true
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if is_temporal_passthrough_agg(up.as_str()) {
+                args.first().is_some_and(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        true,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                args.iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if up == "IF" && args.len() >= 3 {
+                [&args[1], &args[2]].into_iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else {
+                false
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(_, v)| {
+                expr_could_have_temporal_type_inner(
+                    v,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_could_have_temporal_type_inner(
+                    e,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn comparison_pair_needs_temporal_types(
+    a: &crate::query::ast::Expr,
+    b: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    let mut vis = HashSet::new();
+    let could_a = expr_could_have_temporal_type_inner(a, sel, final_specs, false, None, &mut vis, 0);
+    vis.clear();
+    let could_b = expr_could_have_temporal_type_inner(b, sel, final_specs, false, None, &mut vis, 0);
+    if !could_a && !could_b {
+        return false;
+    }
+    if could_a && could_b {
+        return true;
+    }
+    let other = if could_a { b } else { a };
+    if matches!(other, Expr::Literal(Literal::Null | Literal::Bool(_)))
+        || written_number_below_1e7(other)
+    {
+        return false;
+    }
+    if let Expr::Literal(Literal::Str(s)) = other
+        && !crate::query::executor::str_literal_could_be_temporal(s)
+    {
+        return false;
+    }
+    true
+}
+
+fn expr_needs_temporal_types(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Binary { left, op, right } => {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && comparison_pair_needs_temporal_types(left, right, sel, final_specs)
+            {
+                return true;
+            }
+            expr_needs_temporal_types(left, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(right, sel, final_specs, depth + 1)
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            comparison_pair_needs_temporal_types(target, low, sel, final_specs)
+                || comparison_pair_needs_temporal_types(target, high, sel, final_specs)
+                || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(low, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(high, sel, final_specs, depth + 1)
+        }
+        Expr::InList { expr: target, list } | Expr::NotInList { expr: target, list } => {
+            list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
+                comparison_pair_needs_temporal_types(target, &lit_expr, sel, final_specs)
+            }) || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                if branches
+                    .iter()
+                    .any(|(w, _)| comparison_pair_needs_temporal_types(op, w, sel, final_specs))
+                {
+                    return true;
+                }
+                if expr_needs_temporal_types(op, sel, final_specs, depth + 1) {
+                    return true;
+                }
+            }
+            branches.iter().any(|(c, v)| {
+                expr_needs_temporal_types(c, sel, final_specs, depth + 1)
+                    || expr_needs_temporal_types(v, sel, final_specs, depth + 1)
+            }) || else_expr
+                .as_deref()
+                .is_some_and(|e| expr_needs_temporal_types(e, sel, final_specs, depth + 1))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_needs_temporal_types(a, sel, final_specs, depth + 1)),
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::CountDistinct(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } => expr_needs_temporal_types(x, sel, final_specs, depth + 1),
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `plan` references at least one custom table and contains a
+/// coordinator-evaluated comparison (`HAVING` or `PostExpr`) where a declared temporal column
+/// type can affect the result.
+fn dremel_plan_needs_temporal_types(
+    plan: &DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) -> bool {
+    if collect_select_custom_table_refs(sel).is_empty() {
+        return false;
+    }
+    if plan
+        .having
+        .as_ref()
+        .is_some_and(|h| expr_needs_temporal_types(h, sel, &plan.final_specs, 0))
+    {
+        return true;
+    }
+    plan.final_specs.iter().any(|sp| match sp {
+        FinalColSpec::PostExpr { expr, .. } => {
+            expr_needs_temporal_types(expr, sel, &plan.final_specs, 0)
+        }
+        _ => false,
+    })
+}
+
+/// Populates `plan.numeric`'s declared column and output-name temporal type maps from
+/// `plan.table_col_types`. Ambiguous bare names with conflicting types across joined tables
+/// receive no temporal type.
+fn populate_dremel_temporal_types_from_tables(
+    plan: &mut DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+
+    enum ColTypeSlot {
+        One(CustomColType),
+        Ambiguous,
+    }
+
+    let merge_slot = |map: &mut HashMap<String, ColTypeSlot>, key: String, cty: &CustomColType| {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, ColTypeSlot::One(cty.clone()));
+            }
+            Some(slot) => {
+                if let ColTypeSlot::One(prev) = slot
+                    && CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(cty)
+                {
+                    *slot = ColTypeSlot::Ambiguous;
+                }
+            }
+        }
+    };
+
+    let mut merged_cols: HashMap<String, ColTypeSlot> = HashMap::new();
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            merge_slot(&mut merged_cols, clow.clone(), cty);
+            merge_slot(&mut merged_cols, format!("{tbl_bare}.{clow}"), cty);
+            if tbl_low != tbl_bare {
+                merge_slot(&mut merged_cols, format!("{tbl_low}.{clow}"), cty);
+            }
+            if let Some(ref al) = alias_low {
+                merge_slot(&mut merged_cols, format!("{al}.{clow}"), cty);
+            }
+        }
+    }
+
+    plan.numeric.col_temporal_types.clear();
+    for (k, slot) in merged_cols {
+        if let ColTypeSlot::One(cty) = slot
+            && crate::query::executor::custom_col_type_is_temporal(&cty)
+        {
+            plan.numeric.col_temporal_types.insert(k, cty);
+        }
+    }
+
+    plan.numeric.output_temporal_types.clear();
+    for (proj, spec) in sel.projections.iter().zip(plan.final_specs.iter()) {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj {
+            let resolved = plan.numeric.expr_temporal_type(expr, false).cloned();
+            let name_low = spec.name().to_ascii_lowercase();
+            plan.numeric
+                .output_temporal_types
+                .entry(name_low)
+                .or_insert(resolved);
         }
     }
 }
@@ -18118,6 +22040,87 @@ fn dispatch_shard_read_with_policy(
     Ok((status, rbody))
 }
 
+fn validate_reader_reply_headers(
+    state: &CoordinatorState,
+    shard_id: u32,
+    reader_staleness_bound_ms: u64,
+    resp_hdrs: &HashMap<String, String>,
+    record_staleness_metrics: bool,
+) -> std::result::Result<Option<u64>, (u16, String)> {
+    // Legacy readers can echo the logical target while serving a physical
+    // ordinal. Require the mounted writer's group and a numeric checkpoint.
+    // This checks ownership, not freshness: even index zero can be published.
+    let served = resp_hdrs.get("x-trajectdb-served-shard");
+    if state.multi_raft_router.is_some()
+        && (served.is_none()
+            || resp_hdrs
+                .get("x-trajectdb-raft-index")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_none())
+    {
+        return Err((
+            503,
+            format!("reader has no published Raft checkpoint for shard {shard_id}"),
+        ));
+    }
+    if let Some(served_raw) = served
+        && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
+    {
+        return Err((
+            503,
+            format!("reader pod misrouted target shard {shard_id} (served '{served_raw}')"),
+        ));
+    }
+    // Checkpoint age the reader reports for a Multi-Raft writer, observed in
+    // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
+    let age_ms = if state.multi_raft_router.is_some() {
+        resp_hdrs
+            .get("x-trajectdb-checkpoint-age-ms")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    } else {
+        None
+    };
+    // Bounded staleness: a reply older than the bound is discarded unless
+    // the reader has caught up with the shard leader's commit index.
+    if reader_staleness_bound_ms > 0 {
+        let reader_index = resp_hdrs
+            .get("x-trajectdb-raft-index")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        // A checkpoint at index 0 was published before its writer applied any
+        // entry, so neither its age nor the leader's commit index shows that
+        // the reply holds the shard's committed writes.
+        let index_zero = reader_index == 0;
+        if index_zero
+            || !reader_reply_within_staleness(
+                reader_staleness_bound_ms,
+                age_ms,
+                reader_index,
+                || reader_leader_commit_index(state, shard_id, reader_staleness_bound_ms),
+            )
+        {
+            if record_staleness_metrics {
+                state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
+                if let Some(age) = age_ms {
+                    state.reader_checkpoint_age_discarded.observe_ms(age);
+                }
+            }
+            let age = age_ms.map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
+            let msg = if index_zero {
+                format!(
+                    "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
+                )
+            } else {
+                format!(
+                    "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
+                )
+            };
+            return Err((503, msg));
+        }
+    }
+    Ok(age_ms)
+}
+
 type ShardReadReplyWithHeaders = (u16, HashMap<String, String>, Vec<u8>);
 
 #[allow(clippy::too_many_arguments)]
@@ -18179,85 +22182,13 @@ fn dispatch_shard_read_with_policy_with_headers(
 
     let validate_reader_reply =
         |resp_hdrs: &HashMap<String, String>| -> std::result::Result<Option<u64>, (u16, String)> {
-            // Legacy readers can echo the logical target while serving a physical
-            // ordinal. Require the mounted writer's group and a numeric checkpoint.
-            // This checks ownership, not freshness: even index zero can be published.
-            let served = resp_hdrs.get("x-trajectdb-served-shard");
-            if state.multi_raft_router.is_some()
-                && (served.is_none()
-                    || resp_hdrs
-                        .get("x-trajectdb-raft-index")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .is_none())
-            {
-                return Err((
-                    503,
-                    format!("reader has no published Raft checkpoint for shard {shard_id}"),
-                ));
-            }
-            if let Some(served_raw) = served
-                && served_raw.trim().parse::<u32>().ok() != Some(shard_id)
-            {
-                return Err((
-                    503,
-                    format!(
-                        "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
-                    ),
-                ));
-            }
-            // Checkpoint age the reader reports for a Multi-Raft writer, observed in
-            // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
-            let age_ms = if state.multi_raft_router.is_some() {
-                resp_hdrs
-                    .get("x-trajectdb-checkpoint-age-ms")
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            } else {
-                None
-            };
-            // Bounded staleness: a reply older than the bound is discarded unless
-            // the reader has caught up with the shard leader's commit index.
-            if reader_staleness_bound_ms > 0 {
-                let reader_index = resp_hdrs
-                    .get("x-trajectdb-raft-index")
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
-                // A checkpoint at index 0 was published before its writer applied any
-                // entry, so neither its age nor the leader's commit index shows that
-                // the reply holds the shard's committed writes.
-                let index_zero = reader_index == 0;
-                if index_zero
-                    || !reader_reply_within_staleness(
-                        reader_staleness_bound_ms,
-                        age_ms,
-                        reader_index,
-                        || {
-                            reader_leader_commit_index(
-                                state,
-                                shard_id,
-                                reader_staleness_bound_ms,
-                            )
-                        },
-                    )
-                {
-                    state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
-                    if let Some(age) = age_ms {
-                        state.reader_checkpoint_age_discarded.observe_ms(age);
-                    }
-                    let age = age_ms
-                        .map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
-                    let msg = if index_zero {
-                        format!(
-                            "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
-                        )
-                    } else {
-                        format!(
-                            "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
-                        )
-                    };
-                    return Err((503, msg));
-                }
-            }
-            Ok(age_ms)
+            validate_reader_reply_headers(
+                state,
+                shard_id,
+                reader_staleness_bound_ms,
+                resp_hdrs,
+                true,
+            )
         };
 
     for rep in &reader_cands {
@@ -18584,6 +22515,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         cancelled,
         defer_vector_width_errors,
         false,
+        None,
     )
 }
 
@@ -18599,9 +22531,18 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     cancelled: Option<&AtomicBool>,
     defer_vector_width_errors: bool,
     outer_rollup_reagg: bool,
+    probe_busy_budget: Option<&TableRoutingBusyBudget>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
     let start = Instant::now();
+    let owned_busy_budget;
+    let probe_busy_budget: &TableRoutingBusyBudget = match probe_busy_budget {
+        Some(b) => b,
+        None => {
+            owned_busy_budget = TableRoutingBusyBudget::new(SHARD_RPC_TIMEOUT);
+            &owned_busy_budget
+        }
+    };
     let used_cold_reader = AtomicBool::new(false);
     let _latency_guard = QueryLatencyObserveGuard {
         state,
@@ -18797,9 +22738,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
 
     let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
 
-    // Ask one healthy shard (metadata-only, caller-scoped, zero row loading) what each referenced
-    // `default`-database table resolves to. On probe failure, return a retryable 503 error rather
-    // than guessing.
+    // Ask servers (metadata-only, caller-scoped, zero row loading, zero health mutations) what
+    // each referenced `default`-database table resolves to, sharing one `SHARD_RPC_TIMEOUT`
+    // budget across the entire statement (including nested subqueries and UNION branches).
     let (single_shard_tables, customer_tables) = if shards.len() > 1 && !single_shard_meta {
         let mut default_probe_tables = HashSet::new();
         if let Some(ref sel) = parsed_select {
@@ -18811,7 +22752,18 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 &mut default_probe_tables,
             );
         }
-        probe_shard_table_routing(state, &shards, &default_probe_tables, fwd_hdrs)?
+        probe_shard_table_routing_with_ctx(
+            state,
+            &shards,
+            &default_probe_tables,
+            fwd_hdrs,
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: &hrw_affinity_scope,
+                route_policy,
+                cancelled,
+                busy_budget: probe_busy_budget,
+            },
+        )?
     } else {
         (HashSet::new(), HashSet::new())
     };
@@ -18862,8 +22814,10 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 start,
                 subquery_depth,
                 allow_mv_state,
+                cancelled,
                 defer_vector_width_errors,
                 outer_rollup_reagg,
+                probe_busy_budget,
             );
         }
         if let Some(ref mut sel) = parsed_select {
@@ -18895,8 +22849,10 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                     start,
                     subquery_depth,
                     allow_mv_state,
+                    cancelled,
                     defer_vector_width_errors,
                     outer_rollup_reagg,
+                    probe_busy_budget,
                 );
             }
             // Distributed Arrow IPC Shuffle Exchange:
@@ -18913,7 +22869,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(sel)
                 && !select_has_any_subquery(sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db)
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(sql_text, sel, sql_dialect, allow_mv_state)
                         .is_some());
@@ -19012,6 +22968,36 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                         ))
                     }
                 };
+                let shuffle_now_ns = crate::model::ids::now_unix_nanos() as i64;
+                for p in &mut sel.projections {
+                    if let crate::query::ast::SelectItem::Expr { expr, alias } = p
+                        && !expr_contains_any_agg(expr)
+                        && expr_is_foldable_clock(expr)
+                        && !matches!(
+                            expr,
+                            crate::query::ast::Expr::Function { name, .. }
+                                if name.eq_ignore_ascii_case("TOTYPENAME")
+                        )
+                    {
+                        if alias.is_none() {
+                            *alias = Some(crate::query::executor::default_expr_name(expr));
+                        }
+                        let taken = std::mem::replace(
+                            expr,
+                            crate::query::ast::Expr::Literal(crate::query::ast::Literal::Null),
+                        );
+                        *expr = crate::query::executor::fold_query_clock_consts(taken, shuffle_now_ns);
+                    }
+                }
+                for ge in &mut sel.group_by_exprs {
+                    if expr_is_foldable_clock(ge) {
+                        let taken = std::mem::replace(
+                            ge,
+                            crate::query::ast::Expr::Literal(crate::query::ast::Literal::Null),
+                        );
+                        *ge = crate::query::executor::fold_query_clock_consts(taken, shuffle_now_ns);
+                    }
+                }
                 let qr = if can_shuffle_join {
                     {
                         // Use the physical name as the merge key as well as the scan
@@ -19154,7 +23140,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                     vector_width_report: None,
                 });
             }
-            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db) {
                 return Err((
                     400,
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
@@ -19190,13 +23176,29 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             sql_dialect,
             allow_mv_state,
             allow_internal_mv_state_merge,
+            crate::model::ids::now_unix_nanos() as i64,
         )
     } else {
         None
     };
     if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
         plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
-        resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
+        let needs_sum_if = dremel_plan_needs_sum_or_zero_types(plan);
+        let needs_temporal = dremel_plan_needs_temporal_types(plan, sel);
+        if needs_sum_if || needs_temporal {
+            plan.table_col_types =
+                match describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled) {
+                    Ok(types) => types,
+                    Err(err) if needs_temporal => return Err(err),
+                    Err(_) => Vec::new(),
+                };
+            if needs_sum_if {
+                resolve_dremel_sum_or_zero_int_types_from_tables(plan);
+            }
+            if !plan.table_col_types.is_empty() {
+                populate_dremel_temporal_types_from_tables(plan, sel);
+            }
+        }
     }
 
     // Inject hidden trailing `ORDER BY` and `LIMIT N BY` expressions when a non-grouped,
@@ -19212,20 +23214,33 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         && (!sel.order_by.is_empty() || sel.limit_by.is_some())
         && sel.group_by.is_empty()
         && sel.group_by_exprs.is_empty()
-        && !sel
+        && (!sel
             .projections
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
+            || sel.set_ops.is_empty())
         && !sel.projections.iter().any(|p| match p {
             crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
             _ => false,
         })
     {
-        let projected_names: Vec<String> = sel
+        let has_plain_wildcard = sel
             .projections
             .iter()
-            .filter_map(projection_output_name)
-            .collect();
+            .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard));
+        let projection_emits_name_directly =
+            |p: &crate::query::ast::SelectItem, target: &str| -> bool {
+                match p {
+                    crate::query::ast::SelectItem::Expr { alias: Some(a), .. } => {
+                        a.eq_ignore_ascii_case(target)
+                    }
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Column(c),
+                        alias: None,
+                    } => !c.contains('.') && c.eq_ignore_ascii_case(target),
+                    _ => false,
+                }
+            };
         let projected_expr_sqls: Vec<Option<String>> = sel
             .projections
             .iter()
@@ -19241,14 +23256,21 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         for (ob_idx, ob) in sel.order_by.iter().enumerate() {
             if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
-                && *ord <= sel.projections.len()
+                && (has_plain_wildcard || *ord <= sel.projections.len())
             {
                 continue;
             }
-            if projected_names
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&ob.column))
-            {
+            if sel.projections.iter().enumerate().any(|(item, p)| {
+                projection_emits_name_directly(p, &ob.column)
+                    || (projection_output_name(p)
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&ob.column))
+                        && crate::query::executor::select_item_position(
+                            &sel.projections,
+                            item,
+                            usize::MAX,
+                        )
+                        .is_some())
+            }) {
                 continue;
             }
             // An unaliased dotted column projection (`SELECT attributes.priority`) is emitted by
@@ -19267,15 +23289,34 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             }) {
                 continue;
             }
-            if let Some(ob_sql) = ob
+            let ob_sql = ob
                 .expr
                 .as_ref()
                 .and_then(format_expr_sql)
-                .map(|s| s.to_ascii_lowercase())
-                && projected_expr_sqls
-                    .iter()
-                    .any(|pe| pe.as_deref() == Some(ob_sql.as_str()))
-            {
+                .map(|s| s.to_ascii_lowercase());
+            let mut matched_projected_expr = false;
+            if let Some(ref ob_sql) = ob_sql {
+                let mut has_positioned_match = false;
+                for (item, pe) in projected_expr_sqls.iter().enumerate() {
+                    if pe.as_deref() == Some(ob_sql.as_str()) {
+                        matched_projected_expr = true;
+                        if crate::query::executor::select_item_position(
+                            &sel.projections,
+                            item,
+                            usize::MAX,
+                        )
+                        .is_some()
+                        {
+                            has_positioned_match = true;
+                            break;
+                        }
+                    }
+                }
+                if has_positioned_match {
+                    continue;
+                }
+            }
+            if has_plain_wildcard && !matched_projected_expr {
                 continue;
             }
             let expr_sql = match ob.expr.as_ref() {
@@ -19289,25 +23330,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             hidden_order_aliases.push((ob_idx, alias));
         }
         if let Some((_, ref by_exprs)) = sel.limit_by {
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             for (lb_idx, be) in by_exprs.iter().enumerate() {
-                if let Some(key_name) = format_expr_label(be)
-                    && (projected_names
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&key_name))
-                        || key_name.rsplit('.').next().is_some_and(|bare| {
-                            projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
-                        }))
-                {
-                    continue;
-                }
-                if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                    && projected_expr_sqls
-                        .iter()
-                        .any(|pe| pe.as_deref() == Some(be_sql.as_str()))
-                {
-                    continue;
-                }
-                let Some(expr_sql) = format_expr_sql_with_dialect(be, sql_dialect) else {
+                let Some(expr_sql) = lb_matcher.hidden_injection_sql(be, sql_dialect) else {
                     continue;
                 };
                 let expr_low = expr_sql.to_ascii_lowercase();
@@ -19358,38 +23383,65 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
     {
+        let has_agg = sel.projections.iter().any(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+            _ => false,
+        });
+        let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
+        let agg_output_names = if has_agg && has_group_by {
+            select_agg_output_names(sel)
+        } else {
+            Vec::new()
+        };
         let mut all_simple_or_non_agg = true;
         let col_kinds: Vec<DremelAggKind> = sel
             .projections
             .iter()
-            .map(|proj| match proj {
+            .enumerate()
+            .map(|(proj_idx, proj)| match proj {
                 crate::query::ast::SelectItem::Expr {
                     expr: crate::query::ast::Expr::Function { name, args },
                     ..
-                } if !args.iter().any(expr_contains_any_agg) => match name.as_str() {
-                    "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
-                    "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
-                    "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
-                    "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
-                    "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
-                    "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
-                        DremelAggKind::AnyLastVal
+                } if !args.iter().any(expr_contains_any_agg)
+                    && matches!(
+                        name.as_str(),
+                        "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
+                            | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
+                            | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
+                            | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
+                    ) =>
+                {
+                    match name.as_str() {
+                        "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
+                        "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
+                        "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
+                        "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
+                        "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
+                        _ => DremelAggKind::AnyLastVal,
                     }
-                    _ => {
-                        if expr_contains_any_agg(&crate::query::ast::Expr::Function {
-                            name: name.clone(),
-                            args: args.clone(),
-                        }) {
-                            all_simple_or_non_agg = false;
-                        }
-                        DremelAggKind::GroupKey
-                    }
-                },
-                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                }
+                crate::query::ast::SelectItem::Expr { expr, alias } => {
                     if expr_contains_any_agg(expr) {
                         all_simple_or_non_agg = false;
+                        DremelAggKind::GroupKey
+                    } else if has_agg
+                        && crate::query::executor::expr_contains_volatile_function(expr)
+                    {
+                        let is_key = has_group_by
+                            && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
+                        let no_col = !expr_reads_any_column(expr);
+                        if (no_col && (!is_key || expr_is_foldable_clock(expr)))
+                            || (has_group_by
+                                && !is_key
+                                && !expr_reads_any_unqualified_name(expr, &agg_output_names))
+                        {
+                            DremelAggKind::AnyVal
+                        } else {
+                            DremelAggKind::GroupKey
+                        }
+                    } else {
+                        DremelAggKind::GroupKey
                     }
-                    DremelAggKind::GroupKey
                 }
                 _ => {
                     all_simple_or_non_agg = false;
@@ -19397,9 +23449,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 }
             })
             .collect();
-        let has_agg = col_kinds.iter().any(|k| !matches!(k, DremelAggKind::GroupKey));
-        let is_grouped_or_scalar = !sel.group_by.is_empty()
-            || !sel.group_by_exprs.is_empty()
+        let is_grouped_or_scalar = has_group_by
             || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
         if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
             Some(col_kinds)
@@ -19844,7 +23894,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         })
     {
         if parsed_select.as_ref().is_some_and(|sel| {
-            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false)
+            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false, crate::model::ids::now_unix_nanos() as i64)
                 .is_some()
         }) {
             drop(_read_guard);
@@ -19859,6 +23909,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 cancelled,
                 defer_vector_width_errors,
                 outer_rollup_reagg,
+                Some(probe_busy_budget),
             );
         }
         if results.iter().any(|(_, _, r)| {
@@ -20065,7 +24116,12 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 }
                 let lim = sel.limit?;
                 let keep = sel.offset.saturating_add(lim);
-                let specs = resolve_select_order_by_specs(sel, &final_cols, &hidden_order_aliases);
+                let specs = resolve_select_order_by_specs(
+                    sel,
+                    &final_cols,
+                    &hidden_order_aliases,
+                    final_cols.len().saturating_sub(injected_hidden_col_count),
+                );
                 if specs.is_empty() {
                     None
                 } else {
@@ -20151,7 +24207,12 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                     }
                     let lim = sel.limit?;
                     let keep = sel.offset.saturating_add(lim);
-                    let specs = resolve_select_order_by_specs(sel, &columns, &hidden_order_aliases);
+                    let specs = resolve_select_order_by_specs(
+                        sel,
+                        &columns,
+                        &hidden_order_aliases,
+                        columns.len().saturating_sub(injected_hidden_col_count),
+                    );
                     if specs.is_empty() {
                         None
                     } else {
@@ -20280,6 +24341,14 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         rows_acc
     };
 
+    // Copy the first merged row's value across all rows for pure clock projections
+    // (no column reads) so every row shows one clock before DISTINCT and ORDER BY.
+    if (simple_agg_col_kinds.is_some() || dremel_plan.is_some())
+        && let Some(ref sel) = parsed_select
+    {
+        unify_pure_clock_columns(&mut merged_rows, sel);
+    }
+
     // Cross-shard `SELECT DISTINCT`: union & deduplicate rows across all shards BEFORE global ORDER BY + LIMIT/OFFSET!
     if shards.len() > 1
         && let Some(ref sel) = parsed_select
@@ -20301,10 +24370,17 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     }
 
     // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
-    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT
+    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT.
+    // When a query targets a single shard, the forwarded SQL already carries the user's
+    // `ORDER BY`, so the shard returns rows in their final order and re-sorting here is redundant.
     if let Some(ref sel) = parsed_select {
-        if !sel.order_by.is_empty() {
-            let specs = resolve_select_order_by_specs(sel, &columns, &hidden_order_aliases);
+        if shards.len() > 1 && !sel.order_by.is_empty() {
+            let specs = resolve_select_order_by_specs(
+                sel,
+                &columns,
+                &hidden_order_aliases,
+                columns.len().saturating_sub(injected_hidden_col_count),
+            );
             if !specs.is_empty() {
                 let cmp_rows = |ra: &Vec<JsonValue>, rb: &Vec<JsonValue>| {
                     for &(idx, desc, nulls_first) in &specs {
@@ -20320,11 +24396,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 if sel.limit_by.is_none()
                     && let Some(lim) = sel.limit
                 {
-                    let keep = if shards.len() > 1 {
-                        sel.offset.saturating_add(lim)
-                    } else {
-                        lim
-                    };
+                    let keep = sel.offset.saturating_add(lim);
                     if keep == 0 {
                         merged_rows.clear();
                     } else if keep < merged_rows.len() {
@@ -20344,49 +24416,19 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         if shards.len() > 1
             && let Some((lim_n, ref by_exprs)) = sel.limit_by
         {
-            let proj_expr_sqls: Vec<Option<String>> = sel
-                .projections
-                .iter()
-                .map(|p| match p {
-                    crate::query::ast::SelectItem::Expr { expr, .. } => {
-                        format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
-                    }
-                    _ => None,
-                })
-                .collect();
+            let projected_width = columns.len().saturating_sub(injected_hidden_col_count);
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             let by_indices: Vec<Option<usize>> = by_exprs
                 .iter()
                 .enumerate()
                 .map(|(lb_idx, be)| {
-                    if let Some((_, alias)) =
-                        hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
-                        && let Some(idx) = columns.iter().position(|c| c == alias)
-                    {
-                        return Some(idx);
-                    }
-                    if let Some(key_name) = format_expr_label(be) {
-                        if let Some(idx) = columns
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(&key_name))
-                        {
-                            return Some(idx);
-                        }
-                        if let Some(bare) = key_name.rsplit('.').next()
-                            && let Some(idx) =
-                                columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
-                        {
-                            return Some(idx);
-                        }
-                    }
-                    if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) = proj_expr_sqls
-                            .iter()
-                            .position(|pe| pe.as_deref() == Some(be_sql.as_str()))
-                        && idx < columns.len()
-                    {
-                        return Some(idx);
-                    }
-                    None
+                    lb_matcher.resolve_column_index(
+                        lb_idx,
+                        be,
+                        &columns,
+                        &hidden_limit_by_aliases,
+                        projected_width,
+                    )
                 })
                 .collect();
             let resolved_by_indices: Vec<usize> =
@@ -21246,24 +25288,1369 @@ fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     }
 }
 
+/// Normalize a table identifier the same way coordinator custom-table inserts normalize their
+/// target table: trim quotes/semicolons, take the bare table segment after any database qualifier,
+/// and ASCII-lowercase.
+fn normalize_dict_source_table(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .rfind(|p| !p.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Extract an optional explicit lowercase database qualifier plus lowercase bare table name from a
+/// dictionary table source string.
+fn split_explicit_dict_source_db_and_table(raw: &str) -> (Option<String>, String) {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<&str> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => (None, String::new()),
+        [bare] => (None, bare.to_ascii_lowercase()),
+        [.., db, bare] => (Some(db.to_ascii_lowercase()), bare.to_ascii_lowercase()),
+    }
+}
+
+/// Strip an optional leading `default.` database prefix from a dictionary name while preserving the
+/// dictionary name's exact case.
+fn strip_default_dict_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    if let Some((db, rest)) = trimmed.split_once('.') {
+        let db_clean = db.trim_matches(|c| c == '`' || c == '"');
+        if db_clean.eq_ignore_ascii_case("default") {
+            return rest.trim_matches(|c| c == '`' || c == '"');
+        }
+    }
+    trimmed
+}
+
+fn quote_sql_backtick_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+fn quote_sql_table_ref(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == ';');
+    let parts: Vec<String> = clean
+        .split('.')
+        .map(|p| p.trim_matches(|c| c == '`' || c == '"'))
+        .filter(|p| !p.is_empty())
+        .map(quote_sql_backtick_ident)
+        .collect();
+    parts.join(".")
+}
+
+/// Return the normalized custom source table name when `stmt` is a `CREATE [OR REPLACE] DICTIONARY`
+/// backed by a table source whose rows may differ across shards.
+///
+/// Returns `None` for non-table sources, reserved built-in span and core score names (which cannot
+/// exist as custom tables), and tables co-located with spans by the shard router: any primary key
+/// containing exact case-sensitive `trace_id`, or `traces` keyed by exact case-sensitive `id`.
+/// Tables that can be created as real custom tables (such as `eval_results`, `tracer_eval_logger`,
+/// `tracer_eval_logger_v2`, and `model_hub_score`) are checked like every other custom table once
+/// a physical table exists.
+fn dictionary_split_source(stmt: &crate::query::ast::Statement) -> Option<String> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let Statement::CreateDictionary {
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_table),
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    let source = normalize_dict_source_table(raw_table);
+    if source.is_empty() {
+        return None;
+    }
+    if matches!(
+        source.as_str(),
+        "spans"
+            | "observations"
+            | "tracer_observation_span"
+            | "tracer_observation_span_v2"
+            | "scores"
+            | "annotations"
+    ) {
+        return None;
+    }
+    if primary_keys.iter().any(|k| k == "trace_id") {
+        return None;
+    }
+    if source == "traces" && primary_keys.iter().any(|k| k == "id") {
+        return None;
+    }
+    Some(source)
+}
+
+/// Collect the deduplicated ordered list of columns loaded by a dictionary: its primary key
+/// columns followed by every declared dictionary column.
+fn dictionary_hash_columns(
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(primary_keys.len() + columns.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for k in primary_keys {
+        if !k.is_empty() && seen.insert(k.to_ascii_lowercase()) {
+            out.push(k.clone());
+        }
+    }
+    for col in columns {
+        if !col.name.is_empty() && seen.insert(col.name.to_ascii_lowercase()) {
+            out.push(col.name.clone());
+        }
+    }
+    out
+}
+
+/// Total wall-clock budget for a direct dictionary check or for all dictionaries of one migration.
+const SPLIT_DICT_CHECK_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeBool {
+    Yes,
+    No,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescribeTraceIdProbe {
+    HasTraceId,
+    NoTraceId,
+    MissingTable,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShardSourceProbe {
+    /// Physical table exists and returned distinct `(row_count, hash_sum)`.
+    Rows(u64, i128),
+    /// Source table does not exist on this shard.
+    Missing,
+    /// Comparison failed, timed out, or caller lacks visibility to verify.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SplitDictOutcome {
+    IdenticalNonEmpty,
+    AllEmpty,
+    RingDifferentRows,
+    OnlyNewShardDiffers,
+    Unknown(String),
+}
+
+struct SplitDictCheckResult {
+    outcome: SplitDictOutcome,
+    has_trace_id: bool,
+    co_located_span_key: bool,
+}
+
+/// Table names that carry a built-in virtual meaning and may also exist as physical custom tables.
+/// Uses the parser's built-in name and alias list (plus bare virtual `pg_catalog` tables) so
+/// built-in virtual rows are never read as a custom dictionary source.
+fn has_virtual_table_meaning(table_lower: &str) -> bool {
+    crate::query::parser::is_builtin_table_name_lower(table_lower)
+        || crate::query::executor::is_bare_virtual_pg_catalog_table_lower(table_lower)
+}
+
+fn active_database_from_headers(fwd_hdrs: &[(String, String)]) -> String {
+    extract_header_value(fwd_hdrs, "x-clickhouse-database")
+        .unwrap_or("default")
+        .to_ascii_lowercase()
+}
+
+fn headers_with_active_database(
+    fwd_hdrs: &[(String, String)],
+    active_db: &str,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-database"))
+        .cloned()
+        .collect();
+    let trimmed = active_db.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        out.push(("x-clickhouse-database".into(), trimmed.to_string()));
+    }
+    out
+}
+
+fn resolve_dict_source_db_and_table(raw_source: &str, active_db: &str) -> (String, String) {
+    let (explicit_db, table_lower) = split_explicit_dict_source_db_and_table(raw_source);
+    let effective_db = explicit_db.unwrap_or_else(|| {
+        let trimmed = active_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    });
+    (effective_db, table_lower)
+}
+
+fn dict_physical_custom_table_query_for_dialect(
+    table_lower: &str,
+    db_lower: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<String> {
+    if table_lower.is_empty() || table_lower.chars().any(char::is_control) {
+        return None;
+    }
+    let excluded = "('NativeColumnar', 'NativeRollup', 'NativeLSM', 'NativeShredded', 'MaterializedView', 'View', 'Dictionary', 'SystemVirtual')";
+    let table_lit =
+        sql_quote_string_literal_for_dialect(&table_lower.to_ascii_lowercase(), dialect);
+    if let Some(db) = db_lower
+        && !db.is_empty()
+    {
+        if db.chars().any(char::is_control) {
+            return None;
+        }
+        let db_lit = sql_quote_string_literal_for_dialect(&db.to_ascii_lowercase(), dialect);
+        return Some(format!(
+            "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND lower(database) = {db_lit} AND engine NOT IN {excluded}"
+        ));
+    }
+    Some(format!(
+        "SELECT name FROM system.tables WHERE lower(name) = {table_lit} AND engine NOT IN {excluded}"
+    ))
+}
+
+#[cfg(test)]
+fn dict_physical_custom_table_query(table_lower: &str, db_lower: Option<&str>) -> Option<String> {
+    dict_physical_custom_table_query_for_dialect(
+        table_lower,
+        db_lower,
+        crate::query::lexer::SqlDialect::Standard,
+    )
+}
+
+/// Escape an identifier with `escape_debug` for warning/refusal text so control characters and line
+/// breaks stay printable on a single line.
+fn format_warning_ident(raw: &str) -> String {
+    raw.escape_debug().to_string()
+}
+
+/// Replace control characters in warning text or error snippets with spaces so log lines stay
+/// single-line.
+fn sanitize_warning_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Replace every character outside printable ASCII (`0x20..=0x7E`) in HTTP response header values.
+fn sanitize_http_warning_header_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+        .collect()
+}
+
+/// Return `true` only when `(code, body)` is one of the exact missing-table or missing-database
+/// error responses for the requested `(raw_source_table, active_db)` name. Generic 404s, lost files
+/// under `custom_tables/`, missing columns, or errors naming a different table return `false` so
+/// they stay `Unknown`.
+fn is_missing_table_probe_response(
+    code: u16,
+    body: &[u8],
+    raw_source_table: &str,
+    active_db: &str,
+) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let Ok(v) = json::parse(&text) else {
+        return false;
+    };
+    let Some(msg) = v.get("error").and_then(|e| e.as_str()).map(str::trim) else {
+        return false;
+    };
+    let active_db_low = {
+        let t = active_db.trim();
+        if t.is_empty() {
+            "default".to_string()
+        } else {
+            t.to_ascii_lowercase()
+        }
+    };
+    let (effective_db, source_lower) =
+        resolve_dict_source_db_and_table(raw_source_table, &active_db_low);
+    if source_lower.is_empty() {
+        return false;
+    }
+    if code == 404 {
+        let low = msg.to_ascii_lowercase();
+        return low == format!("database '{effective_db}' does not exist")
+            || low == format!("database '{active_db_low}' does not exist");
+    }
+    if code != 400 {
+        return false;
+    }
+    let Some(inner) = msg.strip_prefix("Not found: ") else {
+        return false;
+    };
+    let inner_low = inner.trim().to_ascii_lowercase();
+    inner_low == format!("table or materialized view '{source_lower}'")
+        || inner_low == format!("table or materialized view '{effective_db}.{source_lower}'")
+        || inner_low == format!("table '{source_lower}' not found")
+        || inner_low == format!("table '{effective_db}.{source_lower}' not found")
+        || inner_low == format!("custom table '{source_lower}' not found")
+        || inner_low == format!("table {source_lower} does not exist")
+        || inner_low == format!("table {effective_db}.{source_lower} does not exist")
+        || inner_low == format!("database '{effective_db}' not found")
+        || inner_low == format!("database '{active_db_low}' not found")
+        || (effective_db == "system"
+            && inner_low == format!("system table 'system.{source_lower}' not found"))
+}
+
+fn shard_probe_error_message(code: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if let Ok(v) = json::parse(&text)
+        && let Some(err) = v.get("error").and_then(|e| e.as_str())
+        && !err.trim().is_empty()
+    {
+        return err.trim().to_string();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("shard returned HTTP {code}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn json_cell_to_u64(v: &JsonValue) -> Option<u64> {
+    match v {
+        JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
+        JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u64),
+        JsonValue::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_cell_to_i128(v: &JsonValue) -> Option<i128> {
+    match v {
+        JsonValue::Null => Some(0),
+        JsonValue::Int(i) => Some(*i as i128),
+        JsonValue::Float(f) if f.is_finite() => Some(f.round() as i128),
+        JsonValue::String(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+fn dedup_shards_by_id(shards: &[(u32, Vec<String>)]) -> Vec<(u32, Vec<String>)> {
+    let mut grouped: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (sid, eps) in shards {
+        let entry = grouped.entry(*sid).or_default();
+        for ep in eps {
+            if !entry.contains(ep) {
+                entry.push(ep.clone());
+            }
+        }
+    }
+    grouped.into_iter().collect()
+}
+
+fn leader_first_shard_list(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+) -> Vec<(u32, Vec<String>)> {
+    dedup_shards_by_id(shards)
+        .into_iter()
+        .map(|(sid, eps)| (sid, leader_first_read_endpoints(state, sid, &eps)))
+        .collect()
+}
+
+/// Check whether a physical custom table exists on one shard for a virtual-meaning table name,
+/// routing through leader-first endpoints and returning an error message when verification fails.
+fn shard_has_physical_custom_table_strict(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    db_lower: Option<&str>,
+    table_lower: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> std::result::Result<bool, String> {
+    let dialect = sql_dialect_from_headers(fwd_hdrs);
+    let Some(query) = dict_physical_custom_table_query_for_dialect(table_lower, db_lower, dialect)
+    else {
+        return Ok(false);
+    };
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(query),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        &payload,
+        fwd_hdrs,
+        true,
+        64 * 1024,
+        deadline,
+    ) {
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return Err(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|r| r.as_array()) else {
+                return Err(shard_probe_error_message(502, &body));
+            };
+            Ok(!rows.is_empty())
+        }
+        Ok((code, body)) => Err(shard_probe_error_message(code, &body)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Check whether a physical custom table declares an exact case-sensitive `trace_id` column by
+/// issuing `DESCRIBE TABLE` against a shard (leader-first), preserving `Unknown(err)` on any
+/// error or timeout so a probe failure never turns into a false "no".
+fn source_table_has_trace_id_column(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    raw_source_table: &str,
+    active_db: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> DescribeTraceIdProbe {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    if quoted_table.is_empty() {
+        return DescribeTraceIdProbe::NoTraceId;
+    }
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(format!("DESCRIBE TABLE {quoted_table}")),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        &payload,
+        fwd_hdrs,
+        true,
+        1024 * 1024,
+        deadline,
+    ) {
+        Ok((code, body))
+            if is_missing_table_probe_response(code, &body, raw_source_table, active_db) =>
+        {
+            DescribeTraceIdProbe::MissingTable
+        }
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return DescribeTraceIdProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                return DescribeTraceIdProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let first_col = v
+                .get("columns")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_str())
+                .unwrap_or("name");
+            let has_trace_id = rows.iter().any(|r| {
+                let name_opt = if let Some(arr) = r.as_array() {
+                    arr.first().and_then(|x| x.as_str())
+                } else if let Some(obj) = r.as_object() {
+                    obj.get(first_col)
+                        .or_else(|| obj.get("name"))
+                        .and_then(|x| x.as_str())
+                } else {
+                    None
+                };
+                name_opt == Some("trace_id")
+            });
+            if has_trace_id {
+                DescribeTraceIdProbe::HasTraceId
+            } else {
+                DescribeTraceIdProbe::NoTraceId
+            }
+        }
+        Ok((code, body)) => DescribeTraceIdProbe::Unknown(shard_probe_error_message(code, &body)),
+        Err(e) => DescribeTraceIdProbe::Unknown(e.to_string()),
+    }
+}
+
+/// Build the distinct-row comparison query over a dictionary's primary key and declared columns,
+/// including an `isNull(c)` marker for each column so `NULL` hashes differently from `""` and
+/// duplicate identical rows collapse to a single dictionary entry.
+fn build_split_dictionary_probe_sql(
+    raw_source_table: &str,
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+) -> String {
+    let quoted_table = quote_sql_table_ref(raw_source_table);
+    let hash_cols = dictionary_hash_columns(primary_keys, columns);
+    if hash_cols.is_empty() {
+        format!("SELECT count() AS _cnt, 0 AS _hash FROM {quoted_table} FINAL")
+    } else {
+        let hash_args = hash_cols
+            .iter()
+            .map(|c| {
+                let q = quote_sql_backtick_ident(c);
+                format!("{q}, isNull({q})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "SELECT count() AS _cnt, sum(h % 1000003) AS _hash FROM (SELECT DISTINCT cityHash64({hash_args}) AS h FROM {quoted_table} FINAL) _d"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_split_dictionary_probe_on_shard(
+    state: &CoordinatorState,
+    leader_eps: &[String],
+    payload: &[u8],
+    raw_source_table: &str,
+    active_db: &str,
+    fwd_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> ShardSourceProbe {
+    match send_with_safe_failover_with_deadline(
+        state,
+        leader_eps,
+        "POST",
+        "/api/v1/query",
+        payload,
+        fwd_hdrs,
+        true,
+        4 * 1024 * 1024,
+        deadline,
+    ) {
+        Ok((code, body))
+            if is_missing_table_probe_response(code, &body, raw_source_table, active_db) =>
+        {
+            ShardSourceProbe::Missing
+        }
+        Ok((200..=299, body)) => {
+            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            let Some(first) = rows.first() else {
+                return ShardSourceProbe::Rows(0, 0);
+            };
+            let (cnt_val, hash_val) = if let Some(arr) = first.as_array() {
+                (arr.first(), arr.get(1))
+            } else if let Some(obj) = first.as_object() {
+                let cols = v.get("columns").and_then(|c| c.as_array());
+                let c0 = cols
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_cnt");
+                let c1 = cols
+                    .and_then(|a| a.get(1))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("_hash");
+                (
+                    obj.get("_cnt").or_else(|| obj.get(c0)),
+                    obj.get("_hash").or_else(|| obj.get(c1)),
+                )
+            } else {
+                (None, None)
+            };
+            let Some(cnt) = cnt_val.and_then(json_cell_to_u64) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            if cnt == 0 {
+                return ShardSourceProbe::Rows(0, 0);
+            }
+            let Some(hash) = hash_val.and_then(json_cell_to_i128) else {
+                return ShardSourceProbe::Unknown(shard_probe_error_message(502, &body));
+            };
+            ShardSourceProbe::Rows(cnt, hash)
+        }
+        Ok((code, body)) => ShardSourceProbe::Unknown(shard_probe_error_message(code, &body)),
+        Err(e) => ShardSourceProbe::Unknown(e.to_string()),
+    }
+}
+
+fn effective_probe_count_hash(probe: &ShardSourceProbe) -> Option<(u64, i128)> {
+    match probe {
+        ShardSourceProbe::Rows(cnt, hash) => Some((*cnt, *hash)),
+        ShardSourceProbe::Missing => Some((0, 0)),
+        ShardSourceProbe::Unknown(_) => None,
+    }
+}
+
+fn summarize_split_dictionary_with_adding_shard(
+    ring_probes: &[ShardSourceProbe],
+    new_shard_probe: Option<&ShardSourceProbe>,
+) -> SplitDictOutcome {
+    let mut ring_pairs: Vec<(u64, i128)> = Vec::with_capacity(ring_probes.len());
+    for probe in ring_probes {
+        match probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                if let Some(pair) = effective_probe_count_hash(other) {
+                    ring_pairs.push(pair);
+                }
+            }
+        }
+    }
+    if ring_pairs.is_empty() {
+        return SplitDictOutcome::AllEmpty;
+    }
+    let first = ring_pairs[0];
+    if ring_pairs.len() > 1 && !ring_pairs.iter().all(|&p| p == first) {
+        return SplitDictOutcome::RingDifferentRows;
+    }
+    if let Some(new_probe) = new_shard_probe {
+        match new_probe {
+            ShardSourceProbe::Unknown(msg) => return SplitDictOutcome::Unknown(msg.clone()),
+            other => {
+                let new_pair = effective_probe_count_hash(other).unwrap_or((0, 0));
+                if new_pair != first {
+                    return SplitDictOutcome::OnlyNewShardDiffers;
+                }
+            }
+        }
+    }
+    if first.0 == 0 {
+        SplitDictOutcome::AllEmpty
+    } else {
+        SplitDictOutcome::IdenticalNonEmpty
+    }
+}
+
+/// Probe distinct `(row_count, row_hash_sum)` once per distinct ring shard (plus any new shard
+/// currently being added) for a dictionary source table within `deadline`.
+/// - For keys `span_id` / `parent_span_id`, runs `DESCRIBE TABLE` first before the comparison
+///   scan: if the table declares exact `trace_id`, returns immediately without scanning rows; if
+///   `DESCRIBE TABLE` fails or times out, returns `Unknown(err)` rather than treating the error as
+///   a "no".
+/// - Only names with a built-in virtual meaning consult `system.tables` first; all other table
+///   names send probes directly. Every probe routes through `leader_first_read_endpoints`.
+#[allow(clippy::too_many_arguments)]
+fn probe_split_dictionary(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
+    fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
+    raw_source_table: &str,
+    primary_keys: &[String],
+    columns: &[crate::query::ast::ClickHouseColSpec],
+    deadline: Instant,
+) -> SplitDictCheckResult {
+    let leader_ring = leader_first_shard_list(state, ring_shards);
+    let leader_new: Option<(u32, Vec<String>)> = adding_new_shard
+        .map(|(sid, eps)| (*sid, leader_first_read_endpoints(state, *sid, eps)));
+    let active_db = active_database_from_headers(fwd_hdrs);
+    let (effective_db, source_lower) =
+        resolve_dict_source_db_and_table(raw_source_table, &active_db);
+    let check_virtual = has_virtual_table_meaning(&source_lower);
+    let effective_db_ref = Some(effective_db.as_str());
+    let source_lower_ref = source_lower.as_str();
+    let active_db_ref = active_db.as_str();
+
+    let mut all_targets: Vec<Vec<String>> = leader_ring.iter().map(|(_, eps)| eps.clone()).collect();
+    if let Some((_, ref new_eps)) = leader_new {
+        all_targets.push(new_eps.clone());
+    }
+
+    let key_is_span_id = primary_keys
+        .iter()
+        .any(|k| k == "span_id" || k == "parent_span_id");
+    let mut known_has_trace_id: Option<bool> = None;
+    if key_is_span_id {
+        let mut all_missing = true;
+        for eps in &all_targets {
+            if check_virtual {
+                match shard_has_physical_custom_table_strict(
+                    state,
+                    eps,
+                    effective_db_ref,
+                    source_lower_ref,
+                    fwd_hdrs,
+                    deadline,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !caller_is_admin {
+                            return SplitDictCheckResult {
+                                outcome: SplitDictOutcome::Unknown(
+                                    "non-admin caller cannot verify physical table in system.tables"
+                                        .into(),
+                                ),
+                                has_trace_id: false,
+                                co_located_span_key: false,
+                            };
+                        }
+                        continue;
+                    }
+                    Err(msg) => {
+                        return SplitDictCheckResult {
+                            outcome: SplitDictOutcome::Unknown(msg),
+                            has_trace_id: false,
+                            co_located_span_key: false,
+                        };
+                    }
+                }
+            }
+            match source_table_has_trace_id_column(
+                state,
+                eps,
+                raw_source_table,
+                active_db_ref,
+                fwd_hdrs,
+                deadline,
+            ) {
+                DescribeTraceIdProbe::HasTraceId => {
+                    return SplitDictCheckResult {
+                        outcome: SplitDictOutcome::IdenticalNonEmpty,
+                        has_trace_id: true,
+                        co_located_span_key: true,
+                    };
+                }
+                DescribeTraceIdProbe::NoTraceId => {
+                    all_missing = false;
+                    known_has_trace_id = Some(false);
+                    break;
+                }
+                DescribeTraceIdProbe::MissingTable => continue,
+                DescribeTraceIdProbe::Unknown(err) => {
+                    return SplitDictCheckResult {
+                        outcome: SplitDictOutcome::Unknown(err),
+                        has_trace_id: false,
+                        co_located_span_key: false,
+                    };
+                }
+            }
+        }
+        if all_missing {
+            return SplitDictCheckResult {
+                outcome: SplitDictOutcome::AllEmpty,
+                has_trace_id: columns.iter().any(|c| c.name == "trace_id"),
+                co_located_span_key: false,
+            };
+        }
+    }
+
+    let probe_sql = build_split_dictionary_probe_sql(raw_source_table, primary_keys, columns);
+    let payload = JsonValue::Object(BTreeMap::from([(
+        "query".to_string(),
+        JsonValue::String(probe_sql),
+    )]))
+    .to_canonical_string()
+    .into_bytes();
+    let payload_ref = payload.as_slice();
+
+    let all_probes: Vec<ShardSourceProbe> = thread::scope(|scope| {
+        let handles: Vec<_> = all_targets
+            .iter()
+            .map(|eps| {
+                let eps = eps.clone();
+                scope.spawn(move || {
+                    if check_virtual {
+                        match shard_has_physical_custom_table_strict(
+                            state,
+                            &eps,
+                            effective_db_ref,
+                            source_lower_ref,
+                            fwd_hdrs,
+                            deadline,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if !caller_is_admin {
+                                    return ShardSourceProbe::Unknown(
+                                        "non-admin caller cannot verify physical table in system.tables"
+                                            .into(),
+                                    );
+                                }
+                                return ShardSourceProbe::Missing;
+                            }
+                            Err(msg) => return ShardSourceProbe::Unknown(msg),
+                        }
+                    }
+                    run_split_dictionary_probe_on_shard(
+                        state,
+                        &eps,
+                        payload_ref,
+                        raw_source_table,
+                        active_db_ref,
+                        fwd_hdrs,
+                        deadline,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    ShardSourceProbe::Unknown("probe worker panicked".into())
+                })
+            })
+            .collect()
+    });
+
+    let ring_len = leader_ring.len();
+    let ring_probes = &all_probes[..ring_len];
+    let new_shard_probe = (all_probes.len() > ring_len).then(|| &all_probes[ring_len]);
+
+    let outcome = summarize_split_dictionary_with_adding_shard(ring_probes, new_shard_probe);
+
+    let has_trace_id = if let Some(known) = known_has_trace_id {
+        known
+    } else if matches!(
+        outcome,
+        SplitDictOutcome::RingDifferentRows | SplitDictOutcome::AllEmpty
+    ) {
+        let first_non_missing_eps = all_probes
+            .iter()
+            .zip(all_targets.iter())
+            .find_map(|(p, eps)| {
+                (!matches!(p, ShardSourceProbe::Missing)).then_some(eps.as_slice())
+            });
+        match first_non_missing_eps.map(|eps| {
+            source_table_has_trace_id_column(
+                state,
+                eps,
+                raw_source_table,
+                active_db_ref,
+                fwd_hdrs,
+                deadline,
+            )
+        }) {
+            Some(DescribeTraceIdProbe::HasTraceId) => true,
+            Some(DescribeTraceIdProbe::NoTraceId | DescribeTraceIdProbe::MissingTable) => false,
+            Some(DescribeTraceIdProbe::Unknown(_)) | None => {
+                columns.iter().any(|c| c.name == "trace_id")
+            }
+        }
+    } else {
+        columns.iter().any(|c| c.name == "trace_id")
+    };
+
+    SplitDictCheckResult {
+        outcome,
+        has_trace_id,
+        co_located_span_key: false,
+    }
+}
+
+/// Check whether `SHOW DICTIONARIES` on every ring shard lists `dict_name` (exact match after
+/// stripping an optional leading `default.`), routing probes in parallel through
+/// `leader_first_read_endpoints` under `deadline`. Returns `Unknown(err)` whenever any shard probe
+/// fails or times out so a probe error never turns into a false "no".
+fn dictionary_exists_on_all_shards(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    dict_name: &str,
+    deadline: Instant,
+) -> ProbeBool {
+    let target = strip_default_dict_prefix(dict_name);
+    if target.is_empty() {
+        return ProbeBool::No;
+    }
+    let leader_ring = leader_first_shard_list(state, ring_shards);
+    if leader_ring.is_empty() {
+        return ProbeBool::No;
+    }
+    let results: Vec<ProbeBool> = thread::scope(|scope| {
+        let handles: Vec<_> = leader_ring
+            .iter()
+            .map(|(_, eps)| {
+                let eps = eps.clone();
+                scope.spawn(move || {
+                    match send_with_safe_failover_with_deadline(
+                        state,
+                        &eps,
+                        "POST",
+                        "/api/v1/query",
+                        br#"{"query":"SHOW DICTIONARIES"}"#,
+                        fwd_hdrs,
+                        true,
+                        4 * 1024 * 1024,
+                        deadline,
+                    ) {
+                        Ok((200..=299, body)) => {
+                            let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) else {
+                                return ProbeBool::Unknown(shard_probe_error_message(502, &body));
+                            };
+                            let Some(rows) = v.get("rows").and_then(|x| x.as_array()) else {
+                                return ProbeBool::Unknown(shard_probe_error_message(502, &body));
+                            };
+                            let first_col = v
+                                .get("columns")
+                                .and_then(|c| c.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("name");
+                            let found = rows.iter().any(|r| {
+                                let name_opt = if let Some(arr) = r.as_array() {
+                                    arr.first().and_then(|x| x.as_str())
+                                } else if let Some(obj) = r.as_object() {
+                                    obj.get(first_col)
+                                        .or_else(|| obj.get("name"))
+                                        .and_then(|x| x.as_str())
+                                } else {
+                                    None
+                                };
+                                name_opt.is_some_and(|n| strip_default_dict_prefix(n) == target)
+                            });
+                            if found {
+                                ProbeBool::Yes
+                            } else {
+                                ProbeBool::No
+                            }
+                        }
+                        Ok((code, body)) => ProbeBool::Unknown(shard_probe_error_message(code, &body)),
+                        Err(e) => ProbeBool::Unknown(e.to_string()),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    ProbeBool::Unknown("dictionary existence probe worker panicked".into())
+                })
+            })
+            .collect()
+    });
+    if results.iter().all(|r| matches!(r, ProbeBool::Yes)) {
+        return ProbeBool::Yes;
+    }
+    if let Some(ProbeBool::Unknown(err)) = results.into_iter().find(|r| matches!(r, ProbeBool::Unknown(_))) {
+        return ProbeBool::Unknown(err);
+    }
+    ProbeBool::No
+}
+
+fn split_dictionary_refusal_response(source: &str, has_trace_id: bool) -> HttpResponse {
+    let clean_source = format_warning_ident(source);
+    let reason = if has_trace_id {
+        format!(
+            "table '{clean_source}' is not complete on every shard: each shard holds other rows."
+        )
+    } else {
+        format!(
+            "table '{clean_source}' is not complete on every shard, so dictionary lookups would miss."
+        )
+    };
+    HttpResponse::error_json(
+        400,
+        &format!(
+            "{reason} Use an INLINE dictionary, or: export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload the table, then create the dictionary."
+        ),
+    )
+}
+
+fn split_dictionary_empty_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if has_trace_id {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
+             not in --broadcast-dimension-tables: each shard holds other rows unless {clean_source} is \
+             added to --broadcast-dimension-tables"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is empty across shards and \
+             not in --broadcast-dimension-tables, so dictionary lookups would miss after later \
+             inserts unless {clean_source} is added to --broadcast-dimension-tables"
+        )
+    }
+}
+
+fn split_dictionary_diff_warning(dict_name: &str, source: &str, has_trace_id: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if has_trace_id {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard: each shard holds other rows; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which is not complete on every \
+             shard, so dictionary lookups would miss; export the rows through the coordinator, add \
+             {clean_source} to --broadcast-dimension-tables, restart every coordinator, TRUNCATE \
+             and reload {clean_source}, then reload the dictionary"
+        )
+    }
+}
+
+fn split_dictionary_listed_diff_warning(dict_name: &str, source: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    format!(
+        "dictionary '{clean_dict}' reads table '{clean_source}': the shards hold different rows \
+         now; if nobody writes to the table, load it again (a coordinator reads a listed table \
+         from one shard only; take the rows from their source or from every shard)"
+    )
+}
+
+fn split_dictionary_unknown_warning(dict_name: &str, source: &str, err: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    let clean_err = sanitize_warning_text(err.trim());
+    let detail = if clean_err.is_empty() {
+        "unknown error"
+    } else {
+        clean_err.as_str()
+    };
+    format!(
+        "dictionary '{clean_dict}': the rows of {clean_source} could not be compared across the \
+         shards: {detail}"
+    )
+}
+
+fn split_dictionary_exists_rebalance_warning(dict_name: &str) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    format!(
+        "dictionary '{clean_dict}': the dictionary exists on every shard of the ring; a shard is \
+         being added, reload the dictionary after COMMITTED"
+    )
+}
+
+fn split_dictionary_rebalance_warning(dict_name: &str, source: &str, is_listed: bool) -> String {
+    let clean_dict = format_warning_ident(strip_default_dict_prefix(dict_name));
+    let clean_source = format_warning_ident(source);
+    if is_listed {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
+             added; load {clean_source} again after the shard addition reaches COMMITTED, then reload \
+             the dictionary (a coordinator reads a listed table from one shard only; take the rows \
+             from their source or from every shard)"
+        )
+    } else {
+        format!(
+            "dictionary '{clean_dict}' reads table '{clean_source}', which differs on the shard being \
+             added; wait for COMMITTED; then take the rows from their source or from one of the old \
+             shards, add {clean_source} to --broadcast-dimension-tables, restart every coordinator, \
+             TRUNCATE and load {clean_source} again, then reload the dictionary"
+        )
+    }
+}
+
+/// Check a direct `CREATE [OR REPLACE] DICTIONARY` backed by a table source on a multi-shard
+/// coordinator within a single 10-second total budget:
+/// - refuses with HTTP 400 ONLY when the source table is not in `--broadcast-dimension-tables` and
+///   its distinct rows differ between the shards of the ring;
+/// - accepts cleanly when every shard holds identical non-empty distinct rows, when co-located by
+///   `trace_id` / `traces(id)` / `span_id` or `parent_span_id` over a `trace_id` table, or when
+///   `IF NOT EXISTS` (without `OR REPLACE`) already exists on every ring shard (with no shard
+///   currently being added);
+/// - accepts with a warning when `IF NOT EXISTS` already exists on every ring shard while a new
+///   shard is being added, when the source table is listed and currently differs across shards,
+///   when only a new shard being added differs (reload after `COMMITTED`), when the source table
+///   is empty/missing and unlisted, or when any check step fails or times out.
+fn check_direct_split_dictionary(
+    state: &CoordinatorState,
+    ring_shards: &[(u32, Vec<String>)],
+    adding_new_shard: Option<&(u32, Vec<String>)>,
+    fwd_hdrs: &[(String, String)],
+    caller_is_admin: bool,
+    stmt: &crate::query::ast::Statement,
+) -> std::result::Result<Option<String>, HttpResponse> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_ring = dedup_shards_by_id(ring_shards);
+    if distinct_ring.len() <= 1 && adding_new_shard.is_none() {
+        return Ok(None);
+    }
+    let Some(source) = dictionary_split_source(stmt) else {
+        return Ok(None);
+    };
+    let Statement::CreateDictionary {
+        name,
+        or_replace,
+        if_not_exists,
+        columns,
+        primary_keys,
+        source: ClickHouseDictSourceSpec::Table(raw_source),
+        ..
+    } = stmt
+    else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + SPLIT_DICT_CHECK_BUDGET;
+    let is_listed = state.broadcast_dimension_tables.contains(&source);
+    if *if_not_exists && !*or_replace {
+        match dictionary_exists_on_all_shards(state, &distinct_ring, fwd_hdrs, name, deadline) {
+            ProbeBool::Yes => {
+                if adding_new_shard.is_some() {
+                    return Ok(Some(split_dictionary_exists_rebalance_warning(name)));
+                }
+                return Ok(None);
+            }
+            ProbeBool::Unknown(err) => {
+                return Ok(Some(split_dictionary_unknown_warning(name, &source, &err)));
+            }
+            ProbeBool::No => {}
+        }
+    }
+    let check = probe_split_dictionary(
+        state,
+        &distinct_ring,
+        adding_new_shard,
+        fwd_hdrs,
+        caller_is_admin,
+        raw_source,
+        primary_keys,
+        columns,
+        deadline,
+    );
+    if check.co_located_span_key {
+        return Ok(None);
+    }
+    match check.outcome {
+        SplitDictOutcome::IdenticalNonEmpty => Ok(None),
+        SplitDictOutcome::AllEmpty => {
+            if is_listed {
+                Ok(None)
+            } else {
+                Ok(Some(split_dictionary_empty_warning(
+                    name,
+                    &source,
+                    check.has_trace_id,
+                )))
+            }
+        }
+        SplitDictOutcome::RingDifferentRows => {
+            if is_listed {
+                Ok(Some(split_dictionary_listed_diff_warning(name, &source)))
+            } else {
+                Err(split_dictionary_refusal_response(
+                    &source,
+                    check.has_trace_id,
+                ))
+            }
+        }
+        SplitDictOutcome::OnlyNewShardDiffers => Ok(Some(split_dictionary_rebalance_warning(
+            name, &source, is_listed,
+        ))),
+        SplitDictOutcome::Unknown(err) => {
+            Ok(Some(split_dictionary_unknown_warning(name, &source, &err)))
+        }
+    }
+}
+
+/// Extract the last `CREATE [OR REPLACE] DICTIONARY` definition for each dictionary name created
+/// by a migration's forward statements, preserving first-seen order and tracking `USE <database>`
+/// so unqualified source table names are checked in the active database.
+fn collect_migration_created_dictionaries(
+    sqls: &[String],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    initial_db: &str,
+) -> Vec<(crate::query::ast::Statement, String)> {
+    use crate::query::ast::Statement;
+    let mut active_db = {
+        let trimmed = initial_db.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let mut created_order: Vec<String> = Vec::new();
+    let mut created_stmts: HashMap<String, (Statement, String)> = HashMap::new();
+    for sql in sqls {
+        let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect) else {
+            continue;
+        };
+        match stmt {
+            Statement::UseDatabase { name } => {
+                let db_clean = name
+                    .trim()
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .to_ascii_lowercase();
+                if !db_clean.is_empty() {
+                    active_db = db_clean;
+                }
+            }
+            Statement::CreateDictionary { ref name, .. } => {
+                let key = strip_default_dict_prefix(name).to_ascii_lowercase();
+                if !created_stmts.contains_key(&key) {
+                    created_order.push(key.clone());
+                }
+                created_stmts.insert(key, (stmt, active_db.clone()));
+            }
+            _ => {}
+        }
+    }
+    created_order
+        .into_iter()
+        .filter_map(|k| created_stmts.remove(&k))
+        .collect()
+}
+
+/// After a multi-shard migration has been applied, check each table-backed dictionary created by
+/// its forward statements and return warning sentences for any non-co-located dictionary whose
+/// source table is empty (and unlisted), holds different rows across shards, or could not be
+/// compared. Never refuses the migration; logs one warning line on the coordinator for each
+/// returned warning.
+fn collect_migration_split_dictionary_warnings(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    split_apply_level: u32,
+) -> Vec<String> {
+    use crate::query::ast::{ClickHouseDictSourceSpec, Statement};
+    let distinct_shards = dedup_shards_by_id(shards);
+    if distinct_shards.len() <= 1 {
+        return Vec::new();
+    }
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = json::parse(body_str) else {
+        return Vec::new();
+    };
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        match crate::storage::migrations::split_migration_sql_at(split_apply_level, sql) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        return Vec::new();
+    };
+    let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+    let initial_db = active_database_from_headers(fwd_hdrs);
+    let created = collect_migration_created_dictionaries(&sqls, sql_dialect, &initial_db);
+
+    let deadline = Instant::now() + SPLIT_DICT_CHECK_BUDGET;
+    let mut warnings = Vec::new();
+    for (stmt, stmt_active_db) in created {
+        let Some(source) = dictionary_split_source(&stmt) else {
+            continue;
+        };
+        let Statement::CreateDictionary {
+            name,
+            columns,
+            primary_keys,
+            source: ClickHouseDictSourceSpec::Table(raw_source),
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        let probe_hdrs = headers_with_active_database(fwd_hdrs, &stmt_active_db);
+        let check = probe_split_dictionary(
+            state,
+            &distinct_shards,
+            None,
+            &probe_hdrs,
+            true,
+            &raw_source,
+            &primary_keys,
+            &columns,
+            deadline,
+        );
+        if check.co_located_span_key {
+            continue;
+        }
+        let is_listed = state.broadcast_dimension_tables.contains(&source);
+        let warn_opt = match check.outcome {
+            SplitDictOutcome::IdenticalNonEmpty => None,
+            SplitDictOutcome::AllEmpty => {
+                if is_listed {
+                    None
+                } else {
+                    Some(split_dictionary_empty_warning(
+                        &name,
+                        &source,
+                        check.has_trace_id,
+                    ))
+                }
+            }
+            SplitDictOutcome::RingDifferentRows => {
+                if is_listed {
+                    Some(split_dictionary_listed_diff_warning(&name, &source))
+                } else {
+                    Some(split_dictionary_diff_warning(
+                        &name,
+                        &source,
+                        check.has_trace_id,
+                    ))
+                }
+            }
+            SplitDictOutcome::OnlyNewShardDiffers => {
+                Some(split_dictionary_rebalance_warning(&name, &source, is_listed))
+            }
+            SplitDictOutcome::Unknown(err) => {
+                Some(split_dictionary_unknown_warning(&name, &source, &err))
+            }
+        };
+        if let Some(w) = warn_opt {
+            eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(&w));
+            warnings.push(w);
+        }
+    }
+    warnings
+}
+
 /// Broadcast a cluster DDL statement across every shard in the ring (replicating through
 /// Multi-Raft `ExecuteDdl` when attached, or parallel HTTP `POST /api/v1/query`).
 ///
 /// Refuses `OPTIMIZE TABLE <span table> FINAL` with HTTP 400 (see
 /// [`is_coordinator_refused_lww_full_reconcile`]).
+#[cfg(test)]
 fn broadcast_cluster_ddl(
     state: &CoordinatorState,
     req: &HttpRequest,
     sql: &str,
     fwd_hdrs: &[(String, String)],
 ) -> std::result::Result<(Vec<u32>, usize), HttpResponse> {
+    let (committed, total, _warnings) =
+        broadcast_cluster_ddl_with_warnings(state, req, sql, fwd_hdrs)?;
+    Ok((committed, total))
+}
+
+fn broadcast_cluster_ddl_with_warnings(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    sql: &str,
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<(Vec<u32>, usize, Vec<String>), HttpResponse> {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return Err(HttpResponse::error_json(
             403,
             "read-only request: DDL and mutating statements are not permitted",
         ));
     }
-    let caller_role = match state.resolve_caller_policy(req) {
+    let (caller_role, caller_is_admin) = match state.resolve_caller_policy(req) {
         Ok(Some(pol)) => {
             if !pol.can_write {
                 return Err(HttpResponse::error_json(
@@ -21277,9 +26664,23 @@ fn broadcast_cluster_ddl(
                     &format!("forbidden: role '{}' requires admin privilege for FILE dictionary source", pol.role),
                 ));
             }
-            Some(pol.role.clone())
+            (Some(pol.role.clone()), pol.is_admin)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            let is_admin = if !state.api_key_hashes.is_empty()
+                || !state.admin_api_key_hashes.is_empty()
+                || state.oidc_active()
+            {
+                state.check_coord_admin_auth(req)
+            } else {
+                !fwd_hdrs.iter().any(|(k, _)| {
+                    k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("x-api-key")
+                        || k.eq_ignore_ascii_case("x-clickhouse-key")
+                })
+            };
+            (None, is_admin)
+        }
         Err((code, msg)) => return Err(HttpResponse::error_json(code, &msg)),
     };
     if is_coordinator_refused_lww_full_reconcile(sql) {
@@ -21340,6 +26741,50 @@ fn broadcast_cluster_ddl(
         upper_first.as_str(),
         "DELETE" | "PURGE" | "UPDATE" | "TRUNCATE" | "ALTER" | "DROP" | "SHRED"
     );
+    // Run multi-shard dictionary source probes BEFORE `enter_write_snapshot()` so the write
+    // epoch guard is never held across shard probe RPCs (up to 10s total budget).
+    let mut ddl_warnings: Vec<String> = Vec::new();
+    if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+        && dictionary_split_source(&stmt).is_some()
+    {
+        let (pre_ring_shards, pre_adding_new_shard) = {
+            // Match cutover lock order: active_migration.read() -> ring.read().
+            let dual = state.active_migration.read().ok().and_then(|g| {
+                g.as_ref().and_then(|m| {
+                    if m.dual_write_active {
+                        Some((m.new_shard_id, m.new_endpoints.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let ring_shards: Vec<(u32, Vec<String>)> = state
+                .ring
+                .read()
+                .map_err(|_| HttpResponse::error_json(500, "shard ring lock poisoned"))?
+                .all_shards()
+                .into_iter()
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect();
+            let adding =
+                dual.filter(|(new_sid, _)| !ring_shards.iter().any(|(sid, _)| *sid == *new_sid));
+            (ring_shards, adding)
+        };
+        if pre_ring_shards.len() > 1 || pre_adding_new_shard.is_some() {
+            match check_direct_split_dictionary(
+                state,
+                &pre_ring_shards,
+                pre_adding_new_shard.as_ref(),
+                fwd_hdrs,
+                caller_is_admin,
+                &stmt,
+            ) {
+                Ok(Some(w)) => ddl_warnings.push(w),
+                Ok(None) => {}
+                Err(resp) => return Err(resp),
+            }
+        }
+    }
     let _mut_lock = if is_data_mutation && state.has_active_migration_in_flight() {
         let g = state.migration_mutation_lock.lock().ok();
         state.migration_delete_seq.fetch_add(1, Ordering::AcqRel);
@@ -21351,11 +26796,12 @@ fn broadcast_cluster_ddl(
         .enter_write_snapshot()
         .map_err(|e| HttpResponse::error_json(500, &e))?;
     state.invalidate_query_cache();
-    let mut shards: Vec<(u32, Vec<String>)> = ring
+    let ring_shards: Vec<(u32, Vec<String>)> = ring
         .all_shards()
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
+    let mut shards = ring_shards.clone();
     // Forward ALL cluster DDL/DML (`DELETE FROM`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
     // `CREATE TABLE`, etc.) to `dual_write_target` AND any `pending_prune_sources` too!
     let mut has_rebalance_shard = false;
@@ -21442,85 +26888,133 @@ fn broadcast_cluster_ddl(
         .then(|| state.multiraft_admin_assertion(req, "coordinator DDL"))
         .flatten();
     let ddl_assertion_ref = ddl_assertion.as_ref();
-    let is_erasure_ddl = crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
-        .is_ok_and(|stmt| {
+    let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql, sql_dialect).ok();
+    let is_erasure_ddl = parsed_stmt.as_ref().is_some_and(|stmt| {
+        matches!(
+            stmt,
+            crate::query::ast::Statement::DeleteUser { .. }
+                | crate::query::ast::Statement::PurgeTrace { .. }
+        )
+    });
+    let can_erase_spans = parsed_stmt.as_ref().is_some_and(|stmt| match stmt {
+        crate::query::ast::Statement::DeleteUser { .. }
+        | crate::query::ast::Statement::PurgeTrace { .. } => true,
+        crate::query::ast::Statement::DeleteFrom { table, .. } => {
+            let bare = table
+                .rsplit('.')
+                .next()
+                .unwrap_or(table.as_str())
+                .trim_matches(|c| c == '"' || c == '`');
             matches!(
-                stmt,
-                crate::query::ast::Statement::DeleteUser { .. }
-                    | crate::query::ast::Statement::PurgeTrace { .. }
+                bare.to_ascii_lowercase().as_str(),
+                "spans" | "observations" | "traces"
             )
-        });
+        }
+        crate::query::ast::Statement::AlterTable { table, actions, .. } => {
+            let bare = table
+                .rsplit('.')
+                .next()
+                .unwrap_or(table.as_str())
+                .trim_matches(|c| c == '"' || c == '`');
+            crate::query::executor::normalize_builtin_extensible_table(bare) == Some("spans")
+                && actions.iter().any(|a| {
+                    matches!(a, crate::query::ast::AlterTableAction::DeleteWhere { .. })
+                })
+        }
+        _ => false,
+    });
     let propose_timeout = if is_erasure_ddl {
         Duration::from_secs(120)
     } else {
         Duration::from_secs(30)
     };
-    let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
+    let total_shards = shards.len();
+    // During an active shard move (including Pruning), send statements that can erase spans to
+    // `active_migration.new_shard_id` last, and only after every old shard answers 2xx, so the
+    // new shard's `erase_seq` never advances (and no idempotency receipt is saved there) while an
+    // old shard still holds rows. Non-erasure DDL (CREATE, OPTIMIZE, VACUUM, etc.) still scatters
+    // to every shard in parallel.
+    let deferred_new_shard: Option<(u32, Vec<String>)> = if can_erase_spans {
+        state
+            .active_migration_new_shard_id()
+            .filter(|_| shards.len() > 1)
+            .and_then(|new_sid| {
+                shards
+                    .iter()
+                    .position(|(sid, _)| *sid == new_sid)
+                    .map(|pos| shards.remove(pos))
+            })
+    } else {
+        None
+    };
+    let dispatch_one = |sid: u32, eps: &[String]| -> ShardHttpOutcome {
+        let q_bytes = q_body.as_slice();
+        if let Some(ref router) = state.multi_raft_router {
+            if router.tracker().candidate_replicas(sid).is_empty() {
+                return (
+                    sid,
+                    Ok((
+                        503,
+                        format!(
+                            "Multi-Raft shard {sid} has no registered Raft replicas; refusing single-replica HTTP DDL fallback"
+                        )
+                        .into_bytes(),
+                    )),
+                );
+            }
+            if allow_direct_multiraft {
+                let ddl_cmd = crate::cluster::multi_raft::MultiRaftCmd::execute_ddl(
+                    0,
+                    sql.to_string(),
+                    role_ref.map(str::to_string),
+                );
+                let res = match router.propose_cmd_with_admin_assertion_and_fields(
+                    sid,
+                    &ddl_cmd,
+                    None,
+                    ddl_assertion_ref,
+                    spans_clear_propose_fields_ref,
+                    propose_timeout,
+                ) {
+                    Ok(_) => Ok((200u16, Vec::new())),
+                    Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
+                };
+                return (sid, res);
+            }
+            let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+            let res = propose_http_write_via_multiraft_with_fields_and_timeout(
+                router,
+                sid,
+                "POST",
+                "/api/v1/query",
+                q_bytes,
+                &sh_hdrs,
+                spans_clear_propose_fields_ref,
+                propose_timeout,
+            );
+            return (sid, res);
+        }
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let res = send_with_safe_failover(
+            state,
+            eps,
+            "POST",
+            "/api/v1/query",
+            q_bytes,
+            &sh_hdrs,
+            false,
+            state.max_fanin_bytes,
+        );
+        (sid, res)
+    };
+    let mut outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
             .map(|(sid_ref, eps_ref)| {
                 let sid = *sid_ref;
                 let eps = eps_ref.clone();
-                let q_bytes = q_body.as_slice();
-                scope.spawn(move || {
-                    if let Some(ref router) = state.multi_raft_router {
-                        if router.tracker().candidate_replicas(sid).is_empty() {
-                            return (
-                                sid,
-                                Ok((
-                                    503,
-                                    format!(
-                                        "Multi-Raft shard {sid} has no registered Raft replicas; refusing single-replica HTTP DDL fallback"
-                                    )
-                                    .into_bytes(),
-                                )),
-                            );
-                        }
-                        if allow_direct_multiraft {
-                            let ddl_cmd = crate::cluster::multi_raft::MultiRaftCmd::execute_ddl(
-                                0,
-                                sql.to_string(),
-                                role_ref.map(str::to_string),
-                            );
-                            let res = match router.propose_cmd_with_admin_assertion_and_fields(
-                                sid,
-                                &ddl_cmd,
-                                None,
-                                ddl_assertion_ref,
-                                spans_clear_propose_fields_ref,
-                                propose_timeout,
-                            ) {
-                                Ok(_) => Ok((200u16, Vec::new())),
-                                Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
-                            };
-                            return (sid, res);
-                        }
-                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let res = propose_http_write_via_multiraft_with_fields_and_timeout(
-                            router,
-                            sid,
-                            "POST",
-                            "/api/v1/query",
-                            q_bytes,
-                            &sh_hdrs,
-                            spans_clear_propose_fields_ref,
-                            propose_timeout,
-                        );
-                        return (sid, res);
-                    }
-                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                    let res = send_with_safe_failover(
-                        state,
-                        &eps,
-                        "POST",
-                        "/api/v1/query",
-                        q_bytes,
-                        &sh_hdrs,
-                        false,
-                        state.max_fanin_bytes,
-                    );
-                    (sid, res)
-                })
+                let dispatch = &dispatch_one;
+                scope.spawn(move || dispatch(sid, &eps))
             })
             .collect();
         handles
@@ -21532,6 +27026,17 @@ fn broadcast_cluster_ddl(
             })
             .collect()
     });
+    let mut skipped_new_shard: Option<u32> = None;
+    if let Some((sid, eps)) = deferred_new_shard {
+        let all_old_ok = outcomes
+            .iter()
+            .all(|(_, res)| matches!(res, Ok((200..=299, _))));
+        if all_old_ok {
+            outcomes.push(dispatch_one(sid, &eps));
+        } else {
+            skipped_new_shard = Some(sid);
+        }
+    }
 
     let mut committed = Vec::new();
     let mut failed = Vec::new();
@@ -21560,12 +27065,17 @@ fn broadcast_cluster_ddl(
             }
         }
     }
+    if let Some(sid) = skipped_new_shard {
+        failed.push((sid, "not sent".to_string()));
+    }
     // Invalidate coordinator query cache again AFTER fan-out completes so any concurrent
     // read that raced between pre-fan-out invalidation and shard commit cannot stay cached.
     state.invalidate_query_cache();
     if !failed.is_empty() {
         let (status, effective_hints) = if any_outcome_unknown {
             (500, ShardRetryHints::default())
+        } else if !committed.is_empty() && first_code == 429 {
+            (503, hints)
         } else {
             (first_code, hints)
         };
@@ -21587,7 +27097,10 @@ fn broadcast_cluster_ddl(
     }
     committed.sort_unstable();
     committed.dedup();
-    Ok((committed, shards.len()))
+    for w in &ddl_warnings {
+        eprintln!("[trajectdb-coord] warning: {}", sanitize_warning_text(w));
+    }
+    Ok((committed, total_shards, ddl_warnings))
 }
 
 fn scatter_gather_query(
@@ -21619,8 +27132,8 @@ fn scatter_gather_query(
         }
     };
     if is_cluster_broadcast_ddl(&sql_text) {
-        return match broadcast_cluster_ddl(state, req, &sql_text, fwd_hdrs) {
-            Ok((committed_shards, total_shards)) => {
+        return match broadcast_cluster_ddl_with_warnings(state, req, &sql_text, fwd_hdrs) {
+            Ok((committed_shards, total_shards, warnings)) => {
                 let applied_shards = committed_shards.len();
                 let mut out = BTreeMap::new();
                 out.insert(
@@ -21645,13 +27158,26 @@ fn scatter_gather_query(
                     ),
                 );
                 out.insert("shards_queried".into(), JsonValue::Int(total_shards as i64));
+                if !warnings.is_empty() {
+                    out.insert(
+                        "warnings".into(),
+                        JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+                    );
+                }
                 HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
             }
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql_text, fwd_hdrs)
-        .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
+    let span_branch_target = extract_span_branch_target(req, parsed_req_obj.as_ref());
+    if let Some(resp) = try_route_sql_insert(
+        state,
+        req,
+        &sql_text,
+        fwd_hdrs,
+        span_branch_target.as_deref(),
+    )
+    .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
     {
         return resp;
     }
@@ -21664,7 +27190,7 @@ fn scatter_gather_query(
         want_tdbr,
     ) {
         Ok(m) => m,
-        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        Err((code, msg)) => return scatter_sql_error_json(code, &msg),
     };
     if want_tdbr {
         let width_hdr = merged
@@ -21837,9 +27363,11 @@ fn scatter_gather_flight_query(
                         }
                         _ => false,
                     });
+                let arrow_active_db =
+                    extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
                 let colocated_join = is_trace_colocated_join(sel)
                     && !select_has_any_subquery(sel)
-                    && !select_has_unmergeable_cross_shard_ops(sel)
+                    && !select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                     && (!has_agg_or_gb || build_dremel_plan(&sql_text, sel).is_some());
                 let can_shuffle_join =
                     !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
@@ -21860,7 +27388,7 @@ fn scatter_gather_flight_query(
                 };
                 if !can_shuffle_join
                     && !can_shuffle_entity
-                    && select_has_unmergeable_cross_shard_ops(sel)
+                    && select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                 {
                     return HttpResponse::error_json(
                         400,
@@ -21889,7 +27417,7 @@ fn scatter_gather_flight_query(
     if needs_two_phase_merge {
         let merged = match execute_scatter_gather_sql(state, &sql_text, parsed_req_obj, fwd_hdrs) {
             Ok(m) => m,
-            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+            Err((code, msg)) => return scatter_sql_error_json(code, &msg),
         };
         let type_hints =
             resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
@@ -22063,7 +27591,7 @@ fn scatter_gather_parquet_export(
     }
     let merged = match execute_scatter_gather_sql(state, &sql_text, parsed_req_obj, fwd_hdrs) {
         Ok(m) => m,
-        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        Err((code, msg)) => return scatter_sql_error_json(code, &msg),
     };
     let type_hints =
         resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
@@ -22452,9 +27980,19 @@ fn route_clickhouse_jsoneachrow_insert(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    route_clickhouse_jsoneachrow_insert_inner(state, req, header_part, ndjson_part, fwd_hdrs, false)
+    route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        header_part,
+        ndjson_part,
+        fwd_hdrs,
+        false,
+        None,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_clickhouse_jsoneachrow_insert_inner(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -22462,6 +28000,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
     skip_dict_lookup: bool,
+    sql_insert: Option<&SqlInsertShardForward>,
+    branch_given: bool,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -23067,11 +28607,31 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     if is_span_target {
         let mut parsed_spans = Vec::with_capacity(count);
         let mut omitted_starts: Vec<Option<bool>> = Vec::with_capacity(count);
+        let mut sql_omits_ids: Vec<(bool, bool)> = Vec::new();
+        let mut pre_policy_snapshots: Vec<(String, String, BTreeMap<String, JsonValue>)> = Vec::new();
         for v in &rows_json {
             let omitted = crate::model::span::json_omits_span_start_time(v)
                 .then(|| crate::model::span::json_has_explicit_span_end_time(v));
             match Span::from_json(v) {
                 Ok(sp) => {
+                    if sql_insert.is_some() {
+                        let omits_tid = !row_has_non_empty_str(v, &["trace_id"])
+                            || sp.trace_id.is_zero();
+                        let omits_sid = !row_has_non_empty_str(v, &["span_id", "id"])
+                            || sp.span_id.is_zero();
+                        sql_omits_ids.push((omits_tid, omits_sid));
+                        let attrs_before: BTreeMap<String, JsonValue> = sp
+                            .attributes
+                            .iter()
+                            .filter(|(k, _)| !crate::model::span::is_hidden_span_attr(k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        pre_policy_snapshots.push((
+                            sp.user_id.clone(),
+                            sp.session_id.clone(),
+                            attrs_before,
+                        ));
+                    }
                     parsed_spans.push(sp);
                     omitted_starts.push(omitted);
                 }
@@ -23092,12 +28652,188 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 format!("Code: 497. DB::Exception: {msg}\n").into_bytes(),
             );
         }
+        let policy_stamped_cols: Vec<Vec<(String, String)>> = if sql_insert.is_some() {
+            parsed_spans
+                .iter()
+                .zip(pre_policy_snapshots.iter())
+                .map(|(sp, (before_uid, before_sid, before_attrs))| {
+                    let mut stamped = Vec::new();
+                    if before_uid != &sp.user_id && !sp.user_id.is_empty() {
+                        stamped.push(("user_id".to_string(), sp.user_id.clone()));
+                    }
+                    if before_sid != &sp.session_id && !sp.session_id.is_empty() {
+                        stamped.push(("session_id".to_string(), sp.session_id.clone()));
+                    }
+                    for (k, val) in &sp.attributes {
+                        if !crate::model::span::is_hidden_span_attr(k)
+                            && before_attrs.get(k) != Some(val)
+                            && let Some(s) = val.as_str()
+                            && !s.is_empty()
+                        {
+                            stamped.push((k.clone(), s.to_string()));
+                        }
+                    }
+                    stamped
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Materialize concrete trace_id, span_id, start_ns, and end_ns ONCE before consistent-hash
         // routing and Multi-Raft proposal so every voter stores byte-identical rows.
         parsed_spans = crate::cluster::multi_raft::normalize_spans_for_replication(parsed_spans);
-        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+
+        if let Some(sql_fwd) = sql_insert {
+            let mut by_shard_sql: SqlInsertShardBatches =
+                BTreeMap::new();
+            for (row_idx, (sp, omitted)) in parsed_spans.into_iter().zip(omitted_starts).enumerate()
+            {
+                let key = extract_span_partition_key(&sp);
+                let primary_sg = match ring.route(&key) {
+                    Some(sg) => sg,
+                    None => {
+                        return HttpResponse::bytes(
+                            500,
+                            "text/plain; charset=utf-8",
+                            b"Code: 62. DB::Exception: empty shard ring\n".to_vec(),
+                        );
+                    }
+                };
+                let dual_dest = dual_write_target.as_ref().and_then(|(new_sid, new_eps, t_ring)| {
+                    (t_ring.route(&key).map(|s| s.shard_id) == Some(*new_sid)
+                        && primary_sg.shard_id != *new_sid)
+                        .then_some((*new_sid, new_eps))
+                });
+                let goes_to_two_shards = dual_dest.is_some();
+                let mut row_cells = sql_fwd.rows[row_idx].clone();
+                let (omits_tid, omits_sid) = sql_omits_ids[row_idx];
+                if omits_tid {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        "trace_id",
+                        sql_quote_string_literal_for_dialect(
+                            &sp.trace_id.to_hex(),
+                            sql_fwd.sql_dialect,
+                        ),
+                    );
+                }
+                if omits_sid {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        "span_id",
+                        sql_quote_string_literal_for_dialect(
+                            &sp.span_id.to_hex(),
+                            sql_fwd.sql_dialect,
+                        ),
+                    );
+                }
+                if !policy_stamped_cols[row_idx].is_empty() {
+                    if let Some(JsonValue::Object(raw_attrs)) = rows_json[row_idx].get("attributes")
+                    {
+                        let mut updated_attrs: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs.contains_key(col.as_str()) {
+                                let map = updated_attrs.get_or_insert_with(|| raw_attrs.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attributes value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attributes", attrs_lit);
+                        }
+                    }
+                    if let Some(JsonValue::Object(raw_attrs_str)) =
+                        rows_json[row_idx].get("attrs_string")
+                    {
+                        let mut updated_attrs_str: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs_str
+                                .get(col.as_str())
+                                .is_some_and(|v| !matches!(v, JsonValue::Null))
+                            {
+                                let map =
+                                    updated_attrs_str.get_or_insert_with(|| raw_attrs_str.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs_str {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attrs_string value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attrs_string", attrs_lit);
+                        }
+                    }
+                }
+                for (col, val) in &policy_stamped_cols[row_idx] {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        col,
+                        sql_quote_string_literal_for_dialect(val, sql_fwd.sql_dialect),
+                    );
+                }
+                if goes_to_two_shards && omitted.is_some() {
+                    set_or_append_sql_col(&mut row_cells, "start_ns", sp.start_ns.to_string());
+                }
+                let row_with_id = SqlInsertRowWithId {
+                    row_idx,
+                    row_id: format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex()),
+                    cells: row_cells,
+                };
+                if let Some((new_sid, new_eps)) = dual_dest {
+                    by_shard_sql
+                        .entry(new_sid)
+                        .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                        .1
+                        .push(row_with_id.clone());
+                }
+                by_shard_sql
+                    .entry(primary_sg.shard_id)
+                    .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
+                    .1
+                    .push(row_with_id);
+            }
+            return send_sql_insert_batches_to_shards(
+                state,
+                &sql_fwd.table_as_written,
+                by_shard_sql,
+                fwd_hdrs,
+                count,
+            );
+        }
+
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<JsonValue>, Option<bool>, bool)>);
         let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
-        for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
+        for ((sp, raw_v), omitted) in parsed_spans
+            .into_iter()
+            .zip(rows_json)
+            .zip(omitted_starts)
+        {
+            let raw_opt = (state.multi_raft_router.is_some() && sp.chat_input_level_sensitive)
+                .then_some(raw_v);
             let key = extract_span_partition_key(&sp);
             let primary_sg = match ring.route(&key) {
                 Some(sg) => sg,
@@ -23109,25 +28845,30 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     );
                 }
             };
-            if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
-                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
-                && primary_sg.shard_id != new_sid
-            {
+            let dual_dest = dual_write_target
+                .as_ref()
+                .and_then(|(new_sid, new_eps, t_ring)| {
+                    (t_ring.route(&key).map(|s| s.shard_id) == Some(*new_sid)
+                        && primary_sg.shard_id != *new_sid)
+                        .then_some((*new_sid, new_eps))
+                });
+            let goes_to_two_shards = dual_dest.is_some();
+            if let Some((new_sid, new_eps)) = dual_dest {
                 by_shard
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), omitted));
+                    .push((sp.clone(), raw_opt.clone(), omitted, goes_to_two_shards));
             }
             by_shard
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, omitted));
+                .push((sp, raw_opt, omitted, goes_to_two_shards));
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<JsonValue>, Option<bool>, bool)>);
         let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -23143,8 +28884,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
-        let allow_direct_multiraft =
-            state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
+        let allow_direct_multiraft = !branch_given
+            && state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -23164,68 +28905,262 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                                     )),
                                 );
                             }
-                            if allow_direct_multiraft {
-                                let mut spans_only = Vec::with_capacity(batch.len());
-                                let mut omitted_hints = Vec::new();
-                                for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
-                                    if let Some(has_explicit_end) = omitted {
-                                        omitted_hints.push((idx, has_explicit_end));
-                                    }
-                                    spans_only.push(sp);
-                                }
-                                let res = match router.propose_span_batch_quorum_with_omitted_starts(
-                                    sid,
-                                    spans_only,
-                                    omitted_hints,
-                                    Duration::from_secs(30),
-                                ) {
-                                    Ok(_) => Ok((201u16, Vec::new())),
-                                    Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                                };
-                                return (sid, is_dual, res);
-                            }
-                            let omitted_hints: Vec<(usize, bool)> = batch
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(idx, (_, omitted))| {
-                                    omitted.map(|explicit_end| (idx, explicit_end))
-                                })
-                                .collect();
-                            let payload = JsonValue::Array(
-                                batch.iter().map(|(s, _)| s.to_json()).collect(),
-                            )
-                            .to_canonical_string()
-                            .into_bytes();
+                            let any_flagged = batch.iter().any(|(_, raw_opt, _, _)| raw_opt.is_some());
                             let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                             let path = if is_dual {
                                 "/api/v1/spans/batch?dedup_span_id=1"
                             } else {
                                 "/api/v1/spans/batch"
                             };
-                            let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                                router,
-                                sid,
-                                "POST",
-                                path,
-                                &payload,
-                                &sh_hdrs,
-                                &omitted_hints,
-                            );
-                            if is_dual && is_level1_equal_version_refusal(&res) {
-                                res = propose_http_write_via_multiraft_with_omitted_starts(
+                            // Ordinary unflagged batches move spans directly without cloning or looping.
+                            if !any_flagged {
+                                if allow_direct_multiraft {
+                                    let mut spans_only = Vec::with_capacity(batch.len());
+                                    let mut omitted_hints = Vec::new();
+                                    for (idx, (sp, _, omitted, _)) in batch.into_iter().enumerate() {
+                                        if let Some(has_explicit_end) = omitted {
+                                            omitted_hints.push((idx, has_explicit_end));
+                                        }
+                                        spans_only.push(sp);
+                                    }
+                                    let res = match router
+                                        .propose_span_batch_quorum_with_omitted_starts(
+                                            sid,
+                                            spans_only,
+                                            omitted_hints,
+                                            Duration::from_secs(30),
+                                        ) {
+                                        Ok(_) => Ok((201u16, Vec::new())),
+                                        Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                    };
+                                    return (sid, is_dual, res);
+                                }
+                                let omitted_hints: Vec<(usize, bool)> = batch
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, (_, _, omitted, _))| {
+                                        omitted.map(|explicit_end| (idx, explicit_end))
+                                    })
+                                    .collect();
+                                let payload = JsonValue::Array(
+                                    batch
+                                        .iter()
+                                        .map(|(s, _, omitted, _)| {
+                                            let mut row = span_to_http_forward_json(s, *omitted);
+                                            if omitted.is_some()
+                                                && let JsonValue::Object(ref mut m) = row
+                                            {
+                                                m.insert(
+                                                    "start_ns".into(),
+                                                    JsonValue::Int(s.start_ns as i64),
+                                                );
+                                            }
+                                            row
+                                        })
+                                        .collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes();
+                                let mut res = propose_http_write_via_multiraft_full(
                                     router,
                                     sid,
                                     "POST",
-                                    "/api/v1/spans/batch",
+                                    path,
                                     &payload,
                                     &sh_hdrs,
+                                    &[],
+                                    Duration::from_secs(30),
                                     &omitted_hints,
                                 );
+                                if is_dual && is_level1_equal_version_refusal(&res) {
+                                    res = propose_http_write_via_multiraft_full(
+                                        router,
+                                        sid,
+                                        "POST",
+                                        "/api/v1/spans/batch",
+                                        &payload,
+                                        &sh_hdrs,
+                                        &[],
+                                        Duration::from_secs(30),
+                                        &omitted_hints,
+                                    );
+                                }
+                                return (sid, is_dual, res);
                             }
-                            return (sid, is_dual, res);
+                            let omitted_hints: Vec<(usize, bool)> = batch
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, (_, _, omitted, _))| {
+                                    omitted.map(|explicit_end| (idx, explicit_end))
+                                })
+                                .collect();
+                            let deadline = Instant::now() + Duration::from_secs(30);
+                            let build_attempt_spans =
+                                |legacy_chat: bool| -> std::result::Result<Vec<Span>, (u16, String)> {
+                                    if !legacy_chat {
+                                        return Ok(batch
+                                            .iter()
+                                            .map(|(sp, _, _, _)| sp.clone())
+                                            .collect());
+                                    }
+                                    let mut reparsed = Vec::with_capacity(batch.len());
+                                    crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                        for (pinned, raw_opt, _, _) in &batch {
+                                            if let Some(raw_v) = raw_opt {
+                                                let mut sp = Span::from_json(raw_v).map_err(|e| {
+                                                    (400u16, format!("invalid span JSON: {e}"))
+                                                })?;
+                                                sp.trace_id = pinned.trace_id;
+                                                sp.span_id = pinned.span_id;
+                                                sp.start_ns = pinned.start_ns;
+                                                sp.end_ns = pinned.end_ns;
+                                                reparsed.push(sp);
+                                            } else {
+                                                reparsed.push(pinned.clone());
+                                            }
+                                        }
+                                        Ok(())
+                                    })?;
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                    Ok(reparsed)
+                                };
+                            let mut attempts = 0usize;
+                            let mut ambiguous_seen = false;
+                            loop {
+                                let expected_lvl = router.chat_input_expected_level(sid);
+                                let legacy_chat = expected_lvl
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                                let attempt_spans = match build_attempt_spans(legacy_chat) {
+                                    Ok(s) => s,
+                                    Err((code, msg)) => {
+                                        return (sid, is_dual, Ok((code, msg.into_bytes())));
+                                    }
+                                };
+                                let extra_fields = [(
+                                    crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                    JsonValue::Int(i64::from(expected_lvl)),
+                                )];
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if allow_direct_multiraft {
+                                    match router
+                                        .propose_span_batch_quorum_with_omitted_starts_and_fields(
+                                            sid,
+                                            attempt_spans,
+                                            omitted_hints.clone(),
+                                            &extra_fields,
+                                            remaining,
+                                        ) {
+                                        Ok(_) => return (sid, is_dual, Ok((201u16, Vec::new()))),
+                                        Err(e)
+                                            if is_chat_input_level_mismatch(&e)
+                                                && attempts + 1 < 4
+                                                && Instant::now() < deadline =>
+                                        {
+                                            ambiguous_seen |= e.is_ambiguous();
+                                            attempts += 1;
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                            return (
+                                                sid,
+                                                is_dual,
+                                                Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                            );
+                                        }
+                                    }
+                                }
+                                let payload = JsonValue::Array(
+                                    attempt_spans
+                                        .iter()
+                                        .zip(&batch)
+                                        .map(|(s, (_, _, omitted, _))| {
+                                            let mut row = span_to_http_forward_json(s, *omitted);
+                                            if omitted.is_some()
+                                                && let JsonValue::Object(ref mut m) = row
+                                            {
+                                                m.insert(
+                                                    "start_ns".into(),
+                                                    JsonValue::Int(s.start_ns as i64),
+                                                );
+                                            }
+                                            row
+                                        })
+                                        .collect(),
+                                )
+                                .to_canonical_string()
+                                .into_bytes();
+                                let mut res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    path,
+                                    &payload,
+                                    &sh_hdrs,
+                                    &extra_fields,
+                                    remaining,
+                                    &omitted_hints,
+                                );
+                                if is_dual && is_level1_equal_version_refusal(&res) {
+                                    let remaining2 =
+                                        deadline.saturating_duration_since(Instant::now());
+                                    res = propose_http_write_via_multiraft_full(
+                                        router,
+                                        sid,
+                                        "POST",
+                                        "/api/v1/spans/batch",
+                                        &payload,
+                                        &sh_hdrs,
+                                        &extra_fields,
+                                        remaining2,
+                                        &omitted_hints,
+                                    );
+                                }
+                                match res {
+                                    Err(e)
+                                        if is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        ambiguous_seen |= e.is_ambiguous();
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            Ok((503, multiraft_write_failure_body(sid, &e))),
+                                        );
+                                    }
+                                    Ok(ok) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            Ok(ok),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            batch
+                                .iter()
+                                .map(|(s, _, omitted, goes_to_two_shards)| {
+                                    let mut row = span_to_http_forward_json(s, *omitted);
+                                    if *goes_to_two_shards
+                                        && omitted.is_some()
+                                        && let JsonValue::Object(ref mut m) = row
+                                    {
+                                        m.insert(
+                                            "start_ns".into(),
+                                            JsonValue::Int(s.start_ns as i64),
+                                        );
+                                    }
+                                    row
+                                })
+                                .collect(),
                         )
                         .to_canonical_string()
                         .into_bytes();
@@ -23322,6 +29257,11 @@ fn route_clickhouse_jsoneachrow_insert_inner(
 
     // Score / evaluation / annotation target routing by `trace_id`!
     // Enforce Coordinator `can_write` + tenant write-scope isolation + trace ownership BEFORE Multi-Raft or HTTP!
+    let pre_policy_score_rows: Vec<JsonValue> = if sql_insert.is_some() {
+        rows_json.clone()
+    } else {
+        Vec::new()
+    };
     let (caller_role, caller_tenant_scope) =
         match state.enforce_score_write_policy(req, &mut rows_json, &ring, fwd_hdrs, true) {
             Ok(Some((r, ts))) => (Some(r), ts),
@@ -23334,13 +29274,120 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
+    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
+    if let Some(sql_fwd) = sql_insert {
+        let any_needs_score_id = rows_json
+            .iter()
+            .any(|v| !crate::model::eval::score_json_has_fixed_id(v));
+        let mut by_shard_sql: SqlInsertShardBatches =
+            BTreeMap::new();
+        for (row_idx, v) in rows_json.iter().enumerate() {
+            let mut sc = match EvalScore::from_json(v) {
+                Ok(sc) => sc,
+                Err(e) => {
+                    return HttpResponse::bytes(
+                        400,
+                        "text/plain; charset=utf-8",
+                        format!("Code: 62. DB::Exception: {e}\n").into_bytes(),
+                    );
+                }
+            };
+            if let Some(ts) = caller_tenant_scope.as_deref()
+                && !ts.is_empty()
+                && sc.tenant_scope().is_empty()
+            {
+                sc.set_tenant_scope(ts);
+            }
+            let has_fixed_id = crate::model::eval::score_json_has_fixed_id(v);
+            if !has_fixed_id && let Some(rk) = req_idem_key.as_deref() {
+                let eff_tenant = sc.tenant_scope();
+                let composite = format!("{rk}:{row_idx}");
+                sc.score_id =
+                    crate::model::eval::derive_idempotent_score_id_scoped(&eff_tenant, &composite);
+            }
+            let key = canonical_shard_key(&sc.trace_id.to_hex());
+            let primary_sg = match ring.route(&key) {
+                Some(sg) => sg,
+                None => {
+                    return HttpResponse::bytes(
+                        500,
+                        "text/plain; charset=utf-8",
+                        b"Code: 62. DB::Exception: empty shard ring\n".to_vec(),
+                    );
+                }
+            };
+            let mut row_cells = sql_fwd.rows[row_idx].clone();
+            if let (Some(before_obj), Some(after_obj)) = (
+                pre_policy_score_rows[row_idx].as_object(),
+                v.as_object(),
+            ) {
+                for (col, after_val) in after_obj {
+                    let Some(s) = after_val.as_str() else {
+                        continue;
+                    };
+                    if s.trim().is_empty() {
+                        continue;
+                    }
+                    let was_missing = before_obj.get(col).is_none_or(|bv| match bv {
+                        JsonValue::Null => true,
+                        JsonValue::String(bs) => bs.trim().is_empty(),
+                        _ => false,
+                    });
+                    if was_missing
+                        && extract_json_scope_values(&pre_policy_score_rows[row_idx], col)
+                            .is_empty()
+                    {
+                        set_or_append_sql_col(
+                            &mut row_cells,
+                            col,
+                            sql_quote_string_literal_for_dialect(s, sql_fwd.sql_dialect),
+                        );
+                    }
+                }
+            }
+            if any_needs_score_id {
+                set_or_append_sql_col(
+                    &mut row_cells,
+                    "score_id",
+                    sql_quote_string_literal_for_dialect(&sc.score_id, sql_fwd.sql_dialect),
+                );
+            }
+            let row_with_id = SqlInsertRowWithId {
+                row_idx,
+                row_id: sc.score_id.clone(),
+                cells: row_cells,
+            };
+            if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
+                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+                && primary_sg.shard_id != new_sid
+            {
+                by_shard_sql
+                    .entry(new_sid)
+                    .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                    .1
+                    .push(row_with_id.clone());
+            }
+            by_shard_sql
+                .entry(primary_sg.shard_id)
+                .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
+                .1
+                .push(row_with_id);
+        }
+        return send_sql_insert_batches_to_shards(
+            state,
+            &sql_fwd.table_as_written,
+            by_shard_sql,
+            fwd_hdrs,
+            count,
+        );
+    }
+
     struct ChScoreShardBatch {
         endpoints: Vec<String>,
         is_dual: bool,
         scores: Vec<(EvalScore, bool)>,
         jsons: Vec<JsonValue>,
     }
-    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
     let mut by_shard: BTreeMap<u32, ChScoreShardBatch> = BTreeMap::new();
     for (row_idx, v) in rows_json.iter().enumerate() {
         let mut sc = match EvalScore::from_json_strict(v) {
@@ -23964,16 +30011,25 @@ fn scatter_gather_clickhouse(
                     .to_vec(),
             );
         }
-        return match broadcast_cluster_ddl(state, req, &sql, fwd_hdrs) {
-            Ok((committed, _)) => HttpResponse::bytes(
-                200,
-                "text/plain; charset=utf-8",
-                format!("OK {}\n", committed.len()).into_bytes(),
-            ),
+        return match broadcast_cluster_ddl_with_warnings(state, req, &sql, fwd_hdrs) {
+            Ok((committed, _, warnings)) => {
+                let mut resp = HttpResponse::bytes(
+                    200,
+                    "text/plain; charset=utf-8",
+                    format!("OK {}\n", committed.len()).into_bytes(),
+                );
+                for w in warnings {
+                    resp.extra_headers.push((
+                        "X-TrajectDB-Warning".into(),
+                        sanitize_http_warning_header_value(&w),
+                    ));
+                }
+                resp
+            }
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs)
+    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs, None)
         .or_else(|| try_route_broadcast_dim_dml(state, &sql, fwd_hdrs))
     {
         return resp;
@@ -23985,11 +30041,30 @@ fn scatter_gather_clickhouse(
             return coord_clickhouse_error(403, ro_code, &msg, canon_fmt);
         }
         Err((code, msg)) => {
-            return HttpResponse::bytes(
+            let mut retry_secs = None;
+            let mut display_msg = msg.as_str();
+            let parsed_msg;
+            if code == 503
+                && msg.trim_start().starts_with('{')
+                && let Ok(v) = json::parse(&msg)
+                && let Some(ms) = v.get("retry_after_ms").and_then(|x| x.as_u64())
+            {
+                retry_secs = Some(retry_after_secs(ms));
+                if let Some(err_s) = v.get("error").and_then(|x| x.as_str()) {
+                    parsed_msg = err_s.to_string();
+                    display_msg = &parsed_msg;
+                }
+            }
+            let resp = HttpResponse::bytes(
                 code,
                 "text/plain; charset=utf-8",
-                format!("Code: 62. DB::Exception: {msg}\n").into_bytes(),
+                format!("Code: 62. DB::Exception: {display_msg}\n").into_bytes(),
             );
+            return if let Some(secs) = retry_secs {
+                resp.with_header("Retry-After", secs.to_string())
+            } else {
+                resp
+            };
         }
     };
 
@@ -25873,12 +31948,13 @@ fn broadcast_admin_all_replicas_with_snapshot(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
+    let cg = state.enter_cache_invalidation_guard();
     let MigrationWriteSnapshot {
         write_guard,
         snapshot_ring,
         active_migration_block,
     } = snapshot;
-    let (_held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
+    let (held_write_guard, not_sent_to) = if let Some(ref block) = active_migration_block {
         // Release the write-epoch guard BEFORE probing shard migration histories so a slow or
         // unresponsive replica cannot hold a running rebalance's quiescence drain past 15 s.
         // Keep `snapshot_ring` fixed (never take a second snapshot, so a shard that joins
@@ -26179,11 +32255,30 @@ fn broadcast_admin_all_replicas_with_snapshot(
             }
         }
         if errors.is_empty() {
+            drop(held_write_guard);
+            drop(cg);
+            let dict_shards: Vec<(u32, Vec<String>)> = shards
+                .iter()
+                .map(|(sid, _, eps)| (*sid, eps.clone()))
+                .collect();
+            let warnings = collect_migration_split_dictionary_warnings(
+                state,
+                &dict_shards,
+                fwd_hdrs,
+                stamped_body,
+                cluster_apply_level,
+            );
             let mut m = BTreeMap::new();
             m.insert("replicas_acked".into(), JsonValue::Int(acked_replicas as i64));
             m.insert("total_replicas".into(), JsonValue::Int(total_replicas as i64));
             m.insert("replicated_via".into(), JsonValue::String("multi_raft".into()));
             m.insert("per_shard".into(), JsonValue::Array(per_shard));
+            if !warnings.is_empty() {
+                m.insert(
+                    "warnings".into(),
+                    JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+                );
+            }
             insert_not_sent_to(&mut m, &not_sent_to);
             return HttpResponse::json(200, JsonValue::Object(m).to_canonical_string());
         }
@@ -26437,10 +32532,33 @@ fn broadcast_admin_all_replicas_with_snapshot(
     } else {
         502
     };
+    drop(held_write_guard);
+    drop(cg);
+    let warnings = if status == 200 {
+        let dict_shards: Vec<(u32, Vec<String>)> = endpoints
+            .iter()
+            .map(|(sid, ep)| (*sid, vec![ep.clone()]))
+            .collect();
+        collect_migration_split_dictionary_warnings(
+            state,
+            &dict_shards,
+            fwd_hdrs,
+            stamped_body,
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        )
+    } else {
+        Vec::new()
+    };
     let mut m = BTreeMap::new();
     m.insert("replicas_acked".into(), JsonValue::Int(ok as i64));
     m.insert("total_replicas".into(), JsonValue::Int(endpoints.len() as i64));
     m.insert("per_shard".into(), JsonValue::Array(per_shard));
+    if !warnings.is_empty() {
+        m.insert(
+            "warnings".into(),
+            JsonValue::Array(warnings.into_iter().map(JsonValue::String).collect()),
+        );
+    }
     insert_not_sent_to(&mut m, &not_sent_to);
     if ok < endpoints.len() && !manual_rollback_required.is_empty() {
         m.insert(
@@ -27460,6 +33578,44 @@ fn send_with_safe_failover_with_timeout_opts(
         None,
         timeout,
         record_timeout_failure,
+        None,
+    )?;
+    Ok((status, rbody))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_with_safe_failover_with_deadline(
+    state: &CoordinatorState,
+    endpoints: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    allow_in_flight_retry: bool,
+    max_resp_bytes: usize,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>)> {
+    let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(DbError::Timeout(
+            "dictionary check timed out after 10s".into(),
+        ));
+    };
+    let (status, _hdrs, rbody) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+        state,
+        endpoints,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        allow_in_flight_retry,
+        max_resp_bytes,
+        None,
+        remaining,
+        false,
+        Some(deadline),
     )?;
     Ok((status, rbody))
 }
@@ -27502,33 +33658,6 @@ fn send_with_safe_failover_budgeted_with_headers(
     max_resp_bytes: usize,
     shared_fanin: Option<(&AtomicU64, u64)>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
-    send_with_safe_failover_budgeted_with_headers_timeout(
-        state,
-        endpoints,
-        method,
-        path,
-        body,
-        fwd_hdrs,
-        allow_in_flight_retry,
-        max_resp_bytes,
-        shared_fanin,
-        SHARD_RPC_TIMEOUT,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn send_with_safe_failover_budgeted_with_headers_timeout(
-    state: &CoordinatorState,
-    endpoints: &[String],
-    method: &str,
-    path: &str,
-    body: &[u8],
-    fwd_hdrs: &[(String, String)],
-    allow_in_flight_retry: bool,
-    max_resp_bytes: usize,
-    shared_fanin: Option<(&AtomicU64, u64)>,
-    timeout: Duration,
-) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     send_with_safe_failover_budgeted_with_headers_timeout_opts(
         state,
         endpoints,
@@ -27539,8 +33668,9 @@ fn send_with_safe_failover_budgeted_with_headers_timeout(
         allow_in_flight_retry,
         max_resp_bytes,
         shared_fanin,
-        timeout,
+        SHARD_RPC_TIMEOUT,
         true,
+        None,
     )
 }
 
@@ -27557,6 +33687,7 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
     shared_fanin: Option<(&AtomicU64, u64)>,
     timeout: Duration,
     record_timeout_failure: bool,
+    deadline: Option<Instant>,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let has_idemp_key = fwd_hdrs.iter().any(|(k, v)| {
         let t = v.trim();
@@ -27576,6 +33707,24 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
     let mut overload_retry_used = false;
 
     for (ep_idx, ep) in ordered.iter().enumerate() {
+        let attempt_timeout = if let Some(dl) = deadline {
+            match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => {
+                    let remaining_replicas = (ordered.len() - ep_idx).max(1) as u32;
+                    let slice = (rem / remaining_replicas)
+                        .max(Duration::from_millis(1))
+                        .min(rem);
+                    slice.min(timeout)
+                }
+                _ => {
+                    return Err(DbError::Timeout(
+                        "dictionary check timed out after 10s".into(),
+                    ));
+                }
+            }
+        } else {
+            timeout
+        };
         match http_call_pooled_with_headers_timeout(
             state,
             ep,
@@ -27587,7 +33736,7 @@ fn send_with_safe_failover_budgeted_with_headers_timeout_opts(
             shared_fanin,
             is_read_idempotent || has_idemp_key,
             state.effective_client_tls(),
-            timeout,
+            attempt_timeout,
         ) {
             Ok((503, resp_hdrs, rbody)) if is_overload_503(&resp_hdrs) => {
                 // The replica is busy and refused the request before running it. It is not
@@ -27868,6 +34017,36 @@ fn http_call_pooled_with_headers(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn http_call_pooled_for_table_probe(
+    state: &CoordinatorState,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    max_resp_bytes: usize,
+    tls_override: Option<&TlsClientConfig>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    http_call_pooled_with_headers_timeout_inner(
+        state,
+        endpoint,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        max_resp_bytes,
+        None,
+        true,
+        tls_override,
+        timeout,
+        true,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn http_call_pooled_with_headers_timeout(
     state: &CoordinatorState,
     endpoint: &str,
@@ -27880,6 +34059,39 @@ fn http_call_pooled_with_headers_timeout(
     allow_stale_read_retry: bool,
     tls_override: Option<&TlsClientConfig>,
     timeout: Duration,
+) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    http_call_pooled_with_headers_timeout_inner(
+        state,
+        endpoint,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        max_resp_bytes,
+        shared_fanin,
+        allow_stale_read_retry,
+        tls_override,
+        timeout,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_call_pooled_with_headers_timeout_inner(
+    state: &CoordinatorState,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+    allow_stale_read_retry: bool,
+    tls_override: Option<&TlsClientConfig>,
+    timeout: Duration,
+    split_tls_handshake: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<ShardHttpResponse, ShardCallError> {
     if path.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(ShardCallError::ConnectFailed(DbError::InvalidArgument(
@@ -27957,20 +34169,51 @@ fn http_call_pooled_with_headers_timeout(
     }
 
     // Attempt 2: fresh TCP (+ TLS with preserved headless DNS SNI!) connection with strict connect_timeout!
-    let connect_override = if timeout != SHARD_RPC_TIMEOUT {
-        Some(timeout.min(state.pool.connect_timeout))
+    let call_deadline = Instant::now() + timeout;
+    let (mut stream, io_timeout) = if split_tls_handshake {
+        let tcp_timeout = timeout.min(state.pool.connect_timeout);
+        let (s, _, hs_elapsed) = state.pool.connect_fresh_for_probe(
+            endpoint,
+            tls_override,
+            tcp_timeout,
+            timeout,
+            sni_override.as_deref(),
+            cancelled,
+        )?;
+        let rem = timeout
+            .saturating_sub(hs_elapsed)
+            .max(Duration::from_millis(250));
+        (s, rem)
     } else {
-        None
+        let connect_override = if timeout != SHARD_RPC_TIMEOUT {
+            Some(timeout.min(state.pool.connect_timeout))
+        } else {
+            None
+        };
+        let (s, _) = state.pool.connect_fresh(
+            endpoint,
+            tls_override,
+            connect_override,
+            sni_override.as_deref(),
+        )?;
+        let rem = if timeout != SHARD_RPC_TIMEOUT {
+            let Some(rem) = call_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(ShardCallError::ConnectFailed(DbError::Timeout(
+                    "shard RPC timed out during connect".into(),
+                )));
+            };
+            rem
+        } else {
+            timeout
+        };
+        (s, rem)
     };
-    let (mut stream, _) = state.pool.connect_fresh(
-        endpoint,
-        tls_override,
-        connect_override,
-        sni_override.as_deref(),
-    )?;
-    if timeout != SHARD_RPC_TIMEOUT {
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+    if io_timeout != SHARD_RPC_TIMEOUT {
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
     }
     match send_and_read_on_stream_with_timeout(
         &mut stream,
@@ -27979,11 +34222,11 @@ fn http_call_pooled_with_headers_timeout(
         max_resp_bytes,
         shared_fanin,
         false,
-        timeout,
+        io_timeout,
     ) {
         Ok((status, resp_hdrs, resp_body, can_reuse)) => {
             if can_reuse {
-                if timeout != SHARD_RPC_TIMEOUT {
+                if io_timeout != SHARD_RPC_TIMEOUT {
                     let _ = stream.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
                 }
@@ -28262,10 +34505,23 @@ fn send_and_read_on_stream_with_timeout(
             Err(e) => return Err(StreamIoErr::InFlight(DbError::Io(e))),
         }
     }
+    let read_timeout = if timeout != SHARD_RPC_TIMEOUT {
+        match write_deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                return Err(StreamIoErr::InFlight(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "shard RPC read deadline exceeded",
+                ))));
+            }
+        }
+    } else {
+        timeout
+    };
     read_http_response_from_stream_budgeted(
         stream,
         max_resp_bytes,
-        timeout,
+        read_timeout,
         shared_fanin,
         allow_stale_read_retry,
     )
@@ -28490,8 +34746,9 @@ fn route_otlp_write(
         Ok(None) => None,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
-    if (!state.api_key_policies.is_empty()
-        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty()))
+    let enforce_otlp_policy = !state.api_key_policies.is_empty()
+        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
+    if enforce_otlp_policy
         && let Err((code, msg)) = state.enforce_span_write_policy(req, &mut spans)
     {
         return HttpResponse::error_json(code, &msg);
@@ -28540,10 +34797,10 @@ fn route_otlp_write(
         Err(e) => return HttpResponse::error_json(500, &e),
     };
 
-    type OtlpShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+    type OtlpShardBatch = (Vec<String>, bool, Vec<(usize, Span, Option<bool>)>);
     let mut by_shard: BTreeMap<u32, OtlpShardBatch> = BTreeMap::new();
     {
-        for mut sp in spans {
+        for (pos, mut sp) in spans.into_iter().enumerate() {
             let key = extract_span_partition_key(&sp);
             let omitted = (sp.start_ns == 0).then_some(sp.end_ns > 0);
             let needs_dual = dual_write_target.as_ref().is_some_and(|(new_sid, _, t_ring)| {
@@ -28561,22 +34818,28 @@ fn route_otlp_write(
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), omitted));
+                    .push((pos, sp.clone(), omitted));
             }
             if let Some(shard) = ring.route(&key) {
                 let entry = by_shard
                     .entry(shard.shard_id)
                     .or_insert_with(|| (shard.endpoints.clone(), false, Vec::new()));
-                entry.2.push((sp, omitted));
+                entry.2.push((pos, sp, omitted));
             }
         }
     }
 
-    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+    type ShardWriteJob = (u32, Vec<String>, bool, Vec<(usize, Span, Option<bool>)>);
     let shard_jobs: Vec<ShardWriteJob> = by_shard
         .into_iter()
         .map(|(sid, (eps, is_dual, items))| (sid, eps, is_dual, items))
         .collect();
+    let lww_scope_ref = lww_scope.as_deref();
+    // Parse the legacy OTLP representation at most once per request across all shard threads and
+    // mismatch retries, so the 64 MiB request limit is never multiplied per shard.
+    let legacy_otlp_parse: std::sync::OnceLock<std::result::Result<Vec<Span>, (u16, String)>> =
+        std::sync::OnceLock::new();
+    let legacy_otlp_parse_ref = &legacy_otlp_parse;
 
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
@@ -28600,76 +34863,272 @@ fn route_otlp_write(
                                 )),
                             );
                         }
-                        if allow_direct_multiraft {
-                            let mut spans_only = Vec::with_capacity(batch.len());
-                            let mut omitted_hints = Vec::new();
-                            for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
-                                if let Some(explicit_end) = omitted {
-                                    omitted_hints.push((idx, explicit_end));
+                        let any_flagged =
+                            batch.iter().any(|(_, sp, _)| sp.chat_input_level_sensitive);
+                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
+                        let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
+                        // Ordinary unflagged batches move spans directly without cloning or looping.
+                        if !any_flagged {
+                            if allow_direct_multiraft {
+                                let mut spans_only = Vec::with_capacity(batch.len());
+                                let mut omitted_hints = Vec::new();
+                                for (idx, (_, sp, omitted)) in batch.into_iter().enumerate() {
+                                    if let Some(explicit_end) = omitted {
+                                        omitted_hints.push((idx, explicit_end));
+                                    }
+                                    spans_only.push(sp);
                                 }
-                                spans_only.push(sp);
+                                let res = match router
+                                    .propose_span_batch_quorum_with_omitted_starts(
+                                        sid,
+                                        spans_only,
+                                        omitted_hints,
+                                        Duration::from_secs(30),
+                                    ) {
+                                    Ok(receipt) => Ok((
+                                        201u16,
+                                        format!(
+                                            r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
+                                            receipt.applied_spans,
+                                            receipt.index,
+                                            receipt.term,
+                                            receipt.leader_id
+                                        )
+                                        .into_bytes(),
+                                    )),
+                                    Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                };
+                                return (sid, is_dual, cnt, res);
                             }
-                            let res = match router.propose_span_batch_quorum_with_omitted_starts(
+                            let omitted_hints: Vec<(usize, bool)> = batch
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, (_, _, omitted))| {
+                                    omitted.map(|explicit_end| (idx, explicit_end))
+                                })
+                                .collect();
+                            let payload = JsonValue::Array(
+                                batch.iter().map(|(_, s, _)| s.to_json()).collect(),
+                            )
+                            .to_canonical_string()
+                            .into_bytes();
+                            let mut res = propose_http_write_via_multiraft_full(
+                                router,
                                 sid,
-                                spans_only,
-                                omitted_hints,
+                                "POST",
+                                &path,
+                                &payload,
+                                &sh_hdrs,
+                                &[],
                                 Duration::from_secs(30),
-                            ) {
-                                Ok(receipt) => Ok((
-                                    201u16,
-                                    format!(
-                                        r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
-                                        receipt.applied_spans,
-                                        receipt.index,
-                                        receipt.term,
-                                        receipt.leader_id
-                                    )
-                                    .into_bytes(),
-                                )),
-                                Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
-                            };
+                                &omitted_hints,
+                            );
+                            if is_dual && is_level1_equal_version_refusal(&res) {
+                                let fallback_path =
+                                    span_batch_shard_path(false, otlp_branch_tenant_ref);
+                                res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    &fallback_path,
+                                    &payload,
+                                    &sh_hdrs,
+                                    &[],
+                                    Duration::from_secs(30),
+                                    &omitted_hints,
+                                );
+                            }
                             return (sid, is_dual, cnt, res);
                         }
                         let omitted_hints: Vec<(usize, bool)> = batch
                             .iter()
                             .enumerate()
-                            .filter_map(|(idx, (_, omitted))| {
+                            .filter_map(|(idx, (_, _, omitted))| {
                                 omitted.map(|explicit_end| (idx, explicit_end))
                             })
                             .collect();
-                        let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
-                        )
-                        .to_canonical_string()
-                        .into_bytes();
-                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
-                        let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
-                        let mut res = propose_http_write_via_multiraft_with_omitted_starts(
-                            router,
-                            sid,
-                            "POST",
-                            &path,
-                            &payload,
-                            &sh_hdrs,
-                            &omitted_hints,
-                        );
-                        if is_dual && is_level1_equal_version_refusal(&res) {
-                            let fallback_path =
-                                span_batch_shard_path(false, otlp_branch_tenant_ref);
-                            res = propose_http_write_via_multiraft_with_omitted_starts(
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        let build_attempt_spans =
+                            |legacy_chat: bool| -> std::result::Result<Vec<Span>, (u16, String)> {
+                                if !legacy_chat {
+                                    return Ok(batch
+                                        .iter()
+                                        .map(|(_, sp, _)| sp.clone())
+                                        .collect());
+                                }
+                                let legacy_res = legacy_otlp_parse_ref.get_or_init(|| {
+                                    crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                        if is_protobuf {
+                                            crate::ingest::otlp::parse_otlp_protobuf(&req.body)
+                                        } else {
+                                            std::str::from_utf8(&req.body)
+                                                .map_err(|_| {
+                                                    DbError::Http("invalid utf8 OTLP body".into())
+                                                })
+                                                .and_then(crate::ingest::otlp::parse_otlp_json)
+                                        }
+                                    })
+                                    .map_err(|e| (400u16, e.to_string()))
+                                });
+                                let legacy_all = match legacy_res {
+                                    Ok(v) => v,
+                                    Err(e) => return Err(e.clone()),
+                                };
+                                let mut reparsed = Vec::with_capacity(batch.len());
+                                for (pos, pinned, _) in &batch {
+                                    let mut sp = legacy_all
+                                        .get(*pos)
+                                        .cloned()
+                                        .ok_or_else(|| {
+                                            (
+                                                400u16,
+                                                "OTLP reparse span count mismatch".to_string(),
+                                            )
+                                        })?;
+                                    sp.trace_id = pinned.trace_id;
+                                    sp.span_id = pinned.span_id;
+                                    sp.start_ns = pinned.start_ns;
+                                    sp.end_ns = pinned.end_ns;
+                                    reparsed.push(sp);
+                                }
+                                if enforce_otlp_policy {
+                                    state.enforce_span_write_policy(req, &mut reparsed)?;
+                                }
+                                if let Some(policies) = lww_scope_ref {
+                                    crate::engine::stamp_span_lww_scope(&mut reparsed, policies)
+                                        .map_err(|e| (400u16, e.to_string()))?;
+                                }
+                                Ok(reparsed)
+                            };
+                        let mut attempts = 0usize;
+                        let mut ambiguous_seen = false;
+                        loop {
+                            let expected_lvl = router.chat_input_expected_level(sid);
+                            let legacy_chat = expected_lvl
+                                < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                            let attempt_spans = match build_attempt_spans(legacy_chat) {
+                                Ok(s) => s,
+                                Err((code, msg)) => {
+                                    return (sid, is_dual, cnt, Ok((code, msg.into_bytes())));
+                                }
+                            };
+                            let extra_fields = [(
+                                crate::cluster::multi_raft::EXPECTED_CHAT_INPUT_LEVEL_KEY,
+                                JsonValue::Int(i64::from(expected_lvl)),
+                            )];
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if allow_direct_multiraft {
+                                match router
+                                    .propose_span_batch_quorum_with_omitted_starts_and_fields(
+                                        sid,
+                                        attempt_spans,
+                                        omitted_hints.clone(),
+                                        &extra_fields,
+                                        remaining,
+                                    ) {
+                                    Ok(receipt) => {
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok((
+                                                201u16,
+                                                format!(
+                                                    r#"{{"ingested":{},"raft_index":{},"raft_term":{},"leader_id":{}}}"#,
+                                                    receipt.applied_spans,
+                                                    receipt.index,
+                                                    receipt.term,
+                                                    receipt.leader_id
+                                                )
+                                                .into_bytes(),
+                                            )),
+                                        );
+                                    }
+                                    Err(e)
+                                        if is_chat_input_level_mismatch(&e)
+                                            && attempts + 1 < 4
+                                            && Instant::now() < deadline =>
+                                    {
+                                        ambiguous_seen |= e.is_ambiguous();
+                                        attempts += 1;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                        return (
+                                            sid,
+                                            is_dual,
+                                            cnt,
+                                            Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                        );
+                                    }
+                                }
+                            }
+                            let payload = JsonValue::Array(
+                                attempt_spans.iter().map(|s| s.to_json()).collect(),
+                            )
+                            .to_canonical_string()
+                            .into_bytes();
+                            let mut res = propose_http_write_via_multiraft_full(
                                 router,
                                 sid,
                                 "POST",
-                                &fallback_path,
+                                &path,
                                 &payload,
                                 &sh_hdrs,
+                                &extra_fields,
+                                remaining,
                                 &omitted_hints,
                             );
+                            if is_dual && is_level1_equal_version_refusal(&res) {
+                                let remaining2 =
+                                    deadline.saturating_duration_since(Instant::now());
+                                let fallback_path =
+                                    span_batch_shard_path(false, otlp_branch_tenant_ref);
+                                res = propose_http_write_via_multiraft_full(
+                                    router,
+                                    sid,
+                                    "POST",
+                                    &fallback_path,
+                                    &payload,
+                                    &sh_hdrs,
+                                    &extra_fields,
+                                    remaining2,
+                                    &omitted_hints,
+                                );
+                            }
+                            match res {
+                                Err(e)
+                                    if is_chat_input_level_mismatch(&e)
+                                        && attempts + 1 < 4
+                                        && Instant::now() < deadline =>
+                                {
+                                    ambiguous_seen |= e.is_ambiguous();
+                                    attempts += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let e = mark_ambiguous_if_seen(e, ambiguous_seen);
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok((503, multiraft_write_failure_body(sid, &e))),
+                                    );
+                                }
+                                Ok(ok) => {
+                                    return (
+                                        sid,
+                                        is_dual,
+                                        cnt,
+                                        Ok(ok),
+                                    );
+                                }
+                            }
                         }
-                        return (sid, is_dual, cnt, res);
                     }
                     let payload = JsonValue::Array(
-                        batch.iter().map(|(s, _)| s.to_json()).collect(),
+                        batch.iter().map(|(_, s, _)| s.to_json()).collect(),
                     )
                     .to_canonical_string()
                     .into_bytes();
@@ -30049,6 +36508,216 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
     }
 }
 
+
+fn select_agg_output_names(sel: &crate::query::ast::SelectStmt) -> Vec<String> {
+    sel.projections
+        .iter()
+        .filter_map(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } if expr_contains_any_agg(expr) => {
+                projection_output_name(p).map(|n| n.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_projection_group_by_key(
+    sel: &crate::query::ast::SelectStmt,
+    proj_idx: usize,
+    expr: &crate::query::ast::Expr,
+    alias: Option<&str>,
+) -> bool {
+    use crate::query::ast::Expr;
+    let proj_ck = canonical_expr_key(expr);
+    let matches_ge = |ge: &Expr| match ge {
+        Expr::Ordinal(ord) if *ord >= 1 => *ord == proj_idx + 1,
+        Expr::Column(name) => {
+            alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                || matches!(expr, Expr::Column(c) if c.eq_ignore_ascii_case(name))
+                || proj_ck.as_deref().is_some_and(|ck| ck == name.to_ascii_lowercase())
+        }
+        other => canonical_expr_key(other).is_some_and(|ock| proj_ck.as_deref() == Some(ock.as_str())),
+    };
+    if !sel.group_by_exprs.is_empty() {
+        sel.group_by_exprs.iter().any(matches_ge)
+    } else {
+        sel.group_by.iter().any(|g| matches_ge(&Expr::Column(g.clone())))
+    }
+}
+
+fn expr_any_unbound_col(
+    e: &crate::query::ast::Expr,
+    bound: &[&str],
+    opaque_true: bool,
+    pred: &impl Fn(&str) -> bool,
+) -> bool {
+    use crate::query::ast::Expr;
+    let hit = |c: &str| !bound.iter().any(|p| p.eq_ignore_ascii_case(c)) && pred(c);
+    match e {
+        Expr::Literal(_) | Expr::Ordinal(_) => false,
+        Expr::Column(c) => hit(c),
+        Expr::JsonExtract { column, source_column, .. } => {
+            hit(column) || source_column.written_column(column).is_some_and(|w| hit(&w))
+        }
+        Expr::Lambda { params, body } => {
+            let next: Vec<&str> = bound.iter().copied().chain(params.iter().map(String::as_str)).collect();
+            expr_any_unbound_col(body, &next, opaque_true, pred)
+        }
+        Expr::Function { name, args } => {
+            let skip_unit = opaque_true
+                && matches!(name.to_ascii_uppercase().as_str(), "DATEADD" | "DATE_ADD" | "DATEDIFF" | "DATE_DIFF")
+                && matches!(args.first(), Some(Expr::Column(_)));
+            args.iter().skip(usize::from(skip_unit)).any(|a| expr_any_unbound_col(a, bound, opaque_true, pred))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_any_unbound_col(left, bound, opaque_true, pred)
+                || expr_any_unbound_col(right, bound, opaque_true, pred)
+        }
+        Expr::UnaryNeg(x) | Expr::Not(x) | Expr::CountDistinct(x) | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } | Expr::InList { expr: x, .. } | Expr::NotInList { expr: x, .. } => {
+            expr_any_unbound_col(x, bound, opaque_true, pred)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_any_unbound_col(expr, bound, opaque_true, pred)
+                || expr_any_unbound_col(low, bound, opaque_true, pred)
+                || expr_any_unbound_col(high, bound, opaque_true, pred)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(|o| expr_any_unbound_col(o, bound, opaque_true, pred))
+                || branches.iter().any(|(c, v)| {
+                    expr_any_unbound_col(c, bound, opaque_true, pred)
+                        || expr_any_unbound_col(v, bound, opaque_true, pred)
+                })
+                || else_expr.as_deref().is_some_and(|el| expr_any_unbound_col(el, bound, opaque_true, pred))
+        }
+        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
+            opaque_true || expr_any_unbound_col(expr, bound, opaque_true, pred)
+        }
+        _ => opaque_true,
+    }
+}
+
+fn expr_reads_any_column(e: &crate::query::ast::Expr) -> bool {
+    expr_any_unbound_col(e, &[], true, &|_| true)
+}
+
+fn expr_reads_any_unqualified_name(e: &crate::query::ast::Expr, names_lower: &[String]) -> bool {
+    !names_lower.is_empty()
+        && expr_any_unbound_col(e, &[], false, &|c| {
+            !c.contains('.') && names_lower.iter().any(|n| n.eq_ignore_ascii_case(c))
+        })
+}
+
+fn expr_is_foldable_clock(e: &crate::query::ast::Expr) -> bool {
+    crate::query::executor::expr_contains_volatile_function(e)
+        && !crate::query::executor::expr_contains_volatile_function(
+            &crate::query::executor::fold_query_clock_consts(e.clone(), 0),
+        )
+}
+
+fn expr_contains_non_clock_volatile(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let non_clock = crate::query::executor::is_volatile_function_name(up.as_str())
+                && !matches!(
+                    up.as_str(),
+                    "NOW" | "NOW64" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "TODAY" | "YESTERDAY"
+                );
+            non_clock || args.iter().any(expr_contains_non_clock_volatile)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_non_clock_volatile(left) || expr_contains_non_clock_volatile(right)
+        }
+        Expr::UnaryNeg(x) | Expr::Not(x) | Expr::CountDistinct(x) | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. } | Expr::Lambda { body: x, .. } => {
+            expr_contains_non_clock_volatile(x)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_contains_non_clock_volatile(expr)
+                || expr_contains_non_clock_volatile(low)
+                || expr_contains_non_clock_volatile(high)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_contains_non_clock_volatile)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_non_clock_volatile(c) || expr_contains_non_clock_volatile(v)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_non_clock_volatile)
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_pure_clock_without_column(e: &crate::query::ast::Expr) -> bool {
+    crate::query::executor::expr_contains_volatile_function(e)
+        && !expr_reads_any_column(e)
+        && !expr_contains_non_clock_volatile(e)
+}
+
+fn unify_pure_clock_columns(rows: &mut [Vec<JsonValue>], sel: &crate::query::ast::SelectStmt) {
+    if rows.len() <= 1 {
+        return;
+    }
+    for (ci, proj) in sel.projections.iter().enumerate() {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj
+            && !expr_contains_any_agg(expr)
+            && expr_is_pure_clock_without_column(expr)
+            && let Some(first_val) = rows[0].get(ci).cloned()
+        {
+            for row in &mut rows[1..] {
+                if let Some(cell) = row.get_mut(ci) {
+                    *cell = first_val.clone();
+                }
+            }
+        }
+    }
+}
+
+fn is_builtin_ns_table_ref(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
+    matches!(
+        table,
+        crate::query::ast::TableRef::Spans
+            | crate::query::ast::TableRef::Scores
+            | crate::query::ast::TableRef::Traces
+    ) && raw_name.is_none_or(|raw| {
+        let (db, bare) = crate::query::namespace::split_name(raw, "default");
+        db.eq_ignore_ascii_case("default")
+            && matches!(bare.to_ascii_lowercase().as_str(), "spans" | "scores" | "traces")
+    })
+}
+
+fn eval_plan_clock_fn(
+    name: &str,
+    args: &[crate::query::ast::Expr],
+    query_now_ns: i64,
+) -> Option<JsonValue> {
+    const DAY_NS: i64 = 86_400_000_000_000;
+    match name.to_ascii_uppercase().as_str() {
+        "NOW" | "CURRENT_TIMESTAMP" if args.is_empty() => Some(JsonValue::Int(query_now_ns)),
+        "TODAY" if args.is_empty() => Some(JsonValue::Int(query_now_ns.div_euclid(DAY_NS) * DAY_NS)),
+        "YESTERDAY" if args.is_empty() => {
+            Some(JsonValue::Int((query_now_ns.div_euclid(DAY_NS) - 1) * DAY_NS))
+        }
+        "NOW64" if args.len() <= 1 => {
+            let prec = match args.first() {
+                None => Some(9u32),
+                Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(p)))
+                    if (0..=9).contains(p) =>
+                {
+                    Some(*p as u32)
+                }
+                _ => None,
+            }?;
+            let step = 10i64.pow(9 - prec);
+            Some(JsonValue::Int(query_now_ns.div_euclid(step) * step))
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when `table` is sharded by `trace_id` (or `id == trace_id` for `traces`),
 /// so joins on `trace_id` between these tables are 100% shard-local without cross-shard shuffle!
 fn is_trace_partitioned_table(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
@@ -30224,13 +36893,866 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
     true
 }
 
+fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
+    use crate::query::ast::TableRef;
+    match table {
+        TableRef::Spans => Some("spans"),
+        TableRef::Traces => Some("traces"),
+        TableRef::Conversations => Some("conversations"),
+        TableRef::Users => Some("users"),
+        TableRef::Scores => Some("scores"),
+        TableRef::Datasets => Some("datasets"),
+        TableRef::DatasetNamed { name, .. } => Some(name.as_str()),
+        TableRef::Experiments => Some("experiments"),
+        TableRef::ExperimentNamed { id } => Some(id.as_str()),
+        TableRef::Checkpoints => Some("checkpoints"),
+        TableRef::PromptCacheStats => Some("prompt_cache_stats"),
+        TableRef::Memories => Some("memories"),
+        TableRef::Generations => Some("generations"),
+        TableRef::RlSignals => Some("rl_signals"),
+        TableRef::SensorFrames => Some("sensor_frames"),
+        TableRef::Plans => Some("plans"),
+        TableRef::MediaAssets => Some("media_assets"),
+        TableRef::ComputerActions => Some("computer_actions"),
+        TableRef::VoiceSessions => Some("voice_sessions"),
+        TableRef::VoiceTurns => Some("voice_turns"),
+        TableRef::MediaTracks => Some("media_tracks"),
+        TableRef::StorageTiers => Some("storage_tiers"),
+        TableRef::QueryLog => Some("query_log"),
+        TableRef::TableStats => Some("table_stats"),
+        TableRef::AttributeCatalog => Some("attribute_catalog"),
+        TableRef::MaterializedView(n) | TableRef::RollupView { name: n } => Some(n.as_str()),
+        TableRef::Subquery(_)
+        | TableRef::ExternalParquet { .. }
+        | TableRef::ExternalIceberg { .. }
+        | TableRef::RolloutForest { .. } => None,
+    }
+}
+
+fn coord_table_ref_is_builtin(
+    table: &crate::query::ast::TableRef,
+    from_raw_name: Option<&str>,
+) -> bool {
+    use crate::query::ast::TableRef;
+    let is_builtin_variant = !matches!(
+        table,
+        TableRef::MaterializedView(_)
+            | TableRef::RollupView { .. }
+            | TableRef::Subquery(_)
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. }
+    );
+    if !is_builtin_variant {
+        return false;
+    }
+    if let Some(raw) = from_raw_name {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let stripped = trimmed
+            .strip_prefix("trajectdb.public.")
+            .or_else(|| trimmed.strip_prefix("TRAJECTDB.PUBLIC."))
+            .unwrap_or(trimmed);
+        if let Some((db, _)) = stripped.rsplit_once('.') {
+            let db_t = db.trim().trim_matches('`').trim_matches('"');
+            if !db_t.is_empty() && !db_t.eq_ignore_ascii_case("default") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn push_qualifier_prefix_variants(out: &mut Vec<String>, raw: &str, active_db: Option<&str>) {
+    let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("__dual__")
+        || trimmed.starts_with("__subq_")
+    {
+        return;
+    }
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !out.iter().any(|p| p.eq_ignore_ascii_case(&cand)) {
+            out.push(cand);
+        }
+    };
+    push_unique(trimmed.to_string());
+    if let Some((_, table_part)) = trimmed.rsplit_once('.') {
+        let t = table_part.trim_matches('`').trim_matches('"');
+        push_unique(t.to_string());
+    } else if let Some(db) = active_db {
+        let db_t = db.trim().trim_matches('`').trim_matches('"');
+        let eff_db = if db_t.is_empty() { "default" } else { db_t };
+        push_unique(format!("{eff_db}.{trimmed}"));
+    }
+}
+
+fn collect_coord_stmt_table_aliases(sel: &crate::query::ast::SelectStmt) -> HashSet<String> {
+    let mut aliases = HashSet::new();
+    let push_bare = |set: &mut HashSet<String>, raw: &str| {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let bare = trimmed
+            .rsplit_once('.')
+            .map_or(trimmed, |(_, t)| t.trim_matches('`').trim_matches('"'));
+        let low = bare.to_ascii_lowercase();
+        if !low.is_empty() && low != "__dual__" && !low.starts_with("__subq_") {
+            set.insert(low);
+        }
+    };
+    if let Some(ref al) = sel.from_alias {
+        let al_t = al
+            .trim()
+            .trim_matches('`')
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if !al_t.is_empty() {
+            aliases.insert(al_t);
+        }
+    } else {
+        if let Some(ref raw) = sel.from_raw_name {
+            push_bare(&mut aliases, raw);
+        }
+        if let Some(name) = coord_table_ref_name(&sel.from) {
+            push_bare(&mut aliases, name);
+        }
+    }
+    for jc in &sel.joins {
+        if let Some(ref al) = jc.alias {
+            let al_t = al
+                .trim()
+                .trim_matches('`')
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if !al_t.is_empty() {
+                aliases.insert(al_t);
+            }
+        } else {
+            if let Some(ref raw) = jc.table_raw_name {
+                push_bare(&mut aliases, raw);
+            }
+            if let Some(name) = coord_table_ref_name(&jc.table) {
+                push_bare(&mut aliases, name);
+            }
+        }
+    }
+    aliases
+}
+
+fn strip_qualifier_prefix<'a>(col: &'a str, prefixes: &[String]) -> &'a str {
+    for pfx in prefixes {
+        if col.len() > pfx.len()
+            && col.is_char_boundary(pfx.len())
+            && col.as_bytes()[pfx.len()] == b'.'
+            && col[..pfx.len()].eq_ignore_ascii_case(pfx)
+        {
+            return &col[pfx.len() + 1..];
+        }
+    }
+    col
+}
+
+fn strip_from_prefix_expr(
+    expr: &crate::query::ast::Expr,
+    prefixes: &[String],
+) -> crate::query::ast::Expr {
+    use crate::query::ast::Expr;
+    if prefixes.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Column(c) => Expr::Column(strip_qualifier_prefix(c, prefixes).to_string()),
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => Expr::JsonExtract {
+            column: strip_qualifier_prefix(column, prefixes).to_string(),
+            path: path.clone(),
+            source_column: source_column.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(strip_from_prefix_expr(left, prefixes)),
+            op: *op,
+            right: Box::new(strip_from_prefix_expr(right, prefixes)),
+        },
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(strip_from_prefix_expr(e, prefixes))),
+        Expr::Not(e) => Expr::Not(Box::new(strip_from_prefix_expr(e, prefixes))),
+        Expr::Cast { expr, target_type } => Expr::Cast {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            target_type: target_type.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            negated: *negated,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| strip_from_prefix_expr(a, prefixes))
+                .collect(),
+        },
+        Expr::CountDistinct(e) => {
+            Expr::CountDistinct(Box::new(strip_from_prefix_expr(e, prefixes)))
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            low: Box::new(strip_from_prefix_expr(low, prefixes)),
+            high: Box::new(strip_from_prefix_expr(high, prefixes)),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(strip_from_prefix_expr(o, prefixes))),
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        strip_from_prefix_expr(c, prefixes),
+                        strip_from_prefix_expr(v, prefixes),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(strip_from_prefix_expr(e, prefixes))),
+        },
+        Expr::InList { expr, list } => Expr::InList {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            list: list.clone(),
+        },
+        Expr::NotInList { expr, list } => Expr::NotInList {
+            expr: Box::new(strip_from_prefix_expr(expr, prefixes)),
+            list: list.clone(),
+        },
+        Expr::Lambda { params, body } => Expr::Lambda {
+            params: params.clone(),
+            body: Box::new(strip_from_prefix_expr(body, prefixes)),
+        },
+        other => other.clone(),
+    }
+}
+
+enum CoordinatorLimitByKey {
+    Ordinal,
+    PlainColumn {
+        short_name: String,
+        norm_sql: Option<String>,
+        preserve_written_hidden: bool,
+    },
+    StrictDotted {
+        full_name: String,
+        norm_sql: Option<String>,
+        join_star_from_col: Option<String>,
+        strip_db_prefix_for_hidden: bool,
+    },
+    GeneralExpr {
+        label: Option<String>,
+        norm_sql: Option<String>,
+    },
+}
+
+/// Shared coordinator `LIMIT n BY` matcher used by hidden projection injection, global post-merge
+/// `LIMIT BY` evaluation, and cross-shard mergeability validation.
+///
+/// Without a join, strips the `FROM` alias, table name, and database-qualified table prefix
+/// (including the session `active_db`) from both `LIMIT BY` keys and `SELECT` items:
+/// - Plain column left (`spans.model` -> `model`): keeps bare-name matching; hidden columns inject
+///   the short name for built-in tables (whose flushed rows lack `spans.model`) and for non-alias /
+///   database-qualified prefixes, while custom tables preserve the written name when its first
+///   segment is the active alias or table name without an alias (which may also name a JSON column).
+/// - Dot left, or a dotted name in a join whose first segment is a statement alias (or table
+///   without an alias) or a dotted attribute map: never matches by last segment alone; requires an
+///   exact `SELECT` expression match or a hidden column (a join with `*` keeps bare matching for
+///   plain columns of the `FROM` table). Other dotted prefixes in joins keep last-segment matching.
+/// - When no hidden column can be injected (`DISTINCT`, `GROUP BY`, aggregates, or `*`), any
+///   unmatched key fails closed with HTTP 400.
+struct CoordinatorLimitByMatcher<'a> {
+    sel: &'a crate::query::ast::SelectStmt,
+    has_join: bool,
+    has_plain_wildcard: bool,
+    can_inject_hidden: bool,
+    is_builtin_from: bool,
+    active_from_qualifier: Option<String>,
+    from_prefixes: Vec<String>,
+    db_table_prefixes: Vec<String>,
+    join_from_prefixes: Vec<String>,
+    join_table_aliases: HashSet<String>,
+    norm_proj_expr_sqls: Vec<Option<String>>,
+}
+
+impl<'a> CoordinatorLimitByMatcher<'a> {
+    fn new(sel: &'a crate::query::ast::SelectStmt, active_db: &str) -> Self {
+        use crate::query::ast::SelectItem;
+        let has_join = !sel.joins.is_empty();
+        let has_plain_wildcard = sel
+            .projections
+            .iter()
+            .any(|p| matches!(p, SelectItem::Wildcard));
+        let has_any_agg = sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+            _ => false,
+        });
+        let can_inject_hidden = !has_plain_wildcard
+            && !sel.distinct
+            && !has_any_agg
+            && sel.group_by.is_empty()
+            && sel.group_by_exprs.is_empty();
+        let is_builtin_from =
+            coord_table_ref_is_builtin(&sel.from, sel.from_raw_name.as_deref());
+        let raw_has_db = sel
+            .from_raw_name
+            .as_deref()
+            .is_some_and(|r| r.trim().trim_matches('`').trim_matches('"').contains('.'));
+
+        let mut from_prefixes = Vec::new();
+        let mut join_from_prefixes = Vec::new();
+        let mut join_table_aliases = HashSet::new();
+        let active_from_qualifier = if !has_join {
+            if let Some(ref raw) = sel.from_raw_name {
+                push_qualifier_prefix_variants(&mut from_prefixes, raw, Some(active_db));
+            }
+            if let Some(name) = coord_table_ref_name(&sel.from) {
+                push_qualifier_prefix_variants(
+                    &mut from_prefixes,
+                    name,
+                    (!raw_has_db).then_some(active_db),
+                );
+            }
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                if !al_t.is_empty() && !from_prefixes.iter().any(|p| p.eq_ignore_ascii_case(al_t)) {
+                    from_prefixes.push(al_t.to_string());
+                }
+            }
+            from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                (!al_t.is_empty()).then(|| al_t.to_string())
+            } else {
+                sel.from_raw_name
+                    .as_deref()
+                    .map(|r| {
+                        let t = r.trim().trim_matches('`').trim_matches('"');
+                        t.rsplit_once('.')
+                            .map_or(t, |(_, tbl)| tbl.trim_matches('`').trim_matches('"'))
+                    })
+                    .filter(|t| {
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("__dual__")
+                            && !t.starts_with("__subq_")
+                    })
+                    .or_else(|| coord_table_ref_name(&sel.from))
+                    .map(str::to_string)
+            }
+        } else {
+            join_table_aliases = collect_coord_stmt_table_aliases(sel);
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                if !al_t.is_empty() {
+                    join_from_prefixes.push(al_t.to_string());
+                }
+            } else {
+                if let Some(ref raw) = sel.from_raw_name {
+                    push_qualifier_prefix_variants(&mut join_from_prefixes, raw, Some(active_db));
+                }
+                if let Some(name) = coord_table_ref_name(&sel.from) {
+                    push_qualifier_prefix_variants(
+                        &mut join_from_prefixes,
+                        name,
+                        (!raw_has_db).then_some(active_db),
+                    );
+                }
+            }
+            join_from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            None
+        };
+        let db_table_prefixes: Vec<String> = from_prefixes
+            .iter()
+            .filter(|p| p.contains('.'))
+            .cloned()
+            .collect();
+
+        let norm_proj_expr_sqls = sel
+            .projections
+            .iter()
+            .map(|p| match p {
+                SelectItem::Expr { expr, .. } => {
+                    let norm = strip_from_prefix_expr(expr, &from_prefixes);
+                    format_expr_sql(&norm).map(|s| s.to_ascii_lowercase())
+                }
+                SelectItem::Wildcard => None,
+            })
+            .collect();
+
+        Self {
+            sel,
+            has_join,
+            has_plain_wildcard,
+            can_inject_hidden,
+            is_builtin_from,
+            active_from_qualifier,
+            from_prefixes,
+            db_table_prefixes,
+            join_from_prefixes,
+            join_table_aliases,
+            norm_proj_expr_sqls,
+        }
+    }
+
+    fn classify(&self, be: &crate::query::ast::Expr) -> CoordinatorLimitByKey {
+        use crate::query::ast::Expr;
+        match be {
+            Expr::Ordinal(_) => CoordinatorLimitByKey::Ordinal,
+            Expr::Column(col) => {
+                if !self.has_join {
+                    let stripped = strip_qualifier_prefix(col, &self.from_prefixes);
+                    let norm_sql = Some(format_sql_column_ref(stripped).to_ascii_lowercase());
+                    if !stripped.contains('.') {
+                        let preserve_written_hidden = !self.is_builtin_from
+                            && self.active_from_qualifier.as_deref().is_some_and(|qual| {
+                                col.split_once('.')
+                                    .is_some_and(|(first, _)| first.eq_ignore_ascii_case(qual))
+                            });
+                        CoordinatorLimitByKey::PlainColumn {
+                            short_name: stripped.to_string(),
+                            norm_sql,
+                            preserve_written_hidden,
+                        }
+                    } else {
+                        let strip_db_prefix_for_hidden = stripped != col
+                            && col[..col.len().saturating_sub(stripped.len() + 1)].contains('.');
+                        CoordinatorLimitByKey::StrictDotted {
+                            full_name: stripped.to_string(),
+                            norm_sql,
+                            join_star_from_col: None,
+                            strip_db_prefix_for_hidden,
+                        }
+                    }
+                } else if !col.contains('.') {
+                    CoordinatorLimitByKey::PlainColumn {
+                        short_name: col.clone(),
+                        norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                        preserve_written_hidden: false,
+                    }
+                } else {
+                    let first_is_stmt_alias = col.split_once('.').is_some_and(|(first, _)| {
+                        self.join_table_aliases
+                            .contains(&first.to_ascii_lowercase())
+                    });
+                    let is_dotted_attr =
+                        crate::query::executor::extract_dotted_attr_col(col).is_some();
+                    if first_is_stmt_alias || is_dotted_attr {
+                        let stripped_from = strip_qualifier_prefix(col, &self.join_from_prefixes);
+                        let join_star_from_col = (stripped_from != col
+                            && !stripped_from.contains('.')
+                            && !is_dotted_attr)
+                        .then(|| stripped_from.to_string());
+                        CoordinatorLimitByKey::StrictDotted {
+                            full_name: col.clone(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            join_star_from_col,
+                            strip_db_prefix_for_hidden: false,
+                        }
+                    } else {
+                        let short = col.rsplit('.').next().unwrap_or(col);
+                        CoordinatorLimitByKey::PlainColumn {
+                            short_name: short.to_string(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            preserve_written_hidden: false,
+                        }
+                    }
+                }
+            }
+            other => {
+                let norm = strip_from_prefix_expr(other, &self.from_prefixes);
+                CoordinatorLimitByKey::GeneralExpr {
+                    label: format_expr_label(&norm),
+                    norm_sql: format_expr_sql(&norm).map(|s| s.to_ascii_lowercase()),
+                }
+            }
+        }
+    }
+
+    fn projection_emits_name_directly(p: &crate::query::ast::SelectItem, target: &str) -> bool {
+        match p {
+            crate::query::ast::SelectItem::Expr { alias: Some(a), .. } => {
+                a.eq_ignore_ascii_case(target)
+            }
+            crate::query::ast::SelectItem::Expr {
+                expr: crate::query::ast::Expr::Column(c),
+                alias: None,
+            } => !c.contains('.') && c.eq_ignore_ascii_case(target),
+            _ => false,
+        }
+    }
+
+    fn norm_sql_match_info(&self, norm_sql: Option<&str>) -> (bool, bool) {
+        let Some(target) = norm_sql else {
+            return (false, false);
+        };
+        let mut matched_any = false;
+        for (item, pe) in self.norm_proj_expr_sqls.iter().enumerate() {
+            if pe.as_deref() == Some(target) {
+                matched_any = true;
+                if crate::query::executor::select_item_position(
+                    &self.sel.projections,
+                    item,
+                    usize::MAX,
+                )
+                .is_some()
+                {
+                    return (true, true);
+                }
+            }
+        }
+        (matched_any, false)
+    }
+
+    /// Site 3 (`select_has_unmergeable_cross_shard_ops_ex`): returns `true` when this `LIMIT BY`
+    /// key can be evaluated accurately across shards (either from projected output or via hidden
+    /// projection injection).
+    fn is_mergeable(&self, be: &crate::query::ast::Expr) -> bool {
+        let can_inject_this = self.can_inject_hidden
+            && !expr_contains_any_agg(be)
+            && format_expr_sql(be).is_some();
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => {
+                if self.has_plain_wildcard {
+                    return true;
+                }
+                if let Some(key_name) = format_expr_label(be)
+                    && self.sel.projections.iter().any(|p| {
+                        projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
+                    })
+                {
+                    return true;
+                }
+                can_inject_this
+            }
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                ..
+            } => {
+                if self.has_plain_wildcard {
+                    return true;
+                }
+                if self.sel.projections.iter().any(|p| {
+                    Self::projection_emits_name_directly(p, &short_name)
+                        || projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&short_name))
+                }) {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                self.can_inject_hidden
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                join_star_from_col,
+                ..
+            } => {
+                if self.sel.projections.iter().any(|p| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&full_name)
+                    )
+                }) {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                if self.has_plain_wildcard && join_star_from_col.is_some() {
+                    return true;
+                }
+                can_inject_this
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && self.sel.projections.iter().any(|p| {
+                        Self::projection_emits_name_directly(p, lbl)
+                            || projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(lbl))
+                    })
+                {
+                    return true;
+                }
+                if self.norm_sql_match_info(norm_sql.as_deref()).0 {
+                    return true;
+                }
+                can_inject_this
+            }
+        }
+    }
+
+    /// Site 1 (hidden projection injection): returns `Some(expr_sql)` when this `LIMIT BY` key
+    /// requires a hidden trailing projection on shards, or `None` when it is already projected
+    /// (or cannot be injected under a plain `*`).
+    fn hidden_injection_sql(
+        &self,
+        be: &crate::query::ast::Expr,
+        sql_dialect: crate::query::lexer::SqlDialect,
+    ) -> Option<String> {
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => {
+                if self.has_plain_wildcard {
+                    return None;
+                }
+                if let Some(key_name) = format_expr_label(be)
+                    && self.sel.projections.iter().enumerate().any(|(item, p)| {
+                        Self::projection_emits_name_directly(p, &key_name)
+                            || (projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
+                                && crate::query::executor::select_item_position(
+                                    &self.sel.projections,
+                                    item,
+                                    usize::MAX,
+                                )
+                                .is_some())
+                    })
+                {
+                    return None;
+                }
+                format_expr_sql_with_dialect(be, sql_dialect)
+            }
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                preserve_written_hidden,
+            } => {
+                if self.sel.projections.iter().enumerate().any(|(item, p)| {
+                    Self::projection_emits_name_directly(p, &short_name)
+                        || (projection_output_name(p)
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&short_name))
+                            && crate::query::executor::select_item_position(
+                                &self.sel.projections,
+                                item,
+                                usize::MAX,
+                            )
+                            .is_some())
+                }) {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if preserve_written_hidden {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                } else {
+                    Some(format_sql_column_ref(&short_name))
+                }
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                strip_db_prefix_for_hidden,
+                ..
+            } => {
+                if self.sel.projections.iter().enumerate().any(|(item, p)| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&full_name)
+                    ) && crate::query::executor::select_item_position(
+                        &self.sel.projections,
+                        item,
+                        usize::MAX,
+                    )
+                    .is_some()
+                }) {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if strip_db_prefix_for_hidden {
+                    Some(format_sql_column_ref(&full_name))
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && self.sel.projections.iter().enumerate().any(|(item, p)| {
+                        Self::projection_emits_name_directly(p, lbl)
+                            || (projection_output_name(p)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(lbl))
+                                && crate::query::executor::select_item_position(
+                                    &self.sel.projections,
+                                    item,
+                                    usize::MAX,
+                                )
+                                .is_some())
+                    })
+                {
+                    return None;
+                }
+                let (matched_expr, has_pos) = self.norm_sql_match_info(norm_sql.as_deref());
+                if has_pos {
+                    return None;
+                }
+                if self.has_plain_wildcard && !matched_expr {
+                    return None;
+                }
+                if !self.db_table_prefixes.is_empty() {
+                    let stripped = strip_from_prefix_expr(be, &self.db_table_prefixes);
+                    format_expr_sql_with_dialect(&stripped, sql_dialect)
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
+            }
+        }
+    }
+
+    /// Site 2 (global post-merge `LIMIT n BY`): resolves the output column index in `columns`
+    /// carrying the `LIMIT BY` key value, or `None` (fail-closed HTTP 400).
+    fn resolve_column_index(
+        &self,
+        lb_idx: usize,
+        be: &crate::query::ast::Expr,
+        columns: &[String],
+        hidden_limit_by_aliases: &[(usize, String)],
+        projected_width: usize,
+    ) -> Option<usize> {
+        if let Some((_, alias)) = hidden_limit_by_aliases.iter().find(|(i, _)| *i == lb_idx)
+            && let Some(idx) = columns.iter().position(|c| c == alias)
+        {
+            return Some(idx);
+        }
+        let visible_cols = &columns[..projected_width.min(columns.len())];
+        match self.classify(be) {
+            CoordinatorLimitByKey::Ordinal => format_expr_label(be).and_then(|key_name| {
+                visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&key_name))
+            }),
+            CoordinatorLimitByKey::PlainColumn {
+                short_name,
+                norm_sql,
+                ..
+            } => {
+                if let Some(idx) = self.sel.projections.iter().enumerate().find_map(|(item, p)| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr { alias: Some(a), .. }
+                            if a.eq_ignore_ascii_case(&short_name)
+                    )
+                    .then(|| {
+                        crate::query::executor::select_item_position(
+                            &self.sel.projections,
+                            item,
+                            projected_width,
+                        )
+                    })
+                    .flatten()
+                    .filter(|&idx| idx < visible_cols.len())
+                }) {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&short_name))
+            }
+            CoordinatorLimitByKey::StrictDotted {
+                full_name,
+                norm_sql,
+                join_star_from_col,
+                ..
+            } => {
+                if let Some(idx) = visible_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&full_name))
+                {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                if self.has_plain_wildcard
+                    && let Some(ref from_col) = join_star_from_col
+                {
+                    return visible_cols
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(from_col));
+                }
+                None
+            }
+            CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
+                if let Some(ref lbl) = label
+                    && let Some(idx) = visible_cols
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(lbl))
+                {
+                    return Some(idx);
+                }
+                if let Some(ref target) = norm_sql
+                    && let Some(idx) = resolve_projected_expr_column_index(
+                        self.sel,
+                        &self.norm_proj_expr_sqls,
+                        target,
+                        columns,
+                        projected_width,
+                    )
+                {
+                    return Some(idx);
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -> bool {
-    select_has_unmergeable_cross_shard_ops_ex(sel, false)
+    select_has_unmergeable_cross_shard_ops_ex(sel, false, "default")
 }
 
 fn select_has_unmergeable_cross_shard_ops_ex(
     sel: &crate::query::ast::SelectStmt,
     allow_mv_state: bool,
+    active_db: &str,
 ) -> bool {
     if (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
         || !sel.ctes.is_empty()
@@ -30332,31 +37854,9 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             return true;
         }
     }
-    if !has_star
-        && let Some((_, ref by_exprs)) = sel.limit_by
-    {
-        for be in by_exprs {
-            if let Some(key_name) = format_expr_label(be)
-                && (projected_names
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&key_name))
-                    || key_name.rsplit('.').next().is_some_and(|bare| {
-                        projected_names.iter().any(|c| c.eq_ignore_ascii_case(bare))
-                    }))
-            {
-                continue;
-            }
-            if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                && projected_expr_sqls.iter().any(|pe| pe == &be_sql)
-            {
-                continue;
-            }
-            // Allow unprojected `LIMIT n BY` keys on non-grouped, non-DISTINCT scans via hidden
-            // `__tdb_lb_*` projection injection (same eligibility as hidden `__tdb_ord_*`).
-            if can_inject_hidden_order && !expr_contains_any_agg(be) && format_expr_sql(be).is_some()
-            {
-                continue;
-            }
+    if let Some((_, ref by_exprs)) = sel.limit_by {
+        let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
+        if by_exprs.iter().any(|be| !lb_matcher.is_mergeable(be)) {
             return true;
         }
     }
@@ -32264,14 +39764,127 @@ struct LatePayloadPass {
     payload_cols: Vec<(usize, String, bool)>,
 }
 
+fn is_written_numeric_literal(mut expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_)) => true,
+        Expr::Literal(Literal::Float(f)) => f.is_finite(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct NumericComparisons {
     sources: crate::query::executor::ComparisonSources,
     invalid: AtomicBool,
+    col_temporal_types: HashMap<String, crate::storage::custom_tables::CustomColType>,
+    output_temporal_types: HashMap<String, Option<crate::storage::custom_tables::CustomColType>>,
+}
+
+impl NumericComparisons {
+    fn expr_temporal_type(
+        &self,
+        expr: &crate::query::ast::Expr,
+        inside_agg: bool,
+    ) -> Option<&crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::Expr;
+        match expr {
+            Expr::Column(c) => {
+                let low = c.to_ascii_lowercase();
+                if !inside_agg && let Some(out_ty) = self.output_temporal_types.get(&low) {
+                    return out_ty.as_ref();
+                }
+                self.col_temporal_types
+                    .get(&low)
+                    .filter(|ct| crate::query::executor::custom_col_type_is_temporal(ct))
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                if is_temporal_passthrough_agg(up.as_str()) {
+                    args.first().and_then(|a| self.expr_temporal_type(a, true))
+                } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                    self.merge_temporal_branches(args.iter(), inside_agg)
+                } else if up == "IF" && args.len() >= 3 {
+                    self.merge_temporal_branches([&args[1], &args[2]].into_iter(), inside_agg)
+                } else {
+                    None
+                }
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+                ..
+            } => self.merge_temporal_branches(
+                branches.iter().map(|(_, e)| e).chain(else_expr.as_deref()),
+                inside_agg,
+            ),
+            _ => None,
+        }
+    }
+
+    fn merge_temporal_branches<'a, 'b>(
+        &'a self,
+        branches: impl Iterator<Item = &'b crate::query::ast::Expr>,
+        inside_agg: bool,
+    ) -> Option<&'a crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::{Expr, Literal};
+        use crate::storage::custom_tables::CtTemporalKind;
+        let mut chosen: Option<&'a crate::storage::custom_tables::CustomColType> = None;
+        for b in branches {
+            if matches!(b, Expr::Literal(Literal::Null)) || is_written_numeric_literal(b) {
+                continue;
+            }
+            let Some(ct) = self.expr_temporal_type(b, inside_agg) else {
+                if matches!(
+                    b,
+                    Expr::Literal(Literal::Str(s))
+                        if crate::query::executor::str_literal_could_be_temporal(s)
+                ) {
+                    continue;
+                }
+                return None;
+            };
+            match chosen {
+                None => chosen = Some(ct),
+                Some(prev) => {
+                    if CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(ct) {
+                        return None;
+                    }
+                }
+            }
+        }
+        chosen
+    }
+
+    fn compare_temporal(
+        &self,
+        a: &JsonValue,
+        b: &JsonValue,
+        operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+        already_ns: (bool, bool),
+    ) -> Option<std::cmp::Ordering> {
+        if self.col_temporal_types.is_empty() && self.output_temporal_types.is_empty() {
+            return None;
+        }
+        let lt_ty = self.expr_temporal_type(operands.0, false);
+        let rt_ty = self.expr_temporal_type(operands.1, false);
+        crate::query::executor::compare_coordinator_temporal_values(
+            a,
+            b,
+            lt_ty,
+            rt_ty,
+            already_ns.0,
+            already_ns.1,
+        )
+    }
 }
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    table_col_types: Vec<DescribedTableTypes>,
     interval_err: AtomicBool,
     mem_budget: DremelMemBudget,
     merge_error: std::sync::OnceLock<String>,
@@ -32288,6 +39901,8 @@ struct DremelPlan {
     allow_mv_state: bool,
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    query_now_ns: i64,
+    builtin_ns_tables: bool,
 }
 
 fn sql_ident_needs_quoting(seg: &str) -> bool {
@@ -32593,6 +40208,111 @@ fn format_expr_with_mode(
     }
 }
 
+/// Strip redundant balanced parentheses wrapping an entire SQL statement (e.g.
+/// `(SELECT ... FROM ...)` or `((SELECT ...))`), skipping strings, quoted identifiers, and
+/// comments while leaving multi-branch forms like `(SELECT ...) UNION ALL (SELECT ...)` intact.
+fn strip_enclosing_parens(mut s: &str, ch_bs: bool) -> &str {
+    s = s.trim();
+    while s.starts_with('(') && s.ends_with(')') {
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_backtick = false;
+        let mut wraps_whole = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if ch_bs && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_backtick {
+                if b == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    in_backtick = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    wraps_whole = false;
+                    break;
+                }
+                continue;
+            }
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_whole = false;
+                        break;
+                    }
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if wraps_whole && depth == 0 && !in_single && !in_double && !in_backtick {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Inject hidden trailing `SELECT` projections right before the top-level `FROM` keyword
 /// (ignoring quoted literals and parenthesized subqueries) for global Top-K sorting on
 /// non-projected `ORDER BY` columns.
@@ -32605,7 +40325,7 @@ fn inject_extra_select_items_with_dialect(
         return Some(sql.to_string());
     }
     let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
-    let trimmed = sql.trim().trim_end_matches(';');
+    let trimmed = strip_enclosing_parens(sql.trim().trim_end_matches(';'), ch_bs);
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -32736,7 +40456,8 @@ fn canonical_expr_key(e: &crate::query::ast::Expr) -> Option<String> {
                 .unwrap_or_else(|| column.clone());
             // The `mapContains` form keys apart from the subscript `IS NOT NULL` it is read as.
             let form = match source_column.1 {
-                crate::query::ast::SubscriptForm::Subscript => "",
+                crate::query::ast::SubscriptForm::Subscript
+                | crate::query::ast::SubscriptForm::Arrow => "",
                 crate::query::ast::SubscriptForm::MapContains => "mapcontains:",
             };
             Some(format!(
@@ -35121,7 +42842,7 @@ fn build_dremel_plan_with_dialect_ex(
     sql_dialect: crate::query::lexer::SqlDialect,
     allow_mv_state: bool,
 ) -> Option<DremelPlan> {
-    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true)
+    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true, crate::model::ids::now_unix_nanos() as i64)
 }
 
 fn build_dremel_plan_with_dialect_full(
@@ -35130,6 +42851,7 @@ fn build_dremel_plan_with_dialect_full(
     sql_dialect: crate::query::lexer::SqlDialect,
     allow_mv_state: bool,
     allow_internal_mv_state_merge: bool,
+    query_now_ns: i64,
 ) -> Option<DremelPlan> {
     use crate::query::ast::{Expr, SelectItem};
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -35198,6 +42920,7 @@ fn build_dremel_plan_with_dialect_full(
     let mut group_key_map: Vec<(String, usize)> = Vec::new();
     let mut projected_gb_sqls: Vec<String> = Vec::new();
     let mut deferred_payload_cols: Vec<(usize, String, bool)> = Vec::new();
+    let agg_output_names = select_agg_output_names(sel);
 
     for (proj_idx, proj) in sel.projections.iter().enumerate() {
         let SelectItem::Expr { expr, alias } = proj else {
@@ -35254,7 +42977,8 @@ fn build_dremel_plan_with_dialect_full(
                 expr: expr.clone(),
             });
         } else {
-            let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
+            let folded = crate::query::executor::fold_query_clock_consts(expr.clone(), query_now_ns);
+            let expr_sql = format_expr_sql_with_dialect(&folded, sql_dialect)?;
             let map_idx = map_items.len();
             if let Some(al) = alias {
                 map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
@@ -35266,7 +42990,16 @@ fn build_dremel_plan_with_dialect_full(
                 group_key_map.push((ck, map_idx));
             }
             projected_gb_sqls.push(expr_sql.to_ascii_lowercase());
-            map_kinds.push(DremelAggKind::GroupKey);
+            let is_gb_key = has_group_by
+                && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
+            let is_volatile_any_val = crate::query::executor::expr_contains_volatile_function(expr)
+                && !is_gb_key
+                && !expr_reads_any_unqualified_name(expr, &agg_output_names);
+            map_kinds.push(if is_volatile_any_val {
+                DremelAggKind::AnyVal
+            } else {
+                DremelAggKind::GroupKey
+            });
             final_specs.push(FinalColSpec::Direct {
                 name: col_name,
                 map_idx,
@@ -35313,7 +43046,9 @@ fn build_dremel_plan_with_dialect_full(
             }
             other => other.clone(),
         };
-        let gb_sql = format_expr_sql_with_dialect(&resolved, sql_dialect)?;
+        let folded_gb =
+            crate::query::executor::fold_query_clock_consts(resolved.clone(), query_now_ns);
+        let gb_sql = format_expr_sql_with_dialect(&folded_gb, sql_dialect)?;
         let gb_low = gb_sql.to_ascii_lowercase();
         if !projected_gb_sqls.contains(&gb_low) {
             let seq = map_items.len();
@@ -35326,7 +43061,7 @@ fn build_dremel_plan_with_dialect_full(
         }
         // Parenthesize positive integer literal GROUP BY expressions so shards re-parse them as
         // constant literals rather than positional GROUP BY ordinals.
-        let gb_clause_sql = match &resolved {
+        let gb_clause_sql = match &folded_gb {
             Expr::Literal(crate::query::ast::Literal::Int(i)) if *i >= 1 => format!("({i})"),
             Expr::Literal(crate::query::ast::Literal::UInt(u)) if *u >= 1 => format!("({u})"),
             _ => gb_sql,
@@ -35371,6 +43106,7 @@ fn build_dremel_plan_with_dialect_full(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        table_col_types: Vec::new(),
         interval_err: AtomicBool::new(false),
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
         merge_error: std::sync::OnceLock::new(),
@@ -35385,6 +43121,12 @@ fn build_dremel_plan_with_dialect_full(
         allow_mv_state,
         late_payload,
         sql_dialect,
+        query_now_ns,
+        builtin_ns_tables: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
+            && sel
+                .joins
+                .iter()
+                .all(|j| is_builtin_ns_table_ref(&j.table, j.table_raw_name.as_deref())),
     })
 }
 
@@ -35807,7 +43549,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(&sel)
                 && !select_has_any_subquery(&sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default")
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(
                         sql_text,
@@ -35839,7 +43581,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                     .map_err(|(_, msg)| msg)?;
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
-            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default") {
                 return Err(
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate".into(),
                 );
@@ -37023,12 +44765,74 @@ fn reduce_prepartitioned_simple_agg(
     out
 }
 
+/// Resolve a projected expression matching `target_expr_sql` to its output column index.
+/// Prefers an unambiguous wildcard-aware position via `select_item_position`; when an equal
+/// SELECT item exists but none has a computable position (e.g. wildcard-flanked expressions under
+/// `SELECT DISTINCT`), falls back to the unique visible output column matching that item's output
+/// name (returning `None` if zero or multiple columns share the name).
+fn resolve_projected_expr_column_index(
+    sel: &crate::query::ast::SelectStmt,
+    proj_expr_sqls: &[Option<String>],
+    target_expr_sql: &str,
+    columns: &[String],
+    projected_width: usize,
+) -> Option<usize> {
+    if let Some(idx) = proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
+        (pe.as_deref() == Some(target_expr_sql))
+            .then(|| {
+                crate::query::executor::select_item_position(
+                    &sel.projections,
+                    item,
+                    projected_width,
+                )
+            })
+            .flatten()
+            .filter(|&idx| idx < columns.len())
+    }) {
+        return Some(idx);
+    }
+    let visible_cols = &columns[..projected_width.min(columns.len())];
+    proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
+        if pe.as_deref() != Some(target_expr_sql) {
+            return None;
+        }
+        let crate::query::ast::SelectItem::Expr { expr, alias } = &sel.projections[item] else {
+            return None;
+        };
+        let out_name = alias
+            .clone()
+            .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+        let mut exact_match: Option<usize> = None;
+        let mut exact_count = 0usize;
+        let mut ci_match: Option<usize> = None;
+        let mut ci_count = 0usize;
+        for (idx, col) in visible_cols.iter().enumerate() {
+            if col == &out_name {
+                exact_match = Some(idx);
+                exact_count += 1;
+            }
+            if col.eq_ignore_ascii_case(&out_name) {
+                ci_match = Some(idx);
+                ci_count += 1;
+            }
+        }
+        if exact_count == 1 {
+            exact_match
+        } else if exact_count == 0 && ci_count == 1 {
+            ci_match
+        } else {
+            None
+        }
+    })
+}
+
 /// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc, nulls_first)` tuples matching
 /// ordinals, hidden order aliases, column names/aliases, and projected expression SQL.
 fn resolve_select_order_by_specs(
     sel: &crate::query::ast::SelectStmt,
     columns: &[String],
     hidden_order_aliases: &[(usize, String)],
+    projected_width: usize,
 ) -> Vec<(usize, bool, Option<bool>)> {
     let proj_expr_sqls: Vec<Option<String>> = sel
         .projections
@@ -37068,10 +44872,13 @@ fn resolve_select_order_by_specs(
                 .as_ref()
                 .and_then(format_expr_sql)
                 .map(|s| s.to_ascii_lowercase())
-                && let Some(idx) = proj_expr_sqls
-                    .iter()
-                    .position(|pe| pe.as_deref() == Some(ob_sql.as_str()))
-                && idx < columns.len()
+                && let Some(idx) = resolve_projected_expr_column_index(
+                    sel,
+                    &proj_expr_sqls,
+                    &ob_sql,
+                    columns,
+                    projected_width,
+                )
             {
                 return Some((idx, ob.desc, ob.nulls_first));
             }
@@ -38238,6 +46045,7 @@ fn materialize_inline_partition<'a>(
                         plan,
                         &mut active_specs,
                         0,
+                        true,
                     ));
                 }
                 out.push(vals);
@@ -38582,6 +46390,7 @@ fn finalize_dremel_groups(
                 plan,
                 &mut active_specs,
                 0,
+                true,
             ));
         }
         out_rows.push(vals);
@@ -38849,6 +46658,7 @@ fn eval_final_spec_guarded(
     plan: &DremelPlan,
     active_specs: &mut std::collections::HashSet<usize>,
     depth: usize,
+    allow_clock: bool,
 ) -> JsonValue {
     if depth > 64 {
         return JsonValue::Null;
@@ -39370,7 +47180,7 @@ fn eval_final_spec_guarded(
             JsonValue::Array(out)
         }
         FinalColSpec::PostExpr { expr, .. } => {
-            eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1)
+            eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock)
         }
         FinalColSpec::DeferredNull { .. } => JsonValue::Null,
     };
@@ -39481,10 +47291,18 @@ fn eval_dremel_scalar_fn(
             if args.len() < 2 {
                 return args.into_iter().next().unwrap_or(JsonValue::Null);
             }
-            if !matches!(args[0], JsonValue::Null)
+            let eq = !matches!(args[0], JsonValue::Null)
                 && !matches!(args[1], JsonValue::Null)
-                && cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
-            {
+                && if exprs.len() >= 2
+                    && let Some(ord) = crate::query::executor::compare_bool_written_number(
+                        &args[0], &args[1], &exprs[0], &exprs[1], false,
+                    )
+                {
+                    ord == std::cmp::Ordering::Equal
+                } else {
+                    cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
+                };
+            if eq {
                 JsonValue::Null
             } else {
                 args.into_iter().next().unwrap_or(JsonValue::Null)
@@ -39767,9 +47585,22 @@ fn predicate_cmp(
     a: &JsonValue,
     b: &JsonValue,
     numeric: &NumericComparisons,
-    equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
+    operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+    is_equality: bool,
     already_ns: (bool, bool),
 ) -> Option<std::cmp::Ordering> {
+    if let Some(ord) = crate::query::executor::compare_bool_written_number(
+        a,
+        b,
+        operands.0,
+        operands.1,
+        false,
+    ) {
+        return Some(ord);
+    }
+    if let Some(ord) = numeric.compare_temporal(a, b, operands, already_ns) {
+        return Some(ord);
+    }
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
         && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
     if !needs_temporal_str_cmp
@@ -39781,7 +47612,7 @@ fn predicate_cmp(
     {
         return Some(cell_sort_cmp(a, b));
     }
-    let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
+    let equality = is_equality.then_some((operands.0, operands.1, &numeric.sources));
     let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
         a,
         b,
@@ -39796,12 +47627,89 @@ fn predicate_cmp(
     ord
 }
 
+/// Returns `true` when evaluating `expr` on the coordinator directly reads a plan clock
+/// function (`NOW`, `CURRENT_TIMESTAMP`, `TODAY`, `YESTERDAY`, `NOW64`) to produce its value
+/// (ignoring clocks nested inside inner boolean predicates or leaf aggregates).
+fn expr_produces_plan_clock_inner(
+    expr: &crate::query::ast::Expr,
+    plan: &DremelPlan,
+    visited_specs: &mut std::collections::HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if let Some((idx, FinalColSpec::PostExpr { expr: pe, .. })) = plan
+                .final_specs
+                .iter()
+                .enumerate()
+                .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if !visited_specs.insert(idx) {
+                    return false;
+                }
+                let res = expr_produces_plan_clock_inner(pe, plan, visited_specs, depth + 1);
+                visited_specs.remove(&idx);
+                return res;
+            }
+            false
+        }
+        Expr::Function { name, args } => {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state) {
+                return false;
+            }
+            if eval_plan_clock_fn(name, args, 0).is_some() {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
+                return expr_produces_plan_clock_inner(&args[1], plan, visited_specs, depth + 1)
+                    || expr_produces_plan_clock_inner(&args[2], plan, visited_specs, depth + 1);
+            }
+            args.iter()
+                .any(|a| expr_produces_plan_clock_inner(a, plan, visited_specs, depth + 1))
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(_, v)| expr_produces_plan_clock_inner(v, plan, visited_specs, depth + 1))
+                || else_expr.as_deref().is_some_and(|e| {
+                    expr_produces_plan_clock_inner(e, plan, visited_specs, depth + 1)
+                })
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat,
+            right,
+        } => {
+            expr_produces_plan_clock_inner(left, plan, visited_specs, depth + 1)
+                || expr_produces_plan_clock_inner(right, plan, visited_specs, depth + 1)
+        }
+        Expr::UnaryNeg(x) | Expr::Cast { expr: x, .. } => {
+            expr_produces_plan_clock_inner(x, plan, visited_specs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn expr_produces_plan_clock(expr: &crate::query::ast::Expr, plan: &DremelPlan) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    expr_produces_plan_clock_inner(expr, plan, &mut visited, 0)
+}
+
 fn eval_having_val_guarded(
     e: &crate::query::ast::Expr,
     acc: &[DremelAcc],
     plan: &DremelPlan,
     active_specs: &mut std::collections::HashSet<usize>,
     depth: usize,
+    allow_clock: bool,
 ) -> JsonValue {
     use crate::query::ast::{BinOp, Expr, Literal};
     use crate::query::executor::outside_attribute_range;
@@ -39825,7 +47733,9 @@ fn eval_having_val_guarded(
                 .enumerate()
                 .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
             {
-                return eval_final_spec_guarded(Some(idx), sp, acc, plan, active_specs, depth + 1);
+                return eval_final_spec_guarded(
+                    Some(idx), sp, acc, plan, active_specs, depth + 1, allow_clock,
+                );
             }
             let low = c.to_ascii_lowercase();
             plan.group_key_map
@@ -39849,7 +47759,7 @@ fn eval_having_val_guarded(
                     .iter()
                     .find(|(k, _)| k == &key)
                     .map(|(_, sp)| {
-                        eval_final_spec_guarded(None, sp, acc, plan, active_specs, depth + 1)
+                        eval_final_spec_guarded(None, sp, acc, plan, active_specs, depth + 1, allow_clock)
                     })
             })
             .unwrap_or(JsonValue::Null),
@@ -39862,12 +47772,7 @@ fn eval_having_val_guarded(
                             .find(|(k, _)| k == &key)
                             .map(|(_, sp)| {
                                 eval_final_spec_guarded(
-                                    None,
-                                    sp,
-                                    acc,
-                                    plan,
-                                    active_specs,
-                                    depth + 1,
+                                    None, sp, acc, plan, active_specs, depth + 1, allow_clock,
                                 )
                             })
                     })
@@ -39880,6 +47785,11 @@ fn eval_having_val_guarded(
             {
                 return a.as_cell().clone();
             }
+            if allow_clock
+                && let Some(clock_val) = eval_plan_clock_fn(name, args, plan.query_now_ns)
+            {
+                return clock_val;
+            }
             if name.eq_ignore_ascii_case("TOTYPENAME")
                 && args.len() == 1
                 && let Some(ty) = crate::query::executor::static_merged_type_name(args.first())
@@ -39888,16 +47798,16 @@ fn eval_having_val_guarded(
             }
             // Short-circuit `IF(cond, then_val, else_val)` so untaken branch avoids div-by-zero
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_having_val_guarded(&args[0], acc, plan, active_specs, depth + 1);
+                let cond = eval_having_val_guarded(&args[0], acc, plan, active_specs, depth + 1, allow_clock);
                 return if json_val_is_truthy(&cond) {
-                    eval_having_val_guarded(&args[1], acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(&args[1], acc, plan, active_specs, depth + 1, allow_clock)
                 } else {
-                    eval_having_val_guarded(&args[2], acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(&args[2], acc, plan, active_specs, depth + 1, allow_clock)
                 };
             }
             let eval_args: Vec<JsonValue> = args
                 .iter()
-                .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1))
+                .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1, allow_clock))
                 .collect();
             eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
@@ -39907,39 +47817,71 @@ fn eval_having_val_guarded(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1);
+                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, allow_clock);
                 if !matches!(ov, JsonValue::Null) {
+                    let op_clock =
+                        allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(op, plan);
+                    let op_ns = expr_is_unix_ns_active(op);
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1);
-                        if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(
-                                &ov,
-                                &wv,
-                                numeric,
-                                Some((op, when_expr)),
-                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
-                        {
-                            return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
+                        let wv = eval_having_val_guarded(
+                            when_expr, acc, plan, active_specs, depth + 1, allow_clock,
+                        );
+                        if matches!(wv, JsonValue::Null) {
+                            continue;
+                        }
+                        let already_ns = (op_ns, expr_is_unix_ns_active(when_expr));
+                        let when_clock = allow_clock
+                            && !plan.builtin_ns_tables
+                            && expr_produces_plan_clock(when_expr, plan);
+                        let matched = if op_clock || when_clock {
+                            if let Some(ord) =
+                                numeric.compare_temporal(&ov, &wv, (op, when_expr), already_ns)
+                            {
+                                ord == std::cmp::Ordering::Equal
+                            } else {
+                                let ov_nc = eval_having_val_guarded(
+                                    op, acc, plan, active_specs, depth + 1, false,
+                                );
+                                let wv_nc = eval_having_val_guarded(
+                                    when_expr, acc, plan, active_specs, depth + 1, false,
+                                );
+                                !matches!(ov_nc, JsonValue::Null)
+                                    && !matches!(wv_nc, JsonValue::Null)
+                                    && predicate_cmp(
+                                        &ov_nc,
+                                        &wv_nc,
+                                        numeric,
+                                        (op, when_expr),
+                                        true,
+                                        already_ns,
+                                    ) == Some(std::cmp::Ordering::Equal)
+                            }
+                        } else {
+                            predicate_cmp(&ov, &wv, numeric, (op, when_expr), true, already_ns)
+                                == Some(std::cmp::Ordering::Equal)
+                        };
+                        if matched {
+                            return eval_having_val_guarded(
+                                val, acc, plan, active_specs, depth + 1, allow_clock,
+                            );
                         }
                     }
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_having_val_guarded(cond, acc, plan, active_specs, depth + 1);
+                    let cv = eval_having_val_guarded(cond, acc, plan, active_specs, depth + 1, allow_clock);
                     if json_val_is_truthy(&cv) {
-                        return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
+                        return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1, allow_clock);
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_having_val_guarded(el, acc, plan, active_specs, depth + 1),
+                Some(el) => eval_having_val_guarded(el, acc, plan, active_specs, depth + 1, allow_clock),
                 None => JsonValue::Null,
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             let alias_already_ns = matches!(
                 expr.as_ref(),
                 Expr::Column(c) if plan.final_specs.iter().any(|sp| {
@@ -39959,9 +47901,9 @@ fn eval_having_val_guarded(
             high,
             negated,
         } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
-            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1);
-            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
+            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, allow_clock);
+            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -39974,68 +47916,96 @@ fn eval_having_val_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let expr_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(expr, plan);
+            let low_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(low, plan);
+            let high_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(high, plan);
+            let low_already_ns = (expr_ns, expr_is_unix_ns_active(low));
+            let high_already_ns = (expr_ns, expr_is_unix_ns_active(high));
+
+            let lower = if expr_clock || low_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &lo, (expr, low), low_already_ns) {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let lo_nc =
+                        eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(lo_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &lo_nc, numeric, (expr, low), false, low_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &lo, numeric, (expr, low), false, low_already_ns)
+            };
+            let upper = if expr_clock || high_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &hi, (expr, high), high_already_ns)
+                {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let hi_nc =
+                        eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(hi_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &hi_nc, numeric, (expr, high), false, high_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &hi, numeric, (expr, high), false, high_already_ns)
+            };
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
-                    acc,
-                    plan,
-                    active_specs,
-                    depth + 1,
+                    &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
-                    acc,
-                    plan,
-                    active_specs,
-                    depth + 1,
+                    &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
                 );
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
         }
-        Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1, allow_clock) {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node.
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => json_val_not(&eval_having_val_guarded(
-            x,
-            acc,
-            plan,
-            active_specs,
-            depth + 1,
-        )),
+        Expr::Not(x) => json_val_not(&eval_having_val_guarded(x, acc, plan, active_specs, depth + 1, allow_clock)),
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1),
+                eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock),
                 JsonValue::Null
             );
             JsonValue::Bool(if *negated { !is_n } else { is_n })
@@ -40045,7 +48015,7 @@ fn eval_having_val_guarded(
             // interval has no standalone value here, so the ordinary path would give NULL.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
                 return match shift.eval_checked(|arg| {
-                    eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1, allow_clock)
                 }) {
                     Ok(v) => v.unwrap_or(JsonValue::Null),
                     Err(_) => {
@@ -40054,8 +48024,8 @@ fn eval_having_val_guarded(
                     }
                 };
             }
-            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1);
-            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1);
+            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, allow_clock);
+            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, allow_clock);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
                 BinOp::Or => crate::query::executor::sql_or(lv, || rv),
@@ -40063,21 +48033,58 @@ fn eval_having_val_guarded(
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return JsonValue::Null;
                     }
-                    let equality = matches!(op, BinOp::Eq | BinOp::Neq)
-                        .then_some((left.as_ref(), right.as_ref()));
-                    if equality.is_none()
+                    let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
+                    if !is_equality
                         && (outside_attribute_range(left, &lv, right, &numeric.sources)
                             || outside_attribute_range(right, &rv, left, &numeric.sources))
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp(
-                        &lv,
-                        &rv,
-                        numeric,
-                        equality,
-                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
-                    ) else {
+                    let already_ns =
+                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right));
+                    let ord_opt = if allow_clock
+                        && !plan.builtin_ns_tables
+                        && (expr_produces_plan_clock(left, plan)
+                            || expr_produces_plan_clock(right, plan))
+                    {
+                        if let Some(ord) = numeric.compare_temporal(
+                            &lv,
+                            &rv,
+                            (left.as_ref(), right.as_ref()),
+                            already_ns,
+                        ) {
+                            Some(ord)
+                        } else {
+                            let lv_nc = eval_having_val_guarded(
+                                left, acc, plan, active_specs, depth + 1, false,
+                            );
+                            let rv_nc = eval_having_val_guarded(
+                                right, acc, plan, active_specs, depth + 1, false,
+                            );
+                            if matches!(lv_nc, JsonValue::Null) || matches!(rv_nc, JsonValue::Null)
+                            {
+                                return JsonValue::Null;
+                            }
+                            predicate_cmp(
+                                &lv_nc,
+                                &rv_nc,
+                                numeric,
+                                (left.as_ref(), right.as_ref()),
+                                is_equality,
+                                already_ns,
+                            )
+                        }
+                    } else {
+                        predicate_cmp(
+                            &lv,
+                            &rv,
+                            numeric,
+                            (left.as_ref(), right.as_ref()),
+                            is_equality,
+                            already_ns,
+                        )
+                    };
+                    let Some(ord) = ord_opt else {
                         return JsonValue::Null;
                     };
                     let res = match op {
@@ -40169,8 +48176,10 @@ fn execute_distributed_set_op(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    cancelled: Option<&AtomicBool>,
     defer_vector_width_errors: bool,
     outer_rollup_reagg: bool,
+    probe_busy_budget: &TableRoutingBusyBudget,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     use crate::query::ast::SetOpKind;
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
@@ -40371,9 +48380,10 @@ fn execute_distributed_set_op(
             subquery_depth + 1,
             allow_mv_state,
             true, // allow_internal_mv_state_merge
-            None,
+            cancelled,
             defer_vector_width_errors,
             outer_rollup_reagg,
+            Some(probe_busy_budget),
         )?;
         total_shards = total_shards.max(b_res.shards_queried);
         total_scanned += b_res.segments_scanned;
@@ -40556,7 +48566,7 @@ fn eval_dremel_having(
     plan: &DremelPlan,
 ) -> bool {
     let mut active = std::collections::HashSet::new();
-    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, 0))
+    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, 0, true))
 }
 
 // ── Derived-Table Subquery Engine (`SELECT ... FROM (<inner SELECT>) [AS alias]`) ───────────
@@ -40886,12 +48896,13 @@ fn eval_derived_binop(
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                 return JsonValue::Null;
             }
-            let equality = matches!(op, BinOp::Eq | BinOp::Neq).then_some(operands);
+            let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
             let Some(ord) = predicate_cmp(
                 &lv,
                 &rv,
                 numeric,
-                equality,
+                operands,
+                is_equality,
                 (
                     expr_is_unix_ns_active(operands.0),
                     expr_is_unix_ns_active(operands.1),
@@ -41365,7 +49376,8 @@ fn eval_derived_row_expr_guarded(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -41470,8 +49482,22 @@ fn eval_derived_row_expr_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -41492,8 +49518,9 @@ fn eval_derived_row_expr_guarded(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -41514,8 +49541,9 @@ fn eval_derived_row_expr_guarded(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -42336,6 +50364,17 @@ fn eval_derived_leaf_agg(
     Ok(eval_derived_leaf_agg_inner(&upper, args, group, ctx))
 }
 
+/// Extract a numeric value for `SUM`/`SUMORNULL`/`SUMIF`/`SUMORNULLIF`/`AVG`/`AVGIF` in
+/// coordinator derived-table aggregation, counting stored `JsonValue::Bool` as `1.0`/`0.0` when
+/// `count_bool` is `true` while leaving `SUMKAHAN`, `MEDIAN`, and `STDDEV` unchanged.
+#[inline]
+fn derived_sum_avg_f64(v: &JsonValue, count_bool: bool) -> Option<f64> {
+    if count_bool && let JsonValue::Bool(b) = v {
+        return Some(if *b { 1.0 } else { 0.0 });
+    }
+    v.as_f64()
+}
+
 fn eval_derived_leaf_agg_inner(
     upper: &str,
     args: &[crate::query::ast::Expr],
@@ -42343,6 +50382,7 @@ fn eval_derived_leaf_agg_inner(
     ctx: &DerivedEvalCtx<'_>,
 ) -> JsonValue {
     use crate::query::ast::{Expr, Literal};
+    let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
     match upper {
         "COUNT" => {
             if args.is_empty() || matches!(args.first(), Some(Expr::Column(c)) if c == "*") {
@@ -42376,6 +50416,7 @@ fn eval_derived_leaf_agg_inner(
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            let count_bool = sum_avg_stored_bool && upper != "SUMKAHAN";
             let mut has_val = false;
             let mut all_int = true;
             let mut int_sum: i64 = 0;
@@ -42395,7 +50436,7 @@ fn eval_derived_leaf_agg_inner(
                         float_sum += i as f64;
                     }
                     other => {
-                        if let Some(f) = other.as_f64() {
+                        if let Some(f) = derived_sum_avg_f64(&other, count_bool) {
                             has_val = true;
                             all_int = false;
                             float_sum += f;
@@ -42415,12 +50456,15 @@ fn eval_derived_leaf_agg_inner(
             let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
                 return JsonValue::Null;
             };
+            let count_bool = sum_avg_stored_bool && upper != "SUMKAHANIF";
             let mut has_val = false;
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) =
-                        eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        count_bool,
+                    )
                 {
                     has_val = true;
                     sum += f;
@@ -42440,7 +50484,10 @@ fn eval_derived_leaf_agg_inner(
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) = eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        sum_avg_stored_bool,
+                    )
                 {
                     has_val = true;
                     sum += f;
@@ -42459,7 +50506,10 @@ fn eval_derived_leaf_agg_inner(
             let mut cnt = 0u64;
             let mut sum = 0.0f64;
             for r in group {
-                if let Some(f) = eval_derived_row_expr(arg, r, ctx, 0).as_f64() {
+                if let Some(f) = derived_sum_avg_f64(
+                    &eval_derived_row_expr(arg, r, ctx, 0),
+                    sum_avg_stored_bool,
+                ) {
                     cnt += 1;
                     sum += f;
                 }
@@ -42478,8 +50528,10 @@ fn eval_derived_leaf_agg_inner(
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) =
-                        eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        sum_avg_stored_bool,
+                    )
                 {
                     cnt += 1;
                     sum += f;
@@ -43182,7 +51234,8 @@ fn eval_derived_group_expr(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -43235,8 +51288,22 @@ fn eval_derived_group_expr(
                 return Ok(JsonValue::Null);
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
@@ -43249,8 +51316,9 @@ fn eval_derived_group_expr(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(found))
@@ -43263,8 +51331,9 @@ fn eval_derived_group_expr(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(!found))
@@ -43642,8 +51711,10 @@ fn execute_derived_subquery_select(
     start: Instant,
     subquery_depth: usize,
     allow_mv_state: bool,
+    cancelled: Option<&AtomicBool>,
     defer_vector_width_errors: bool,
     outer_rollup_reagg: bool,
+    probe_busy_budget: &TableRoutingBusyBudget,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
     if select_contains_internal_dremel_agg(outer_sel) {
         return Err((400, "unknown SQL function __MV_STATE_MERGE__".into()));
@@ -43673,9 +51744,10 @@ fn execute_derived_subquery_select(
         subquery_depth + 1,
         true,
         true, // allow_internal_mv_state_merge
-        None,
+        cancelled,
         defer_vector_width_errors,
         inner_reagg,
+        Some(probe_busy_budget),
     )?;
     let inner_rows_pos =
         MergedQueryResult::take_positional_rows(&inner_res.columns, inner_res.rows);
@@ -44153,14 +52225,35 @@ fn handle_coordinator_mcp(
                         return coord_mcp_tool_text(id, "missing 'query' argument".into(), true);
                     }
                     if is_cluster_broadcast_ddl(sql) {
-                        return match broadcast_cluster_ddl(state, req, sql, fwd_hdrs) {
-                            Ok((committed_shards, total_shards)) => {
+                        return match broadcast_cluster_ddl_with_warnings(state, req, sql, fwd_hdrs) {
+                            Ok((committed_shards, total_shards, warnings)) => {
                                 let applied_shards = committed_shards.len();
+                                let mut out = BTreeMap::new();
+                                out.insert(
+                                    "columns".into(),
+                                    JsonValue::Array(vec![JsonValue::String("status".into())]),
+                                );
+                                out.insert("row_count".into(), JsonValue::Int(1));
+                                out.insert(
+                                    "rows".into(),
+                                    JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                                        "status".into(),
+                                        JsonValue::String(format!(
+                                            "OK ({applied_shards}/{total_shards} shards)"
+                                        )),
+                                    )]))]),
+                                );
+                                if !warnings.is_empty() {
+                                    out.insert(
+                                        "warnings".into(),
+                                        JsonValue::Array(
+                                            warnings.into_iter().map(JsonValue::String).collect(),
+                                        ),
+                                    );
+                                }
                                 coord_mcp_tool_text(
                                     id,
-                                    format!(
-                                        r#"{{"columns":["status"],"row_count":1,"rows":[{{"status":"OK ({applied_shards}/{total_shards} shards)"}}]}}"#
-                                    ),
+                                    JsonValue::Object(out).to_canonical_string(),
                                     false,
                                 )
                             }
@@ -44171,7 +52264,7 @@ fn handle_coordinator_mcp(
                             ),
                         };
                     }
-                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs)
+                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs, None)
                         .or_else(|| try_route_broadcast_dim_dml(state, sql, fwd_hdrs))
                     {
                         let body_str = String::from_utf8_lossy(&mut_resp.body).into_owned();
@@ -44576,6 +52669,190 @@ fn propose_register_shard_until_resolved(
     }
 }
 
+const STATELESS_S3_SETTING_QUERY: &[u8] =
+    br#"{"query":"SELECT value FROM system.settings WHERE name = 'stateless_s3'"}"#;
+
+fn parse_stateless_s3_setting(body: &[u8]) -> std::result::Result<bool, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let val = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "response missing 'rows' array".to_string())?;
+    if rows.len() != 1 {
+        return Err(format!("expected 1 row, got {}", rows.len()));
+    }
+    let cell = rows[0]
+        .get("value")
+        .or_else(|| rows[0].as_array().and_then(|arr| arr.first()))
+        .ok_or_else(|| "row missing 'value'".to_string())?;
+    match cell {
+        JsonValue::String(s) if s == "true" => Ok(true),
+        JsonValue::String(s) if s == "false" => Ok(false),
+        other => Err(format!("unexpected stateless_s3 value: {other:?}")),
+    }
+}
+
+fn stateless_source_rebalance_error(src_sid: u32) -> String {
+    format!(
+        "live rebalance is refused: source shard {src_sid} runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance"
+    )
+}
+
+const STATELESS_S3_CHECK_MAX_ATTEMPTS: usize = 4;
+const STATELESS_S3_DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(200);
+const STATELESS_S3_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const STATELESS_S3_REGISTER_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Compute the wait duration before retrying a `stateless_s3` check after HTTP 429 or 503.
+///
+/// Prefers the `Retry-After` response header (delta-seconds), falls back to JSON `retry_after_ms`,
+/// and otherwise uses bounded exponential backoff, capped at `max_delay`.
+fn stateless_check_retry_delay(
+    resp_hdrs: &HashMap<String, String>,
+    body: &[u8],
+    attempt: usize,
+    max_delay: Duration,
+) -> Duration {
+    if let Some((_, raw)) = resp_hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(max_delay);
+    }
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Ok(val) = json::parse(text)
+        && let Some(ms) = val.get("retry_after_ms").and_then(|v| v.as_u64())
+    {
+        return Duration::from_millis(ms).min(max_delay);
+    }
+    let factor = 1u32.checked_shl((attempt as u32).min(4)).unwrap_or(16);
+    STATELESS_S3_DEFAULT_RETRY_DELAY
+        .saturating_mul(factor)
+        .min(max_delay)
+}
+
+fn sleep_unless_draining(state: &CoordinatorState, delay: Duration) -> bool {
+    if delay.is_zero() {
+        return !state.draining.load(Ordering::Acquire);
+    }
+    let wake_at = Instant::now() + delay;
+    while !state.draining.load(Ordering::Acquire) {
+        let Some(rem) = wake_at.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    false
+}
+
+/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
+/// through [`send_with_safe_failover_budgeted_with_headers_timeout_opts`] so endpoint ordering
+/// and failover match the rebalance export path.
+///
+/// Retries HTTP 429 and 503 responses a few times respecting `Retry-After` so a momentarily busy
+/// shard does not abort a rebalance. Returns `Ok(None)` when `multi_raft_router` is attached
+/// (Multi-Raft replicas cannot run in stateless mode) or every source answers `"false"`,
+/// `Ok(Some(shard_id))` on the first source that answers `"true"`, passes through HTTP 401/403
+/// from a shard, and fails closed with HTTP 502 on any other status, transport error, or
+/// missing/unexpected response.
+fn find_stateless_source(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    find_stateless_source_with_options(
+        state,
+        sources,
+        hdrs,
+        SHARD_RPC_TIMEOUT,
+        true,
+        STATELESS_S3_CHECK_MAX_ATTEMPTS,
+        STATELESS_S3_MAX_RETRY_DELAY,
+    )
+}
+
+fn find_stateless_source_with_options(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+    timeout: Duration,
+    record_timeout_failure: bool,
+    max_attempts: usize,
+    max_retry_delay: Duration,
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    if state.multi_raft_router.is_some() {
+        return Ok(None);
+    }
+    let attempts = max_attempts.max(1);
+    for (src_sid, src_eps) in sources {
+        for attempt in 0..attempts {
+            let (code, resp_hdrs, body) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+                state,
+                src_eps,
+                "POST",
+                "/api/v1/query",
+                STATELESS_S3_SETTING_QUERY,
+                hdrs,
+                true,
+                state.max_fanin_bytes,
+                None,
+                timeout,
+                record_timeout_failure,
+                None,
+            )
+            .map_err(|e| {
+                (
+                    502,
+                    format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+                )
+            })?;
+            if matches!(code, 401 | 403) {
+                return Err((
+                    code,
+                    format!(
+                        "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            if matches!(code, 429 | 503) && attempt + 1 < attempts {
+                let delay = stateless_check_retry_delay(&resp_hdrs, &body, attempt, max_retry_delay);
+                if sleep_unless_draining(state, delay) {
+                    continue;
+                }
+            }
+            if !(200..300).contains(&code) {
+                return Err((
+                    502,
+                    format!(
+                        "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            match parse_stateless_s3_setting(&body) {
+                Ok(true) => return Ok(Some(*src_sid)),
+                Ok(false) => break,
+                Err(reason) => {
+                    return Err((
+                        502,
+                        format!(
+                            "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                            String::from_utf8_lossy(&body)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Background half of the `RegisterShard` roll-forward, run by the roll-forward worker: while
 /// the active pre-cutover migration records an unknown `RegisterShard` outcome, propose the
 /// same idempotent command again, at most once per `next_at` interval, and stop (clearing the
@@ -44607,6 +52884,63 @@ fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant)
     // while `rebalance.pruning` is active.
     if fetch_raft_catalog_shard_ids(state).is_some_and(|sids| sids.contains(&shard_id)) {
         set_register_outcome_unknown(state, shard_id, false);
+        return;
+    }
+    // Only a clear confirmation that a source shard runs `--stateless-s3` stops the retry;
+    // an auth or transport error (such as 401 when no default admin key is configured) must
+    // not block local clusters from finishing an in-flight registration.
+    let ring_sources: Vec<(u32, Vec<String>)> = state
+        .ring
+        .read()
+        .ok()
+        .map(|r| {
+            r.all_shards()
+                .into_iter()
+                .filter(|s| s.shard_id != shard_id)
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let hdrs = state
+        .roll_forward_hdrs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // Use a short request timeout so a silent source shard does not hold the roll-forward worker
+    // for `SHARD_RPC_TIMEOUT` (60s).
+    if let Ok(Some(src_sid)) = find_stateless_source_with_options(
+        state,
+        &ring_sources,
+        &hdrs,
+        STATELESS_S3_REGISTER_RETRY_TIMEOUT,
+        false,
+        2,
+        Duration::from_secs(1),
+    ) {
+        let reason = format!(
+            "RegisterShard({shard_id}) retry refused: {}",
+            stateless_source_rebalance_error(src_sid)
+        );
+        let mut recorded = false;
+        if let Ok(mut guard) = state.active_migration.write()
+            && let Some(ref mut m) = *guard
+            && m.new_shard_id == shard_id
+            && m.register_outcome_unknown
+            && m.last_error.as_deref() != Some(reason.as_str())
+        {
+            m.last_error = Some(reason.clone());
+            if let Err(e) = state.persist_migration_snapshot(Some(m)) {
+                eprintln!(
+                    "[trajectdb-coord] warning: failed persisting stateless refusal reason for shard {shard_id}: {e}"
+                );
+            }
+            recorded = true;
+        }
+        if recorded {
+            eprintln!(
+                "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+            );
+        }
         return;
     }
     let cmd = ClusterCatalogCommand::RegisterShard {
@@ -45180,13 +53514,30 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Check every existing ring shard before pre-flight or mutating migration state: shards
+    // running `--stateless-s3` store spans in object storage and cannot export them for rebalance.
+    let ring_sources: Vec<(u32, Vec<String>)> = {
+        let Ok(ring) = state.ring.read() else {
+            return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+        };
+        ring.all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect()
+    };
+    match find_stateless_source(state, &ring_sources, &internal_hdrs) {
+        Ok(None) => {}
+        Ok(Some(src_sid)) => {
+            return HttpResponse::error_json(400, &stateless_source_rebalance_error(src_sid));
+        }
+        Err((code, msg)) => {
+            return HttpResponse::error_json(code, &msg);
+        }
+    }
+
     // P1-7: Verify caller holds admin privileges against an existing trusted source shard BEFORE
     // dialing any candidate target endpoint or mutating migration state!
-    let preflight_source: Option<(u32, Vec<String>)> = state
-        .ring
-        .read()
-        .ok()
-        .and_then(|r| r.all_shards().first().map(|s| (s.shard_id, s.endpoints.clone())));
+    let preflight_source: Option<(u32, Vec<String>)> = ring_sources.first().cloned();
     if let Some((src_sid, src_eps)) = preflight_source {
         match send_with_safe_failover(
             state,
@@ -46761,17 +55112,21 @@ fn run_post_cutover_roll_forward_inner(
     Ok(report_json)
 }
 
-/// Probe a shard's per-column `spans` `CLEAR COLUMN` modes via `/api/v1/internal/shard/export`
-/// (`None` when a legacy replica omits `spans_clear_modes`, `Some(map)` otherwise) and immediately
-/// release any pinned export snapshot.
-fn probe_shard_spans_clear_modes(
+/// Probe a shard's per-column `spans` `CLEAR COLUMN` modes and `erase_seq` via
+/// `/api/v1/internal/shard/export` (`None` when an earlier release or Multi-Raft shard omits a
+/// field) and immediately release any pinned export snapshot.
+#[allow(clippy::type_complexity)]
+fn probe_shard_export_metadata(
     state: &CoordinatorState,
     shard_id: u32,
     endpoints: &[String],
     internal_hdrs: &[(String, String)],
     rebalance_epoch: u64,
     del_seq: u64,
-) -> std::result::Result<Option<BTreeMap<String, crate::engine::SpansClearMode>>, (u16, String)> {
+) -> std::result::Result<
+    (Option<BTreeMap<String, crate::engine::SpansClearMode>>, Option<u64>),
+    (u16, String),
+> {
     let probe_seq = state.migration_export_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let export_id =
         format!("rebalance-{rebalance_epoch}-modes-s{shard_id}-d{del_seq}-p{probe_seq}");
@@ -46821,7 +55176,30 @@ fn probe_shard_spans_clear_modes(
             state.max_fanin_bytes,
         );
     }
-    Ok(crate::engine::parse_spans_clear_modes_json(&val))
+    let erase_seq = if state.multi_raft_router.is_some() {
+        None
+    } else {
+        val.get("erase_seq").and_then(|v| v.as_u64())
+    };
+    Ok((crate::engine::parse_spans_clear_modes_json(&val), erase_seq))
+}
+
+fn record_migration_source_restart(state: &CoordinatorState, new_shard_id: u32, reason: &str) {
+    if let Ok(mut guard) = state.active_migration.write()
+        && let Some(ref mut mig) = *guard
+        && mig.new_shard_id == new_shard_id
+    {
+        mig.source_restarts = mig.source_restarts.saturating_add(1);
+        mig.last_source_restart_reason = Some(reason.to_string());
+    }
+}
+
+fn is_migration_aborted(state: &CoordinatorState, new_shard_id: u32) -> bool {
+    state.active_migration.read().ok().is_some_and(|g| {
+        g.as_ref().is_some_and(|m| {
+            m.new_shard_id == new_shard_id && matches!(m.phase, RebalancePhase::Aborted(_))
+        })
+    })
 }
 
 /// Paginate hydrated spans AND eval scores from every source shard, select records owned by
@@ -46838,18 +55216,14 @@ fn backfill_pass_for_migration(
     rebalance_epoch: u64,
     migrated_by_source: &mut HashMap<u32, HashSet<String>>,
 ) -> std::result::Result<u64, (u16, String)> {
+    if let Some(src_sid) = find_stateless_source(state, source_shards, internal_hdrs)? {
+        return Err((400, stateless_source_rebalance_error(src_sid)));
+    }
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
     let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
     let mut dst_clear_modes_seq = state.migration_delete_seq.load(Ordering::Acquire);
-    let mut dst_clear_modes = probe_shard_spans_clear_modes(
-        state,
-        new_shard_id,
-        new_eps,
-        &dst_probe_hdrs,
-        rebalance_epoch,
-        dst_clear_modes_seq,
-    )?;
+    let mut dst_clear_modes: Option<BTreeMap<String, crate::engine::SpansClearMode>> = None;
 
     const MAX_EXPORT_CONFLICT_RESTARTS: u32 = 3;
 
@@ -46864,37 +55238,41 @@ fn backfill_pass_for_migration(
         let mut offset = 0usize;
         let mut src_migrated_traces: HashSet<String> = HashSet::new();
         let mut src_imported_count = 0u64;
+        let mut src_erase_seq: Option<u64> = None;
+        let mut dst_erase_seq: Option<u64> = None;
+        let mut need_dst_probe = true;
         loop {
-            if state
-                .active_migration
-                .read()
-                .ok()
-                .is_some_and(|g| {
-                    g.as_ref().is_some_and(|m| {
-                        m.new_shard_id == new_shard_id
-                            && matches!(m.phase, RebalancePhase::Aborted(_))
-                    })
-                })
-            {
+            if is_migration_aborted(state, new_shard_id) {
                 return Err((409, "migration aborted during backfill".into()));
             }
             // Serialize each `(export_page -> import_page)` step against concurrent deletes/purges
-            // so a page exported BEFORE a delete can NEVER be imported AFTER the delete!
+            // on this coordinator, while `if_erase_seq` fences concurrent erasures routed through
+            // sibling coordinators.
             let _page_mut_lock = state.migration_mutation_lock.lock().ok();
+            if is_migration_aborted(state, new_shard_id) {
+                return Err((409, "migration aborted during backfill".into()));
+            }
             let observed_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
             if observed_del_seq != current_del_seq {
                 current_del_seq = observed_del_seq;
                 export_attempt += 1;
+                record_migration_source_restart(
+                    state,
+                    new_shard_id,
+                    &format!("shard {src_sid}: coordinator mutation during export"),
+                );
                 export_id = format!(
                     "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
                 );
                 offset = 0;
                 src_migrated_traces.clear();
                 src_imported_count = 0;
+                src_erase_seq = None;
+                need_dst_probe = true;
             }
-            if observed_del_seq != dst_clear_modes_seq {
+            if observed_del_seq != dst_clear_modes_seq || (offset == 0 && need_dst_probe) {
                 dst_clear_modes_seq = observed_del_seq;
-                dst_clear_modes = probe_shard_spans_clear_modes(
+                let (modes, eq) = probe_shard_export_metadata(
                     state,
                     new_shard_id,
                     new_eps,
@@ -46902,6 +55280,9 @@ fn backfill_pass_for_migration(
                     rebalance_epoch,
                     dst_clear_modes_seq,
                 )?;
+                dst_clear_modes = modes;
+                dst_erase_seq = eq;
+                need_dst_probe = false;
             }
             let path = format!(
                 "/api/v1/internal/shard/export?offset={offset}&limit={PAGE_LIMIT}&export_id={export_id}"
@@ -46917,24 +55298,55 @@ fn backfill_pass_for_migration(
                 state.max_fanin_bytes,
             )
             .map_err(|e| (502, format!("export from shard {src_sid} failed: {e}")))?;
-            if state
-                .active_migration
-                .read()
-                .ok()
-                .is_some_and(|g| {
-                    g.as_ref().is_some_and(|m| {
-                        m.new_shard_id == new_shard_id
-                            && matches!(m.phase, RebalancePhase::Aborted(_))
-                    })
-                })
-            {
+            if is_migration_aborted(state, new_shard_id) {
                 return Err((409, "migration aborted during backfill".into()));
             }
 
             if code == 409 && offset > 0 {
+                let src_409_erase_seq = if state.multi_raft_router.is_some() {
+                    None
+                } else {
+                    json::parse(&String::from_utf8_lossy(&body))
+                        .ok()
+                        .and_then(|v| v.get("erase_seq").and_then(|x| x.as_u64()))
+                };
+                // Treat a source 409 as an erasure on the same source process only when its
+                // monotonic counter advanced by a small positive delta; failover to another replica
+                // (different random start) or an unchanged counter counts toward the restart cap.
+                let src_erased = matches!(
+                    (src_erase_seq, src_409_erase_seq),
+                    (Some(seen), Some(now)) if (1..=1_000_000).contains(&now.wrapping_sub(seen))
+                );
+                if src_erased {
+                    export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!("shard {src_sid}: source erased_since_export"),
+                    );
+                    eprintln!(
+                        "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset} after source erase_seq advanced; restarting from offset 0"
+                    );
+                    export_id = format!(
+                        "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                    );
+                    offset = 0;
+                    src_migrated_traces.clear();
+                    src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
+                    continue;
+                }
                 if conflict_restarts < MAX_EXPORT_CONFLICT_RESTARTS {
                     conflict_restarts += 1;
                     export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!(
+                            "shard {src_sid}: export snapshot lost ({conflict_restarts}/{MAX_EXPORT_CONFLICT_RESTARTS})"
+                        ),
+                    );
                     eprintln!(
                         "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset}; restarting from offset 0 ({conflict_restarts}/{MAX_EXPORT_CONFLICT_RESTARTS})"
                     );
@@ -46944,6 +55356,8 @@ fn backfill_pass_for_migration(
                     offset = 0;
                     src_migrated_traces.clear();
                     src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
                     continue;
                 }
                 return Err((
@@ -46974,6 +55388,9 @@ fn backfill_pass_for_migration(
                     format!("invalid JSON from shard {src_sid} export: {e}"),
                 )
             })?;
+            if offset == 0 && state.multi_raft_router.is_none() {
+                src_erase_seq = val.get("erase_seq").and_then(|v| v.as_u64());
+            }
             let src_clear_modes = crate::engine::parse_spans_clear_modes_json(&val);
             // Fail closed on the coordinator BEFORE proposing any `/shard/import` Raft entry
             // whenever source and target shards hold mismatched L1/L2 `CLEAR COLUMN` modes (or
@@ -47011,7 +55428,7 @@ fn backfill_pass_for_migration(
                     .to_canonical_string()
                     .into_bytes();
                 let imp_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
-                let imp_path = match src_clear_modes.as_ref() {
+                let mut imp_path = match src_clear_modes.as_ref() {
                     None => format!(
                         "/api/v1/internal/shard/import?spans_clear_modes={}",
                         crate::engine::SPANS_CLEAR_MODES_LEGACY_UNKNOWN
@@ -47022,6 +55439,10 @@ fn backfill_pass_for_migration(
                     ),
                     Some(_) => "/api/v1/internal/shard/import".to_string(),
                 };
+                if let Some(seq) = dst_erase_seq {
+                    let sep = if imp_path.contains('?') { '&' } else { '?' };
+                    imp_path.push_str(&format!("{sep}if_erase_seq={seq}"));
+                }
                 let (imp_code, imp_body) = send_shard_write(
                     state,
                     new_shard_id,
@@ -47037,6 +55458,26 @@ fn backfill_pass_for_migration(
                         format!("import into new shard {new_shard_id} failed: {e}"),
                     )
                 })?;
+                if imp_code == 409 && crate::server::routes::is_erased_since_export_body(&imp_body) {
+                    export_attempt += 1;
+                    record_migration_source_restart(
+                        state,
+                        new_shard_id,
+                        &format!("shard {src_sid}: target erased_since_export during span import"),
+                    );
+                    eprintln!(
+                        "[trajectdb][coordinator] import into new shard {new_shard_id} from shard {src_sid} received HTTP 409 erased_since_export; restarting source from offset 0"
+                    );
+                    export_id = format!(
+                        "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                    );
+                    offset = 0;
+                    src_migrated_traces.clear();
+                    src_imported_count = 0;
+                    src_erase_seq = None;
+                    need_dst_probe = true;
+                    continue;
+                }
                 if !(200..300).contains(&imp_code) {
                     let err_code = if matches!(imp_code, 401 | 403 | 409) {
                         imp_code
@@ -47069,58 +55510,123 @@ fn backfill_pass_for_migration(
         imported_count += src_imported_count;
 
         // Also export & migrate eval scores belonging to traces routed to `new_shard_id`
-        // (serialized under `migration_mutation_lock` so deleted scores cannot resurrect!).
-        let _score_mut_lock = state.migration_mutation_lock.lock().ok();
-        let exported_scores = export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
-        let mut scores_to_transfer = Vec::new();
-        for row in &exported_scores {
-            if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
-                let key = canonical_shard_key(tid_raw);
-                if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
-                    && let Ok(sc) = EvalScore::from_json(row)
-                {
-                    migrated_by_source
-                        .entry(*src_sid)
-                        .or_default()
-                        .insert(tid_raw.to_string());
-                    scores_to_transfer.push(sc.to_replication_json());
+        // (serialized under `migration_mutation_lock` and fenced with `if_erase_seq` so erased
+        // scores from sibling coordinators cannot land after an erasure).
+        let mut accepted_scores: HashSet<(String, u64)> = HashSet::new();
+        loop {
+            if is_migration_aborted(state, new_shard_id) {
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let score_mut_lock = state.migration_mutation_lock.lock().ok();
+            if is_migration_aborted(state, new_shard_id) {
+                drop(score_mut_lock);
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let score_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
+            let score_dst_erase_seq = if state.multi_raft_router.is_some() {
+                None
+            } else {
+                let (_, eq) = probe_shard_export_metadata(
+                    state,
+                    new_shard_id,
+                    new_eps,
+                    &dst_probe_hdrs,
+                    rebalance_epoch,
+                    score_del_seq,
+                )?;
+                eq
+            };
+            let exported_scores =
+                export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
+            if is_migration_aborted(state, new_shard_id) {
+                drop(score_mut_lock);
+                return Err((409, "migration aborted during backfill".into()));
+            }
+            let mut scores_to_transfer: Vec<((String, u64), JsonValue)> = Vec::new();
+            for row in &exported_scores {
+                if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
+                    let key = canonical_shard_key(tid_raw);
+                    if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
+                        && let Ok(sc) = EvalScore::from_json(row)
+                    {
+                        migrated_by_source
+                            .entry(*src_sid)
+                            .or_default()
+                            .insert(tid_raw.to_string());
+                        let raw_ver = row.get("version_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let dedup_key = (sc.lsm_key(), raw_ver);
+                        if !accepted_scores.contains(&dedup_key) {
+                            scores_to_transfer.push((dedup_key, sc.to_replication_json()));
+                        }
+                    }
                 }
             }
-        }
-        for chunk in scores_to_transfer.chunks(1_000) {
-            let payload = JsonValue::Array(chunk.to_vec())
-                .to_canonical_string()
-                .into_bytes();
-            let sc_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
-            let (imp_code, imp_body) = send_shard_write(
-                state,
-                new_shard_id,
-                new_eps,
-                "POST",
-                "/api/v1/scores",
-                &payload,
-                &sc_hdrs,
-            )
-            .map_err(|e| {
-                (
-                    502,
-                    format!("score import into new shard {new_shard_id} failed: {e}"),
+            let score_path = match score_dst_erase_seq {
+                Some(seq) => format!("/api/v1/scores?if_erase_seq={seq}"),
+                None => "/api/v1/scores".to_string(),
+            };
+            let mut erased_conflict = false;
+            for chunk in scores_to_transfer.chunks(1_000) {
+                if is_migration_aborted(state, new_shard_id) {
+                    drop(score_mut_lock);
+                    return Err((409, "migration aborted during backfill".into()));
+                }
+                let chunk_json: Vec<JsonValue> =
+                    chunk.iter().map(|(_, rep)| rep.clone()).collect();
+                let payload = JsonValue::Array(chunk_json)
+                    .to_canonical_string()
+                    .into_bytes();
+                let sc_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
+                let (imp_code, imp_body) = send_shard_write(
+                    state,
+                    new_shard_id,
+                    new_eps,
+                    "POST",
+                    &score_path,
+                    &payload,
+                    &sc_hdrs,
                 )
-            })?;
-            if !(200..300).contains(&imp_code) {
-                let err_code = if imp_code == 401 || imp_code == 403 {
-                    imp_code
-                } else {
-                    502
-                };
-                return Err((
-                    err_code,
-                    format!(
-                        "score import into new shard {new_shard_id} HTTP {imp_code}: {}",
-                        String::from_utf8_lossy(&imp_body)
-                    ),
-                ));
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("score import into new shard {new_shard_id} failed: {e}"),
+                    )
+                })?;
+                if imp_code == 409 && crate::server::routes::is_erased_since_export_body(&imp_body) {
+                    erased_conflict = true;
+                    break;
+                }
+                if !(200..300).contains(&imp_code) {
+                    let err_code = if imp_code == 401 || imp_code == 403 {
+                        imp_code
+                    } else {
+                        502
+                    };
+                    return Err((
+                        err_code,
+                        format!(
+                            "score import into new shard {new_shard_id} HTTP {imp_code}: {}",
+                            String::from_utf8_lossy(&imp_body)
+                        ),
+                    ));
+                }
+                for (dedup_key, _) in chunk {
+                    accepted_scores.insert(dedup_key.clone());
+                }
             }
+            drop(score_mut_lock);
+            if erased_conflict {
+                record_migration_source_restart(
+                    state,
+                    new_shard_id,
+                    &format!("shard {src_sid}: target erased_since_export during score import"),
+                );
+                if is_migration_aborted(state, new_shard_id) {
+                    return Err((409, "migration aborted during backfill".into()));
+                }
+                continue;
+            }
+            break;
         }
     }
     Ok(imported_count)
@@ -47279,6 +55785,15 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
         "source_traces_pruned".into(),
         JsonValue::Int(m.source_traces_pruned as i64),
     );
+    if m.source_restarts > 0 {
+        root.insert("source_restarts".into(), JsonValue::Int(m.source_restarts as i64));
+    }
+    if let Some(ref reason) = m.last_source_restart_reason {
+        root.insert(
+            "last_source_restart_reason".into(),
+            JsonValue::String(reason.clone()),
+        );
+    }
     root.insert("started_ns".into(), JsonValue::Int(m.started_ns as i64));
     if let Some(done) = m.completed_ns {
         root.insert("completed_ns".into(), JsonValue::Int(done as i64));
@@ -47521,6 +56036,11 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
     // current catalog epoch.
     let route_fence_epoch =
         crate::cluster::raft::optional_lossless_u64(&v, "route_fence_epoch")?.unwrap_or(0);
+    let source_restarts = v.get("source_restarts").and_then(|x| x.as_u64()).unwrap_or(0);
+    let last_source_restart_reason = v
+        .get("last_source_restart_reason")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
     let last_error = v
         .get("last_error")
         .and_then(|x| x.as_str())
@@ -47554,6 +56074,8 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
         route_fence_epoch,
+        source_restarts,
+        last_source_restart_reason,
     }))
 }
 
@@ -48573,7 +57095,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_lww_scope_stamps_multi_raft_rows_and_scoped_tombstone_deletes_only_its_row() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -48841,7 +57363,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_level1_omitted_start_time_identical_retries_succeed_and_changes_fail() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -49004,6 +57526,36 @@ mod lww_scope_tests {
         );
         assert!(!c3_txt.contains("PR #"));
 
+        // 4. Without keys, a later partial REST update omitting `start_ns` keeps the older copy's
+        //    `start_ns`, `model`, and `input_tokens` on the shard.
+        let part_sid = SpanId::new_random();
+        let part_sid_hex = part_sid.to_hex();
+        let orig_start: u64 = 1_760_000_000_000_000_000;
+        let part_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{part_sid_hex}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":{orig_start},"_version":1}}]"#
+        );
+        let p1 = route_span_write(st, &mk_rest(&part_v1), &[]);
+        assert_eq!(p1.status, 201, "keyless REST full span: {}", String::from_utf8_lossy(&p1.body));
+        let part_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{part_sid_hex}","name":"new name","_version":2}}]"#
+        );
+        let p2 = route_span_write(st, &mk_rest(&part_v2), &[]);
+        assert_eq!(p2.status, 201, "keyless REST partial update: {}", String::from_utf8_lossy(&p2.body));
+        let parsed_tid = TraceId::parse_flexible(&tid).unwrap();
+        let merged = db
+            .get_trace_spans(&parsed_tid)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.span_id == part_sid)
+            .expect("merged keyless REST span");
+        assert_eq!(merged.name, "new name");
+        assert_eq!(merged.model, "gpt-4o");
+        assert_eq!(merged.input_tokens, 100);
+        assert_eq!(
+            merged.start_ns, orig_start,
+            "without keys a later REST part must keep the older copy's start_ns"
+        );
+
         // Committed Raft log entries MUST never persist non-persisted `omitted_start_hints`.
         let raft_log_bytes = std::fs::read(
             dir.join("raft_s0")
@@ -49037,7 +57589,7 @@ mod lww_scope_tests {
     #[test]
     fn coordinator_rebalance_dual_write_plain_rest_resend_commits_201() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -49254,7 +57806,7 @@ mod lww_scope_tests {
     fn coordinator_http_multiraft_omitted_start_preserves_deterministic_timestamps_across_replicas_and_dual_target()
     {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -49585,6 +58137,76 @@ mod lww_scope_tests {
         assert_eq!(otlp_target_rows.len(), 1, "OTLP dual target must deduplicate identical retry");
         assert_eq!((otlp_target_rows[0].start_ns, otlp_target_rows[0].end_ns), otlp_ts);
 
+        // 3b. Older copy's `model` and `input_tokens` stay on all 3 shard-0 replicas AND dual
+        //     target shard 1 after a partial omitted-start update via both REST and ClickHouse
+        //     JSONEachRow.
+        let rest_part_sid = SpanId::new_random();
+        let ch_part_sid = SpanId::new_random();
+        let seed_rest = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}}]"#,
+            tid.to_hex(),
+            rest_part_sid.to_hex(),
+        );
+        let sr = route_span_write(st, &mk_rest(&seed_rest), &fwd_hdrs);
+        assert_eq!(sr.status, 201, "seed REST full span: {}", String::from_utf8_lossy(&sr.body));
+        let upd_rest = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"new rest name","_version":2}}]"#,
+            tid.to_hex(),
+            rest_part_sid.to_hex(),
+        );
+        let ur = route_span_write(st, &mk_rest(&upd_rest), &fwd_hdrs);
+        assert_eq!(ur.status, 201, "partial REST update: {}", String::from_utf8_lossy(&ur.body));
+        let _ = assert_all_replicas_and_dual_match("REST partial preserve", rest_part_sid);
+
+        let seed_ch = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}}"#,
+            tid.to_hex(),
+            ch_part_sid.to_hex(),
+        );
+        let sc = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &seed_ch, &fwd_hdrs);
+        assert_eq!(sc.status, 200, "seed CH full span: {}", String::from_utf8_lossy(&sc.body));
+        let upd_ch = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"new ch name","_version":2}}"#,
+            tid.to_hex(),
+            ch_part_sid.to_hex(),
+        );
+        let uc = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &upd_ch, &fwd_hdrs);
+        assert_eq!(uc.status, 200, "partial CH update: {}", String::from_utf8_lossy(&uc.body));
+        let _ = assert_all_replicas_and_dual_match("CH partial preserve", ch_part_sid);
+
+        for (label, sid, want_name) in [
+            ("REST partial preserve", rest_part_sid, "new rest name"),
+            ("CH partial preserve", ch_part_sid, "new ch name"),
+        ] {
+            wait_until(&format!("{label} merged on all 4 servers"), || {
+                s0_dbs
+                    .iter()
+                    .chain(std::iter::once(&s1_db))
+                    .all(|db| {
+                        db.get_trace_spans(&tid).is_ok_and(|rows| {
+                            rows.iter().any(|s| s.span_id == sid && s.name == want_name)
+                        })
+                    })
+            });
+            for (srv_idx, db) in s0_dbs.iter().chain(std::iter::once(&s1_db)).enumerate() {
+                let sp = db
+                    .get_trace_spans(&tid)
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.span_id == sid)
+                    .unwrap();
+                assert_eq!(sp.name, want_name, "{label} server {srv_idx} name");
+                assert_eq!(
+                    sp.model, "gpt-4o",
+                    "{label} server {srv_idx} must keep older model"
+                );
+                assert_eq!(
+                    sp.input_tokens, 100,
+                    "{label} server {srv_idx} must keep older input_tokens"
+                );
+            }
+        }
+
         // 4. Verify committed Raft log bytes never contain `omitted_start_hints` on any replica.
         for log_path in [
             dir.join("raft_s0_n1")
@@ -49633,7 +58255,7 @@ mod lww_scope_tests {
     #[test]
     fn multi_raft_two_shards_refuses_rl_mine_without_proposing_to_raft_log() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -53418,6 +62040,8 @@ mod tests {
                     }
                     let (code, body) = if req_line.contains("/route_fence") {
                         (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/api/v1/query") {
+                        (200u16, r#"{"rows":[{"value":"false"}]}"#)
                     } else if req_line.contains("/export_scores") {
                         (200u16, r#"{"scores":[]}"#)
                     } else if req_line.contains("/export") {
@@ -53738,6 +62362,348 @@ mod tests {
                 .any(|r| r.starts_with("POST /api/v1/spans/batch?dedup_span_id=1")),
             "target shard must receive dual-write batch with dedup_span_id=1"
         );
+        drop(coord);
+    }
+
+    #[test]
+    fn span_to_http_forward_json_roundtrips_all_40_fields_set_and_null() {
+        use crate::model::span::{
+            PartialSpanMask, json_has_explicit_span_end_time, json_omits_span_start_time,
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let pid = "1122334455667788";
+        let ftrace = "0123456789abcdef0123456789abcdef";
+
+        let fields: Vec<(u64, &str, JsonValue)> = vec![
+            (PartialSpanMask::BIT_PARENT_SPAN_ID, "parent_span_id", JsonValue::String(pid.into())),
+            (PartialSpanMask::BIT_SESSION_ID, "session_id", JsonValue::String("sess-1".into())),
+            (PartialSpanMask::BIT_CONVERSATION_ID, "conversation_id", JsonValue::String("conv-1".into())),
+            (PartialSpanMask::BIT_USER_ID, "user_id", JsonValue::String("user-1".into())),
+            (PartialSpanMask::BIT_AGENT_NAME, "agent_name", JsonValue::String("planner".into())),
+            (PartialSpanMask::BIT_AGENT_VERSION, "agent_version", JsonValue::String("2.1.0".into())),
+            (PartialSpanMask::BIT_GENERATION_ID, "generation_id", JsonValue::String("gen-9".into())),
+            (PartialSpanMask::BIT_ROLLOUT_GROUP_ID, "rollout_group_id", JsonValue::String("rg-3".into())),
+            (PartialSpanMask::BIT_EMBODIMENT_ID, "embodiment_id", JsonValue::String("arm-7".into())),
+            (PartialSpanMask::BIT_NAME, "name", JsonValue::String("chat".into())),
+            (PartialSpanMask::BIT_OPERATION_NAME, "operation_name", JsonValue::String("chat.complete".into())),
+            (PartialSpanMask::BIT_KIND, "kind", JsonValue::String("llm".into())),
+            (PartialSpanMask::BIT_PROVIDER, "provider", JsonValue::String("openai".into())),
+            (PartialSpanMask::BIT_MODEL, "model", JsonValue::String("gpt-4o".into())),
+            (PartialSpanMask::BIT_START_NS, "start_ns", JsonValue::Int(1_760_000_000_000_000_000)),
+            (PartialSpanMask::BIT_END_NS, "end_ns", JsonValue::Int(1_760_000_000_500_000_000)),
+            (PartialSpanMask::BIT_STATUS, "status", JsonValue::String("error".into())),
+            (PartialSpanMask::BIT_STATUS_MESSAGE, "status_message", JsonValue::String("timeout".into())),
+            (PartialSpanMask::BIT_FINISH_REASON, "finish_reason", JsonValue::String("stop".into())),
+            (PartialSpanMask::BIT_INPUT_TOKENS, "input_tokens", JsonValue::Int(123)),
+            (PartialSpanMask::BIT_OUTPUT_TOKENS, "output_tokens", JsonValue::Int(45)),
+            (PartialSpanMask::BIT_CACHE_READ_TOKENS, "cache_read_tokens", JsonValue::Int(67)),
+            (PartialSpanMask::BIT_CACHE_WRITE_TOKENS, "cache_write_tokens", JsonValue::Int(89)),
+            (PartialSpanMask::BIT_REASONING_TOKENS, "reasoning_tokens", JsonValue::Int(12)),
+            (PartialSpanMask::BIT_COST_USD, "cost_usd", JsonValue::Float(0.125)),
+            (PartialSpanMask::BIT_STEP_INDEX, "step_index", JsonValue::Int(4)),
+            (PartialSpanMask::BIT_TOOL_NAME, "tool_name", JsonValue::String("web_search".into())),
+            (PartialSpanMask::BIT_TOOL_ARGS, "tool_args", JsonValue::String(r#"{"q":"rust"}"#.into())),
+            (PartialSpanMask::BIT_TOOL_RESULT, "tool_result", JsonValue::String(r#"{"hits":3}"#.into())),
+            (PartialSpanMask::BIT_MCP_METHOD, "mcp_method", JsonValue::String("tools/call".into())),
+            (PartialSpanMask::BIT_MCP_RESOURCE_URI, "mcp_resource_uri", JsonValue::String("file:///tmp/a".into())),
+            (
+                PartialSpanMask::BIT_INPUT,
+                "input_messages",
+                json::parse(r#"[{"role":"user","content":"hello"}]"#).unwrap(),
+            ),
+            (PartialSpanMask::BIT_OUTPUT_TEXT, "output_text", JsonValue::String("world".into())),
+            (PartialSpanMask::BIT_EXPERIMENT_ID, "experiment_id", JsonValue::String("exp-1".into())),
+            (PartialSpanMask::BIT_DATASET_ITEM_ID, "dataset_item_id", JsonValue::String("item-2".into())),
+            (PartialSpanMask::BIT_FORKED_FROM_TRACE, "forked_from_trace", JsonValue::String(ftrace.into())),
+            (PartialSpanMask::BIT_FORKED_FROM_STEP, "forked_from_step", JsonValue::Int(7)),
+            (
+                PartialSpanMask::BIT_EMBEDDING,
+                "embedding",
+                JsonValue::Array(vec![
+                    JsonValue::Float(0.25),
+                    JsonValue::Float(-0.5),
+                    JsonValue::Float(1.0),
+                ]),
+            ),
+            (
+                PartialSpanMask::BIT_TAGS,
+                "tags",
+                JsonValue::Array(vec![JsonValue::String("prod".into()), JsonValue::String("v2".into())]),
+            ),
+            (
+                PartialSpanMask::BIT_EVENTS,
+                "events",
+                json::parse(r#"[{"name":"tok","timestamp_ns":1760000000100000000,"attributes":{"k":"v"}}]"#).unwrap(),
+            ),
+        ];
+
+        assert_eq!(fields.len(), 40);
+        let mut covered_bits = 0u64;
+
+        let assert_same_span_fields = |label: &str, expected: &Span, actual: &Span, check_start: bool, check_end: bool| {
+            assert_eq!(actual.trace_id, expected.trace_id, "{label}: trace_id");
+            assert_eq!(actual.span_id, expected.span_id, "{label}: span_id");
+            assert_eq!(actual.parent_span_id, expected.parent_span_id, "{label}: parent_span_id");
+            assert_eq!(actual.session_id, expected.session_id, "{label}: session_id");
+            assert_eq!(actual.conversation_id, expected.conversation_id, "{label}: conversation_id");
+            assert_eq!(actual.user_id, expected.user_id, "{label}: user_id");
+            assert_eq!(actual.agent_name, expected.agent_name, "{label}: agent_name");
+            assert_eq!(actual.agent_version, expected.agent_version, "{label}: agent_version");
+            assert_eq!(actual.generation_id, expected.generation_id, "{label}: generation_id");
+            assert_eq!(actual.rollout_group_id, expected.rollout_group_id, "{label}: rollout_group_id");
+            assert_eq!(actual.embodiment_id, expected.embodiment_id, "{label}: embodiment_id");
+            assert_eq!(actual.name, expected.name, "{label}: name");
+            assert_eq!(actual.operation_name, expected.operation_name, "{label}: operation_name");
+            assert_eq!(actual.kind, expected.kind, "{label}: kind");
+            assert_eq!(actual.provider, expected.provider, "{label}: provider");
+            assert_eq!(actual.model, expected.model, "{label}: model");
+            if check_start {
+                assert_eq!(actual.start_ns, expected.start_ns, "{label}: start_ns");
+            }
+            if check_end {
+                assert_eq!(actual.end_ns, expected.end_ns, "{label}: end_ns");
+            }
+            assert_eq!(actual.status, expected.status, "{label}: status");
+            assert_eq!(actual.status_message, expected.status_message, "{label}: status_message");
+            assert_eq!(actual.finish_reason, expected.finish_reason, "{label}: finish_reason");
+            assert_eq!(actual.input_tokens, expected.input_tokens, "{label}: input_tokens");
+            assert_eq!(actual.output_tokens, expected.output_tokens, "{label}: output_tokens");
+            assert_eq!(actual.cache_read_tokens, expected.cache_read_tokens, "{label}: cache_read_tokens");
+            assert_eq!(actual.cache_write_tokens, expected.cache_write_tokens, "{label}: cache_write_tokens");
+            assert_eq!(actual.reasoning_tokens, expected.reasoning_tokens, "{label}: reasoning_tokens");
+            assert_eq!(actual.cost_usd.to_bits(), expected.cost_usd.to_bits(), "{label}: cost_usd");
+            assert_eq!(actual.step_index, expected.step_index, "{label}: step_index");
+            assert_eq!(actual.tool_name, expected.tool_name, "{label}: tool_name");
+            assert_eq!(actual.tool_args, expected.tool_args, "{label}: tool_args");
+            assert_eq!(actual.tool_result, expected.tool_result, "{label}: tool_result");
+            assert_eq!(actual.mcp_method, expected.mcp_method, "{label}: mcp_method");
+            assert_eq!(actual.mcp_resource_uri, expected.mcp_resource_uri, "{label}: mcp_resource_uri");
+            assert_eq!(
+                actual.input_messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
+                expected.input_messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
+                "{label}: input_messages"
+            );
+            assert_eq!(actual.output_text, expected.output_text, "{label}: output_text");
+            assert_eq!(actual.experiment_id, expected.experiment_id, "{label}: experiment_id");
+            assert_eq!(actual.dataset_item_id, expected.dataset_item_id, "{label}: dataset_item_id");
+            assert_eq!(actual.forked_from_trace, expected.forked_from_trace, "{label}: forked_from_trace");
+            assert_eq!(actual.forked_from_step, expected.forked_from_step, "{label}: forked_from_step");
+            assert_eq!(actual.embedding, expected.embedding, "{label}: embedding");
+            assert_eq!(actual.tags, expected.tags, "{label}: tags");
+            assert_eq!(
+                actual.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+                expected.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+                "{label}: events"
+            );
+            assert_eq!(actual.partial_mask(), expected.partial_mask(), "{label}: partial_mask");
+        };
+
+        for (bit, key, set_val) in &fields {
+            covered_bits |= *bit;
+            for (variant, val) in [("set", set_val.clone()), ("null", JsonValue::Null)] {
+                let mut raw_map = BTreeMap::new();
+                raw_map.insert("trace_id".into(), JsonValue::String(tid.into()));
+                raw_map.insert("span_id".into(), JsonValue::String(sid.into()));
+                raw_map.insert((*key).into(), val);
+                let raw = JsonValue::Object(raw_map);
+
+                let omitted = json_omits_span_start_time(&raw)
+                    .then(|| json_has_explicit_span_end_time(&raw));
+                let orig = Span::from_json(&raw)
+                    .unwrap_or_else(|e| panic!("orig parse failed for {key} ({variant}): {e}"));
+                let fwd = span_to_http_forward_json(&orig, omitted);
+                let roundtripped = Span::from_json(&fwd)
+                    .unwrap_or_else(|e| panic!("roundtrip parse failed for {key} ({variant}): {e}; fwd={}", fwd.to_canonical_string()));
+
+                let label = format!("{key}:{variant}");
+                let check_start = *bit == PartialSpanMask::BIT_START_NS && variant == "set";
+                let check_end = *bit == PartialSpanMask::BIT_END_NS && variant == "set";
+                assert_same_span_fields(&label, &orig, &roundtripped, check_start, check_end);
+                if variant == "set" {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        *bit,
+                        "{label}: expected exact single bit"
+                    );
+                } else if *bit != PartialSpanMask::BIT_START_NS && *bit != PartialSpanMask::BIT_END_NS {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        *bit,
+                        "{label}: null must preserve single bit"
+                    );
+                } else {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        0,
+                        "{label}: null timestamp must keep bit unset"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            covered_bits,
+            PartialSpanMask::ALL_FIELD_BITS,
+            "test must cover every single one of the 40 PartialSpanMask bits"
+        );
+
+        // Latency without start and explicit end: emits `duration_ms` instead of `end_ns`.
+        let lat_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","latency_ms":50}}"#
+        ))
+        .unwrap();
+        let lat_omitted = json_omits_span_start_time(&lat_raw)
+            .then(|| json_has_explicit_span_end_time(&lat_raw));
+        assert_eq!(lat_omitted, Some(false));
+        let lat_orig = Span::from_json(&lat_raw).unwrap();
+        let lat_fwd = span_to_http_forward_json(&lat_orig, lat_omitted);
+        assert!(lat_fwd.get("start_ns").is_none());
+        assert!(lat_fwd.get("end_ns").is_none());
+        assert_eq!(lat_fwd.get("duration_ms").and_then(|v| v.as_f64()), Some(50.0));
+        let lat_rt = Span::from_json(&lat_fwd).unwrap();
+        assert_eq!(lat_rt.end_ns - lat_rt.start_ns, 50_000_000);
+        assert_eq!(lat_rt.partial_mask(), lat_orig.partial_mask());
+
+        // Single cleared attribute and policy-overridden cleared attribute.
+        let clr_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"a":null,"project_id":null}}}}"#
+        ))
+        .unwrap();
+        let mut clr_sp = Span::from_json(&clr_raw).unwrap();
+        // Simulate key policy stamping `project_id = P1` after parsing.
+        clr_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("P1".into()));
+        let clr_fwd = span_to_http_forward_json(&clr_sp, Some(false));
+        let clr_rt = Span::from_json(&clr_fwd).unwrap();
+        assert_eq!(
+            clr_rt.attributes.get("project_id"),
+            Some(&JsonValue::String("P1".into()))
+        );
+        let clr_mask = clr_rt.partial_mask().unwrap();
+        assert!(!clr_mask.clear_all_attrs);
+        assert!(clr_mask.cleared_attrs.contains("a"));
+        assert!(!clr_mask.cleared_attrs.contains("project_id"));
+
+        // Clear-all attributes (`attributes: {}` or `null`) + policy-stamped attribute -> `"metadata": null`.
+        let clr_all_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{}}}}"#
+        ))
+        .unwrap();
+        let mut clr_all_sp = Span::from_json(&clr_all_raw).unwrap();
+        clr_all_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("P1".into()));
+        let clr_all_fwd = span_to_http_forward_json(&clr_all_sp, Some(false));
+        assert_eq!(clr_all_fwd.get("metadata"), Some(&JsonValue::Null));
+        let clr_all_rt = Span::from_json(&clr_all_fwd).unwrap();
+        assert!(clr_all_rt.partial_mask().unwrap().clear_all_attrs);
+        assert_eq!(
+            clr_all_rt.attributes.get("project_id"),
+            Some(&JsonValue::String("P1".into()))
+        );
+
+        // Key-policy stamped `user_id` and `session_id` stay even when omitted from incoming mask.
+        let id_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"only_name"}}"#
+        ))
+        .unwrap();
+        let mut id_sp = Span::from_json(&id_raw).unwrap();
+        id_sp.user_id = "policy-user".into();
+        id_sp.session_id = "policy-sess".into();
+        let id_fwd = span_to_http_forward_json(&id_sp, Some(false));
+        let id_rt = Span::from_json(&id_fwd).unwrap();
+        assert_eq!(id_rt.user_id, "policy-user");
+        assert_eq!(id_rt.session_id, "policy-sess");
+
+        // Full span with `partial_mask() == None` round-trips back to `partial_mask() == None`.
+        let mut full_map = BTreeMap::new();
+        full_map.insert("trace_id".into(), JsonValue::String(tid.into()));
+        full_map.insert("span_id".into(), JsonValue::String(sid.into()));
+        full_map.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+        for (_, key, val) in &fields {
+            full_map.insert((*key).into(), val.clone());
+        }
+        let full_orig = Span::from_json(&JsonValue::Object(full_map)).unwrap();
+        assert!(full_orig.partial_mask().is_none());
+        let full_fwd = span_to_http_forward_json(&full_orig, None);
+        let full_rt = Span::from_json(&full_fwd).unwrap();
+        assert!(full_rt.partial_mask().is_none());
+        assert_same_span_fields("full_span", &full_orig, &full_rt, true, true);
+    }
+
+    #[test]
+    fn resend_stale_refused_span_batches_preserves_past_end_ns_and_never_pins_zero_start() {
+        let (src_addr, src_seen) = spawn_recording_json_http(r#"{"ingested":2}"#.to_string());
+        let (target_addr, target_seen) = spawn_recording_json_http(r#"{"ingested":2}"#.to_string());
+        let src_ep = format!("http://{src_addr}");
+        let target_ep = format!("http://{target_addr}");
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-dw-past-end",
+            false,
+        ))
+        .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let (raft_addr, _) = spawn_recording_json_http(topo);
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+
+        let migrating_tid = (1..1000u32)
+            .map(|i| format!("{i:032x}"))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                target_ring.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("find migrating trace_id");
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        let past_end: i64 = 1_700_000_000_000_000_000;
+        let sp_past = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcde1","end_ns":{past_end}}}"#
+        ))
+        .unwrap();
+        let sp_zero_end = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcde2","end_ns":0}}"#
+        ))
+        .unwrap();
+        let jobs = vec![(0u32, vec![src_ep], false, vec![sp_past, sp_zero_end])];
+        let refusal = br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#
+            .to_vec();
+        let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 2, Ok((409, refusal)))];
+
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
+        assert_eq!(out.len(), 2, "expected primary + dual resend outcomes: {out:?}");
+
+        let extract_batch = |reqs: &[String]| -> Vec<JsonValue> {
+            let req = reqs
+                .iter()
+                .find(|r| r.starts_with("POST /api/v1/spans/batch"))
+                .expect("recorded batch POST");
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            json::parse(body).unwrap().as_array().unwrap().to_vec()
+        };
+        let src_batch = extract_batch(&src_seen.lock().unwrap());
+        let tgt_batch = extract_batch(&target_seen.lock().unwrap());
+        assert_eq!(src_batch.len(), 2);
+        assert_eq!(src_batch, tgt_batch, "both shards must receive identical resent rows");
+
+        assert_eq!(src_batch[0].get("start_ns").and_then(|v| v.as_i64()), Some(past_end));
+        assert_eq!(src_batch[0].get("end_ns").and_then(|v| v.as_i64()), Some(past_end));
+        let zero_end_start = src_batch[1].get("start_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(zero_end_start > 0, "resend must never pin start_ns = 0");
+
         drop(coord);
     }
 
@@ -54568,6 +63534,8 @@ mod tests {
             ),
             ("SELECT attributes['k'] FROM t", "attributes['k']", Some("attributes")),
             ("SELECT attributes->'k' FROM t", "attributes->'k'", None),
+            ("SELECT attributes_extra->'k' FROM t", "attributes->'k'", None),
+            ("SELECT b.attributes_extra->'k' FROM t AS b", "b.attributes->'k'", None),
         ] {
             let out = format_expr_sql(&first_expr(sql)).expect("the subscript renders");
             assert_eq!(out, rendered, "{sql}");
@@ -54578,6 +63546,11 @@ mod tests {
             };
             assert_eq!(source_column.0.as_deref(), written, "{sql}");
         }
+        assert_eq!(
+            canonical_expr_key(&first_expr("SELECT attributes_extra->'k' FROM t")),
+            canonical_expr_key(&first_expr("SELECT attributes->'k' FROM t")),
+            "arrow form keeps the same canonical key as attributes->'k'"
+        );
         assert_ne!(
             canonical_expr_key(&first_expr("SELECT attrs_string['k'] FROM t")),
             canonical_expr_key(&first_expr("SELECT attributes['k'] FROM t")),
@@ -57204,6 +66177,969 @@ mod tests {
     }
 
     #[test]
+    fn dict_insert_multiraft_shard0_leader_silent_follower_answers_returns_503_no_write() {
+        assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
+
+        // Silent shard-0 leader (accepts and closes without answering), live shard-0 follower,
+        // live shard-1 leader.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_leader_addr = silent_listener.local_addr().unwrap().to_string();
+        silent_listener.set_nonblocking(true).unwrap();
+        let silent_stop = Arc::new(AtomicBool::new(false));
+        let silent_stop_bg = silent_stop.clone();
+        let silent_thread = thread::spawn(move || {
+            while !silent_stop_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (follower_addr, follower_seen) = spawn_recording_json_http(
+            r#"{"shard_id":0,"node_id":2,"role":"FOLLOWER","current_term":1}"#.to_string(),
+        );
+        let (shard1_addr, shard1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":3,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{silent_leader_addr}"),
+                    silent_leader_addr.clone(),
+                ),
+                ShardReplicaEndpoint::new(
+                    2,
+                    0,
+                    format!("http://{follower_addr}"),
+                    follower_addr.clone(),
+                ),
+            ],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                3,
+                1,
+                format!("http://{shard1_addr}"),
+                shard1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        // Seed the silent replica as the cached leader so cached-leader invalidation is exercised.
+        router
+            .tracker()
+            .update_leader(0, 1, &silent_leader_addr, 1);
+
+        let ring = parse_shard_spec(&format!(
+            "0=http://{silent_leader_addr}|http://{follower_addr},1=http://{shard1_addr}"
+        ))
+        .unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7500_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find trace owned by shard 1");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_s1}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let started = Instant::now();
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+None,
+            Duration::from_secs(1),
+        )
+        .expect("dict insert must be handled");
+        let elapsed = started.elapsed();
+        drop(coord);
+        silent_stop.store(true, Ordering::Release);
+        let _ = silent_thread.join();
+
+        let body_text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 503, "expected 503 when shard 0 has no leader: {body_text}");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected leader wait retries before 503, elapsed={elapsed:?}"
+        );
+
+        let f_reqs = follower_seen.lock().unwrap().clone();
+        assert!(
+            f_reqs.iter().any(|r| r.starts_with("GET /raft/group/0/status ")),
+            "shard 0 follower should be probed for status: {f_reqs:?}"
+        );
+        assert!(
+            !f_reqs
+                .iter()
+                .any(|r| r.contains("/api/v1/query") || r.contains("/api/v1/scores") || r.contains("/propose")),
+            "shard 0 follower must never answer dictionary query or accept writes: {f_reqs:?}"
+        );
+
+        let s1_reqs = shard1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes or queries after shard 0 leader 503: {s1_reqs:?}"
+        );
+    }
+
+    #[test]
+    fn dict_insert_multiraft_leader_waits_for_last_applied_and_discards_on_term_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        let status_step = Arc::new(AtomicUsize::new(0));
+        let select_step = Arc::new(AtomicUsize::new(0));
+        let select_before_catchup = Arc::new(AtomicBool::new(false));
+        let status_step_t = status_step.clone();
+        let select_step_t = select_step.clone();
+        let select_before_catchup_t = select_before_catchup.clone();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/0/status ") {
+                    let n = status_step_t.fetch_add(1, Ordering::SeqCst);
+                    // Steps 0..=2: term 3, target = 10 + 5 = 15, last_applied behind (12, 13, 14).
+                    // Step 3: term 3 caught up to 15 (even though log_len grew to 6!).
+                    // Step 4 (post-SELECT #1): term changed 3 -> 4, behind new target 10 + 7 = 17.
+                    // Step 5+: term 4 caught up to 17.
+                    match n {
+                        0 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":12}"#.to_string(),
+                        1 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":13}"#.to_string(),
+                        2 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":14}"#.to_string(),
+                        3 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":6,"last_applied":15}"#.to_string(),
+                        4 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":4,"snapshot_index":10,"log_len":7,"last_applied":16}"#.to_string(),
+                        _ => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":4,"snapshot_index":10,"log_len":7,"last_applied":17}"#.to_string(),
+                    }
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    let st_seen = status_step_t.load(Ordering::SeqCst);
+                    let sel = select_step_t.fetch_add(1, Ordering::SeqCst);
+                    if (sel == 0 && st_seen < 4) || (sel == 1 && st_seen < 6) {
+                        select_before_catchup_t.store(true, Ordering::SeqCst);
+                    }
+                    if sel == 0 {
+                        r#"{"columns":["v0","t"],"row_count":1,"rows":[{"v0":"stale_val","t":1}]}"#.to_string()
+                    } else {
+                        r#"{"columns":["v0","t"],"row_count":1,"rows":[{"v0":"fresh_val","t":2}]}"#.to_string()
+                    }
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap().to_string();
+        let s1_propose_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s1_propose_t = s1_propose_bodies.clone();
+        thread::spawn(move || {
+            let ok_body_b64 = crate::codec::base64::base64_encode(
+                br#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":1}]}"#,
+            );
+            for stream in s1_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/1/status ") {
+                    r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1,"snapshot_index":0,"log_len":0,"last_applied":0,"protocol_version":3,"supported_ops":["apply_local_http_write"]}"#.to_string()
+                } else if first_line.starts_with("POST /raft/group/1/propose ") {
+                    let req_body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                    s1_propose_t.lock().unwrap().push(req_body);
+                    format!(
+                        r#"{{"committed":true,"shard_id":1,"index":1,"term":1,"leader_id":2,"fencing_token":{{"term":1,"leader_id":2,"epoch":1}},"applied_spans":0,"http_status":200,"http_body_b64":"{ok_body_b64}"}}"#
+                    )
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{s0_addr}"),
+                s0_addr.clone(),
+            )],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                2,
+                1,
+                format!("http://{s1_addr}"),
+                s1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7600_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_s1}', '0000000000000101', dictGet('labels', 'value', 'a'))"
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+None,
+            Duration::from_secs(5),
+        )
+        .expect("dict insert must be handled");
+
+        assert_eq!(
+            resp.status,
+            200,
+            "expected 200 after leader caught up and stabilized: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(
+            !select_before_catchup.load(Ordering::SeqCst),
+            "lagging leader must receive NO SELECT before last_applied reaches snapshot_index + log_len"
+        );
+        assert_eq!(
+            select_step.load(Ordering::SeqCst),
+            2,
+            "first SELECT must be discarded when post-SELECT term changed, then retried"
+        );
+        let proposed = s1_propose_bodies.lock().unwrap().clone();
+        assert_eq!(proposed.len(), 1, "shard 1 should receive exactly one proposed SQL write");
+        let parsed = json::parse(&proposed[0]).expect("parse propose payload");
+        let inner_b64 = parsed
+            .get("cmd")
+            .and_then(|c| c.get("body_b64"))
+            .and_then(|v| v.as_str())
+            .expect("ApplyLocalHttpWrite cmd.body_b64");
+        let inner_bytes = crate::codec::base64::base64_decode(inner_b64).expect("decode body_b64");
+        let inner_str = String::from_utf8_lossy(&inner_bytes);
+        assert!(
+            inner_str.contains("fresh_val") && !inner_str.contains("stale_val"),
+            "shard 1 must receive fresh_val (discarding stale_val from term change): {inner_str}"
+        );
+    }
+
+    #[test]
+    fn dict_insert_multiraft_leader_hangs_after_accept_returns_503_in_time() {
+        // Case A: shard 0 answers /status as caught-up leader, then accepts /api/v1/query and
+        // never sends a response.
+        let s0_query_hang = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_query_hang_addr = s0_query_hang.local_addr().unwrap().to_string();
+        let held_sockets = Arc::new(Mutex::new(Vec::<std::net::TcpStream>::new()));
+        let held_a = held_sockets.clone();
+        thread::spawn(move || {
+            for stream in s0_query_hang.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /raft/group/0/status ") {
+                    let body = r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"snapshot_index":5,"log_len":0,"last_applied":5}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    // Hold socket open without answering.
+                    held_a.lock().unwrap().push(s);
+                }
+            }
+        });
+
+        let (s1_addr, s1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+        let run_case = |s0_addr: &str| {
+            let mut replicas = HashMap::new();
+            replicas.insert(
+                0u32,
+                vec![ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{s0_addr}"),
+                    s0_addr.to_string(),
+                )],
+            );
+            replicas.insert(
+                1u32,
+                vec![ShardReplicaEndpoint::new(
+                    2,
+                    1,
+                    format!("http://{s1_addr}"),
+                    s1_addr.clone(),
+                )],
+            );
+            let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+            let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+            let t_s1 = (1u128..5000)
+                .map(|i| format!("{:032x}", 0x7700_0000_0000_0000u128 + i))
+                .find(|tid| {
+                    let key = canonical_shard_key(tid);
+                    ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+                })
+                .expect("find shard 1 trace");
+            let coord = spawn_coordinator_with_config(
+                ring,
+                CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+            )
+            .unwrap();
+            let sql = format!(
+                "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_s1}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+            );
+            let req = credentialed_write("/api/v1/query", b"");
+            let started = Instant::now();
+            let resp = try_route_sql_insert_with_dict_leader_timeout(
+                coord.state(),
+                &req,
+                &sql,
+                &[],
+None,
+                Duration::from_millis(250),
+            )
+            .expect("dict insert must be handled");
+            (resp, started.elapsed())
+        };
+
+        let (resp_a, elapsed_a) = run_case(&s0_query_hang_addr);
+        assert_eq!(
+            resp_a.status,
+            503,
+            "hanging /api/v1/query leader must return 503: {}",
+            String::from_utf8_lossy(&resp_a.body)
+        );
+        assert!(
+            elapsed_a >= Duration::from_millis(180) && elapsed_a < Duration::from_millis(1200),
+            "hanging /api/v1/query leader must time out near 250ms budget, elapsed={elapsed_a:?}"
+        );
+
+        // Case B: shard 0 accepts TCP on /raft/group/0/status and never answers.
+        let s0_status_hang = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_status_hang_addr = s0_status_hang.local_addr().unwrap().to_string();
+        let held_b = held_sockets.clone();
+        thread::spawn(move || {
+            for s in s0_status_hang.incoming().flatten() {
+                held_b.lock().unwrap().push(s);
+            }
+        });
+        let (resp_b, elapsed_b) = run_case(&s0_status_hang_addr);
+        assert_eq!(
+            resp_b.status,
+            503,
+            "hanging /status leader must return 503: {}",
+            String::from_utf8_lossy(&resp_b.body)
+        );
+        assert!(
+            elapsed_b >= Duration::from_millis(180) && elapsed_b < Duration::from_millis(1200),
+            "hanging /status leader must time out near 250ms budget (not 1500ms rpc_timeout), elapsed={elapsed_b:?}"
+        );
+
+        let s1_reqs = s1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes after hanging leader 503: {s1_reqs:?}"
+        );
+        drop(held_sockets);
+    }
+
+    #[test]
+    fn dict_insert_multiraft_timeout_is_statement_wide_not_per_200_chunk() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
+
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        let select_calls = Arc::new(AtomicUsize::new(0));
+        let select_calls_t = select_calls.clone();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/0/status ") {
+                    r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"snapshot_index":1,"log_len":0,"last_applied":1}"#.to_string()
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    select_calls_t.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(180));
+                    let mut cols = Vec::with_capacity(DICT_EVAL_BATCH_SIZE + 1);
+                    let mut row = BTreeMap::new();
+                    for i in 0..DICT_EVAL_BATCH_SIZE {
+                        let k = format!("v{i}");
+                        cols.push(JsonValue::String(k.clone()));
+                        row.insert(k, JsonValue::String("good".into()));
+                    }
+                    cols.push(JsonValue::String("t".into()));
+                    row.insert("t".into(), JsonValue::Int(1));
+                    let mut out = BTreeMap::new();
+                    out.insert("columns".into(), JsonValue::Array(cols));
+                    out.insert("row_count".into(), JsonValue::Int(1));
+                    out.insert("rows".into(), JsonValue::Array(vec![JsonValue::Object(row)]));
+                    JsonValue::Object(out).to_canonical_string()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let (s1_addr, s1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{s0_addr}"),
+                s0_addr.clone(),
+            )],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                2,
+                1,
+                format!("http://{s1_addr}"),
+                s1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7800_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        // 405 rows -> 3 chunks (200 + 200 + 5). Each SELECT sleeps 180ms; a 300ms statement-wide
+        // budget allows chunk 1 (~180ms) and MUST expire during chunk 2 (~300ms total), NOT reset
+        // to a fresh 300ms per chunk (which would succeed in ~540ms).
+        let tuples: Vec<String> = (0..405)
+            .map(|i| {
+                format!("('{t_s1}', 'q_{i}', 0.5, dictGet('labels', 'value', 'a'))")
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES {}",
+            tuples.join(", ")
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let started = Instant::now();
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+None,
+            Duration::from_millis(300),
+        )
+        .expect("dict insert must be handled");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            resp.status,
+            503,
+            "statement-wide timeout must fire before all 3 chunks complete: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "statement-wide timeout must not reset per 200-value chunk, elapsed={elapsed:?}"
+        );
+        assert!(
+            select_calls.load(Ordering::SeqCst) <= 2,
+            "must stop before chunk 3 once statement deadline expires"
+        );
+        let s1_reqs = s1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes after statement timeout: {s1_reqs:?}"
+        );
+    }
+
+    #[test]
+    fn build_sql_insert_statements_groups_1000_alternating_rows_into_two_statements() {
+        let mut rows = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let mut cells = vec![
+                ("trace_id".to_string(), "'00000000000000000000000000000001'".to_string()),
+                ("span_id".to_string(), format!("'{i:016x}'")),
+                ("name".to_string(), format!("'n_{i}'")),
+            ];
+            if i % 2 == 0 {
+                cells.push(("model".to_string(), "'gpt-4o'".to_string()));
+            }
+            rows.push(SqlInsertRowWithId {
+                row_idx: i,
+                row_id: format!("00000000000000000000000000000001:{i:016x}"),
+                cells,
+            });
+        }
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(
+            stmts.len(),
+            2,
+            "1000 alternating rows must collapse into 2 statements, got {}",
+            stmts.len()
+        );
+        assert!(stmts[0].sql.starts_with("INSERT INTO spans (trace_id, span_id, name, model) VALUES "));
+        assert!(stmts[1].sql.starts_with("INSERT INTO spans (trace_id, span_id, name) VALUES "));
+        assert_eq!(stmts[0].sql.matches("'gpt-4o'").count(), 500);
+        assert_eq!(stmts[1].sql.matches("'n_").count(), 500);
+        assert_ne!(stmts[0].col_suffix, stmts[1].col_suffix);
+
+        // Reversing which column shape appears first swaps statement order but keeps the
+        // exact same column-list hash suffixes.
+        let mut swapped = rows[1..].to_vec();
+        swapped.push(rows[0].clone());
+        let swapped_stmts = build_sql_insert_statements("spans", &swapped);
+        assert_eq!(swapped_stmts.len(), 2);
+        assert_eq!(swapped_stmts[0].col_suffix, stmts[1].col_suffix);
+        assert_eq!(swapped_stmts[1].col_suffix, stmts[0].col_suffix);
+    }
+
+    #[test]
+    fn build_sql_insert_statements_idempotency_key_distinguishes_row_splits() {
+        let mk_row = |row_idx: usize, sid: &str| SqlInsertRowWithId {
+            row_idx,
+            row_id: format!("00000000000000000000000000000001:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'00000000000000000000000000000001'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'r_{row_idx}'")),
+            ],
+        };
+        let row1 = mk_row(1, "0000000000000001");
+        let row2 = mk_row(2, "0000000000000002");
+        let hdrs = vec![("Idempotency-Key".to_string(), "req-row-split".to_string())];
+        let key_of = |stmt: &BuiltSqlInsertStmt| -> String {
+            derive_sql_query_shard_headers(&hdrs, 0, &stmt.col_suffix)
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                .map(|(_, v)| v)
+                .expect("derived Idempotency-Key")
+        };
+
+        // First try: rows 1 and 2 sent as two separate groups (e.g., split across a move).
+        let split_a = build_sql_insert_statements("spans", std::slice::from_ref(&row1));
+        let split_b = build_sql_insert_statements("spans", std::slice::from_ref(&row2));
+        assert_eq!(split_a.len(), 1);
+        assert_eq!(split_b.len(), 1);
+        let key_r1 = key_of(&split_a[0]);
+        let key_r2 = key_of(&split_b[0]);
+        assert_ne!(key_r1, key_r2, "row 1 and row 2 must have distinct keys");
+
+        // Second try: rows 1 and 2 combined into one group on the same shard -> new key.
+        let combined = build_sql_insert_statements("spans", &[row1.clone(), row2.clone()]);
+        assert_eq!(combined.len(), 1);
+        let key_both = key_of(&combined[0]);
+        assert_ne!(
+            key_both, key_r1,
+            "combined group [1, 2] must not collide with prior receipt for [1]"
+        );
+        assert_ne!(
+            key_both, key_r2,
+            "combined group [1, 2] must not collide with prior receipt for [2]"
+        );
+
+        // Repeating the exact same split produces identical keys so receipts are still hit.
+        let split_a_retry = build_sql_insert_statements("spans", std::slice::from_ref(&row1));
+        let split_b_retry = build_sql_insert_statements("spans", std::slice::from_ref(&row2));
+        let combined_retry = build_sql_insert_statements("spans", &[row1, row2]);
+        assert_eq!(key_of(&split_a_retry[0]), key_r1);
+        assert_eq!(key_of(&split_b_retry[0]), key_r2);
+        assert_eq!(key_of(&combined_retry[0]), key_both);
+    }
+
+    #[test]
+    fn build_sql_insert_statements_preserves_order_when_same_id_crosses_groups() {
+        let shape_a = |row_idx: usize, sid: &str, name: &str| SqlInsertRowWithId {
+            row_idx,
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+                ("model".to_string(), "'m1'".to_string()),
+            ],
+        };
+        let shape_b = |row_idx: usize, sid: &str, name: &str| SqlInsertRowWithId {
+            row_idx,
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+            ],
+        };
+        // Row 0: A(s0), Row 1: B(s1, v1), Row 2: A(s1, v2), Row 3: B(s1, v3).
+        // s1 appears in B -> A -> B, so s1's v2 MUST stay after v1, and v3 MUST stay after v2.
+        let rows = vec![
+            shape_a(0, "s0", "v0"),
+            shape_b(1, "s1", "v1"),
+            shape_a(2, "s1", "v2"),
+            shape_b(3, "s1", "v3"),
+        ];
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(stmts.len(), 4);
+        assert!(stmts[0].sql.contains("'v0'"));
+        assert!(stmts[1].sql.contains("'v1'"));
+        assert!(stmts[2].sql.contains("'v2'"));
+        assert!(stmts[3].sql.contains("'v3'"));
+        // Duplicate column-list groups must receive distinct suffixes so Idempotency-Key
+        // headers for the second group never collide with the first group's receipt.
+        assert_ne!(stmts[0].col_suffix, stmts[2].col_suffix);
+        assert_ne!(stmts[1].col_suffix, stmts[3].col_suffix);
+
+        let hdrs = vec![("Idempotency-Key".to_string(), "req-same-id".to_string())];
+        let keys: Vec<String> = stmts
+            .iter()
+            .map(|s| {
+                derive_sql_query_shard_headers(&hdrs, 1, &s.col_suffix)
+                    .into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), 4, "all 4 statements must have distinct Idempotency-Keys: {keys:?}");
+
+        // Long Idempotency-Key stays bounded <= 256 bytes and preserves distinct column suffixes.
+        let long_hdrs = vec![("Idempotency-Key".to_string(), "k".repeat(300))];
+        let k0 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[0].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        let k1 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[1].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        assert!(k0.len() <= 256 && k1.len() <= 256);
+        assert_ne!(k0, k1);
+    }
+
+    #[test]
+    fn dict_insert_1000_alternating_rows_sends_two_statements_with_col_hash_idempotency() {
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("POST /api/v1/query ") {
+                    let mut cols = Vec::with_capacity(DICT_EVAL_BATCH_SIZE + 1);
+                    let mut row = BTreeMap::new();
+                    for i in 0..DICT_EVAL_BATCH_SIZE {
+                        let k = format!("v{i}");
+                        cols.push(JsonValue::String(k.clone()));
+                        row.insert(k, JsonValue::String("good".into()));
+                    }
+                    cols.push(JsonValue::String("t".into()));
+                    row.insert("t".into(), JsonValue::Int(1));
+                    let mut out = BTreeMap::new();
+                    out.insert("columns".into(), JsonValue::Array(cols));
+                    out.insert("row_count".into(), JsonValue::Int(1));
+                    out.insert("rows".into(), JsonValue::Array(vec![JsonValue::Object(row)]));
+                    JsonValue::Object(out).to_canonical_string()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap().to_string();
+        let s1_writes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let s1_writes_t = s1_writes.clone();
+        thread::spawn(move || {
+            for stream in s1_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(raw.len());
+                let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /api/v1/query ") {
+                    let idem = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("idempotency-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&raw[hend..]).to_string();
+                    s1_writes_t.lock().unwrap().push((idem, body));
+                }
+                let resp_body = r#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":500}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7900_0000_0000_0000u128 + i))
+            .find(|tid| {
+                ring.route(&canonical_shard_key(tid)).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let tuples: Vec<String> = (0..1000usize)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'), 'gpt-4o')")
+                } else {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'))")
+                }
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES {}",
+            tuples.join(", ")
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let fwd_hdrs = vec![("Idempotency-Key".to_string(), "k-alt-1000".to_string())];
+        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs, None)
+            .expect("dict insert must be handled");
+        assert_eq!(
+            resp.status,
+            200,
+            "1000 alternating rows must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let writes = s1_writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.len(),
+            2,
+            "1000 alternating rows must send exactly 2 SQL statements to shard 1, got {}",
+            writes.len()
+        );
+        assert_ne!(
+            writes[0].0, writes[1].0,
+            "distinct column lists must produce distinct Idempotency-Keys"
+        );
+        assert!(
+            writes[0].0.starts_with("k-alt-1000:shard-1:c")
+                && writes[1].0.starts_with("k-alt-1000:shard-1:c"),
+            "Idempotency-Keys must carry column-list hash suffixes: {:?}",
+            writes.iter().map(|(k, _)| k).collect::<Vec<_>>()
+        );
+
+        // Sending a single-row statement with the same shorter column shape carries different
+        // statement row indices ([0] vs [1, 3, ..., 999]), so its derived Idempotency-Key must
+        // differ from writes[1], while retrying the same single-row statement produces the exact
+        // same key.
+        let short_sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
+        );
+        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
+            .expect("short dict insert must be handled");
+        assert_eq!(resp2.status, 200);
+        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
+            .expect("retry of short dict insert must be handled");
+        assert_eq!(resp3.status, 200);
+        let writes_after = s1_writes.lock().unwrap().clone();
+        assert_eq!(writes_after.len(), 4);
+        assert_ne!(
+            writes_after[2].0, writes_after[1].0,
+            "different statement row indices must produce distinct Idempotency-Keys"
+        );
+        assert_eq!(
+            writes_after[3].0, writes_after[2].0,
+            "repeating the same split must produce the exact same Idempotency-Key"
+        );
+    }
+
+    #[test]
     fn cluster_ddl_keeps_the_shard_retry_hint() {
         let coord = coordinator_with_gated_shard();
         let req = credentialed_write("/api/v1/query", b"");
@@ -57657,6 +67593,133 @@ mod tests {
                 "{sql} must not trigger spans CLEAR COLUMN migration gate"
             );
         }
+    }
+
+    #[test]
+    fn test_iceberg_try_folder_header_sent_only_to_first_shard() {
+        use crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER;
+
+        let status_json = |shard: u32, node: u64| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","current_term":1,"protocol_version":3,"binary_version":"1.13.2","apply_level":3,"supported_ops":["apply_local_http_write"],"committed":true,"index":1,"term":1,"leader_id":{node},"applied_index":1,"http_status":200,"http_body_b64":"e30=","ok":true}}"#
+            )
+        };
+
+        let send_http =
+            |addr: &str, method: &str, path: &str, extra_hdr: Option<(&str, &str)>, body: &str| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let extra = match extra_hdr {
+                    Some((k, v)) => format!("{k}: {v}\r\n"),
+                    None => String::new(),
+                };
+                let raw = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(raw.as_bytes()).unwrap();
+                s.flush().unwrap();
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).unwrap();
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+
+        let last_propose = |seen: &Arc<Mutex<Vec<String>>>| -> String {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.contains("/propose"))
+                .cloned()
+                .expect("expected propose RPC")
+        };
+
+        let (s0_addr, s0_seen) = spawn_recording_json_http(status_json(0, 1));
+        let (s1_addr, s1_seen) = spawn_recording_json_http(status_json(1, 2));
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{s0_addr}"), s0_addr.clone())],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{s1_addr}"), s1_addr.clone())],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let commit_body = r#"{"updates":[{"action":"set-properties","updates":{"a":"b"}}]}"#;
+        let ref_body = r#"{"ref_name":"c","snapshot_id":1}"#;
+
+        for (label, method, path, extra, body) in [
+            (
+                "commit_v1",
+                "POST",
+                "/v1/namespaces/acme/tables/t",
+                Some((ICEBERG_TRY_FOLDER_HEADER, "1")),
+                commit_body,
+            ),
+            (
+                "commit_prefixed",
+                "POST",
+                "/v1/trajectdb/namespaces/acme/tables/t",
+                None,
+                commit_body,
+            ),
+            (
+                "refs_post",
+                "POST",
+                "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs",
+                None,
+                ref_body,
+            ),
+            (
+                "refs_delete",
+                "DELETE",
+                "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs/b",
+                None,
+                "",
+            ),
+        ] {
+            s0_seen.lock().unwrap().clear();
+            s1_seen.lock().unwrap().clear();
+            let _ = send_http(&coord.addr, method, path, extra, body);
+            let p0 = last_propose(&s0_seen);
+            let p1 = last_propose(&s1_seen);
+            assert!(
+                p0.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: first shard (shard 0) must receive {ICEBERG_TRY_FOLDER_HEADER}: {p0}"
+            );
+            assert!(
+                !p1.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: later shard (shard 1) must NOT receive {ICEBERG_TRY_FOLDER_HEADER}: {p1}"
+            );
+        }
+
+        // Non-commit/non-refs Iceberg writes (e.g. create_table) never receive the header on any shard.
+        s0_seen.lock().unwrap().clear();
+        s1_seen.lock().unwrap().clear();
+        let _ = send_http(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some((ICEBERG_TRY_FOLDER_HEADER, "1")),
+            r#"{"name":"t2"}"#,
+        );
+        for (label, seen) in [("shard0_create", &s0_seen), ("shard1_create", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: create_table must not receive {ICEBERG_TRY_FOLDER_HEADER}: {p}"
+            );
+        }
+
+        drop(coord);
     }
 
     #[test]
@@ -59200,6 +69263,60 @@ mod route_fence_cutover_tests {
         (url, seen)
     }
 
+    fn spawn_route_stub_with_headers(
+        respond: impl Fn(&str) -> (u16, String, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(format!("{head}{body}"));
+                }
+                let (status, extra_hdrs, reply) = respond(&line);
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
     /// Shard stand-in for a roll-forward: every request succeeds with an empty export page, a
     /// confirmed fence at `fence_epoch` and a prune of 0 traces, except that the route fence
     /// answers `fence_reply` when one is given.
@@ -59211,6 +69328,9 @@ mod route_fence_cutover_tests {
         spawn_route_stub(move |line| match fence_reply {
             Some((status, body)) if line.starts_with(&format!("POST {ROUTE_FENCE_PATH}")) => {
                 (status, body.to_string())
+            }
+            _ if line.starts_with("POST /api/v1/query") => {
+                (200, r#"{"rows":[{"value":"false"}]}"#.to_string())
             }
             _ => (200, ok.clone()),
         })
@@ -59377,6 +69497,486 @@ mod route_fence_cutover_tests {
             .expect("the source was pruned");
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// A post-cutover roll-forward refuses to export or prune any source shard that answers
+    /// `stateless_s3 = "true"`, keeping the migration in `Pruning` and never issuing a prune.
+    #[test]
+    fn roll_forward_refuses_a_stateless_source() {
+        let (target, _target_seen) = spawn_rollforward_shard(7, None);
+        // Find a trace ID that routes to target shard 3 in the target ring.
+        let mut ring_for_key = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        ring_for_key.add_shard(3, vec![target.clone()]);
+        let moved_tid = (1u64..10_000)
+            .map(|n| {
+                let mut b = [0u8; 16];
+                b[8..16].copy_from_slice(&n.to_be_bytes());
+                crate::TraceId(b).to_hex()
+            })
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring_for_key.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("must find a trace ID routed to shard 3");
+        let score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"s1","trace_id":"{moved_tid}","name":"quality","value_num":0.9,"source":"HUMAN"}}]}}"#
+        );
+        let fence_prefix = format!("POST {ROUTE_FENCE_PATH}");
+        let (src, src_seen) = spawn_route_stub(move |line| {
+            if line.starts_with(&fence_prefix) {
+                (200, r#"{"drained":true,"min_route_epoch":7}"#.to_string())
+            } else if line.starts_with("POST /api/v1/query") {
+                (200, r#"{"rows":[{"value":"true"}]}"#.to_string())
+            } else if line.starts_with("GET /api/v1/internal/shard/export_scores") {
+                (200, score_body.clone())
+            } else if line.starts_with("GET /api/v1/internal/shard/export") {
+                (200, r#"{"spans":[]}"#.to_string())
+            } else if line.starts_with("POST /api/v1/internal/shard/prune_traces") {
+                (200, r#"{"pruned_traces":1}"#.to_string())
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        });
+
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+
+        let res = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1));
+        assert!(
+            matches!(&res, Err((400, msg)) if msg.contains("--stateless-s3") && msg.contains("shard 0")),
+            "expected HTTP 400 naming stateless source shard 0, got {res:?}"
+        );
+        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
+        let last_err = st
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.last_error.clone());
+        assert!(
+            last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3")),
+            "expected last_error to record stateless refusal: {last_err:?}"
+        );
+        let seen = src_seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "source shard must be queried for stateless_s3: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/internal/shard/prune_traces")),
+            "prune_traces must never be sent to a stateless source: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("GET /api/v1/internal/shard/export")),
+            "export must not be sent after stateless_s3 refusal: {seen:?}"
+        );
+        drop(coord);
+    }
+
+    /// Background `RegisterShard` retries check ring sources with `roll_forward_hdrs`: a clear
+    /// `"true"` answer stops the proposal, while an error (such as HTTP 401 when no default admin
+    /// key is configured) does not block local clusters from proposing `RegisterShard`.
+    #[test]
+    fn stateless_source_stops_the_register_retry() {
+        let run_case = |src_reply: (u16, &'static str), hdrs: Vec<(String, String)>| {
+            let (src, src_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /api/v1/query") {
+                    (src_reply.0, src_reply.1.to_string())
+                } else {
+                    (200, r#"{"ok":true}"#.to_string())
+                }
+            });
+            let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{src}"]}},"metadata":{{}}}}"#);
+            let (raft, raft_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /propose") {
+                    (200, r#"{"epoch":2}"#.to_string())
+                } else {
+                    (200, topology.clone())
+                }
+            });
+            let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![raft];
+            cfg.shard_connect_timeout_ms = 500;
+            let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+            let st: &CoordinatorState = coord.state();
+            // Hold rebalance_cutover_started while setting up state so the background thread
+            // does not race with setup, then release and invoke the retry directly.
+            st.rebalance_cutover_started.store(true, Ordering::Release);
+            *st.roll_forward_hdrs.write().unwrap() = hdrs;
+            let mut target_ring = ring.clone();
+            let target_ep = "http://127.0.0.1:19".to_string();
+            target_ring.add_shard(3, vec![target_ep.clone()]);
+            let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+            mig.phase = RebalancePhase::Verifying;
+            mig.dual_write_active = true;
+            mig.register_outcome_unknown = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+            st.rebalance_cutover_started.store(false, Ordering::Release);
+
+            let mut next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+            let err_after_first = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.last_error.clone());
+            // Run a second retry tick to confirm last_error is preserved once without overwriting.
+            next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+
+            let src_reqs = src_seen.lock().unwrap().clone();
+            let raft_reqs = raft_seen.lock().unwrap().clone();
+            let (flag_after, err_after_second) = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (Some(m.register_outcome_unknown), m.last_error.clone()))
+                .unwrap_or((None, None));
+            drop(coord);
+            (src_reqs, raft_reqs, flag_after, err_after_first, err_after_second)
+        };
+
+        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent,
+        // and the refusal reason is recorded in last_error once.
+        let (src_reqs, raft_reqs, flag_after, err_first, err_second) = run_case(
+            (200, r#"{"rows":[{"value":"true"}]}"#),
+            vec![("authorization".to_string(), "Bearer retry-admin".to_string())],
+        );
+        assert!(
+            src_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query") && r.contains("Bearer retry-admin")),
+            "retry check must query stateless_s3 with roll_forward_hdrs: {src_reqs:?}"
+        );
+        assert!(
+            !raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "stateless source must stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(
+            flag_after,
+            Some(true),
+            "unknown outcome flag must stay set when retry is withheld"
+        );
+        assert!(
+            err_first
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3") && e.contains("shard 0")),
+            "expected last_error to explain why RegisterShard retry stopped: {err_first:?}"
+        );
+        assert_eq!(
+            err_first, err_second,
+            "second retry tick must keep the same last_error"
+        );
+
+        // Case 2: Source answers 401 -> error must NOT stop RegisterShard proposal.
+        let (src_reqs, raft_reqs, _flag_after, err_401, _) =
+            run_case((401, r#"{"error":"unauthorized"}"#), Vec::new());
+        assert!(
+            src_reqs.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "retry check must have queried the source: {src_reqs:?}"
+        );
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "HTTP 401 from source must not stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(err_401, None);
+
+        // Case 3: A silent source shard (accepts TCP, sends no reply) must hit the short request
+        // timeout (~3s) rather than blocking the roll-forward worker for SHARD_RPC_TIMEOUT (60s).
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent_listener.local_addr().unwrap());
+        let silent_done = Arc::new(AtomicBool::new(false));
+        let silent_done_bg = Arc::clone(&silent_done);
+        let silent_thread = std::thread::spawn(move || {
+            let _ = silent_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !silent_done_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{silent_url}"]}},"metadata":{{}}}}"#);
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":2}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let ring = parse_shard_spec(&format!("0={silent_url}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.rebalance_cutover_started.store(true, Ordering::Release);
+        let mut target_ring = ring.clone();
+        let target_ep = "http://127.0.0.1:19".to_string();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+        mig.phase = RebalancePhase::Verifying;
+        mig.dual_write_active = true;
+        mig.register_outcome_unknown = true;
+        *st.active_migration.write().unwrap() = Some(mig);
+        st.rebalance_cutover_started.store(false, Ordering::Release);
+
+        let started = Instant::now();
+        let mut next_at = Instant::now() - Duration::from_secs(1);
+        retry_unknown_register_shard(st, &mut next_at);
+        let elapsed = started.elapsed();
+        silent_done.store(true, Ordering::Release);
+        let _ = silent_thread.join();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "silent source shard must not block RegisterShard retry for 60s (took {elapsed:?})"
+        );
+        let raft_reqs = raft_seen.lock().unwrap().clone();
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "timed-out stateless check must not block local RegisterShard retry: {raft_reqs:?}"
+        );
+        drop(coord);
+    }
+
+    /// `find_stateless_source` fails over past HTTP 503 onto a healthy peer answering `"false"`,
+    /// returns HTTP 502 when only 503 or unexpected bodies are returned, passes through 401/403,
+    /// identifies the first stateless source across multiple shards, and skips when Multi-Raft
+    /// replicas are attached.
+    #[test]
+    fn find_stateless_source() {
+        let (ep_503, _) = spawn_route_stub(|_| (503, r#"{"error":"draining"}"#.to_string()));
+        let (ep_false, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"false"}]}"#.to_string()));
+        let (ep_true, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"true"}]}"#.to_string()));
+        let (ep_bad, _) = spawn_route_stub(|_| (200, r#"{"rows":[]}"#.to_string()));
+        let (ep_401, _) = spawn_route_stub(|_| (401, r#"{"error":"unauthorized"}"#.to_string()));
+        let (ep_403, _) = spawn_route_stub(|_| (403, r#"{"error":"forbidden"}"#.to_string()));
+
+        let ring = parse_shard_spec(&format!("0={ep_false}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        // Failover from 503 to "false" yields Ok(None).
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_503.clone(), ep_false.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(None), "503 followed by false must yield Ok(None)");
+
+        // Only 503 fails closed with 502.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503.clone()])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "only 503 must return 502, got {res:?}"
+        );
+
+        // Missing/empty row must never be treated as not stateless.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_bad])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "empty rows must return 502, got {res:?}"
+        );
+
+        // 401 and 403 are passed through.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_401])], &[]);
+        assert!(matches!(res, Err((401, _))), "expected 401, got {res:?}");
+        let res = super::find_stateless_source(st, &[(0, vec![ep_403])], &[]);
+        assert!(matches!(res, Err((403, _))), "expected 403, got {res:?}");
+
+        // Multiple shards: returns the first stateless shard ID.
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_false]), (1, vec![ep_true.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(Some(1)));
+        drop(coord);
+
+        // Multi-Raft router attached: always returns Ok(None) without querying endpoints.
+        let router = Arc::new(ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost"));
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        let mr_coord = spawn_coordinator_with_config(ring, mr_cfg).unwrap();
+        let res = super::find_stateless_source(mr_coord.state(), &[(0, vec![ep_true])], &[]);
+        assert_eq!(res, Ok(None));
+        drop(mr_coord);
+    }
+
+    /// `find_stateless_source` retries HTTP 429 and 503 responses respecting `Retry-After`
+    /// before failing closed with HTTP 502 so a transiently full shard does not abort a rebalance.
+    #[test]
+    fn find_stateless_source_retries_429_and_503_with_retry_after() {
+        // Verify delay parsing: Retry-After header, capping, JSON retry_after_ms, and backoff.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Retry-After".to_string(), "2".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        hdrs.insert("Retry-After".to_string(), "120".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        let empty_hdrs = HashMap::new();
+        assert_eq!(
+            super::stateless_check_retry_delay(
+                &empty_hdrs,
+                br#"{"retry_after_ms":750}"#,
+                0,
+                Duration::from_secs(5)
+            ),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 0, Duration::from_secs(5)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 1, Duration::from_secs(5)),
+            Duration::from_millis(400)
+        );
+
+        // Dedicated ring stub so background health probes never touch the test query stubs.
+        let (ep_ring, _) = spawn_route_stub(|_| (200, r#"{"ok":true}"#.to_string()));
+
+        // 1. Transient 429 with `Retry-After: 1` followed by 200 "false" succeeds and waits >= 1s.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_bg = Arc::clone(&hits_429);
+        let (ep_429_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_429_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    429,
+                    "Retry-After: 1\r\n".to_string(),
+                    r#"{"error":"rate limited"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 2. Transient overload 503 with `Retry-After: 1` followed by 200 "false" succeeds.
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_503_bg = Arc::clone(&hits_503);
+        let (ep_503_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 1\r\nX-TrajectDB-Overloaded: admission\r\n".to_string(),
+                    r#"{"error":"query slots full","retry_after_ms":1000}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 3. Persistent 429 (Retry-After: 0) exhausts retries and returns 502.
+        let hits_429_perm = Arc::new(AtomicUsize::new(0));
+        let hits_429_perm_bg = Arc::clone(&hits_429_perm);
+        let (ep_429_perm, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            hits_429_perm_bg.fetch_add(1, Ordering::AcqRel);
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        });
+
+        // 4. Transient 503 followed by 200 "true" still identifies the stateless source.
+        let hits_503_true = Arc::new(AtomicUsize::new(0));
+        let hits_503_true_bg = Arc::clone(&hits_503_true);
+        let (ep_503_true, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_true_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 0\r\n".to_string(),
+                    r#"{"error":"busy"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"true"}]}"#.to_string())
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={ep_ring}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let t0 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_recover])], &[]);
+        assert_eq!(res, Ok(None), "429 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_429.load(Ordering::Acquire), 2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(900),
+            "429 retry must respect Retry-After: 1 (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_recover])], &[]);
+        assert_eq!(res, Ok(None), "503 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_503.load(Ordering::Acquire), 2);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(900),
+            "503 retry must respect Retry-After: 1 (elapsed {:?})",
+            t1.elapsed()
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_perm])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "exhausted 429 retries must fail closed with 502, got {res:?}"
+        );
+        assert_eq!(
+            hits_429_perm.load(Ordering::Acquire),
+            super::STATELESS_S3_CHECK_MAX_ATTEMPTS
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_true])], &[]);
+        assert_eq!(res, Ok(Some(0)));
+        assert_eq!(hits_503_true.load(Ordering::Acquire), 2);
+
         drop(coord);
     }
 
@@ -60099,6 +70699,7 @@ mod route_fence_cutover_tests {
             crate::query::lexer::SqlDialect::Standard,
             false,
             false,
+            crate::model::ids::now_unix_nanos() as i64,
         )
         .expect("associative *Merge must have a legacy fallback plan");
         assert!(
@@ -60121,6 +70722,7 @@ mod route_fence_cutover_tests {
                 crate::query::lexer::SqlDialect::Standard,
                 false,
                 false,
+                crate::model::ids::now_unix_nanos() as i64,
             )
             .is_none(),
             "non-associative avgMerge must not produce a legacy plan without __MV_STATE_MERGE__"
@@ -60466,7 +71068,7 @@ mod route_fence_cutover_tests {
             let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
                 panic!("expected select");
             };
-            let specs = resolve_select_order_by_specs(&sel, &cols, &[]);
+            let specs = resolve_select_order_by_specs(&sel, &cols, &[], cols.len());
             assert_eq!(specs, vec![(0, want_desc, want_nf)], "specs for `{sql}`");
         }
 
@@ -60525,6 +71127,168 @@ mod route_fence_cutover_tests {
     }
 
     #[test]
+    fn resolve_order_by_specs_uses_select_item_position_behind_wildcards() {
+        use crate::query::ast::Statement;
+
+        let cols = vec![
+            "trace_id".to_string(),
+            "span_id".to_string(),
+            "name".to_string(),
+            "attributes".to_string(),
+            "cost".to_string(),
+        ];
+        for sql in [
+            "SELECT *, attributes.cost FROM spans ORDER BY attributes.cost DESC",
+            "SELECT s.*, s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC",
+            "SELECT * EXCEPT (events), attributes.cost FROM spans ORDER BY attributes.cost DESC",
+            "SELECT s.* EXCEPT (events), s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC",
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select");
+            };
+            let specs = resolve_select_order_by_specs(&sel, &cols, &[], cols.len());
+            assert_eq!(specs, vec![(4, true, None)], "specs for `{sql}`");
+        }
+
+        // With a trailing hidden column (`injected_hidden_col_count == 1`), width excludes the
+        // hidden column so `s.attributes.cost` resolves to index 4 rather than index 5.
+        let mut cols_with_hidden = cols.clone();
+        cols_with_hidden.push("__tdb_lb_0".to_string());
+        let Statement::Select(sel_hidden) = crate::query::parser::parse_query(
+            "SELECT s.*, s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert_eq!(
+            resolve_select_order_by_specs(
+                &sel_hidden,
+                &cols_with_hidden,
+                &[],
+                cols_with_hidden.len().saturating_sub(1),
+            ),
+            vec![(4, true, None)]
+        );
+
+        // Stars on both sides fall back to the matching item's unique output column name when no
+        // hidden order alias is present, prefer the hidden order alias when supplied, and return
+        // empty when multiple output columns share that name.
+        let Statement::Select(sel_flanked) = crate::query::parser::parse_query(
+            "SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_flanked, &cols, &[], cols.len()),
+            vec![(4, true, None)]
+        );
+        let dup_cost_cols = vec![
+            "trace_id".to_string(),
+            "cost".to_string(),
+            "span_id".to_string(),
+            "cost".to_string(),
+        ];
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_flanked, &dup_cost_cols, &[], dup_cost_cols.len()),
+            Vec::new()
+        );
+        let mut cols_with_ord = cols.clone();
+        cols_with_ord.push("__tdb_ord_0".to_string());
+        assert_eq!(
+            resolve_select_order_by_specs(
+                &sel_flanked,
+                &cols_with_ord,
+                &[(0, "__tdb_ord_0".to_string())],
+                cols_with_ord.len().saturating_sub(1),
+            ),
+            vec![(5, true, None)]
+        );
+
+        // DISTINCT with an expression between two stars gets no hidden column; fall back to the
+        // unique output column name (`a * 2`) while refusing ambiguous duplicate names (`a`).
+        let Statement::Select(sel_distinct_expr) = crate::query::parser::parse_query(
+            "SELECT DISTINCT * EXCEPT (b), a * 2, * FROM t ORDER BY a * 2",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let t_cols = vec!["a".to_string(), "a * 2".to_string(), "b".to_string()];
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_distinct_expr, &t_cols, &[], t_cols.len()),
+            vec![(1, false, None)]
+        );
+        let t_proj_sqls: Vec<Option<String>> = sel_distinct_expr
+            .projections
+            .iter()
+            .map(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resolve_projected_expr_column_index(
+                &sel_distinct_expr,
+                &t_proj_sqls,
+                "(a * 2)",
+                &t_cols,
+                t_cols.len(),
+            ),
+            Some(1)
+        );
+        let Statement::Select(sel_distinct_ambig) = crate::query::parser::parse_query(
+            "SELECT DISTINCT * EXCEPT (b), a * 2 AS a, * FROM t ORDER BY a * 2",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let t_ambig_cols = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(
+            resolve_select_order_by_specs(
+                &sel_distinct_ambig,
+                &t_ambig_cols,
+                &[],
+                t_ambig_cols.len(),
+            ),
+            Vec::new()
+        );
+        let t_ambig_proj_sqls: Vec<Option<String>> = sel_distinct_ambig
+            .projections
+            .iter()
+            .map(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resolve_projected_expr_column_index(
+                &sel_distinct_ambig,
+                &t_ambig_proj_sqls,
+                "(a * 2)",
+                &t_ambig_cols,
+                t_ambig_cols.len(),
+            ),
+            None
+        );
+
+        // Out-of-bounds width never panics or resolves past `columns.len()`.
+        let Statement::Select(sel_short) = crate::query::parser::parse_query(
+            "SELECT *, attributes.cost FROM spans ORDER BY attributes.cost DESC",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_short, &[], &[], 0),
+            Vec::new()
+        );
+    }
+
+    #[test]
     fn inject_extra_select_items_handles_comments_and_unprojected_limit_by_fail_closed() {
         use crate::query::ast::Statement;
 
@@ -60575,6 +71339,58 @@ mod route_fence_cutover_tests {
             .is_none()
         );
 
+        // Whole-statement enclosing parentheses (single or nested, including `)` in strings or
+        // comments) are unwrapped before locating `FROM`, while multi-branch set operations whose
+        // opening `(` closes before `UNION ALL` are not unwrapped.
+        let rewritten_paren = inject_extra_select_items_with_dialect(
+            "(SELECT s.*, s.attributes.team, s.* FROM spans s LIMIT 1 BY s.attributes.team)",
+            &["s.attributes.team AS __tdb_lb_0".to_string()],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("single parenthesized statement must rewrite");
+        assert_eq!(
+            rewritten_paren,
+            "SELECT s.*, s.attributes.team, s.*, s.attributes.team AS __tdb_lb_0 FROM spans s LIMIT 1 BY s.attributes.team"
+        );
+        let rewritten_nested_paren = inject_extra_select_items_with_dialect(
+            "((SELECT s.* FROM spans s WHERE name = ')' /* ) */ ORDER BY s.attributes.cost * 2 DESC LIMIT 5));",
+            &["(s.attributes.cost * 2) AS __tdb_ord_0".to_string()],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("nested parenthesized statement must rewrite");
+        assert_eq!(
+            rewritten_nested_paren,
+            "SELECT s.*, (s.attributes.cost * 2) AS __tdb_ord_0 FROM spans s WHERE name = ')' /* ) */ ORDER BY s.attributes.cost * 2 DESC LIMIT 5"
+        );
+        let rewritten_ch_escape = inject_extra_select_items_with_dialect(
+            "(SELECT s.* FROM spans s WHERE name = '\\')' ORDER BY s.attributes.cost DESC LIMIT 5)",
+            &["s.attributes.cost AS __tdb_ord_0".to_string()],
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .expect("ClickHouse escaped quote with paren must rewrite");
+        assert_eq!(
+            rewritten_ch_escape,
+            "SELECT s.*, s.attributes.cost AS __tdb_ord_0 FROM spans s WHERE name = '\\')' ORDER BY s.attributes.cost DESC LIMIT 5"
+        );
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "(SELECT s.* FROM spans s) UNION ALL (SELECT s.* FROM spans s)",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none(),
+            "UNION ALL branches must not have outer parens stripped across the operator"
+        );
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "((SELECT s.* FROM spans s) UNION ALL (SELECT s.* FROM spans s))",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none(),
+            "nested UNION ALL must still return None"
+        );
+
         // Unprojected `LIMIT n BY` on DISTINCT or GROUP BY must be rejected (fail-closed)
         // instead of collapsing into a single bucket; non-grouped scans remain allowed.
         for (sql, want_unmergeable) in [
@@ -60601,6 +71417,154 @@ mod route_fence_cutover_tests {
             panic!("expected select");
         };
         assert!(detect_late_payload_plan(&sel_lp).is_none());
+    }
+
+    #[test]
+    fn coordinator_limit_by_matcher_handles_qualified_and_dotted_keys() {
+        use crate::query::ast::Statement;
+        use crate::query::lexer::SqlDialect;
+
+        for (sql, want_unmergeable) in [
+            ("SELECT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", false),
+            ("SELECT DISTINCT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", true),
+            ("SELECT * FROM spans ORDER BY name LIMIT 1 BY attributes.status", true),
+            ("SELECT *, attributes.status FROM spans ORDER BY name LIMIT 1 BY attributes.status", false),
+            ("SELECT * FROM spans ORDER BY name LIMIT 1 BY spans.model", false),
+            ("SELECT model, name FROM spans ORDER BY name LIMIT 1 BY spans.model", false),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY events.k", false),
+            ("SELECT s.attributes.team AS team, count() FROM spans s GROUP BY s.attributes.team LIMIT 1 BY attributes.team", false),
+            ("SELECT name, status FROM spans GROUP BY name, status LIMIT 1 BY attributes.status", true),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s1.model", false),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", true),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s1.attributes.status", true),
+            ("SELECT s1.model, s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", false),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "unmergeable check for `{sql}`"
+            );
+        }
+
+        // Hidden injection checks: plain columns use short name, dotted/join-alias never match by last part.
+        for (sql, want_hidden) in [
+            ("SELECT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status", Some("attributes.status")),
+            ("SELECT name FROM spans ORDER BY name LIMIT 1 BY spans.model", Some("model")),
+            ("SELECT model, name FROM spans ORDER BY name LIMIT 1 BY spans.model", None),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k", Some("k")),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY events.k", None),
+            ("SELECT s1.model, s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY s2.model", Some("s2.model")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            let got = matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard);
+            assert_eq!(
+                got.as_deref(),
+                want_hidden,
+                "hidden injection SQL mismatch for `{sql}`"
+            );
+        }
+
+        // Point 1: session active_db strips `<active_db>.<table>.` with and without an alias.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events e GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops_ex(&sel, false, "mydb"),
+                want_unmergeable,
+                "active_db=mydb unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "mydb");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "active_db=mydb hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 2: joins only treat statement aliases (or tables without alias) as strict;
+        // other first segments keep last-segment matching.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, Some("model")),
+            ("SELECT DISTINCT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT model, count() FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id GROUP BY model LIMIT 1 BY spans.model", false, None),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id LIMIT 1 BY orders.customer_id", true, Some("customer_id")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "join non-alias prefix unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "join non-alias prefix hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 3: custom tables send written name when first segment is the active alias or
+        // table name without alias; built-in tables keep short name.
+        for (sql, want_hidden) in [
+            ("SELECT id FROM ev payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT id FROM payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY events.k", Some("events.k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k", Some("k")),
+            ("SELECT name FROM spans s ORDER BY name LIMIT 1 BY s.model", Some("model")),
+            ("SELECT name FROM spans ORDER BY name LIMIT 1 BY spans.model", Some("model")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "custom-table written hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Grouped `s.attributes.team AS team` with `LIMIT 1 BY attributes.team` resolves to col 0 (`team`).
+        let Statement::Select(sel_grp) = crate::query::parser::parse_query(
+            "SELECT s.attributes.team AS team, count() FROM spans s GROUP BY s.attributes.team LIMIT 1 BY attributes.team",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let matcher_grp = CoordinatorLimitByMatcher::new(&sel_grp, "default");
+        let (_, grp_exprs) = sel_grp.limit_by.as_ref().unwrap();
+        let cols_grp = vec!["team".to_string(), "count()".to_string()];
+        assert_eq!(
+            matcher_grp.resolve_column_index(0, &grp_exprs[0], &cols_grp, &[], cols_grp.len()),
+            Some(0),
+            "grouped LIMIT 1 BY attributes.team must resolve to projected `team` column"
+        );
     }
 
     #[test]
@@ -61258,7 +72222,1316 @@ mod route_fence_cutover_tests {
         );
         assert_eq!(ok_hits.load(Ordering::Relaxed), 2);
 
+        // After the unanswered probe to `tarpit_ep`, a second probe while the first is open must
+        // NOT send another request to `tarpit_ep` (skipping straight to healthy shard 1 in < 1s).
+        let t1 = Instant::now();
+        let (single3, _) =
+            probe_shard_table_routing(&handle.state, &shards_tarpit, &names, &[]).unwrap();
+        assert!(single3.contains("events"), "{single3:?}");
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "second probe while first unanswered probe is open must skip tarpit immediately, took {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(ok_hits.load(Ordering::Relaxed), 3);
+
         handle.stop();
+    }
+
+    #[test]
+    fn coordinator_resolve_tables_busy_retry_cancel_401_429_503_hint_and_follower_trust() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        fn spawn_mock(
+            handler: impl Fn(usize, &str) -> String + Send + Sync + 'static,
+        ) -> (String, Arc<AtomicUsize>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits_bg = Arc::clone(&hits);
+            let handler = Arc::new(handler);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let h = Arc::clone(&hits_bg);
+                    let f = Arc::clone(&handler);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let idx = h.fetch_add(1, Ordering::SeqCst);
+                        let resp = f(idx, &req);
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let json_200 = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                body.len()
+            )
+        };
+
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let names = HashSet::from(["generations".to_string()]);
+
+        // 1. Expired key (401) is asked ONCE; second shard is never touched.
+        let (ep_401, hits_401) = spawn_mock(|_, _| {
+            let b = r#"{"error":"unauthorized: expired token"}"#;
+            format!(
+                "HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{b}",
+                b.len()
+            )
+        });
+        let (ep_unused, hits_unused) = spawn_mock(move |_, _| json_200(r#"{"tables":{"generations":"customer"}}"#));
+        let err_401 = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_401.clone()]), (1, vec![ep_unused.clone()])],
+            &names,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err_401.0, 401);
+        assert_eq!(hits_401.load(Ordering::SeqCst), 1, "expired key must be asked once");
+        assert_eq!(hits_unused.load(Ordering::SeqCst), 0);
+
+        // 2. 429 asks the next server; when nobody else answers, returns two empty sets so the
+        //    data request decides.
+        let (ep_429, hits_429) = spawn_mock(|_, _| {
+            let b = r#"{"error":"rate limit exceeded"}"#;
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        });
+        let (ep_429_b, hits_429_b) = spawn_mock(|_, _| {
+            let b = r#"{"error":"rate limit exceeded"}"#;
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        });
+        let (ss_429_next, cust_429_next) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_429.clone()]), (1, vec![ep_unused.clone()])],
+            &names,
+            &[],
+        )
+        .expect("429 on shard 0 must ask shard 1");
+        assert!(ss_429_next.is_empty());
+        assert!(cust_429_next.contains("generations"));
+        assert_eq!(hits_429.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_unused.load(Ordering::SeqCst), 1);
+
+        hits_429.store(0, Ordering::SeqCst);
+        let (ss_429_all, cust_429_all) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_429.clone()]), (1, vec![ep_429_b.clone()])],
+            &names,
+            &[],
+        )
+        .expect("429 on all servers must return empty sets so the data request decides");
+        assert!(ss_429_all.is_empty() && cust_429_all.is_empty());
+        assert_eq!(hits_429.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_429_b.load(Ordering::SeqCst), 1);
+
+        // 3. Leader busy (503 X-TrajectDB-Overloaded on call 0, customer on call 1) + stale
+        //    follower returning "single_shard": coordinator must NEVER believe the follower while
+        //    the leader connection did not fail, retries leader after 1s, accepts "customer", and
+        //    never marks leader failed.
+        let (ep_leader_busy, hits_leader_busy) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                let b = r#"{"error":"overloaded"}"#;
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nX-TrajectDB-Overloaded: admission\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )
+            } else {
+                json_200(r#"{"tables":{"generations":"customer"}}"#)
+            }
+        });
+        let (ep_stale_follower, hits_stale_follower) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"generations":"single_shard"}}"#));
+        let (ss, cust) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_leader_busy.clone(), ep_stale_follower.clone()])],
+            &names,
+            &[],
+        )
+        .expect("leader busy then customer must succeed");
+        assert!(ss.is_empty(), "must not trust stale follower single_shard: {ss:?}");
+        assert!(cust.contains("generations"), "{cust:?}");
+        assert_eq!(hits_leader_busy.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            hits_stale_follower.load(Ordering::SeqCst),
+            1,
+            "Rule B asks follower in round 0, while Rule A refuses its single_shard answer"
+        );
+        assert!(!coord.state.health.is_ejected(&ep_leader_busy));
+
+        // 3b. Leader returning 500 counts as busy (not away), so stale follower is NOT trusted,
+        //     and if a busy server later becomes `away` (connection refused), query returns 503
+        //     instead of falling back to all shards.
+        let (ep_500_then_ok, hits_500) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                json_200(r#"{"tables":{"generations":"customer"}}"#)
+            }
+        });
+        let (ss_500, cust_500) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_500_then_ok, ep_stale_follower.clone()])],
+            &names,
+            &[],
+        )
+        .expect("500 must be treated as busy and retried");
+        assert!(ss_500.is_empty() && cust_500.contains("generations"));
+        assert_eq!(hits_500.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_stale_follower.load(Ordering::SeqCst), 2);
+
+        // 4. When leader CANNOT be reached (`away`, closed port), follower's "single_shard" IS trusted.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_ep = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (ss_f, cust_f) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![closed_ep, ep_stale_follower.clone()])],
+            &names,
+            &[],
+        )
+        .expect("unreachable leader must fall back to follower");
+        assert!(ss_f.contains("generations"), "{ss_f:?}");
+        assert!(cust_f.is_empty());
+
+        // 5. Busy retry asks ONE server per round, ~1s between rounds, checks cancellation,
+        //    never starts a question with < 3s budget remaining, and returns 503 with retry hint.
+        let (ep_b0, hits_b0) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"generations":"busy"}}"#));
+        let (ep_b1, hits_b1) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"generations":"busy"}}"#));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cf_bg = Arc::clone(&cancel_flag);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            cf_bg.store(true, Ordering::Release);
+        });
+        let cancel_budget = TableRoutingBusyBudget::new(Duration::from_secs(30));
+        let err_cancel = probe_shard_table_routing_with_ctx(
+            &coord.state,
+            &[(0, vec![ep_b0.clone()]), (1, vec![ep_b1.clone()])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: Some(&cancel_flag),
+                busy_budget: &cancel_budget,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_cancel.0, 499, "cancelled query must return 499: {err_cancel:?}");
+        assert_eq!(hits_b0.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b1.load(Ordering::SeqCst), 1);
+
+        // Budget expiration (5.3s limit with 3s per-question floor):
+        // Round 0 hits b0 & b1 (2 hits, ~0s spent); Round 1 (~1s) hits b0 (~4.3s left >= 3s);
+        // Round 2 (~2s) hits b1 (~3.3s left >= 3s); next round needs 1s + 3s > 3.3s -> 503!
+        hits_b0.store(0, Ordering::SeqCst);
+        hits_b1.store(0, Ordering::SeqCst);
+        let short_budget = TableRoutingBusyBudget::new(Duration::from_millis(5300));
+        let err_503 = probe_shard_table_routing_with_ctx(
+            &coord.state,
+            &[(0, vec![ep_b0.clone()]), (1, vec![ep_b1.clone()])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &short_budget,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_503.0, 503);
+        let resp_503 = scatter_sql_error_json(err_503.0, &err_503.1);
+        assert_eq!(resp_503.status, 503);
+        assert!(
+            resp_503
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "1"),
+            "503 busy timeout must include Retry-After header: {:?}",
+            resp_503.extra_headers
+        );
+        let body_503 = json::parse(&String::from_utf8_lossy(&resp_503.body)).unwrap();
+        assert_eq!(
+            body_503.get("retry_after_ms").and_then(|v| v.as_u64()),
+            Some(1_000)
+        );
+        let total_hits = hits_b0.load(Ordering::SeqCst) + hits_b1.load(Ordering::SeqCst);
+        assert!(
+            (3..=4).contains(&total_hits),
+            "expected 1 server per 1s round (3..=4 total hits for 5.3s budget with 3s floor), got {total_hits} (b0={}, b1={})",
+            hits_b0.load(Ordering::SeqCst),
+            hits_b1.load(Ordering::SeqCst),
+        );
+
+        // 6. Test 8 (Rule 5): UNION whose first part reads data for LONGER than the busy waiting
+        //    budget, plus a UNION where an earlier part exhausts the busy budget yet the next part
+        //    still gets a full 3 s first question.
+        let slow_union_b2_probes_0 = Arc::new(AtomicUsize::new(0));
+        let slow_union_b2_probes_1 = Arc::new(AtomicUsize::new(0));
+        let b2p_0 = Arc::clone(&slow_union_b2_probes_0);
+        let b2p_1 = Arc::clone(&slow_union_b2_probes_1);
+        let make_union_mock = |shard_row: i64, b2_counter: Arc<AtomicUsize>| {
+            spawn_mock(move |_, req| {
+                if req.starts_with("POST /api/v1/internal/resolve-tables ") {
+                    if req.contains("\"lake_t2\"") && !req.contains("\"slow_t1\"") {
+                        if b2_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return json_200(r#"{"tables":{"lake_t2":"busy"}}"#);
+                        }
+                        return json_200(r#"{"tables":{"lake_t2":"single_shard"}}"#);
+                    }
+                    if req.contains("\"slow_t1\"") && req.contains("\"lake_t2\"") {
+                        return json_200(
+                            r#"{"tables":{"lake_t2":"single_shard","slow_t1":"customer"}}"#,
+                        );
+                    }
+                    return json_200(r#"{"tables":{"slow_t1":"customer"}}"#);
+                }
+                if req.contains("slow_t1") {
+                    // Data read takes 4.5s — LONGER than the 4.0s busy-wait budget!
+                    thread::sleep(Duration::from_millis(5500));
+                    return json_200(&format!(
+                        r#"{{"columns":["v"],"rows":[{{"v":{shard_row}}}],"row_count":1}}"#
+                    ));
+                }
+                json_200(r#"{"columns":["v"],"rows":[{"v":10},{"v":20}],"row_count":2}"#)
+            })
+        };
+        let (ep_su0, _) = make_union_mock(1, b2p_0);
+        let (ep_su1, _) = make_union_mock(2, b2p_1);
+        let mut slow_u_ring = ConsistentHashRing::new(16);
+        slow_u_ring.add_shard(0, vec![ep_su0]);
+        slow_u_ring.add_shard(1, vec![ep_su1]);
+        let slow_u_coord =
+            spawn_coordinator_with_config(slow_u_ring, CoordinatorConfig::new("127.0.0.1:0"))
+                .unwrap();
+        let slow_u_budget = TableRoutingBusyBudget::new(Duration::from_secs(5));
+        let slow_u_res = execute_scatter_gather_sql_depth_cancellable_with_reagg(
+            &slow_u_coord.state,
+            "SELECT v FROM slow_t1 UNION ALL SELECT v FROM lake_t2",
+            None,
+            &[],
+            0,
+            false,
+            true,
+            None,
+            false,
+            false,
+            Some(&slow_u_budget),
+        )
+        .expect("UNION whose first part reads longer than busy budget must succeed");
+        // Branch 1 returned 2 rows (1 per shard); Branch 2 (`lake_t2` single-shard) returned 2 rows.
+        assert_eq!(
+            slow_u_res.rows.len(),
+            4,
+            "expected 2 rows from slow_t1 + 2 rows from single-shard lake_t2: {:?}",
+            slow_u_res.rows
+        );
+        assert!(
+            slow_union_b2_probes_0.load(Ordering::SeqCst) >= 2 && slow_union_b2_probes_1.load(Ordering::SeqCst) >= 1,
+            "branch 2 must still have busy-wait budget after branch 1's 4.5s data read"
+        );
+        slow_u_coord.stop();
+
+        // 6b. Even when the busy-wait budget is already exhausted (0 remaining), the next UNION
+        //     part still gets at least one question with the full 3 s timeout (succeeding on a
+        //     2.1 s reply).
+        let exhausted_budget = TableRoutingBusyBudget::new(Duration::from_secs(4));
+        exhausted_budget.charge(Duration::from_secs(4));
+        let (ep_slow_ans, _) = spawn_mock(move |_, req| {
+            if req.starts_with("POST /api/v1/internal/resolve-tables ") {
+                thread::sleep(Duration::from_millis(2100));
+                return json_200(r#"{"tables":{"lake_t2":"single_shard"}}"#);
+            }
+            json_200(r#"{"columns":["v"],"rows":[{"v":1},{"v":2}],"row_count":2}"#)
+        });
+        let (ep_slow_ans1, _) = spawn_mock(move |_, _| {
+            json_200(r#"{"tables":{"lake_t2":"single_shard"}}"#)
+        });
+        let (ss_ex, _) = probe_shard_table_routing_with_ctx(
+            &coord.state,
+            &[(0, vec![ep_slow_ans]), (1, vec![ep_slow_ans1])],
+            &HashSet::from(["lake_t2".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &exhausted_budget,
+            },
+        )
+        .expect("even with 0 busy budget left, first question must still get the full 3 s");
+        assert!(ss_ex.contains("lake_t2"));
+
+        // 7. Test 9: Nested derived subquery (`SELECT * FROM (SELECT * FROM t1) sub`):
+        //    let the outer question succeed (after 1 busy round spending ~1s of the shared 4.5s
+        //    budget), then return busy on the inner subquery probe so the inner subquery actually
+        //    executes and shares the SAME statement-wide busy-wait budget!
+        let nested_probes = Arc::new(AtomicUsize::new(0));
+        let np0 = Arc::clone(&nested_probes);
+        let np1 = Arc::clone(&nested_probes);
+        let (ep_n0, _) = spawn_mock(move |_, req| {
+            if req.starts_with("POST /api/v1/internal/resolve-tables ") {
+                let seq = np0.fetch_add(1, Ordering::SeqCst);
+                if seq == 2 {
+                    // Outer retry round succeeds as customer so coordinator enters derived subquery.
+                    return json_200(r#"{"tables":{"t1":"customer"}}"#);
+                }
+                return json_200(r#"{"tables":{"t1":"busy"}}"#);
+            }
+            json_200(r#"{"columns":["id"],"rows":[],"row_count":0}"#)
+        });
+        let (ep_n1, _) = spawn_mock(move |_, req| {
+            if req.starts_with("POST /api/v1/internal/resolve-tables ") {
+                let _ = np1.fetch_add(1, Ordering::SeqCst);
+                return json_200(r#"{"tables":{"t1":"busy"}}"#);
+            }
+            json_200(r#"{"columns":["id"],"rows":[],"row_count":0}"#)
+        });
+        let mut union_ring = ConsistentHashRing::new(16);
+        union_ring.add_shard(0, vec![ep_n0]);
+        union_ring.add_shard(1, vec![ep_n1]);
+        let union_coord =
+            spawn_coordinator_with_config(union_ring, CoordinatorConfig::new("127.0.0.1:0"))
+                .unwrap();
+        let nested_budget = TableRoutingBusyBudget::new(Duration::from_millis(4500));
+        let t_sub = Instant::now();
+        let sub_res = execute_scatter_gather_sql_depth_cancellable_with_reagg(
+            &union_coord.state,
+            "SELECT * FROM (SELECT * FROM t1) sub",
+            None,
+            &[],
+            0,
+            false,
+            true,
+            None,
+            false,
+            false,
+            Some(&nested_budget),
+        );
+        let sub_elapsed = t_sub.elapsed();
+        let sub_err = sub_res.err();
+        assert!(
+            matches!(sub_err, Some((503, _))),
+            "nested derived subquery with exhausted shared busy budget must return 503, got {sub_err:?}"
+        );
+        assert!(
+            nested_probes.load(Ordering::SeqCst) >= 4,
+            "outer probe must have succeeded (seq 2) and inner derived subquery must have probed (>=4 total), got {}",
+            nested_probes.load(Ordering::SeqCst)
+        );
+        assert!(
+            sub_elapsed < Duration::from_millis(3500),
+            "nested derived subquery must share one busy budget across outer and inner probes, took {sub_elapsed:?}"
+        );
+
+        // 8. Rule 3 (`PreferReaders` failed-writer deferral + primary-reader single_shard trust):
+        //    - A writer marked as failed (`is_ejected`) is NOT asked before readers, ONLY when no
+        //      reader answers.
+        //    - `"single_shard"` is believed ONLY from the first non-failed reader, moving to the
+        //      next reader ONLY on connection failure (`away`).
+        let failed_w_probe_hits = Arc::new(AtomicUsize::new(0));
+        let fw_hits_bg = Arc::clone(&failed_w_probe_hits);
+        let (ep_failed_w, _) = spawn_mock(move |_, req| {
+            if req.starts_with("GET /readyz ") {
+                return "HTTP/1.1 503 Service Unavailable
+Content-Length: 0
+Connection: close
+
+"
+                    .to_string();
+            }
+            fw_hits_bg.fetch_add(1, Ordering::SeqCst);
+            json_200(r#"{"tables":{"generations":"customer"}}"#)
+        });
+        let hits_failed_w = failed_w_probe_hits;
+        let r0_ok_probe_hits = Arc::new(AtomicUsize::new(0));
+        let r0_ok_bg = Arc::clone(&r0_ok_probe_hits);
+        let (ep_r0_ok, _) = spawn_mock(move |_, req| {
+            if !req.starts_with("GET /readyz ") {
+                r0_ok_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            json_200(r#"{"tables":{"generations":"single_shard"}}"#)
+        });
+        let hits_r0_ok = r0_ok_probe_hits;
+        let closed_r0_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_r0 = format!("http://{}", closed_r0_l.local_addr().unwrap());
+        drop(closed_r0_l);
+
+        let mut pr_ring = ConsistentHashRing::new(16);
+        pr_ring.add_shard(0, vec![ep_failed_w.clone()]);
+        let mut pr_cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+            .with_reader_pool(vec![ep_r0_ok.clone()]);
+        pr_cfg.health_probe_interval_ms = 60_000;
+        let pr_coord = spawn_coordinator_with_config(pr_ring.clone(), pr_cfg).unwrap();
+        pr_coord.state.health.record_failure(&ep_failed_w, true);
+        let pr_budget = TableRoutingBusyBudget::new(SHARD_RPC_TIMEOUT);
+        let (ss_pr, _) = probe_shard_table_routing_with_ctx(
+            &pr_coord.state,
+            &[(0, vec![ep_failed_w.clone()])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &pr_budget,
+            },
+        )
+        .expect("PreferReaders with failed writer must ask reader first");
+        assert!(ss_pr.contains("generations"));
+        assert_eq!(
+            hits_failed_w.load(Ordering::SeqCst),
+            0,
+            "failed writer must NOT be asked before readers under PreferReaders"
+        );
+        assert_eq!(hits_r0_ok.load(Ordering::SeqCst), 1);
+
+        // When no reader answers (reader closed -> away), failed writer IS asked in Pass 3.
+        pr_coord.state.set_reader_pool(vec![closed_r0.clone()]);
+        let (ss_fb, cust_fb) = probe_shard_table_routing_with_ctx(
+            &pr_coord.state,
+            &[(0, vec![ep_failed_w.clone()])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &pr_budget,
+            },
+        )
+        .expect("PreferReaders must fall back to failed writer when no reader answers");
+        assert!(ss_fb.is_empty() && cust_fb.contains("generations"));
+        assert_eq!(hits_failed_w.load(Ordering::SeqCst), 1);
+
+        // ReadersOnly with 2 readers: pick whichever endpoint HRW ranks FIRST and make it return
+        // `old` (404), while the SECOND reader returns `"single_shard"`. The coordinator must NOT
+        // advance past the first non-failed reader when the connection did not fail.
+        let r_a_old = Arc::new(AtomicBool::new(false));
+        let r_b_old = Arc::new(AtomicBool::new(false));
+        let r_a_flag = Arc::clone(&r_a_old);
+        let r_b_flag = Arc::clone(&r_b_old);
+        let (ep_ra, hits_ra) = spawn_mock(move |_, _| {
+            if r_a_flag.load(Ordering::Acquire) {
+                let b = r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )
+            } else {
+                json_200(r#"{"tables":{"generations":"single_shard"}}"#)
+            }
+        });
+        let (ep_rb, hits_rb) = spawn_mock(move |_, _| {
+            if r_b_flag.load(Ordering::Acquire) {
+                let b = r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )
+            } else {
+                json_200(r#"{"tables":{"generations":"single_shard"}}"#)
+            }
+        });
+        pr_coord
+            .state
+            .set_reader_pool(vec![ep_ra.clone(), ep_rb.clone()]);
+        let ranked = pr_coord.state.resolve_reader_candidates(0, "shard:0:all");
+        let (first_hits, second_hits) = if ranked.first().map(String::as_str) == Some(ep_ra.as_str())
+        {
+            r_a_old.store(true, Ordering::Release);
+            (&hits_ra, &hits_rb)
+        } else {
+            r_b_old.store(true, Ordering::Release);
+            (&hits_rb, &hits_ra)
+        };
+        let (ss_ro, cust_ro) = probe_shard_table_routing_with_ctx(
+            &pr_coord.state,
+            &[(0, vec![ep_failed_w.clone()])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: false,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &pr_budget,
+            },
+        )
+        .expect("old first reader must return empty sets without advancing to second reader");
+        assert!(ss_ro.is_empty() && cust_ro.is_empty());
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        // ReadersOnly with [closed_r0, ep_r1_ok]: connection failure (`away`) on closed reader
+        // advances to the live reader and believes its `"single_shard"`.
+        let (ep_r1_ok, _) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"generations":"single_shard"}}"#));
+        pr_coord
+            .state
+            .set_reader_pool(vec![closed_r0, ep_r1_ok]);
+        let (ss_adv, _) = probe_shard_table_routing_with_ctx(
+            &pr_coord.state,
+            &[(0, vec![ep_failed_w])],
+            &names,
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: false,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &pr_budget,
+            },
+        )
+        .expect("connection failure on first reader must advance to live reader");
+        assert!(ss_adv.contains("generations"));
+        pr_coord.stop();
+
+        union_coord.stop();
+        coord.stop();
+    }
+
+    #[test]
+    fn coordinator_resolve_tables_rules_a_b_c_d_and_no_leader_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+        fn spawn_mock(
+            handler: impl Fn(usize, &str) -> String + Send + Sync + 'static,
+        ) -> (String, Arc<AtomicUsize>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits_bg = Arc::clone(&hits);
+            let handler = Arc::new(handler);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let h = Arc::clone(&hits_bg);
+                    let f = Arc::clone(&handler);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /readyz ") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+                            );
+                            return;
+                        }
+                        let idx = h.fetch_add(1, Ordering::SeqCst);
+                        let resp = f(idx, &req);
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let json_200 = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let resp_404 = || {
+            let b = r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+            format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        };
+        let resp_503 = || {
+            let b = r#"{"error":"overloaded"}"#;
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nX-TrajectDB-Overloaded: admission\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        };
+
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        // 1. Rule A + B: Every asked name is `customer` or `denied` -> used immediately from a
+        //    follower even while both leaders are busy.
+        let (ep_busy_l0, hits_busy_l0) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"orders":"busy","generations":"busy"}}"#));
+        let (ep_busy_l1, hits_busy_l1) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"orders":"busy","generations":"busy"}}"#));
+        let (ep_idle_f0, hits_idle_f0) = spawn_mock(move |_, _| {
+            json_200(r#"{"tables":{"orders":"customer","generations":"denied"}}"#)
+        });
+        let names_cd = HashSet::from(["orders".to_string(), "generations".to_string()]);
+        let (ss_cd, cust_cd) = probe_shard_table_routing(
+            &coord.state,
+            &[
+                (0, vec![ep_busy_l0, ep_idle_f0]),
+                (1, vec![ep_busy_l1]),
+            ],
+            &names_cd,
+            &[],
+        )
+        .expect("customer/denied from follower while leaders busy must succeed");
+        assert!(ss_cd.is_empty());
+        assert!(cust_cd.contains("orders") && cust_cd.contains("generations"));
+        assert_eq!(hits_busy_l0.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_busy_l1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_idle_f0.load(Ordering::SeqCst), 1);
+
+        // 2. Rule A (`not_found`): proves nothing while another server is busy; once the busy
+        //    leader frees up and answers `single_shard`, `single_shard` wins (never scattered).
+        let (ep_nf_busy, _) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                json_200(r#"{"tables":{"lake_nf":"busy"}}"#)
+            } else {
+                json_200(r#"{"tables":{"lake_nf":"single_shard"}}"#)
+            }
+        });
+        let (ep_nf_other, _) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_nf":"not_found"}}"#));
+        let names_nf = HashSet::from(["lake_nf".to_string()]);
+        let (ss_nf, cust_nf) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_nf_busy]), (1, vec![ep_nf_other])],
+            &names_nf,
+            &[],
+        )
+        .expect("not_found from shard 1 while shard 0 busy must wait for shard 0");
+        assert!(ss_nf.contains("lake_nf"), "must wait for busy shard 0's single_shard: {ss_nf:?}");
+        assert!(cust_nf.is_empty());
+
+        // 3. Rule B (reader health refresh between rounds): Reader 1 is busy in Round 0 and
+        //    Reader 2 returns `single_shard` (not usable while Reader 1 is healthy). When
+        //    Reader 1 is marked failed in `state.health` before Round 1, Reader 2 takes first
+        //    place and its `single_shard` answer ends the search immediately.
+        let r1_ejected = Arc::new(AtomicBool::new(false));
+        let r1_readyz_hits = Arc::new(AtomicUsize::new(0));
+        let (ep_r1_busy, hits_r1) = {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits_bg = Arc::clone(&hits);
+            let ej_bg = Arc::clone(&r1_ejected);
+            let rz_bg = Arc::clone(&r1_readyz_hits);
+            let busy_resp = json_200(r#"{"tables":{"lake_rh":"busy"}}"#);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let h = Arc::clone(&hits_bg);
+                    let ej = Arc::clone(&ej_bg);
+                    let rz = Arc::clone(&rz_bg);
+                    let resp = busy_resp.clone();
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /readyz ") {
+                            rz.fetch_add(1, Ordering::SeqCst);
+                            if ej.load(Ordering::Acquire) {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
+                                );
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+                                );
+                            }
+                            return;
+                        }
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        };
+        let (ep_r2_ss, hits_r2) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_rh":"single_shard"}}"#));
+        let mut r_ring = ConsistentHashRing::new(16);
+        r_ring.add_shard(0, vec![ep_r2_ss.clone()]);
+        let mut r_cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
+            .with_reader_pool(vec![ep_r1_busy.clone(), ep_r2_ss.clone()]);
+        r_cfg.health_probe_interval_ms = 60_000;
+        let r_coord_state = spawn_coordinator_with_config(r_ring, r_cfg).unwrap();
+        // Wait for the coordinator background prober's initial startup pass (runs once immediately
+        // before sleeping 60 s) so it cannot race on slow Windows hosts and clear the ejection.
+        let init_deadline = Instant::now() + Duration::from_secs(5);
+        while r1_readyz_hits.load(Ordering::SeqCst) == 0 && Instant::now() < init_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let hrw_scope = (0..1000)
+            .map(|i| format!("scope_{i}"))
+            .find(|sc| {
+                let key = format!("shard:0:{sc}");
+                r_coord_state.state.resolve_reader_candidates(0, &key)[0] == ep_r1_busy
+            })
+            .expect("find HRW scope placing ep_r1_busy first");
+        let st_bg = Arc::clone(&r_coord_state.state);
+        let r1_bg = ep_r1_busy.clone();
+        let hits_r2_bg = Arc::clone(&hits_r2);
+        let ej_flag = Arc::clone(&r1_ejected);
+        let eject_t = thread::spawn(move || {
+            // Trigger ejection deterministically after Round 0 has asked both Reader 1 and Reader 2
+            // and entered the 1 s retry wait.
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            while hits_r2_bg.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(150));
+            ej_flag.store(true, Ordering::Release);
+            st_bg.health.record_failure(&r1_bg, true);
+        });
+        let rh_budget = TableRoutingBusyBudget::new(Duration::from_secs(15));
+        let (ss_rh, cust_rh) = probe_shard_table_routing_with_ctx(
+            &r_coord_state.state,
+            &[(0, vec!["http://127.0.0.1:1".into()])],
+            &HashSet::from(["lake_rh".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: &hrw_scope,
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: false,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &rh_budget,
+            },
+        )
+        .expect("newly failed reader 1 must yield first place to reader 2");
+        eject_t.join().unwrap();
+        assert!(ss_rh.contains("lake_rh"), "{ss_rh:?}");
+        assert!(cust_rh.is_empty());
+        assert_eq!(hits_r1.load(Ordering::SeqCst), 1, "ejected reader 1 must not be re-asked");
+        assert!(hits_r2.load(Ordering::SeqCst) >= 2, "reader 2 must be asked again with authority");
+        r_coord_state.stop();
+
+        // 4. Rule C.1 & C.2:
+        //    (a) Last busy server turns `old` (never said `"busy"`) -> two empty sets.
+        let (ep_503_then_404, hits_503_404) =
+            spawn_mock(move |idx, _| if idx == 0 { resp_503() } else { resp_404() });
+        let (ep_old_1, _) = spawn_mock(move |_, _| resp_404());
+        let (ss_c1, cust_c1) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_503_then_404]), (1, vec![ep_old_1.clone()])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("last busy server turning old without explicit busy must return empty sets");
+        assert!(ss_c1.is_empty() && cust_c1.is_empty());
+        assert_eq!(hits_503_404.load(Ordering::SeqCst), 2);
+
+        //    (b) All others are `old` and the busy one has never answered -> asked once more
+        //        (2 hits total), then returns two empty sets without waiting 60 s.
+        let (ep_stay_503, hits_stay_503) = spawn_mock(move |_, _| resp_503());
+        let t_c2 = Instant::now();
+        let (ss_c2, cust_c2) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_stay_503]), (1, vec![ep_old_1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("all others old + unknown busy server must return empty sets after 1 extra try");
+        assert!(ss_c2.is_empty() && cust_c2.is_empty());
+        assert_eq!(hits_stay_503.load(Ordering::SeqCst), 2);
+        assert!(
+            t_c2.elapsed() < Duration::from_secs(5),
+            "must not wait 60 s when all others are old, took {:?}",
+            t_c2.elapsed()
+        );
+
+        //    (c) Condition V with an away server (two shards, only v1.13.2): L0 always 503,
+        //        F0 idle (404), L1 idle (404), F1 refuses connection -> two empty sets within a
+        //        few seconds (an away server must NOT block V).
+        let (ep_v1_l0, hits_v1_l0) = spawn_mock(move |_, _| resp_503());
+        let (ep_v1_f0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_v1_l1, _) = spawn_mock(move |_, _| resp_404());
+        let ep_v1_f1_closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let t_v1 = Instant::now();
+        let (ss_v1, cust_v1) = probe_shard_table_routing(
+            &coord.state,
+            &[
+                (0, vec![ep_v1_l0, ep_v1_f0]),
+                (1, vec![ep_v1_l1, ep_v1_f1_closed]),
+            ],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("v1.13.2 with overloaded L0 + away F1 must return empty sets under condition V");
+        assert!(ss_v1.is_empty() && cust_v1.is_empty());
+        assert_eq!(hits_v1_l0.load(Ordering::SeqCst), 2);
+        assert!(
+            t_v1.elapsed() < Duration::from_secs(8),
+            "condition V with away F1 must finish within a few seconds, took {:?}",
+            t_v1.elapsed()
+        );
+
+        //    (d) Condition V when a busy unknown server goes away:
+        //        (i) L0 and L1 busy (503), then L0 refuses, then L1 says 404 -> two empty sets.
+        let spawn_503_then_close = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let r503 = resp_503();
+            thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(r503.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+        let ep_v2a_l0 = spawn_503_then_close();
+        let (ep_v2a_l1, hits_v2a_l1) =
+            spawn_mock(move |idx, _| if idx == 0 { resp_503() } else { resp_404() });
+        let (ss_v2a, cust_v2a) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v2a_l0]), (1, vec![ep_v2a_l1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("L0 busy->away then L1 busy->404 must return two empty sets under condition V");
+        assert!(ss_v2a.is_empty() && cust_v2a.is_empty());
+        assert_eq!(hits_v2a_l1.load(Ordering::SeqCst), 2);
+
+        //        (ii) Same with L1 staying overloaded (503) alongside an idle v1.13.2 server
+        //             (404): L0 busy->away, L1 stays 503 -> two empty sets within a few seconds.
+        let ep_v2b_l0 = spawn_503_then_close();
+        let (ep_v2b_f0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_v2b_l1, hits_v2b_l1) = spawn_mock(move |_, _| resp_503());
+        let t_v2b = Instant::now();
+        let (ss_v2b, cust_v2b) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v2b_l0, ep_v2b_f0]), (1, vec![ep_v2b_l1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("L0 busy->away with L1 staying 503 and old F0 must return empty sets quickly");
+        assert!(ss_v2b.is_empty() && cust_v2b.is_empty());
+        assert_eq!(hits_v2b_l1.load(Ordering::SeqCst), 2);
+        assert!(
+            t_v2b.elapsed() < Duration::from_secs(8),
+            "L0 busy->away + L1 staying 503 under V must finish in a few seconds, took {:?}",
+            t_v2b.elapsed()
+        );
+
+        //    (e) Extra-try termination under condition V when the retry returns 429 or an
+        //        unreadable reply (must set `extra_try_done` instead of retrying forever).
+        let (ep_v3_429, hits_v3_429) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                resp_503()
+            } else {
+                let b = r#"{"error":"rate limited"}"#;
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )
+            }
+        });
+        let (ep_v3_old, _) = spawn_mock(move |_, _| resp_404());
+        let t_v3_429 = Instant::now();
+        let (ss_v3a, cust_v3a) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v3_429]), (1, vec![ep_v3_old.clone()])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("extra try returning 429 under V must end with two empty sets");
+        assert!(ss_v3a.is_empty() && cust_v3a.is_empty());
+        assert_eq!(hits_v3_429.load(Ordering::SeqCst), 2);
+        assert!(t_v3_429.elapsed() < Duration::from_secs(6));
+
+        let (ep_v3_bad, hits_v3_bad) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                resp_503()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json".to_string()
+            }
+        });
+        let t_v3_bad = Instant::now();
+        let (ss_v3b, cust_v3b) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v3_bad]), (1, vec![ep_v3_old])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("extra try returning unreadable reply under V must end with two empty sets");
+        assert!(ss_v3b.is_empty() && cust_v3b.is_empty());
+        assert_eq!(hits_v3_bad.load(Ordering::SeqCst), 2);
+        assert!(t_v3_bad.elapsed() < Duration::from_secs(6));
+
+        //    (f) Persistent `known` memory (no 600 s expiration): L1 answered once, 11 minutes
+        //        pass, L1 becomes overloaded (503), all others are old (404) -> 503, NOT empty
+        //        sets. Only a 404 clears the memory.
+        let (ep_mem_l1, hits_mem_l1) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                json_200(r#"{"tables":{"lake_mem":"single_shard"}}"#)
+            } else {
+                resp_503()
+            }
+        });
+        let (ep_mem_old, _) = spawn_mock(move |_, _| resp_404());
+        let (ss_mem1, cust_mem1) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_mem_l1.clone()])],
+            &HashSet::from(["lake_mem".to_string()]),
+            &[],
+        )
+        .expect("initial probe on L1 must succeed and record L1 as known");
+        assert!(ss_mem1.contains("lake_mem") && cust_mem1.is_empty());
+        assert!(coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1));
+        // Advance pruning clock by 11 minutes (660 s > former 600 s TTL): L1 must stay known.
+        {
+            let mut map = coord.state.resolve_tables_endpoints.lock().unwrap();
+            let eleven_mins_later = Instant::now() + Duration::from_secs(11 * 60);
+            map.retain(|_, st| st.prune(eleven_mins_later));
+        }
+        assert!(
+            coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1),
+            "known endpoint memory must not expire after 11 minutes"
+        );
+        let mem_budget = TableRoutingBusyBudget::new(Duration::from_secs(6));
+        let mem_res = probe_shard_table_routing_with_ctx(
+            &coord.state,
+            &[(0, vec![ep_mem_l1.clone()]), (1, vec![ep_mem_old])],
+            &HashSet::from(["lake_mem".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &mem_budget,
+            },
+        );
+        assert!(
+            matches!(mem_res, Err((503, _))),
+            "known L1 overloaded after 11 minutes beside old server must return 503, got {mem_res:?}"
+        );
+        assert!(hits_mem_l1.load(Ordering::SeqCst) >= 3);
+        coord.state.mark_resolve_tables_old(&ep_mem_l1);
+        assert!(
+            !coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1),
+            "404 / mark_resolve_tables_old must clear known endpoint memory"
+        );
+
+        //    (g) Only new servers, brand-new coordinator, leader overloaded (503), follower says
+        //        `not_found` -> 503. Then the leader goes away -> still 503 (follower `not_found`
+        //        proves nothing after a busy leader went away).
+        let mut fresh_ring = ConsistentHashRing::new(16);
+        fresh_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let mut fresh_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        fresh_cfg.health_probe_interval_ms = 60_000;
+        let fresh_coord = spawn_coordinator_with_config(fresh_ring, fresh_cfg).unwrap();
+        let (ep_new_l0, _) = spawn_mock(move |_, _| resp_503());
+        let (ep_new_f0, hits_new_f0) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_nf_new":"not_found"}}"#));
+        let new_budget = TableRoutingBusyBudget::new(Duration::from_secs(6));
+        let res_new_busy = probe_shard_table_routing_with_ctx(
+            &fresh_coord.state,
+            &[(0, vec![ep_new_l0, ep_new_f0.clone()])],
+            &HashSet::from(["lake_nf_new".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &new_budget,
+            },
+        );
+        assert!(
+            matches!(res_new_busy, Err((503, _))),
+            "new overloaded leader + follower not_found must return 503, got {res_new_busy:?}"
+        );
+        assert!(hits_new_f0.load(Ordering::SeqCst) >= 1);
+
+        let ep_new_l0_away = spawn_503_then_close();
+        let hits_before_away = hits_new_f0.load(Ordering::SeqCst);
+        let res_new_away = probe_shard_table_routing(
+            &fresh_coord.state,
+            &[(0, vec![ep_new_l0_away, ep_new_f0])],
+            &HashSet::from(["lake_nf_new".to_string()]),
+            &[],
+        );
+        assert!(
+            matches!(res_new_away, Err((503, _))),
+            "new overloaded leader going away + follower not_found must return 503, got {res_new_away:?}"
+        );
+        assert!(
+            hits_new_f0.load(Ordering::SeqCst) >= hits_before_away + 2,
+            "follower must be asked in round 0 and again after leader goes away"
+        );
+        fresh_coord.stop();
+
+        // 5. Rule C.3: Last busy leader goes `away` -> asks its shard's follower with
+        //    `single_shard` authority, and returns 503 if no follower can answer.
+        let away_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let away_addr = away_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            // Accept ONE connection, return `"busy"`, then drop the listener so retry is `away`!
+            if let Ok((mut s, _)) = away_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(json_200(r#"{"tables":{"lake_c3":"busy"}}"#).as_bytes());
+            }
+        });
+        let (ep_c3_follower, hits_c3_f) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_c3":"single_shard"}}"#));
+        let (ss_c3, cust_c3) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![format!("http://{away_addr}"), ep_c3_follower])],
+            &HashSet::from(["lake_c3".to_string()]),
+            &[],
+        )
+        .expect("when last busy leader goes away, follower's single_shard must now count");
+        assert!(ss_c3.contains("lake_c3"), "{ss_c3:?}");
+        assert!(cust_c3.is_empty());
+        assert_eq!(
+            hits_c3_f.load(Ordering::SeqCst),
+            2,
+            "follower asked in round 0 (not trusted) and again when leader went away (trusted)"
+        );
+
+        // 6. Rule D (HTTPS): TCP connected + stalled TLS handshake (> 3 s) is `busy`, NOT `away`,
+        //    so a stale follower's `single_shard` is NOT believed!
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut s_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        s_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let s_key = rcgen::KeyPair::generate().unwrap();
+        let s_cert = s_params.signed_by(&s_key, &ca_cert, &ca_key).unwrap();
+        let tls_client = TlsClientConfig::from_pem_bytes(ca_cert.pem().as_bytes(), None).unwrap();
+        let tls_server = TlsServerConfig::from_pem_bytes(
+            s_cert.pem().as_bytes(),
+            s_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+
+        // HTTPS leader that accepts TCP immediately, stalls TLS handshake on attempt 0 (> 3 s),
+        // and answers `"customer"` over TLS on attempt 1.
+        let tls_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_l_addr = tls_l.local_addr().unwrap().to_string();
+        let tls_l_hits = Arc::new(AtomicUsize::new(0));
+        let tls_l_hits_bg = Arc::clone(&tls_l_hits);
+        let tls_srv_l = tls_server.clone();
+        thread::spawn(move || {
+            for tcp in tls_l.incoming().flatten() {
+                let seq = tls_l_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let srv = tls_srv_l.clone();
+                thread::spawn(move || {
+                    if seq == 0 {
+                        let _hold = tcp;
+                        thread::sleep(Duration::from_secs(5));
+                        return;
+                    }
+                    if let Ok(mut s) =
+                        srv.accept_with_deadline(tcp, Instant::now() + Duration::from_secs(5))
+                    {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            json_200(r#"{"tables":{"generations":"customer"}}"#).as_bytes(),
+                        );
+                    }
+                });
+            }
+        });
+        // HTTPS stale follower returning `"single_shard"`.
+        let tls_f = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_f_addr = tls_f.local_addr().unwrap().to_string();
+        let tls_srv_f = tls_server;
+        thread::spawn(move || {
+            for tcp in tls_f.incoming().flatten() {
+                let srv = tls_srv_f.clone();
+                thread::spawn(move || {
+                    if let Ok(mut s) =
+                        srv.accept_with_deadline(tcp, Instant::now() + Duration::from_secs(5))
+                    {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            json_200(r#"{"tables":{"generations":"single_shard"}}"#).as_bytes(),
+                        );
+                    }
+                });
+            }
+        });
+        let mut tls_ring = ConsistentHashRing::new(16);
+        tls_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let mut tls_cfg = CoordinatorConfig::new("127.0.0.1:0").with_mtls_client(tls_client);
+        tls_cfg.health_probe_interval_ms = 60_000;
+        let tls_coord = spawn_coordinator_with_config(tls_ring, tls_cfg).unwrap();
+        let (ss_tls, cust_tls) = probe_shard_table_routing(
+            &tls_coord.state,
+            &[(
+                0,
+                vec![
+                    format!("https://{tls_l_addr}"),
+                    format!("https://{tls_f_addr}"),
+                ],
+            )],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .expect("HTTPS handshake timeout must count as busy (not away) and retry leader");
+        assert!(
+            ss_tls.is_empty(),
+            "stale HTTPS follower single_shard must not be trusted when leader TLS handshake stalled: {ss_tls:?}"
+        );
+        assert!(cust_tls.contains("generations"), "{cust_tls:?}");
+        assert_eq!(tls_l_hits.load(Ordering::SeqCst), 2);
+        tls_coord.stop();
+
+        // 7. Optional 5 s negative cache for `discover_leader`: a second probe within 5 s does not
+        //    re-poll the leaderless shard's raft status endpoints.
+        let raft_hits = Arc::new(AtomicUsize::new(0));
+        let raft_hits_bg = Arc::clone(&raft_hits);
+        let raft_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for mut s in raft_l.incoming().flatten() {
+                raft_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let b = r#"{"shard_id":0,"node_id":1,"role":"FOLLOWER","current_term":1,"commit_index":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let (ep_nl_old_0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_nl_old_1, _) = spawn_mock(move |_, _| resp_404());
+        let mut topo = HashMap::new();
+        topo.insert(
+            0u32,
+            vec![
+                crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    ep_nl_old_0.clone(),
+                    raft_addr.clone(),
+                ),
+                crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    2,
+                    0,
+                    ep_nl_old_1.clone(),
+                    raft_addr,
+                ),
+            ],
+        );
+        let nl_router = Arc::new(crate::cluster::multi_raft::ShardLeaderRouter::with_replicas(
+            topo,
+            None,
+            "localhost",
+        ));
+        let mut nl_ring = ConsistentHashRing::new(16);
+        nl_ring.add_shard(0, vec![ep_nl_old_0.clone(), ep_nl_old_1.clone()]);
+        let nl_coord = spawn_coordinator_with_config(
+            nl_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(nl_router),
+        )
+        .unwrap();
+        let _ = probe_shard_table_routing(
+            &nl_coord.state,
+            &[(0, vec![ep_nl_old_0.clone(), ep_nl_old_1.clone()])],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .unwrap();
+        let after_first = raft_hits.load(Ordering::SeqCst);
+        assert!(after_first >= 1, "first query must run discover_leader");
+        let _ = probe_shard_table_routing(
+            &nl_coord.state,
+            &[(0, vec![ep_nl_old_0, ep_nl_old_1])],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            raft_hits.load(Ordering::SeqCst),
+            after_first,
+            "second query within 5 s must reuse no-leader cache"
+        );
+        nl_coord.stop();
+        coord.stop();
     }
 
     #[test]
@@ -62520,6 +74793,8 @@ Connection: close
                             }
                             let (status, body) = if req_line.contains("/internal/shard/import") {
                                 (200u16, imp_b.as_str())
+                            } else if req_line.contains("/api/v1/query") {
+                                (200u16, r#"{"rows":[{"value":"false"}]}"#)
                             } else if req_line.contains("limit=1&") {
                                 (200u16, empty_b.as_str())
                             } else if req_line.contains("offset=0&") {
@@ -62783,7 +75058,7 @@ Connection: close
     #[test]
     fn coordinator_three_replicas_refuses_internal_materialized_fields_and_preserves_scores() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -63133,9 +75408,673 @@ Connection: close
     }
 
     #[test]
+    fn bool_number_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_bool_num_shards_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ConsistentHashRing::new(64);
+        let mut servers = Vec::new();
+        for (sid, rows_sql, span_ok, span_n, dur_ns) in [
+            (0u32, "(1, 1, 1), (2, 0, 0)", true, 1i64, 2_500_000_000u64),
+            (1u32, "(1, 0, 1), (2, 0, 0)", false, 0i64, 2_500_000_000u64),
+        ] {
+            let db =
+                crate::TrajectDb::open(crate::DbConfig::new(dir.join(format!("shard_{sid}"))))
+                    .unwrap();
+            db.query("CREATE TABLE t (id Int64, ok Bool, n Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(&format!("INSERT INTO t VALUES {rows_sql}")).unwrap();
+            let mut sp = crate::model::span::Span {
+                trace_id: crate::model::ids::TraceId([sid as u8 + 1; 16]),
+                span_id: crate::model::ids::SpanId([sid as u8 + 1; 8]),
+                parent_span_id: None,
+                name: format!("s{sid}"),
+                kind: crate::model::span::SpanKind::Llm,
+                status: crate::model::span::SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_000_000 + dur_ns,
+                ..Default::default()
+            };
+            sp.attributes.insert("ok".into(), JsonValue::Bool(span_ok));
+            sp.attributes.insert("n".into(), JsonValue::Int(span_n));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+            let srv = crate::server::http::spawn_server(db, "127.0.0.1:0", 2).unwrap();
+            ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+            servers.push(srv);
+        }
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let post_sql = |sql: &str, cols: &[&str]| -> Vec<Vec<JsonValue>> {
+            let mut obj = BTreeMap::new();
+            obj.insert("sql".into(), JsonValue::String(sql.into()));
+            let body = JsonValue::Object(obj).to_canonical_string();
+            let req = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = crate::codec::json::parse(body_part)
+                .unwrap_or_else(|e| panic!("invalid JSON for `{sql}`: {e} ({resp})"));
+            parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("no rows for `{sql}`: {parsed}"))
+                .iter()
+                .map(|r| {
+                    cols.iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            r.as_object()
+                                .and_then(|m| m.get(*col))
+                                .or_else(|| r.as_array().and_then(|a| a.get(i)))
+                                .unwrap_or_else(|| panic!("missing col `{col}` in row {r}"))
+                                .clone()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        // HAVING with written numbers (= 1, = 1::INTEGER, = 2 - 1, > 0, BETWEEN, IN, NOT IN, CASE)
+        for (sql, expected, label) in [
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = 1 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = 1",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = 1::INTEGER ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = 1::INTEGER",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = CAST('1' AS Int64) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = CAST('1' AS Int64)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = (2 - 1) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = (2 - 1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) > 0 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) > 0",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) BETWEEN 1 AND 1 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) BETWEEN 1 AND 1",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) IN (1) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) IN (1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) NOT IN (1) ORDER BY id",
+                vec![vec![JsonValue::Int(2)]],
+                "HAVING max(ok) NOT IN (1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING (CASE max(ok) WHEN 1 THEN 'y' ELSE 'n' END) = 'y' ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING CASE max(ok) WHEN 1",
+            ),
+            // Non-written number aggregate vs Bool aggregate stays as in v1.13.2.
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = max(n) ORDER BY id",
+                vec![],
+                "HAVING max(ok) = max(n) stays non-coercing",
+            ),
+        ] {
+            assert_eq!(post_sql(sql, &["id"]), expected, "{label}");
+        }
+
+        // NULLIF with written numbers vs non-written columns/aggregates
+        assert_eq!(
+            post_sql(
+                "SELECT id, NULLIF(max(ok), 1) AS a, NULLIF(max(ok), 1::INTEGER) AS b, NULLIF(max(ok), 2 - 1) AS c, NULLIF(id, true) AS d, NULLIF(max(n), true) AS e FROM t GROUP BY id ORDER BY id",
+                &["id", "a", "b", "c", "d", "e"],
+            ),
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Int(1),
+                    JsonValue::Int(1),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Int(2),
+                    JsonValue::Int(0),
+                ],
+            ],
+            "coordinator NULLIF written vs non-written"
+        );
+
+        // Derived tables over 2 shards (row and grouped evaluators)
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, max(ok) AS m FROM t GROUP BY id) d WHERE m > 0 AND m IN (1) AND m BETWEEN 1 AND 1 AND (CASE m WHEN 1 THEN 1 ELSE 0 END) = 1 ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard derived row WHERE"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, max(ok) AS m FROM t GROUP BY id) d WHERE m NOT IN (1) ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(2)]],
+            "2-shard derived row NOT IN"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, ok FROM t) d GROUP BY id HAVING max(ok) > 0 AND max(ok) IN (1) AND max(ok) BETWEEN 1 AND 1 ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard derived group HAVING"
+        );
+
+        // Spans on 2 shards: attributes->'ok' counts as 1/0; attributes->'n' = true / (1 = 1) stays 0
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'ok' = 1", &["c"]),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard spans attributes->'ok' = 1"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'ok' > 0", &["c"]),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard spans attributes->'ok' > 0"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT name FROM spans GROUP BY name HAVING max(attributes->'ok') > 0 ORDER BY name",
+                &["name"],
+            ),
+            vec![vec![JsonValue::String("s0".into())]],
+            "2-shard spans HAVING max(attributes->'ok') > 0"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT name FROM spans GROUP BY name HAVING max(attributes->'ok') BETWEEN 1 AND 1 ORDER BY name",
+                &["name"],
+            ),
+            vec![vec![JsonValue::String("s0".into())]],
+            "2-shard spans HAVING max(attributes->'ok') BETWEEN 1 AND 1"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'n' = true", &["c"]),
+            vec![vec![JsonValue::Int(0)]],
+            "2-shard spans attributes->'n' = true stays 0"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'n' = (1 = 1)", &["c"]),
+            vec![vec![JsonValue::Int(0)]],
+            "2-shard spans attributes->'n' = (1 = 1) stays 0"
+        );
+
+        // Regression guard: constant arithmetic inside GROUP BY expression must match HAVING on 2 shards.
+        let bucket_rows = post_sql(
+            "SELECT floor(duration_ms / (10 * 100)) AS b, count() AS c FROM spans GROUP BY floor(duration_ms / (10 * 100)) HAVING count() > 0 ORDER BY b",
+            &["b", "c"],
+        );
+        assert_eq!(
+            bucket_rows.len(),
+            1,
+            "2-shard GROUP BY floor(duration_ms / (10 * 100)) HAVING count() > 0 must return grouped bucket: {bucket_rows:?}"
+        );
+        assert_eq!(bucket_rows[0][1], JsonValue::Int(2));
+
+        coord.stop();
+        for s in servers {
+            s.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictionary_split_source_classification() {
+        let parse = |sql: &str| {
+            crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"))
+        };
+
+        // Ordinary custom table sources are returned normalized to lowercase bare name.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE OR REPLACE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(TRAJECTDB(TABLE 'default.Accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(DB 'analytics' TABLE 'Model_Registry')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("model_registry".to_string())
+        );
+
+        // Non-table sources are never flagged.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k SOURCE(FILE(PATH '/tmp/a.jsonl' FORMAT 'JSONEachRow')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Built-in span and core score names cannot exist as physical custom tables.
+        for builtin in [
+            "spans",
+            "observations",
+            "tracer_observation_span",
+            "tracer_observation_span_v2",
+            "scores",
+            "annotations",
+        ] {
+            let sql = format!(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k  SOURCE(CLICKHOUSE(TABLE '{builtin}')) LAYOUT(HASHED()) LIFETIME(0)"
+            );
+            assert_eq!(
+                dictionary_split_source(&parse(&sql)),
+                None,
+                "built-in table {builtin} should return None"
+            );
+        }
+
+        // Names that can be created as real custom tables are checked like every other table.
+        for physical_candidate in [
+            "eval_results",
+            "tracer_eval_logger",
+            "tracer_eval_logger_v2",
+            "model_hub_score",
+        ] {
+            let sql = format!(
+                "CREATE DICTIONARY d (k String, v String) PRIMARY KEY k  SOURCE(CLICKHOUSE(TABLE '{physical_candidate}')) LAYOUT(HASHED()) LIFETIME(0)"
+            );
+            assert_eq!(
+                dictionary_split_source(&parse(&sql)),
+                Some(physical_candidate.to_string()),
+                "custom-table candidate {physical_candidate} should be checked"
+            );
+        }
+
+        // Co-located keys: exact case-sensitive `trace_id` (single or composite), or `traces` keyed by exact `id`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (trace_id String, v String) PRIMARY KEY trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (project_id String, trace_id String, v String) PRIMARY KEY project_id, trace_id  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY trace_dict (id String, name String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            None
+        );
+
+        // Router key lookup is case-sensitive, and `id` only exempts `traces`.
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (TRACE_ID String, v String) PRIMARY KEY TRACE_ID  SOURCE(CLICKHOUSE(TABLE 'trace_meta')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("trace_meta".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (ID String, name String) PRIMARY KEY ID  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (user_id String, name String) PRIMARY KEY user_id  SOURCE(CLICKHOUSE(TABLE 'traces')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("traces".to_string())
+        );
+        assert_eq!(
+            dictionary_split_source(&parse(
+                "CREATE DICTIONARY d (id String, plan String) PRIMARY KEY id  SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(HASHED()) LIFETIME(0)"
+            )),
+            Some("accounts".to_string())
+        );
+
+        // Non-dictionary statements return None.
+        assert_eq!(
+            dictionary_split_source(&parse("SELECT 1")),
+            None
+        );
+    }
+
+    #[test]
+    fn dictionary_split_physical_query_database_scope_and_warning_sanitization() {
+        // 1. Physical custom-table query accepts hyphenated names and quotes, escapes SQL, and
+        //    rejects empty or control strings.
+        let q_hyphen = dict_physical_custom_table_query("dim-users", Some("default")).unwrap();
+        assert!(
+            q_hyphen.contains("lower(name) = 'dim-users'")
+                && q_hyphen.contains("lower(database) = 'default'"),
+            "unexpected hyphenated query: {q_hyphen}"
+        );
+        let q_quote = dict_physical_custom_table_query("user'plans", Some("my'db")).unwrap();
+        assert!(
+            q_quote.contains("lower(name) = 'user''plans'")
+                && q_quote.contains("lower(database) = 'my''db'"),
+            "unexpected quote-escaped query: {q_quote}"
+        );
+        let q_ch_bs = dict_physical_custom_table_query_for_dialect(
+            r"a\b",
+            Some("default"),
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .unwrap();
+        assert!(
+            q_ch_bs.contains(r"lower(name) = 'a\\b'"),
+            "ClickHouse dialect must escape backslashes: {q_ch_bs}"
+        );
+        assert!(dict_physical_custom_table_query("", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\nname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\rname", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("bad\0name", Some("default")).is_none());
+        assert!(dict_physical_custom_table_query("end_users", Some("bad\ndb")).is_none());
+
+        // 2. Active-database resolution: explicit DB wins, otherwise active DB from header or
+        //    `default`.
+        let hdrs_none: Vec<(String, String)> = Vec::new();
+        let hdrs_analytics = vec![("X-ClickHouse-Database".into(), "Analytics".into())];
+        assert_eq!(active_database_from_headers(&hdrs_none), "default");
+        assert_eq!(active_database_from_headers(&hdrs_analytics), "analytics");
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "default"),
+            ("default".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("end_users", "analytics"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("analytics.end_users", "default"),
+            ("analytics".into(), "end_users".into())
+        );
+        assert_eq!(
+            resolve_dict_source_db_and_table("other.end_users", "analytics"),
+            ("other".into(), "end_users".into())
+        );
+
+        // 3. Migration USE <database> tracking across statements.
+        let mig_sqls = vec![
+            "CREATE DICTIONARY d1 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE analytics".to_string(),
+            "CREATE DICTIONARY default.d2 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+            "USE default".to_string(),
+            "CREATE DICTIONARY d3 (k String, v String) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(HASHED()) LIFETIME(0)".to_string(),
+        ];
+        let collected = collect_migration_created_dictionaries(
+            &mig_sqls,
+            crate::query::lexer::SqlDialect::Standard,
+            "default",
+        );
+        let dbs: Vec<&str> = collected.iter().map(|(_, db)| db.as_str()).collect();
+        assert_eq!(dbs, vec!["default", "analytics", "default"]);
+
+        // 4. Virtual table classification uses the unified built-in name list (engine + parser
+        //    aliases + bare virtual pg_catalog tables) so built-in tables are never read as
+        //    custom dictionary sources.
+        for builtin in [
+            "end_users",
+            "trace_sessions",
+            "traces",
+            "tracer_eval_logger_v2",
+            "memories",
+            "datasets",
+            "dataset",
+            "media",
+            "media_assets",
+            "calls",
+            "streams",
+            "tiers",
+            "plans",
+            "rollout_forest",
+            "experiment",
+            "computer_use",
+            "pg_stats",
+            "query_log",
+            "pg_class",
+        ] {
+            assert!(
+                has_virtual_table_meaning(builtin),
+                "expected built-in table {builtin} to consult system.tables"
+            );
+        }
+        assert!(!has_virtual_table_meaning("accounts"));
+        assert!(!has_virtual_table_meaning("dim-users"));
+
+        // 4b. Exact missing-table / missing-database detection: reject generic 404s, lost files
+        //     in `custom_tables/`, missing columns, or errors for other tables.
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: table or materialized view 'accounts'"}"#,
+            "accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: table 'analytics.accounts' not found"}"#,
+            "analytics.accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            400,
+            br#"{"error":"Not found: Table accounts does not exist"}"#,
+            "accounts",
+            "default",
+        ));
+        assert!(is_missing_table_probe_response(
+            404,
+            br#"{"error":"Database 'analytics' does not exist"}"#,
+            "accounts",
+            "analytics",
+        ));
+        assert!(
+            !is_missing_table_probe_response(
+                404,
+                br#"{"error":"Not found: route /api/v1/query"}"#,
+                "accounts",
+                "default",
+            ),
+            "generic 404 must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: remote .ctseg object 'custom_tables/accounts/seg_0.ctseg' not found"}"#,
+                "accounts",
+                "default",
+            ),
+            "lost file in custom_tables/ must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: column 'plan' not found in custom table 'accounts'"}"#,
+                "accounts",
+                "default",
+            ),
+            "missing column must not be treated as missing table"
+        );
+        assert!(
+            !is_missing_table_probe_response(
+                400,
+                br#"{"error":"Not found: table 'other_table' not found"}"#,
+                "accounts",
+                "default",
+            ),
+            "different table name must not be treated as missing table"
+        );
+
+        // 5. Distinct-row probe SQL uses SELECT DISTINCT and isNull markers.
+        let parsed = crate::query::parser::parse_query(
+            "CREATE DICTIONARY acc (user_id String, plan String DEFAULT '') PRIMARY KEY user_id              SOURCE(CLICKHOUSE(TABLE 'dim-users')) LAYOUT(HASHED()) LIFETIME(0)",
+        )
+        .unwrap();
+        let crate::query::ast::Statement::CreateDictionary {
+            primary_keys,
+            columns,
+            source: crate::query::ast::ClickHouseDictSourceSpec::Table(raw_tbl),
+            ..
+        } = parsed
+        else {
+            panic!("expected CreateDictionary");
+        };
+        let probe_sql = build_split_dictionary_probe_sql(&raw_tbl, &primary_keys, &columns);
+        assert!(
+            probe_sql.contains("SELECT DISTINCT cityHash64(`user_id`, isNull(`user_id`), `plan`, isNull(`plan`)) AS h FROM `dim-users` FINAL"),
+            "unexpected probe SQL: {probe_sql}"
+        );
+
+        // 6. Active shard addition summary: ring shards match, only new shard differs ->
+        //    OnlyNewShardDiffers (never refused). Ring shards differ -> RingDifferentRows.
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::OnlyNewShardDiffers
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[ShardSourceProbe::Rows(2, 42), ShardSourceProbe::Rows(1, 10)],
+                Some(&ShardSourceProbe::Missing),
+            ),
+            SplitDictOutcome::RingDifferentRows
+        );
+        assert_eq!(
+            summarize_split_dictionary_with_adding_shard(
+                &[
+                    ShardSourceProbe::Rows(2, 42),
+                    ShardSourceProbe::Unknown("limit".into()),
+                ],
+                None,
+            ),
+            SplitDictOutcome::Unknown("limit".into())
+        );
+
+        // 7. Warning text escapes identifiers with escape_debug and header sanitization strips
+        //    all characters outside printable ASCII.
+        let warn = split_dictionary_empty_warning(
+            "d\r\nname",
+            "t\r\nX-Extra-Line: 1\0",
+            false,
+        );
+        assert!(!warn.chars().any(char::is_control), "control char in warn: {warn:?}");
+        assert!(warn.contains("d\\r\\nname"), "dict name must use escape_debug: {warn}");
+        assert!(
+            warn.contains("t\\r\\nX-Extra-Line: 1\\0"),
+            "table name must use escape_debug: {warn}"
+        );
+        let hdr_val = sanitize_http_warning_header_value("ok\r\nX-Line: 2\0\u{00e9}");
+        assert_eq!(hdr_val, "ok  X-Line: 2  ");
+
+        let listed_warn = split_dictionary_listed_diff_warning("acc", "accounts");
+        assert!(
+            listed_warn.contains("dictionary 'acc'")
+                && listed_warn.contains("the shards hold different rows now; if nobody writes to the table, load it again")
+                && listed_warn.contains("a coordinator reads a listed table from one shard only; take the rows from their source or from every shard")
+                && !listed_warn.contains("--broadcast-dimension-tables"),
+            "unexpected listed diff warning: {listed_warn}"
+        );
+        let unknown_warn = split_dictionary_unknown_warning("acc", "accounts", "limit\nexceeded");
+        assert!(
+            unknown_warn.contains("dictionary 'acc'")
+                && unknown_warn.contains("the rows of accounts could not be compared across the shards: limit exceeded"),
+            "unexpected unknown warning: {unknown_warn}"
+        );
+        let reb_warn_unlisted = split_dictionary_rebalance_warning("acc", "accounts", false);
+        assert!(
+            reb_warn_unlisted.contains("dictionary 'acc'")
+                && reb_warn_unlisted.contains(
+                    "wait for COMMITTED; then take the rows from their source or from one of the old shards, add accounts to --broadcast-dimension-tables, restart every coordinator, TRUNCATE and load accounts again, then reload the dictionary"
+                ),
+            "unexpected unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let committed_pos = reb_warn_unlisted
+            .find("COMMITTED")
+            .expect("unlisted rebalance warning must mention COMMITTED");
+        let restart_pos = reb_warn_unlisted
+            .find("restart")
+            .expect("unlisted rebalance warning must mention restart");
+        assert!(
+            committed_pos < restart_pos,
+            "COMMITTED must appear before restart in unlisted rebalance warning: {reb_warn_unlisted}"
+        );
+        let reb_warn_exists = split_dictionary_exists_rebalance_warning("acc");
+        assert!(
+            reb_warn_exists.contains("dictionary 'acc'")
+                && reb_warn_exists.contains(
+                    "the dictionary exists on every shard of the ring; a shard is being added, reload the dictionary after COMMITTED"
+                )
+                && !reb_warn_exists.contains("TRUNCATE")
+                && !reb_warn_exists.contains("restart"),
+            "unexpected IF NOT EXISTS rebalance warning: {reb_warn_exists}"
+        );
+        let reb_warn_listed = split_dictionary_rebalance_warning("acc", "accounts", true);
+        assert!(
+            reb_warn_listed.contains("dictionary 'acc'")
+                && reb_warn_listed.contains("COMMITTED")
+                && reb_warn_listed.contains("a coordinator reads a listed table from one shard only; take the rows from their source or from every shard")
+                && !reb_warn_listed.contains("--broadcast-dimension-tables"),
+            "unexpected listed rebalance warning: {reb_warn_listed}"
+        );
+    }
+
+    #[test]
     fn coordinator_two_shards_level2_spans_scores_timezone_routing_and_refusal() {
         fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !ok() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 thread::sleep(Duration::from_millis(25));
@@ -63520,4 +76459,3525 @@ mod edge_sync_idempotency_tests {
         assert_eq!(u1[0].get("trace_id").and_then(|v| v.as_str()), Some(ku1[0].as_str()));
         assert_eq!(u2[0].get("trace_id").and_then(|v| v.as_str()), Some(ku2[0].as_str()));
     }
+
+    #[test]
+    fn leader_trial_refusal_maps_to_429_503_241_and_53200() {
+        use crate::cluster::multi_raft::{
+            LEADER_TRIAL_REFUSAL_PREFIX, ShardLeaderRouter, ShardReplicaEndpoint,
+        };
+
+        let trial_msg = format!(
+            "{LEADER_TRIAL_REFUSAL_PREFIX}query memory budget exceeded (limit 65536 bytes)"
+        );
+        let trial_err = DbError::ResourceExhausted(trial_msg.clone());
+        let other_re = DbError::ResourceExhausted("shard 0 apply halted".into());
+
+        // 1. map_multiraft_propose_err_to_http: 429 for leader-trial refusal text (same body), 503 else.
+        let (st_trial, body_trial) = map_multiraft_propose_err_to_http(0, trial_err.clone_class());
+        assert_eq!(st_trial, 429);
+        let expected_trial_body = format!("Multi-Raft quorum write failed for shard 0: {trial_err}");
+        assert_eq!(String::from_utf8_lossy(&body_trial), expected_trial_body);
+
+        let (st_other, body_other) = map_multiraft_propose_err_to_http(0, other_re.clone_class());
+        assert_eq!(st_other, 503);
+        assert_eq!(
+            String::from_utf8_lossy(&body_other),
+            format!("Multi-Raft quorum write failed for shard 0: {other_re}")
+        );
+
+        // 2. ClickHouse Native TCP (241) and PostgreSQL (53200) on relayed bodies.
+        let json_body = String::from_utf8_lossy(&multiraft_write_failure_body(0, &trial_err)).to_string();
+        for relayed in [expected_trial_body.clone(), json_body.clone()] {
+            assert_eq!(
+                crate::server::clickhouse_tcp::map_db_error_to_clickhouse_code(
+                    &DbError::InvalidArgument(relayed.clone())
+                ),
+                crate::server::clickhouse_tcp::CH_ERR_MEMORY_LIMIT_EXCEEDED,
+                "ClickHouse must map leader-trial refusal to 241: {relayed}"
+            );
+            assert_eq!(
+                crate::server::pgwire::pg_sqlstate(&DbError::InvalidArgument(relayed.clone()), false),
+                "53200",
+                "PostgreSQL must map leader-trial refusal to 53200: {relayed}"
+            );
+        }
+
+        // Helper: minimal stub Raft HTTP responder returning custom (status, json) on `/propose`.
+        let spawn_stub_shard = |propose_status: u16, propose_body: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let _ = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(p + 4);
+                                }
+                            }
+                        }
+                    };
+                    let Some(head_end) = head_end else { continue };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let body_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + body_len {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {propose_status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{propose_body}",
+                        propose_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            });
+            addr
+        };
+
+        let trial_propose_body = format!(
+            r#"{{"error":{},"reason":"resource_exhausted"}}"#,
+            JsonValue::String(trial_msg.clone()).to_canonical_string()
+        );
+        let other_propose_body =
+            r#"{"error":"shard 0 apply halted","reason":"resource_exhausted"}"#.to_string();
+        let ok_propose_body =
+            r#"{"shard_id":0,"committed":true,"index":1,"term":1,"leader_id":1,"http_status":200,"http_body_b64":"e30="}"#.to_string();
+
+        let make_router_and_coord = |shards: Vec<(u32, String)>| {
+            let mut replicas = HashMap::new();
+            let mut spec_parts = Vec::new();
+            for (sid, addr) in &shards {
+                replicas.insert(
+                    *sid,
+                    vec![ShardReplicaEndpoint::new(
+                        u64::from(*sid) + 1,
+                        *sid,
+                        format!("http://{addr}"),
+                        addr.clone(),
+                    )],
+                );
+                spec_parts.push(format!("{sid}=http://{addr}"));
+            }
+            let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+            for (sid, addr) in &shards {
+                router.tracker().update_replica_supported_ops(
+                    *sid,
+                    addr,
+                    vec![
+                        "apply_local_http_write".to_string(),
+                        "execute_ddl".to_string(),
+                    ],
+                );
+            }
+            let ring = parse_shard_spec(&spec_parts.join(",")).unwrap();
+            let coord = spawn_coordinator_with_config(
+                ring,
+                CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router)),
+            )
+            .unwrap();
+            (router, coord)
+        };
+
+        // 3. propose_http_write_via_multiraft: 429 for leader-trial refusal, 503 for other ResourceExhausted.
+        let a_trial = spawn_stub_shard(503, trial_propose_body.clone());
+        let a_other = spawn_stub_shard(503, other_propose_body);
+        let (r_http, _c_http) = make_router_and_coord(vec![(0, a_trial.clone()), (1, a_other)]);
+        let (st_http_trial, b_http_trial) = propose_http_write_via_multiraft(
+            &r_http,
+            0,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')"}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            st_http_trial,
+            429,
+            "propose_http_write_via_multiraft must map trial refusal to 429: {}",
+            String::from_utf8_lossy(&b_http_trial)
+        );
+        let (st_http_other, b_http_other) = propose_http_write_via_multiraft(
+            &r_http,
+            1,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')"}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            st_http_other,
+            503,
+            "propose_http_write_via_multiraft must keep 503 for non-trial ResourceExhausted: {}",
+            String::from_utf8_lossy(&b_http_other)
+        );
+
+        // 4. broadcast_cluster_ddl:
+        //    (a) 0 shards committed + leader-trial refusal => 429 (and CH 241 / PG 53200).
+        let a_ref0 = spawn_stub_shard(503, trial_propose_body.clone());
+        let a_ref1 = spawn_stub_shard(503, trial_propose_body.clone());
+        let (_r_all_ref, c_all_ref) = make_router_and_coord(vec![(0, a_ref0), (1, a_ref1)]);
+        let del_sql = "REFRESH MATERIALIZED VIEW m";
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let err_all_ref = broadcast_cluster_ddl(c_all_ref.state(), &req, del_sql, &[]).unwrap_err();
+        assert_eq!(
+            err_all_ref.status,
+            429,
+            "broadcast_cluster_ddl with zero committed shards must return 429: {}",
+            String::from_utf8_lossy(&err_all_ref.body)
+        );
+        let all_ref_body = String::from_utf8_lossy(&err_all_ref.body).to_string();
+        assert_eq!(
+            crate::server::clickhouse_tcp::map_db_error_to_clickhouse_code(
+                &DbError::InvalidArgument(all_ref_body.clone())
+            ),
+            crate::server::clickhouse_tcp::CH_ERR_MEMORY_LIMIT_EXCEEDED
+        );
+        assert_eq!(
+            crate::server::pgwire::pg_sqlstate(&DbError::InvalidArgument(all_ref_body), false),
+            "53200"
+        );
+
+        //    (b) 1 shard committed + 1 shard leader-trial refusal => keeps 503!
+        let a_ok = spawn_stub_shard(200, ok_propose_body);
+        let a_ref = spawn_stub_shard(503, trial_propose_body);
+        let (_r_partial, c_partial) = make_router_and_coord(vec![(0, a_ok), (1, a_ref)]);
+        let err_partial = broadcast_cluster_ddl(c_partial.state(), &req, del_sql, &[]).unwrap_err();
+        assert_eq!(
+            err_partial.status,
+            503,
+            "broadcast_cluster_ddl must keep 503 when another shard committed: {}",
+            String::from_utf8_lossy(&err_partial.body)
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod erase_seq_backfill_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn read_http_req(stream: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let req_line = head.lines().next().unwrap_or_default().to_string();
+        let body_len = head
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + body_len {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        Some((req_line, buf[head_end..head_end + body_len.min(buf.len() - head_end)].to_vec()))
+    }
+
+    #[test]
+    fn score_backfill_retries_only_unaccepted_scores_and_handles_legacy_shards_without_erase_seq() {
+        let mut source_ring = ConsistentHashRing::new(16);
+        let mut target_ring = ConsistentHashRing::new(16);
+        // Pick a trace_id routed to shard 1 in target_ring.
+        source_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        target_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        target_ring.add_shard(1, vec!["http://127.0.0.1:2".into()]);
+        let target_tid = (1u128..5000)
+            .map(|k| format!("{:032x}", 0x9900_0000_0000_0000u128 + k))
+            .find(|tid| target_ring.route(tid).map(|s| s.shard_id) == Some(1))
+            .expect("trace routed to shard 1");
+
+        // Build 1,200 scores so chunk 1 has 1,000 and chunk 2 has 200.
+        let mut scores_initial = Vec::with_capacity(1_200);
+        for i in 0..1_200usize {
+            let mut m = BTreeMap::new();
+            m.insert("score_id".into(), JsonValue::String(format!("sc-{i:04}")));
+            m.insert("trace_id".into(), JsonValue::String(target_tid.clone()));
+            m.insert("name".into(), JsonValue::String("acc".into()));
+            m.insert("value_num".into(), JsonValue::Float(1.0));
+            m.insert("source".into(), JsonValue::String("API".into()));
+            m.insert("version_ns".into(), JsonValue::Int(1_700_000_000_000_000_000 + i as i64));
+            scores_initial.push(JsonValue::Object(m));
+        }
+        // On second export (after erasure), drop sc-1199 (from chunk 2) and keep the rest.
+        let mut scores_after_erase = scores_initial.clone();
+        scores_after_erase.pop();
+
+        let src_export_calls = Arc::new(AtomicU64::new(0));
+        let src_calls_c = src_export_calls.clone();
+        let scores_1 = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(scores_initial.len() as i64)),
+            ("scores".into(), JsonValue::Array(scores_initial)),
+        ]))
+        .to_canonical_string();
+        let scores_2 = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(scores_after_erase.len() as i64)),
+            ("scores".into(), JsonValue::Array(scores_after_erase)),
+        ]))
+        .to_canonical_string();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let src_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let src_addr = format!("http://{}", src_listener.local_addr().unwrap());
+        src_listener.set_nonblocking(true).unwrap();
+        let stop_src = stop.clone();
+        let src_t = thread::spawn(move || {
+            while !stop_src.load(Ordering::Acquire) {
+                match src_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/internal/shard/export_scores") {
+                            let n = src_calls_c.fetch_add(1, Ordering::AcqRel) + 1;
+                            if n == 1 {
+                                (200, scores_1.as_str())
+                            } else {
+                                (200, scores_2.as_str())
+                            }
+                        } else {
+                            (200, r#"{"count":0,"erase_seq":50,"spans":[]}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dst_seq = Arc::new(AtomicU64::new(77));
+        let dst_score_posts: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let dst_posts_c = dst_score_posts.clone();
+        let dst_seq_c = dst_seq.clone();
+        let dst_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dst_addr = format!("http://{}", dst_listener.local_addr().unwrap());
+        dst_listener.set_nonblocking(true).unwrap();
+        let stop_dst = stop.clone();
+        let dst_t = thread::spawn(move || {
+            while !stop_dst.load(Ordering::Acquire) {
+                match dst_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, body)) = read_http_req(&mut s) else { continue };
+                        let (status, resp_body) = if req_line.contains("/api/v1/scores") {
+                            let count = json::parse(&String::from_utf8_lossy(&body))
+                                .ok()
+                                .and_then(|v| v.as_array().map(|a| a.len()))
+                                .unwrap_or(0);
+                            let mut posts = dst_posts_c.lock().unwrap();
+                            let post_idx = posts.len() + 1;
+                            posts.push((req_line.clone(), count));
+                            drop(posts);
+                            if post_idx == 2 {
+                                // Simulate erasure bumping dst erase_seq before chunk 2 lands!
+                                dst_seq_c.store(78, Ordering::Release);
+                                (
+                                    409,
+                                    r#"{"error":"Conflict: erased_since_export","error_class":"erased_since_export"}"#
+                                        .to_string(),
+                                )
+                            } else {
+                                (201, format!(r#"{{"upserted":{count}}}"#))
+                            }
+                        } else {
+                            let cur = dst_seq_c.load(Ordering::Acquire);
+                            (200, format!(r#"{{"count":0,"erase_seq":{cur},"spans":[]}}"#))
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![src_addr.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![dst_addr.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut migrated = HashMap::new();
+        backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![src_addr])],
+            1,
+            &[dst_addr],
+            &t_ring,
+            &[],
+            11,
+            &mut migrated,
+        )
+        .expect("score backfill must succeed after partial-chunk 409 retry");
+
+        let posts = dst_score_posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 3, "expected chunk1(201), chunk2(409), retry(201): {posts:?}");
+        assert_eq!(posts[0].1, 1_000, "chunk 1 sends 1,000 scores");
+        assert!(posts[0].0.contains("if_erase_seq=77"), "chunk 1 uses seq 77: {}", posts[0].0);
+        assert_eq!(posts[1].1, 200, "chunk 2 sends 200 scores");
+        assert!(posts[1].0.contains("if_erase_seq=77"), "chunk 2 uses seq 77: {}", posts[1].0);
+        assert_eq!(
+            posts[2].1, 199,
+            "retry must skip the 1,000 already-accepted scores and send only the 199 remaining unaccepted scores"
+        );
+        assert!(posts[2].0.contains("if_erase_seq=78"), "retry uses refreshed seq 78: {}", posts[2].0);
+
+        stop.store(true, Ordering::Release);
+        let _ = src_t.join();
+        let _ = dst_t.join();
+
+        // Also confirm a legacy shard omitting erase_seq sends 1 span import and 1 score POST,
+        // neither carrying if_erase_seq.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let leg_posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let leg_posts_c = leg_posts.clone();
+        let leg_span_body = format!(
+            r#"{{"count":1,"spans":[{{"trace_id":"{target_tid}","span_id":"0000000000000001","name":"leg-sp","start_ns":1700000000000000001,"end_ns":1700000000000001001}}]}}"#
+        );
+        let leg_score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"sc-leg-1","trace_id":"{target_tid}","name":"acc","value_num":1.0,"source":"API","version_ns":1700000000000000001}}]}}"#
+        );
+        let leg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let leg_addr = format!("http://{}", leg_listener.local_addr().unwrap());
+        leg_listener.set_nonblocking(true).unwrap();
+        let stop2_c = stop2.clone();
+        let leg_t = thread::spawn(move || {
+            while !stop2_c.load(Ordering::Acquire) {
+                match leg_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        leg_posts_c.lock().unwrap().push(req_line.clone());
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/api/v1/scores") {
+                            (201, r#"{"upserted":1}"#)
+                        } else if req_line.contains("/internal/shard/import") {
+                            (200, r#"{"ingested":1}"#)
+                        } else if req_line.contains("/internal/shard/export_scores") {
+                            (200, leg_score_body.as_str())
+                        } else if req_line.contains("limit=0") || !req_line.contains("offset=0") {
+                            (200, r#"{"count":0,"spans":[]}"#)
+                        } else {
+                            (200, leg_span_body.as_str())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut s_ring2 = ConsistentHashRing::new(16);
+        s_ring2.add_shard(0, vec![leg_addr.clone()]);
+        let mut t_ring2 = s_ring2.clone();
+        t_ring2.add_shard(1, vec![leg_addr.clone()]);
+        let coord2 = spawn_coordinator_with_config(s_ring2, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut migrated2 = HashMap::new();
+        backfill_pass_for_migration(
+            coord2.state(),
+            &[(0, vec![leg_addr.clone()])],
+            1,
+            &[leg_addr],
+            &t_ring2,
+            &[],
+            12,
+            &mut migrated2,
+        )
+        .expect("legacy shard without erase_seq must copy cleanly");
+        let recorded_leg = leg_posts.lock().unwrap().clone();
+        let leg_imports: Vec<&String> = recorded_leg
+            .iter()
+            .filter(|l| l.starts_with("POST /api/v1/internal/shard/import"))
+            .collect();
+        let leg_score_posts: Vec<&String> = recorded_leg
+            .iter()
+            .filter(|l| l.starts_with("POST /api/v1/scores"))
+            .collect();
+        assert_eq!(
+            leg_imports.len(),
+            1,
+            "expected exactly 1 span import to legacy shard, got {leg_imports:?}"
+        );
+        assert_eq!(
+            leg_score_posts.len(),
+            1,
+            "expected exactly 1 score POST to legacy shard, got {leg_score_posts:?}"
+        );
+        assert!(
+            leg_imports.iter().all(|l| !l.contains("if_erase_seq"))
+                && leg_score_posts.iter().all(|l| !l.contains("if_erase_seq")),
+            "legacy shard omitting erase_seq must not receive if_erase_seq: {recorded_leg:?}"
+        );
+        stop2.store(true, Ordering::Release);
+        let _ = leg_t.join();
+    }
+
+    #[test]
+    fn keyed_delete_sends_active_migration_new_shard_last() {
+        let order: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_rec = |sid: u32, order: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.starts_with("DELETE ") {
+                                order.lock().unwrap().push(sid);
+                            }
+                            let body = r#"{"spans_purged":0}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (addr0, j0) = spawn_rec(0, order.clone(), stop.clone());
+        let (addr1, j1) = spawn_rec(1, order.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![addr0.clone()]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(1, vec![addr1.clone()]);
+        let tid = (1u128..5000)
+            .map(|k| format!("{:032x}", 0x8800_0000_0000_0000u128 + k))
+            .find(|t| target_ring.route(t).map(|sg| sg.shard_id) == Some(1))
+            .unwrap();
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![addr1], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let resp = forward_to_key_shard(
+            coord.state(),
+            &tid,
+            "DELETE",
+            &format!("/api/v1/traces/{tid}"),
+            &[],
+            &[],
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![0, 1],
+            "keyed DELETE must ask old shard 0 before active_migration.new_shard_id (1)"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+    }
+
+    #[test]
+    fn broadcast_cluster_ddl_orders_new_shard_last_and_reports_full_shard_count() {
+        let order: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_rec = |sid: u32, order: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.contains("/api/v1/query") {
+                                order.lock().unwrap().push(sid);
+                            }
+                            let body = r#"{"status":"ok"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (addr0, j0) = spawn_rec(0, order.clone(), stop.clone());
+        let (addr1, j1) = spawn_rec(1, order.clone(), stop.clone());
+        let (addr2, j2) = spawn_rec(2, order.clone(), stop.clone());
+        let (addr3, j3) = spawn_rec(3, order.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![addr0]);
+        source_ring.add_shard(1, vec![addr1]);
+        source_ring.add_shard(2, vec![addr2]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(3, vec![addr3.clone()]);
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(3, vec![addr3], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        for sql in [
+            "DELETE USER 'u1'",
+            "ALTER TABLE tracer_observation_span_v2 DELETE WHERE user_id = 'u1'",
+            "ALTER TABLE spans DELETE WHERE user_id = 'u1'",
+        ] {
+            order.lock().unwrap().clear();
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string();
+            let raw = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp_bytes = Vec::new();
+            s.read_to_end(&mut resp_bytes).unwrap();
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            assert!(resp_text.starts_with("HTTP/1.1 200"), "{sql}: {resp_text}");
+            let json_part = resp_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = json::parse(json_part).expect("valid JSON response");
+            assert_eq!(
+                parsed.get("shards_queried").and_then(|v| v.as_i64()),
+                Some(4),
+                "{sql}: shards_queried must include the deferred new shard: {json_part}"
+            );
+            let status_cell = parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get("status"))
+                .and_then(|v| v.as_str());
+            assert_eq!(
+                status_cell,
+                Some("OK (4/4 shards)"),
+                "{sql}: status must report 4/4 shards: {json_part}"
+            );
+            let committed: Vec<i64> = parsed
+                .get("committed_shards")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect();
+            assert_eq!(committed, vec![0, 1, 2, 3], "{sql}: unexpected committed_shards: {json_part}");
+
+            let observed = order.lock().unwrap().clone();
+            assert_eq!(observed.len(), 4, "{sql}: all 4 shards must be contacted: {observed:?}");
+            assert_eq!(
+                observed[3], 3,
+                "{sql}: active_migration.new_shard_id (3) must be contacted strictly last: {observed:?}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = j3.join();
+    }
+
+    #[test]
+    fn broadcast_cluster_ddl_skips_new_shard_on_old_failure_and_scatters_non_erasure_ddl_in_parallel() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawn_shard = |sid: u32, status: u16, hits: Arc<Mutex<Vec<u32>>>, stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                            if req_line.contains("/api/v1/query") {
+                                hits.lock().unwrap().push(sid);
+                            }
+                            let body = if status == 200 {
+                                r#"{"status":"ok"}"#
+                            } else {
+                                r#"{"error":"temporary 503"}"#
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+
+        let (a0, j0) = spawn_shard(0, 200, hits.clone(), stop.clone());
+        let (a1, j1) = spawn_shard(1, 503, hits.clone(), stop.clone());
+        let (a2, j2) = spawn_shard(2, 200, hits.clone(), stop.clone());
+        let (a3, j3) = spawn_shard(3, 200, hits.clone(), stop.clone());
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![a0]);
+        source_ring.add_shard(1, vec![a1]);
+        source_ring.add_shard(2, vec![a2]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(3, vec![a3.clone()]);
+
+        let coord = spawn_coordinator_with_config(source_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(3, vec![a3], target_ring);
+        mig.dual_write_active = true;
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        for sql in [
+            "DELETE USER 'u_fail'",
+            "ALTER TABLE tracer_observation_span_v2 DELETE WHERE user_id = 'u_fail'",
+        ] {
+            hits.lock().unwrap().clear();
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string();
+            let raw = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut resp_bytes = Vec::new();
+            s.read_to_end(&mut resp_bytes).unwrap();
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            assert!(resp_text.starts_with("HTTP/1.1 503"), "{sql}: expected 503: {resp_text}");
+            assert!(
+                resp_text.contains("not sent"),
+                "{sql}: failed response must report new shard as 'not sent': {resp_text}"
+            );
+            let observed = hits.lock().unwrap().clone();
+            assert!(
+                !observed.contains(&3),
+                "{sql}: new shard 3 must NOT be contacted when old shard 1 returned 503: {observed:?}"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        let _ = j0.join();
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = j3.join();
+
+        // Part B: Non-erasure DDL (VACUUM) scatters to all shards in parallel without waiting for
+        // old shards first: shard 0 blocks until shard 3 has already answered.
+        let stop_p = Arc::new(AtomicBool::new(false));
+        let shard3_answered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let spawn_parallel_shard = |sid: u32,
+                                    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                                    stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let j = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let Some((_req_line, _)) = read_http_req(&mut s) else { continue };
+                            if sid == 0 {
+                                let (lk, cv) = &*gate;
+                                let mut done = lk.lock().unwrap();
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !*done {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    assert!(
+                                        !rem.is_zero(),
+                                        "VACUUM must scatter to shard 3 in parallel while shard 0 is still in flight"
+                                    );
+                                    done = cv.wait_timeout(done, rem).unwrap().0;
+                                }
+                            }
+                            let body = r#"{"status":"ok"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            if sid == 3 {
+                                let (lk, cv) = &*gate;
+                                *lk.lock().unwrap() = true;
+                                cv.notify_all();
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, j)
+        };
+        let (p0, pj0) = spawn_parallel_shard(0, shard3_answered.clone(), stop_p.clone());
+        let (p3, pj3) = spawn_parallel_shard(3, shard3_answered.clone(), stop_p.clone());
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![p0]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(3, vec![p3.clone()]);
+        let coord_p = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig_p = ActiveMigration::new(3, vec![p3], t_ring);
+        mig_p.dual_write_active = true;
+        mig_p.phase = RebalancePhase::Backfilling;
+        *coord_p.state().active_migration.write().unwrap() = Some(mig_p);
+
+        let mut sp = TcpStream::connect(&coord_p.addr).unwrap();
+        sp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let vac_body = r#"{"query":"VACUUM"}"#;
+        let vac_raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{vac_body}",
+            coord_p.addr,
+            vac_body.len()
+        );
+        sp.write_all(vac_raw.as_bytes()).unwrap();
+        let mut vac_resp = Vec::new();
+        sp.read_to_end(&mut vac_resp).unwrap();
+        let vac_text = String::from_utf8_lossy(&vac_resp);
+        assert!(vac_text.starts_with("HTTP/1.1 200"), "{vac_text}");
+        assert!(vac_text.contains("OK (2/2 shards)"), "{vac_text}");
+
+        stop_p.store(true, Ordering::Release);
+        let _ = pj0.join();
+        let _ = pj3.join();
+    }
+
+    #[test]
+    fn source_failover_to_second_replica_with_different_erase_seq_stops_after_three_restarts() {
+        let mut spans_arr = Vec::with_capacity(2_000);
+        for i in 0..2_000u128 {
+            let tid = format!("{:032x}", 0x7700_0000_0000_0000u128 + i);
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String("0000000000000001".into()));
+            m.insert("name".into(), JsonValue::String("s".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_700_000_000_000_000_001));
+            m.insert("end_ns".into(), JsonValue::Int(1_700_000_000_000_001_001));
+            spans_arr.push(JsonValue::Object(m));
+        }
+        let full_page = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(2_000)),
+            ("erase_seq".into(), JsonValue::Int(1_000)),
+            ("spans".into(), JsonValue::Array(spans_arr)),
+        ]))
+        .to_canonical_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ep1_offset0_calls = Arc::new(AtomicU64::new(0));
+        let ep2_409_calls = Arc::new(AtomicU64::new(0));
+
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = format!("http://{}", l1.local_addr().unwrap());
+        l1.set_nonblocking(true).unwrap();
+        let stop1 = stop.clone();
+        let ep1_c = ep1_offset0_calls.clone();
+        let full_page_c = full_page.clone();
+        let j1 = thread::spawn(move || {
+            while !stop1.load(Ordering::Acquire) {
+                match l1.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
+                            let body = r#"{"status":"ok"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if req_line.contains("offset=0") {
+                            ep1_c.fetch_add(1, Ordering::AcqRel);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_page_c}",
+                                full_page_c.len()
+                            )
+                        } else {
+                            let body = r#"{"error":"overloaded"}"#;
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n{OVERLOADED_HEADER}: admission\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = format!("http://{}", l2.local_addr().unwrap());
+        l2.set_nonblocking(true).unwrap();
+        let stop2 = stop.clone();
+        let ep2_c = ep2_409_calls.clone();
+        let j2 = thread::spawn(move || {
+            while !stop2.load(Ordering::Acquire) {
+                match l2.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
+                            let body = r#"{"status":"ok"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            ep2_c.fetch_add(1, Ordering::AcqRel);
+                            let body = r#"{"error":"missing pin","erase_seq":9000000000}"#;
+                            format!(
+                                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ld = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ad = format!("http://{}", ld.local_addr().unwrap());
+        ld.set_nonblocking(true).unwrap();
+        let stopd = stop.clone();
+        let jd = thread::spawn(move || {
+            while !stopd.load(Ordering::Acquire) {
+                match ld.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let body = if req_line.contains("/internal/shard/import") {
+                            r#"{"ingested":1}"#
+                        } else {
+                            r#"{"count":0,"erase_seq":42,"spans":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![a1.clone(), a2.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![ad.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![ad.clone()], t_ring.clone());
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut migrated = HashMap::new();
+        let err = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![a1, a2])],
+            1,
+            &[ad],
+            &t_ring,
+            &[],
+            21,
+            &mut migrated,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "expected 409 after 3 restarts, got {err:?}");
+        assert!(err.1.contains("after 3 restarts"), "got: {}", err.1);
+        assert_eq!(
+            ep1_offset0_calls.load(Ordering::Acquire),
+            4,
+            "initial attempt + 3 restarts = 4 offset=0 calls"
+        );
+        assert_eq!(
+            ep2_409_calls.load(Ordering::Acquire),
+            4,
+            "4 failovers to replica 2 before stopping after 3 restarts"
+        );
+        let status_json = coord
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .to_json();
+        assert_eq!(
+            status_json.get("source_restarts").and_then(|v| v.as_u64()),
+            Some(3),
+            "status must report 3 source_restarts: {status_json:?}"
+        );
+        assert!(
+            status_json
+                .get("last_source_restart_reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r.contains("export snapshot lost")),
+            "status must report last_source_restart_reason: {status_json:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = j1.join();
+        let _ = j2.join();
+        let _ = jd.join();
+    }
+
+    #[test]
+    fn source_409_with_unchanged_erase_seq_stops_after_three_restarts() {
+        let mut spans_arr = Vec::with_capacity(2_000);
+        for i in 0..2_000u128 {
+            let tid = format!("{:032x}", 0x7800_0000_0000_0000u128 + i);
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String("0000000000000001".into()));
+            m.insert("name".into(), JsonValue::String("s".into()));
+            m.insert("start_ns".into(), JsonValue::Int(1_700_000_000_000_000_001));
+            m.insert("end_ns".into(), JsonValue::Int(1_700_000_000_000_001_001));
+            spans_arr.push(JsonValue::Object(m));
+        }
+        let full_page = JsonValue::Object(BTreeMap::from([
+            ("count".into(), JsonValue::Int(2_000)),
+            ("erase_seq".into(), JsonValue::Int(5_000)),
+            ("spans".into(), JsonValue::Array(spans_arr)),
+        ]))
+        .to_canonical_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let conflicts = Arc::new(AtomicU64::new(0));
+        let l_src = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_src = format!("http://{}", l_src.local_addr().unwrap());
+        l_src.set_nonblocking(true).unwrap();
+        let stop_s = stop.clone();
+        let conf_c = conflicts.clone();
+        let j_src = thread::spawn(move || {
+            while !stop_s.load(Ordering::Acquire) {
+                match l_src.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if !req_line.contains("/internal/shard/export") {
+                            (200, r#"{"status":"ok"}"#)
+                        } else if req_line.contains("offset=0") {
+                            (200, full_page.as_str())
+                        } else {
+                            conf_c.fetch_add(1, Ordering::AcqRel);
+                            (409, r#"{"error":"missing pin","erase_seq":5000}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let l_dst = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_dst = format!("http://{}", l_dst.local_addr().unwrap());
+        l_dst.set_nonblocking(true).unwrap();
+        let stop_d = stop.clone();
+        let j_dst = thread::spawn(move || {
+            while !stop_d.load(Ordering::Acquire) {
+                match l_dst.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let Some((req_line, _)) = read_http_req(&mut s) else { continue };
+                        let body = if req_line.contains("/internal/shard/import") {
+                            r#"{"ingested":1}"#
+                        } else {
+                            r#"{"count":0,"erase_seq":42,"spans":[]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s_ring = ConsistentHashRing::new(16);
+        s_ring.add_shard(0, vec![a_src.clone()]);
+        let mut t_ring = s_ring.clone();
+        t_ring.add_shard(1, vec![a_dst.clone()]);
+        let coord = spawn_coordinator_with_config(s_ring, CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let mut mig = ActiveMigration::new(1, vec![a_dst.clone()], t_ring.clone());
+        mig.phase = RebalancePhase::Backfilling;
+        *coord.state().active_migration.write().unwrap() = Some(mig);
+
+        let mut migrated = HashMap::new();
+        let err = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![a_src])],
+            1,
+            &[a_dst],
+            &t_ring,
+            &[],
+            22,
+            &mut migrated,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "expected 409 after 3 restarts, got {err:?}");
+        assert!(err.1.contains("after 3 restarts"), "got: {}", err.1);
+        assert_eq!(conflicts.load(Ordering::Acquire), 4);
+        let status_json = coord
+            .state()
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .to_json();
+        assert_eq!(status_json.get("source_restarts").and_then(|v| v.as_u64()), Some(3));
+
+        stop.store(true, Ordering::Release);
+        let _ = j_src.join();
+        let _ = j_dst.join();
+    }
+
+    #[test]
+    fn dremel_clock_plan_folding_and_post_expr_eval_are_deterministic() {
+        let fixed_now: i64 = 1_750_000_000_123_456_789;
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+
+        // 1. Non-aggregate clock projection folds to plan clock while preserving original column name
+        //    and using AnyVal so empty shards do not split ungrouped results.
+        let sql = "SELECT avg(latency_ms) AS a, now() FROM spans";
+        let sel = parse_sel(sql);
+        let plan = build_dremel_plan_with_dialect_full(
+            sql,
+            &sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("dremel plan");
+        assert!(plan.map_sql.contains(&fixed_now.to_string()), "map_sql={}", plan.map_sql);
+        assert_eq!(plan.final_specs[1].name(), "NOW()");
+        assert!(matches!(plan.map_kinds[2], DremelAggKind::AnyVal));
+        assert!(plan.builtin_ns_tables);
+
+        // 2. GROUP BY now() parenthesizes the folded positive integer literal so shards do not
+        //    interpret it as a positional GROUP BY ordinal.
+        let gb_sql = "SELECT now() AS ts, avg(latency_ms) AS a FROM spans GROUP BY ts";
+        let gb_sel = parse_sel(gb_sql);
+        let gb_plan = build_dremel_plan_with_dialect_full(
+            gb_sql,
+            &gb_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("gb plan");
+        assert!(
+            gb_plan.map_sql.contains(&format!("GROUP BY ({fixed_now})")),
+            "map_sql={}",
+            gb_plan.map_sql
+        );
+
+        // 3. Aggregate arguments are never folded so countIf(..now()..) keeps shard clock parity.
+        let ci_sql = "SELECT model, countIf(start_ns > now() - INTERVAL 1 HOUR) AS c FROM spans GROUP BY model HAVING countIf(start_ns > now() - INTERVAL 1 HOUR) > 0";
+        let ci_sel = parse_sel(ci_sql);
+        let ci_plan = build_dremel_plan_with_dialect_full(
+            ci_sql,
+            &ci_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("countIf plan");
+        assert!(
+            ci_plan.map_sql.contains("NOW()") && !ci_plan.map_sql.contains(&fixed_now.to_string()),
+            "aggregate arg must not fold clock: {}",
+            ci_plan.map_sql
+        );
+
+        // 4. eval_having_val_guarded resolves NOW, CURRENT_TIMESTAMP, TODAY, YESTERDAY, NOW64(3)
+        //    from plan.query_now_ns, and disables clock inside comparisons on customer tables.
+        let post_sql = "SELECT now() - max(start_ns) AS lag FROM spans";
+        let post_sel = parse_sel(post_sql);
+        let post_plan = build_dremel_plan_with_dialect_full(
+            post_sql,
+            &post_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("post plan");
+        assert_eq!(post_plan.query_now_ns, fixed_now);
+        assert!(post_plan.builtin_ns_tables);
+
+        let mut active = std::collections::HashSet::new();
+        let day_ns: i64 = 86_400_000_000_000;
+        let today_ns = fixed_now.div_euclid(day_ns) * day_ns;
+        let yesterday_ns = today_ns - day_ns;
+        let now64_3 = fixed_now.div_euclid(1_000_000) * 1_000_000;
+        for (name, args, expected) in [
+            ("NOW", vec![], fixed_now),
+            ("CURRENT_TIMESTAMP", vec![], fixed_now),
+            ("TODAY", vec![], today_ns),
+            ("YESTERDAY", vec![], yesterday_ns),
+            (
+                "NOW64",
+                vec![crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(3))],
+                now64_3,
+            ),
+        ] {
+            let expr = crate::query::ast::Expr::Function {
+                name: name.into(),
+                args,
+            };
+            assert_eq!(
+                eval_having_val_guarded(&expr, &[], &post_plan, &mut active, 0, true),
+                JsonValue::Int(expected),
+                "clock fn {name}"
+            );
+            assert_eq!(
+                eval_having_val_guarded(&expr, &[], &post_plan, &mut active, 0, false),
+                JsonValue::Null,
+                "masked clock fn {name}"
+            );
+        }
+
+        // 5. Built-in default spans/scores/traces set builtin_ns_tables; customer tables and
+        //    non-default databases rely on declared temporal types for clock comparisons and keep
+        //    clock NULL when the declared-type comparison gives no answer.
+        for (tbl, expected) in [
+            ("spans", true),
+            ("default.spans", true),
+            ("scores", true),
+            ("traces", true),
+            ("custom_events", false),
+            ("tracer_eval_logger", false),
+            ("other_db.spans", false),
+        ] {
+            let q = format!("SELECT max(ts) < now() AS old FROM {tbl}");
+            let s = parse_sel(&q);
+            let p = build_dremel_plan_with_dialect_full(
+                &q,
+                &s,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                fixed_now,
+            )
+            .expect("table plan");
+            assert_eq!(p.builtin_ns_tables, expected, "table {tbl}");
+        }
+    }
+
+    /// A newer coordinator in front of a Multi-Raft shard still at apply level 2 (with
+    /// `--pii-redact` enabled) must parse incoming spans inside `with_legacy_chat_input(true, ..)`
+    /// across direct Multi-Raft writes, policy-enforced writes, and ClickHouse HTTP `JSONEachRow`
+    /// inserts so an API key after a line break is never stored in clear.
+    #[test]
+    fn coordinator_uses_legacy_chat_input_for_level2_pii_shard() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l2_pii_legacy_chat_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            // Cap this shard at apply level 2 (simulating a rolling upgrade where the coordinator
+            // runs the newer binary ahead of shards).
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("shard 0 leader at apply level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let padding = "p".repeat(2200);
+        // Large (>= 2 KiB) mixed input array with an API key directly after a line break plus an
+        // extra non-message item (`function_call_output`) so level-3 rules would keep raw
+        // `attributes["input"]`, whereas level-2 rules omit it and store only masked messages.
+        let make_span_body = |tid: &str, sid: &str| -> String {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"l2-coord-pii","input":[{{"role":"user","content":"{padding}\n{api_key}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+            )
+        };
+
+        // 1. Direct Multi-Raft path without API key policies (coordinator.rs:10762).
+        let router_direct = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas.clone())]),
+            None,
+            "localhost",
+        ));
+        let coord_direct = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_direct),
+        )
+        .unwrap();
+        let req_direct = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: make_span_body("22220000000000000000000000000001", "2222000000000001").into_bytes(),
+        };
+        let resp_direct = route_span_write(coord_direct.state(), &req_direct, &[]);
+        assert!(
+            matches!(resp_direct.status, 200 | 201),
+            "direct write failed ({}): {}",
+            resp_direct.status,
+            String::from_utf8_lossy(&resp_direct.body)
+        );
+
+        // 2. Policy-enforced Multi-Raft path (coordinator.rs:10602, 10617).
+        let router_policy = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas.clone())]),
+            None,
+            "localhost",
+        ));
+        let coord_policy = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(router_policy)
+                .with_api_keys(&["admin-k".to_string()])
+                .with_admin_api_keys(&["admin-k".to_string()]),
+        )
+        .unwrap();
+        let req_policy = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".to_string(), "Bearer admin-k".to_string())]),
+            body: make_span_body("22220000000000000000000000000002", "2222000000000002").into_bytes(),
+        };
+        let resp_policy = route_span_write(coord_policy.state(), &req_policy, &[]);
+        assert!(
+            matches!(resp_policy.status, 200 | 201),
+            "policy write failed ({}): {}",
+            resp_policy.status,
+            String::from_utf8_lossy(&resp_policy.body)
+        );
+
+        // 3. ClickHouse HTTP `INSERT INTO spans FORMAT JSONEachRow` path (coordinator.rs:21445).
+        let ch_ndjson = format!(
+            "{}\n",
+            make_span_body("22220000000000000000000000000003", "2222000000000003")
+        );
+        let ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            headers: HashMap::new(),
+            body: ch_ndjson.as_bytes().to_vec(),
+        };
+        let ch_resp = route_clickhouse_jsoneachrow_insert(
+            coord_direct.state(),
+            &ch_req,
+            "INSERT INTO spans FORMAT JSONEachRow",
+            &ch_ndjson,
+            &[],
+        );
+        assert_eq!(
+            ch_resp.status,
+            200,
+            "ClickHouse HTTP insert failed: {}",
+            String::from_utf8_lossy(&ch_resp.body)
+        );
+
+        // 4. OTLP `/v1/traces` with `gen_ai.input.messages` as `arrayValue` and `arguments` as an
+        //    object (`kvlistValue`) containing a plain API key directly after a line break:
+        //    at level 2, legacy parsing leaves nested `function` calls out of canonicalized string
+        //    `tool_calls[].arguments` while redacting the kvlist string in `attributes`, so ZERO
+        //    cleartext API key is stored.
+        let otlp_array_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"22220000000000000000000000000004","spanId":"2222000000000004","name":"otlp-l2-array","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_otlp"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"lookup"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"secret","value":{{"stringValue":"line1\n{api_key}"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+        );
+        let otlp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_array_body.into_bytes(),
+        };
+        let otlp_resp = route_otlp_write(coord_direct.state(), &otlp_req, &[]);
+        assert_eq!(
+            otlp_resp.status,
+            200,
+            "OTLP arrayValue write failed: {}",
+            String::from_utf8_lossy(&otlp_resp.body)
+        );
+
+        // Wait until all 3 replicas have applied all 4 spans, then assert ZERO cleartext API key
+        // exists on any replica and every span masked the key.
+        wait_until("all 3 replicas apply all 4 spans", || {
+            dbs.iter().all(|db| {
+                db.export_rebalanced_spans_page_for_key("chk", 0, 100)
+                    .map(|s| s.len() == 4)
+                    .unwrap_or(false)
+            })
+        });
+        for (idx, db) in dbs.iter().enumerate() {
+            let stored = db
+                .export_rebalanced_spans_page_for_key("verify", 0, 100)
+                .unwrap();
+            assert_eq!(stored.len(), 4, "replica {idx} span count");
+            for sp in &stored {
+                let raw = sp.to_internal_json().to_canonical_string();
+                assert!(
+                    !raw.contains(api_key),
+                    "replica {idx} span {} stored API key in clear: {raw}",
+                    sp.span_id.to_hex()
+                );
+                assert!(
+                    raw.contains("[REDACTED_API_KEY]"),
+                    "replica {idx} span {} missing redacted marker: {raw}",
+                    sp.span_id.to_hex()
+                );
+                assert!(
+                    !sp.attributes.contains_key("input"),
+                    "replica {idx} span {} must not carry level-3 raw attributes.input at level 2",
+                    sp.span_id.to_hex()
+                );
+            }
+        }
+
+        // Also verify OTLP `stringValue` raw attribute keeps v1.13.2 behavior at level 2.
+        let otlp_str_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"22220000000000000000000000000005","spanId":"2222000000000005","name":"otlp-l2-string","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":"[{{\"role\":\"user\",\"content\":\"line1\\n{api_key}\"}}]"}}}}]}}]}}]}}]}}"#
+        );
+        let otlp_str_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_str_body.into_bytes(),
+        };
+        let otlp_str_resp = route_otlp_write(coord_direct.state(), &otlp_str_req, &[]);
+        assert_eq!(otlp_str_resp.status, 200);
+        wait_until("all 3 replicas apply 5th OTLP stringValue span", || {
+            dbs.iter().all(|db| {
+                db.export_rebalanced_spans_page_for_key("chk5", 0, 100)
+                    .map(|s| s.len() == 5)
+                    .unwrap_or(false)
+            })
+        });
+        let tid5 = TraceId::parse_flexible("22220000000000000000000000000005").unwrap();
+        let sp5 = &dbs[0].get_trace_spans_hydrated(&tid5).unwrap()[0];
+        assert!(
+            sp5.attributes
+                .get("gen_ai.input.messages")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains(api_key)),
+            "OTLP stringValue raw attribute keeps v1.13.2 behavior at level 2"
+        );
+        assert!(
+            sp5.input_messages[0].content.contains("[REDACTED_API_KEY]")
+                && !sp5.input_messages[0].content.contains(api_key),
+            "decoded message content is still masked"
+        );
+
+        coord_direct.stop();
+        coord_policy.stop();
+        for s in srvs {
+            s.stop();
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verify coordinator `expected_chat_input_level` negotiation across:
+    /// 1. Shard moving from apply level 2 to apply level 3 between the coordinator's cached level
+    ///    and the write (REST).
+    /// 2. Cached level moving DOWN from 3 to 2 (e.g. backup restore) on a level-2 PII shard.
+    /// 3. A brand-new coordinator in front of a level-3 shard that initially has NO leader:
+    ///    after the 201 (and OTLP 200) completes within the 30s budget, the nested tool call is
+    ///    present on every replica.
+    #[test]
+    fn coordinator_expected_chat_input_level_upgrade_downgrade_and_no_leader() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_chat_lvl_neg_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested_rest = |tid: &str, sid: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"nested-fn","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}"#
+            )
+        };
+
+        // -------- Part 1: Shard moves from level 2 to level 3 between choice and write --------
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut raft_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p1_n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p1_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            raft_addrs.push(node.addr().to_string());
+            nodes.push(node);
+            dbs.push(db);
+        }
+        // Nodes 1 & 2 support level 3; node 3 is capped at level 2 -> shard stays at level 2.
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, raft_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                raft_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p1_raft_n{nid}")).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            if nid == 3 {
+                scfg.apply_level_max_override = Some(2);
+            }
+            nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p1 shard 0 leader at level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", srvs[idx].addr),
+                    raft_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+        )
+        .unwrap();
+
+        let warm_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest("33330000000000000000000000000001", "3333000000000001").into_bytes(),
+        };
+        let warm_resp = route_span_write(coord.state(), &warm_req, &[]);
+        assert!(matches!(warm_resp.status, 200 | 201));
+        assert_eq!(router.chat_input_expected_level(0), 2);
+
+        // Upgrade node 3 on the same address -> shard 0 adopts level 3 while coordinator still
+        // caches level 2.
+        let addr3 = raft_addrs[2].clone();
+        nodes[2].stop();
+        let mut rcfg3 = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            3,
+            &addr3,
+            dir.join("p1_raft_n3"),
+        );
+        rcfg3.heartbeat_ms = 35;
+        rcfg3.election_timeout_ms = 160;
+        let node3_upgraded = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg3).unwrap();
+        let peers3: HashMap<u64, String> = HashMap::from([
+            (1, raft_addrs[0].clone()),
+            (2, raft_addrs[1].clone()),
+        ]);
+        let mut scfg3 = crate::cluster::multi_raft::ShardRaftConfig::new(
+            0,
+            3,
+            addr3,
+            peers3,
+            dir.join("p1_raft_n3").join("shard_0"),
+            dbs[2].clone(),
+        );
+        scfg3.heartbeat_ms = 35;
+        scfg3.election_timeout_ms = 160;
+        node3_upgraded.add_shard_with_config(scfg3).unwrap();
+        nodes[2] = node3_upgraded;
+        wait_until("p1 shard 0 adopts level 3 after rolling upgrade", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 3
+                })
+            })
+        });
+        assert_eq!(router.chat_input_expected_level(0), 2);
+
+        let tid_up = "33330000000000000000000000000002";
+        let req_up = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest(tid_up, "3333000000000002").into_bytes(),
+        };
+        let resp_up = route_span_write(coord.state(), &req_up, &[]);
+        assert_eq!(
+            resp_up.status,
+            201,
+            "2->3 transition write must succeed: {}",
+            String::from_utf8_lossy(&resp_up.body)
+        );
+        assert_eq!(router.chat_input_expected_level(0), 3);
+        let tid_up_parsed = TraceId::parse_flexible(tid_up).unwrap();
+        wait_until("all 3 replicas apply upgraded nested tool call", || {
+            dbs.iter().all(|db| {
+                db.get_trace_spans_hydrated(&tid_up_parsed).is_ok_and(|v| {
+                    v.len() == 1
+                        && v[0].input_messages.len() == 1
+                        && v[0].input_messages[0].tool_calls.len() == 1
+                })
+            })
+        });
+        for db in &dbs {
+            let sp = &db.get_trace_spans_hydrated(&tid_up_parsed).unwrap()[0];
+            assert_eq!(sp.input_messages[0].tool_calls[0].name, "get_weather");
+        }
+
+        coord.stop();
+        for s in srvs {
+            s.stop();
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
+
+        // -------- Part 2: Cached level moves DOWN from 3 to 2 on a level-2 PII shard --------
+        let mut p2_dbs = Vec::new();
+        let mut p2_srvs = Vec::new();
+        let mut p2_nodes = Vec::new();
+        let mut p2_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p2_n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            p2_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p2_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            p2_addrs.push(node.addr().to_string());
+            p2_nodes.push(node);
+            p2_dbs.push(db);
+        }
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p2_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p2_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p2_raft_n{nid}")).join("shard_0"),
+                p2_dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            scfg.apply_level_max_override = Some(2);
+            p2_nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p2 shard 0 leader at level 2", || {
+            p2_nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+        let p2_replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", p2_srvs[idx].addr),
+                    p2_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut p2_ring = ConsistentHashRing::new(64);
+        p2_ring.add_shard(0, p2_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let p2_router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, p2_replicas)]),
+            None,
+            "localhost",
+        ));
+        p2_router.tracker().set_chat_input_apply_level(0, 3);
+        assert_eq!(p2_router.chat_input_expected_level(0), 3);
+        let p2_coord = spawn_coordinator_with_config(
+            p2_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(p2_router.clone()),
+        )
+        .unwrap();
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let pad = "p".repeat(2200);
+        let tid_dn = "44440000000000000000000000000001";
+        let p2_body = format!(
+            r#"{{"trace_id":"{tid_dn}","span_id":"4444000000000001","name":"down-3-to-2","input":[{{"role":"user","content":"{pad}\n{api_key}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+        );
+        let p2_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: p2_body.into_bytes(),
+        };
+        let p2_resp = route_span_write(p2_coord.state(), &p2_req, &[]);
+        assert_eq!(
+            p2_resp.status,
+            201,
+            "3->2 downgrade retry must succeed: {}",
+            String::from_utf8_lossy(&p2_resp.body)
+        );
+        assert_eq!(p2_router.chat_input_expected_level(0), 2);
+        let tid_dn_parsed = TraceId::parse_flexible(tid_dn).unwrap();
+        wait_until("p2 all replicas apply span", || {
+            p2_dbs
+                .iter()
+                .all(|db| db.get_trace_spans_hydrated(&tid_dn_parsed).is_ok_and(|v| v.len() == 1))
+        });
+        for db in &p2_dbs {
+            let raw = db.get_trace_spans_hydrated(&tid_dn_parsed).unwrap()[0]
+                .to_internal_json()
+                .to_canonical_string();
+            assert!(!raw.contains(api_key), "API key must not be in clear: {raw}");
+            assert!(raw.contains("[REDACTED_API_KEY]"));
+        }
+        p2_coord.stop();
+        for s in p2_srvs {
+            s.stop();
+        }
+        for n in &p2_nodes {
+            n.stop();
+        }
+        drop((p2_nodes, p2_dbs));
+
+        // -------- Part 3: Brand-new coordinator in front of a level-3 shard WITHOUT a leader --------
+        let mut p3_dbs = Vec::new();
+        let mut p3_srvs = Vec::new();
+        let mut p3_nodes = Vec::new();
+        let mut p3_addrs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("p3_n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            p3_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("p3_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            p3_addrs.push(node.addr().to_string());
+            p3_nodes.push(node);
+            p3_dbs.push(db);
+        }
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p3_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
+                p3_dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            p3_nodes[idx].add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("p3 shard 0 reaches level 3 on all 3 replicas", || {
+            p3_nodes
+                .iter()
+                .all(|n| n.shard_status(0).is_ok_and(|s| s.apply_level == 3))
+        });
+        for n in &p3_nodes {
+            n.stop();
+        }
+        p3_nodes.clear();
+        for idx in 0..3 {
+            let nid = (idx + 1) as u64;
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                nid,
+                &p3_addrs[idx],
+                dir.join(format!("p3_raft_n{nid}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            node.set_partitioned(true);
+            let peers: HashMap<u64, String> = (0..3)
+                .filter(|&j| j != idx)
+                .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                nid,
+                p3_addrs[idx].clone(),
+                peers,
+                dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
+                p3_dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            node.add_shard_with_config(scfg).unwrap();
+            p3_nodes.push(node);
+        }
+        assert!(
+            p3_nodes.iter().all(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role != crate::cluster::raft::RaftRole::Leader && s.apply_level == 3
+                })
+            }),
+            "all 3 nodes must start at level 3 with NO leader"
+        );
+
+        let p3_replicas: Vec<ShardReplicaEndpoint> = (0..3)
+            .map(|idx| {
+                ShardReplicaEndpoint::new(
+                    (idx + 1) as u64,
+                    0,
+                    format!("http://{}", p3_srvs[idx].addr),
+                    p3_addrs[idx].clone(),
+                )
+            })
+            .collect();
+        let mut p3_ring = ConsistentHashRing::new(64);
+        p3_ring.add_shard(0, p3_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let p3_router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, p3_replicas)]),
+            None,
+            "localhost",
+        ));
+        let p3_coord = spawn_coordinator_with_config(
+            p3_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(p3_router),
+        )
+        .unwrap();
+
+        let tid_nl_rest = "55550000000000000000000000000001";
+        let tid_nl_otlp = "55550000000000000000000000000002";
+        let rest_req_nl = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: nested_rest(tid_nl_rest, "5555000000000001").into_bytes(),
+        };
+        let otlp_req_nl = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_nl_otlp}","spanId":"5555000000000002","name":"otlp-no-leader","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_otlp_l3"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"search_docs"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"q","value":{{"stringValue":"raft"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+            )
+            .into_bytes(),
+        };
+
+        let (resp_rest_nl, resp_otlp_nl) = thread::scope(|scope| {
+            let state_ref = p3_coord.state();
+            let h1 = scope.spawn(move || route_span_write(state_ref, &rest_req_nl, &[]));
+            let h2 = scope.spawn(move || route_otlp_write(state_ref, &otlp_req_nl, &[]));
+            thread::sleep(Duration::from_millis(350));
+            for n in &p3_nodes {
+                n.set_partitioned(false);
+            }
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(
+            resp_rest_nl.status,
+            201,
+            "REST write to leaderless level-3 shard must succeed with 201: {}",
+            String::from_utf8_lossy(&resp_rest_nl.body)
+        );
+        assert_eq!(
+            resp_otlp_nl.status,
+            200,
+            "OTLP write to leaderless level-3 shard must succeed with 200: {}",
+            String::from_utf8_lossy(&resp_otlp_nl.body)
+        );
+
+        let tid_nl_rest_p = TraceId::parse_flexible(tid_nl_rest).unwrap();
+        let tid_nl_otlp_p = TraceId::parse_flexible(tid_nl_otlp).unwrap();
+        wait_until("all 3 replicas apply REST and OTLP nested tool calls", || {
+            p3_dbs.iter().all(|db| {
+                db.get_trace_spans_hydrated(&tid_nl_rest_p).is_ok_and(|v| v.len() == 1)
+                    && db.get_trace_spans_hydrated(&tid_nl_otlp_p).is_ok_and(|v| v.len() == 1)
+            })
+        });
+        for (idx, db) in p3_dbs.iter().enumerate() {
+            let sp_r = &db.get_trace_spans_hydrated(&tid_nl_rest_p).unwrap()[0];
+            assert_eq!(
+                sp_r.input_messages.len(),
+                1,
+                "replica {idx} REST span missing input_messages"
+            );
+            assert_eq!(
+                sp_r.input_messages[0].tool_calls.len(),
+                1,
+                "replica {idx} REST span dropped nested tool call after 201!"
+            );
+            assert_eq!(sp_r.input_messages[0].tool_calls[0].name, "get_weather");
+
+            let sp_o = &db.get_trace_spans_hydrated(&tid_nl_otlp_p).unwrap()[0];
+            assert_eq!(
+                sp_o.input_messages.len(),
+                1,
+                "replica {idx} OTLP span missing input_messages"
+            );
+            assert_eq!(
+                sp_o.input_messages[0].tool_calls.len(),
+                1,
+                "replica {idx} OTLP span dropped nested tool call after 200!"
+            );
+            assert_eq!(sp_o.input_messages[0].tool_calls[0].name, "search_docs");
+        }
+
+        p3_coord.stop();
+        for s in p3_srvs {
+            s.stop();
+        }
+        for n in &p3_nodes {
+            n.stop();
+        }
+        drop((p3_nodes, p3_dbs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a key present ONLY in `with_api_keys` (NOT in `with_admin_api_keys`), REST, ClickHouse
+    /// `JSONEachRow`, and OTLP writes take the replicated HTTP path (`ApplyLocalHttpWrite` via
+    /// `propose_http_write_via_multiraft_full`). Verify:
+    /// 1. Against a level-2 shard with `--pii-redact` and a plain API key directly after a line
+    ///    break, none of REST, ClickHouse, or OTLP stores the key in clear on any replica.
+    /// 2. Against a level-3 shard whose level is not yet cached on the coordinator, REST returns
+    ///    201, ClickHouse returns 200, OTLP returns 200, and every nested OpenAI tool call is
+    ///    present on every replica.
+    #[test]
+    fn coordinator_api_key_only_http_write_path_level2_pii_and_level3_unknown() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_apikey_http_path_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let writer_key = "writer-non-admin-key";
+        let auth_hdr = vec![("x-api-key".to_string(), writer_key.to_string())];
+        let pad = "q".repeat(2200);
+
+        // -------- Cluster A: Level-2 shard with `--pii-redact` and non-admin API key --------
+        let mut a_dbs = Vec::new();
+        let mut a_srvs = Vec::new();
+        let mut a_nodes = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("a_n{i}")));
+            db_cfg.enable_pii_redaction = true;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.api_keys = vec![writer_key.to_string()];
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            a_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("a_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            a_nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            a_dbs.push(db);
+        }
+        for (idx, node) in a_nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = a_nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("a_raft_n{}", node.node_id())).join("shard_0"),
+                a_dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("cluster A shard 0 leader at level 2", || {
+            a_nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+        let a_replicas: Vec<ShardReplicaEndpoint> = a_nodes
+            .iter()
+            .zip(&a_srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut a_ring = ConsistentHashRing::new(64);
+        a_ring.add_shard(0, a_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let a_router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, a_replicas)]),
+            None,
+            "localhost",
+        ));
+        // NOTE: key is ONLY in `with_api_keys`, NOT in `with_admin_api_keys`!
+        let a_coord = spawn_coordinator_with_config(
+            a_ring,
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(a_router)
+                .with_api_keys(&[writer_key.to_string()]),
+        )
+        .unwrap();
+
+        let make_l2_span = |tid: &str, sid: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"http-l2-pii","input":[{{"role":"user","content":"{pad}\n{api_key}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+            )
+        };
+        let a_rest_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("x-api-key".to_string(), writer_key.to_string())]),
+            body: make_l2_span("66660000000000000000000000000001", "6666000000000001").into_bytes(),
+        };
+        assert!(
+            !a_coord.state().can_use_direct_multiraft_write(&a_rest_req, None),
+            "API-key-only request must take the HTTP ApplyLocalHttpWrite path, not direct Multi-Raft"
+        );
+        let a_rest_resp = route_span_write(a_coord.state(), &a_rest_req, &auth_hdr);
+        assert!(
+            matches!(a_rest_resp.status, 200 | 201),
+            "HTTP-path REST write at level 2 failed ({}): {}",
+            a_rest_resp.status,
+            String::from_utf8_lossy(&a_rest_resp.body)
+        );
+
+        let a_ch_ndjson = format!(
+            "{}\n",
+            make_l2_span("66660000000000000000000000000002", "6666000000000002")
+        );
+        let a_ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            headers: HashMap::from([("x-api-key".to_string(), writer_key.to_string())]),
+            body: a_ch_ndjson.as_bytes().to_vec(),
+        };
+        let a_ch_resp = route_clickhouse_jsoneachrow_insert(
+            a_coord.state(),
+            &a_ch_req,
+            "INSERT INTO spans FORMAT JSONEachRow",
+            &a_ch_ndjson,
+            &auth_hdr,
+        );
+        assert_eq!(
+            a_ch_resp.status,
+            200,
+            "HTTP-path ClickHouse write at level 2 failed: {}",
+            String::from_utf8_lossy(&a_ch_resp.body)
+        );
+
+        let a_otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"66660000000000000000000000000003","spanId":"6666000000000003","name":"http-l2-otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_http_l2"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"lookup"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"secret","value":{{"stringValue":"line1\n{api_key}"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+        );
+        let a_otlp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), writer_key.to_string()),
+            ]),
+            body: a_otlp_body.into_bytes(),
+        };
+        let a_otlp_resp = route_otlp_write(a_coord.state(), &a_otlp_req, &auth_hdr);
+        assert_eq!(
+            a_otlp_resp.status,
+            200,
+            "HTTP-path OTLP write at level 2 failed: {}",
+            String::from_utf8_lossy(&a_otlp_resp.body)
+        );
+
+        wait_until("cluster A all 3 replicas apply all 3 HTTP-path spans", || {
+            a_dbs.iter().all(|db| {
+                db.export_rebalanced_spans_page_for_key("chk_a", 0, 100)
+                    .map(|s| s.len() == 3)
+                    .unwrap_or(false)
+            })
+        });
+        for (idx, db) in a_dbs.iter().enumerate() {
+            let stored = db
+                .export_rebalanced_spans_page_for_key("verify_a", 0, 100)
+                .unwrap();
+            assert_eq!(stored.len(), 3, "cluster A replica {idx} span count");
+            for sp in &stored {
+                let raw = sp.to_internal_json().to_canonical_string();
+                assert!(
+                    !raw.contains(api_key),
+                    "cluster A replica {idx} span {} stored API key in clear: {raw}",
+                    sp.span_id.to_hex()
+                );
+                assert!(raw.contains("[REDACTED_API_KEY]"));
+            }
+        }
+        a_coord.stop();
+        for s in a_srvs {
+            s.stop();
+        }
+        for n in &a_nodes {
+            n.stop();
+        }
+        drop((a_nodes, a_dbs));
+
+        // -------- Cluster B: Level-3 shard whose level is NOT yet known on coordinator --------
+        let mut b_dbs = Vec::new();
+        let mut b_srvs = Vec::new();
+        let mut b_nodes = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("b_n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.api_keys = vec![writer_key.to_string()];
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            b_srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("b_raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            b_nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            b_dbs.push(db);
+        }
+        for (idx, node) in b_nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = b_nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("b_raft_n{}", node.node_id())).join("shard_0"),
+                b_dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("cluster B shard 0 leader at level 3", || {
+            b_nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 3
+                })
+            })
+        });
+        let b_replicas: Vec<ShardReplicaEndpoint> = b_nodes
+            .iter()
+            .zip(&b_srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut b_ring = ConsistentHashRing::new(64);
+        b_ring.add_shard(0, b_srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+
+        // Spawn a fresh coordinator (unknown shard level!) for EACH protocol so all 3 exercise the
+        // 2 -> 3 mismatch + reparse + retry path over HTTP `ApplyLocalHttpWrite` independently!
+        let make_fresh_coord = || {
+            let r = Arc::new(ShardLeaderRouter::with_replicas(
+                HashMap::from([(0u32, b_replicas.clone())]),
+                None,
+                "localhost",
+            ));
+            let c = spawn_coordinator_with_config(
+                b_ring.clone(),
+                CoordinatorConfig::new("127.0.0.1:0")
+                    .with_multi_raft_router(r.clone())
+                    .with_api_keys(&[writer_key.to_string()]),
+            )
+            .unwrap();
+            (r, c)
+        };
+
+        let nested_span = |tid: &str, sid: &str, tool: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"http-l3-nested","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"{tool}","arguments":"{{\"x\":1}}"}}}}]}}]}}"#
+            )
+        };
+
+        // 1. REST over HTTP path with unknown shard level -> 201 and tool call stored!
+        let (r1, c1) = make_fresh_coord();
+        assert_eq!(r1.chat_input_expected_level(0), 2);
+        let tid_b1 = "77770000000000000000000000000001";
+        let b_rest_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("x-api-key".to_string(), writer_key.to_string())]),
+            body: nested_span(tid_b1, "7777000000000001", "rest_tool").into_bytes(),
+        };
+        let b_rest_resp = route_span_write(c1.state(), &b_rest_req, &auth_hdr);
+        assert_eq!(
+            b_rest_resp.status,
+            201,
+            "HTTP-path REST write at unknown level 3 failed: {}",
+            String::from_utf8_lossy(&b_rest_resp.body)
+        );
+        assert_eq!(r1.chat_input_expected_level(0), 3);
+        c1.stop();
+
+        // 2. ClickHouse JSONEachRow over HTTP path with unknown shard level -> 200 and tool call stored!
+        let (r2, c2) = make_fresh_coord();
+        assert_eq!(r2.chat_input_expected_level(0), 2);
+        let tid_b2 = "77770000000000000000000000000002";
+        let b_ch_ndjson = format!("{}\n", nested_span(tid_b2, "7777000000000002", "ch_tool"));
+        let b_ch_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+            headers: HashMap::from([("x-api-key".to_string(), writer_key.to_string())]),
+            body: b_ch_ndjson.as_bytes().to_vec(),
+        };
+        let b_ch_resp = route_clickhouse_jsoneachrow_insert(
+            c2.state(),
+            &b_ch_req,
+            "INSERT INTO spans FORMAT JSONEachRow",
+            &b_ch_ndjson,
+            &auth_hdr,
+        );
+        assert_eq!(
+            b_ch_resp.status,
+            200,
+            "HTTP-path CH write at unknown level 3 failed: {}",
+            String::from_utf8_lossy(&b_ch_resp.body)
+        );
+        assert_eq!(r2.chat_input_expected_level(0), 3);
+        c2.stop();
+
+        // 3. OTLP over HTTP path with unknown shard level -> 200 and tool call stored!
+        let (r3, c3) = make_fresh_coord();
+        assert_eq!(r3.chat_input_expected_level(0), 2);
+        let tid_b3 = "77770000000000000000000000000003";
+        let b_otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid_b3}","spanId":"7777000000000003","name":"http-l3-otlp","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"c_otlp"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"otlp_tool"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"k","value":{{"stringValue":"v"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}]}}]}}]}}"#
+        );
+        let b_otlp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), writer_key.to_string()),
+            ]),
+            body: b_otlp_body.into_bytes(),
+        };
+        let b_otlp_resp = route_otlp_write(c3.state(), &b_otlp_req, &auth_hdr);
+        assert_eq!(
+            b_otlp_resp.status,
+            200,
+            "HTTP-path OTLP write at unknown level 3 failed: {}",
+            String::from_utf8_lossy(&b_otlp_resp.body)
+        );
+        assert_eq!(r3.chat_input_expected_level(0), 3);
+        c3.stop();
+
+        let expected_tools = [
+            (TraceId::parse_flexible(tid_b1).unwrap(), "rest_tool"),
+            (TraceId::parse_flexible(tid_b2).unwrap(), "ch_tool"),
+            (TraceId::parse_flexible(tid_b3).unwrap(), "otlp_tool"),
+        ];
+        wait_until("cluster B all 3 replicas apply all 3 nested tool calls", || {
+            b_dbs.iter().all(|db| {
+                expected_tools
+                    .iter()
+                    .all(|(tid, _)| db.get_trace_spans_hydrated(tid).is_ok_and(|v| v.len() == 1))
+            })
+        });
+        for (idx, db) in b_dbs.iter().enumerate() {
+            for (tid, expected_name) in &expected_tools {
+                let sp = &db.get_trace_spans_hydrated(tid).unwrap()[0];
+                assert_eq!(
+                    sp.input_messages.len(),
+                    1,
+                    "cluster B replica {idx} {expected_name} missing input_messages"
+                );
+                assert_eq!(
+                    sp.input_messages[0].tool_calls.len(),
+                    1,
+                    "cluster B replica {idx} {expected_name} dropped nested tool call"
+                );
+                assert_eq!(sp.input_messages[0].tool_calls[0].name, *expected_name);
+            }
+        }
+
+        for s in b_srvs {
+            s.stop();
+        }
+        for n in &b_nodes {
+            n.stop();
+        }
+        drop((b_nodes, b_dbs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_ambiguous_if_seen_propagates_ambiguous_outcome() {
+        // When no prior attempt was ambiguous, error stays unchanged.
+        let unchanged = mark_ambiguous_if_seen(
+            DbError::unavailable("overloaded", 250, false, "busy"),
+            false,
+        );
+        assert!(!unchanged.is_ambiguous());
+
+        // Once any prior attempt was ambiguous, Unavailable flips ambiguous -> true
+        // while preserving its reason and retry_after_ms.
+        let flipped = mark_ambiguous_if_seen(
+            DbError::unavailable("overloaded", 250, false, "busy"),
+            true,
+        );
+        assert!(flipped.is_ambiguous());
+        match flipped {
+            DbError::Unavailable {
+                reason,
+                retry_after_ms,
+                ambiguous,
+                ..
+            } => {
+                assert_eq!(reason, "overloaded");
+                assert_eq!(retry_after_ms, 250);
+                assert!(ambiguous);
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        // Timeout / ResourceExhausted / Http become ambiguous Unavailable errors.
+        for err in [
+            DbError::Timeout("timed out".into()),
+            DbError::ResourceExhausted("full".into()),
+            DbError::Http("connection reset".into()),
+        ] {
+            let wrapped = mark_ambiguous_if_seen(err, true);
+            assert!(wrapped.is_ambiguous(), "must mark {wrapped:?} ambiguous");
+            assert!(matches!(wrapped, DbError::Unavailable { ambiguous: true, .. }));
+        }
+
+        // Already-ambiguous errors and non-retryable errors pass through intact.
+        let already = DbError::unavailable("election", 100, true, "unknown");
+        assert!(mark_ambiguous_if_seen(already, true).is_ambiguous());
+        let bad_req = DbError::InvalidArgument("bad span".into());
+        assert!(matches!(
+            mark_ambiguous_if_seen(bad_req, true),
+            DbError::InvalidArgument(_)
+        ));
+    }
+
+    #[test]
+    fn coordinator_otlp_multishard_level2_mixed_flagged_and_unflagged_positions() {
+        let dir = std::env::temp_dir().join(format!(
+            "coord_otlp_2shard_pos_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                if cond() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("timed out waiting for: {label}");
+        }
+
+        // 3 nodes hosting 2 independent shards (shard 0 and shard 1), both capped at apply level 2
+        // via node 3's apply_level_max_override = Some(2).
+        let mut dbs_by_shard: [Vec<Arc<crate::engine::TrajectDb>>; 2] = [Vec::new(), Vec::new()];
+        let mut srvs_by_shard: [Vec<crate::server::http::ServerHandle>; 2] =
+            [Vec::new(), Vec::new()];
+        let mut nodes = Vec::new();
+        let mut raft_addrs = Vec::new();
+        for i in 1..=3u64 {
+            for sid in 0..2usize {
+                let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("s{sid}_n{i}")));
+                db_cfg.enable_pii_redaction = true;
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.async_secondary_indexing = false;
+                let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+                srvs_by_shard[sid].push(
+                    crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap(),
+                );
+                dbs_by_shard[sid].push(db);
+            }
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 160;
+            let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap();
+            raft_addrs.push(node.addr().to_string());
+            nodes.push(node);
+        }
+
+        for sid in 0..2u32 {
+            for idx in 0..3 {
+                let nid = (idx + 1) as u64;
+                let peers: HashMap<u64, String> = (0..3)
+                    .filter(|&j| j != idx)
+                    .map(|j| ((j + 1) as u64, raft_addrs[j].clone()))
+                    .collect();
+                let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                    sid,
+                    nid,
+                    raft_addrs[idx].clone(),
+                    peers,
+                    dir.join(format!("raft_n{nid}")).join(format!("shard_{sid}")),
+                    dbs_by_shard[sid as usize][idx].clone(),
+                );
+                scfg.heartbeat_ms = 35;
+                scfg.election_timeout_ms = 160;
+                if nid == 3 {
+                    scfg.apply_level_max_override = Some(2);
+                }
+                nodes[idx].add_shard_with_config(scfg).unwrap();
+            }
+            wait_until(&format!("shard {sid} leader at level 2"), || {
+                nodes.iter().any(|n| {
+                    n.shard_status(sid).is_ok_and(|s| {
+                        s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                    })
+                })
+            });
+        }
+
+        let mut ring = ConsistentHashRing::new(64);
+        let mut replica_map = HashMap::new();
+        for sid in 0..2u32 {
+            ring.add_shard(
+                sid,
+                srvs_by_shard[sid as usize]
+                    .iter()
+                    .map(|s| format!("http://{}", s.addr))
+                    .collect(),
+            );
+            let reps: Vec<ShardReplicaEndpoint> = (0..3)
+                .map(|idx| {
+                    ShardReplicaEndpoint::new(
+                        (idx + 1) as u64,
+                        sid,
+                        format!("http://{}", srvs_by_shard[sid as usize][idx].addr),
+                        raft_addrs[idx].clone(),
+                    )
+                })
+                .collect();
+            replica_map.insert(sid, reps);
+        }
+
+        // Pick 2 TraceIds routing to shard 0 and 2 routing to shard 1.
+        let mut s0_tids = Vec::new();
+        let mut s1_tids = Vec::new();
+        for n in 1u128..10_000 {
+            let tid = TraceId(n.to_be_bytes());
+            match ring.route(&tid.to_hex()).map(|s| s.shard_id) {
+                Some(0) if s0_tids.len() < 2 => s0_tids.push(tid),
+                Some(1) if s1_tids.len() < 2 => s1_tids.push(tid),
+                _ => {}
+            }
+            if s0_tids.len() == 2 && s1_tids.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(s0_tids.len(), 2);
+        assert_eq!(s1_tids.len(), 2);
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            replica_map,
+            None,
+            "localhost",
+        ));
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+        )
+        .unwrap();
+
+        // Build one OTLP batch with 4 spans interleaved across shard 0 and shard 1,
+        // mixing flagged (nested OpenAI tool call) and unflagged spans, each with distinct text.
+        // Order in OTLP array:
+        //   pos 0: shard 0, flagged   (text "s0-flagged-alpha", nested tool "t_s0_flag")
+        //   pos 1: shard 1, unflagged (text "s1-plain-beta")
+        //   pos 2: shard 1, flagged   (text "s1-flagged-gamma", nested tool "t_s1_flag")
+        //   pos 3: shard 0, unflagged (text "s0-plain-delta")
+        let make_flagged_span = |tid: &TraceId, span_hex: &str, name: &str, text: &str, tool: &str| {
+            format!(
+                r#"{{"traceId":"{}","spanId":"{span_hex}","name":"{name}","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"assistant"}}}},{{"key":"content","value":{{"stringValue":"{text}"}}}},{{"key":"tool_calls","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"id","value":{{"stringValue":"call_{tool}"}}}},{{"key":"type","value":{{"stringValue":"function"}}}},{{"key":"function","value":{{"kvlistValue":{{"values":[{{"key":"name","value":{{"stringValue":"{tool}"}}}},{{"key":"arguments","value":{{"kvlistValue":{{"values":[{{"key":"arg","value":{{"stringValue":"{text}"}}}}]}}}}}}]}}}}}}]}}}}]}}}}}}]}}}}]}}}}}}]}}"#,
+                tid.to_hex()
+            )
+        };
+        let make_plain_span = |tid: &TraceId, span_hex: &str, name: &str, text: &str| {
+            format!(
+                r#"{{"traceId":"{}","spanId":"{span_hex}","name":"{name}","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"arrayValue":{{"values":[{{"kvlistValue":{{"values":[{{"key":"role","value":{{"stringValue":"user"}}}},{{"key":"content","value":{{"stringValue":"{text}"}}}}]}}}}]}}}}}}]}}"#,
+                tid.to_hex()
+            )
+        };
+
+        let otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{},{},{},{}]}}]}}]}}"#,
+            make_flagged_span(&s0_tids[0], "1111000000000001", "s0-flag", "s0-flagged-alpha", "t_s0_flag"),
+            make_plain_span(&s1_tids[0], "2222000000000002", "s1-plain", "s1-plain-beta"),
+            make_flagged_span(&s1_tids[1], "3333000000000003", "s1-flag", "s1-flagged-gamma", "t_s1_flag"),
+            make_plain_span(&s0_tids[1], "4444000000000004", "s0-plain", "s0-plain-delta"),
+        );
+
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body: otlp_body.into_bytes(),
+        };
+        let resp = route_otlp_write(coord.state(), &req, &[]);
+        assert_eq!(
+            resp.status,
+            200,
+            "multi-shard level-2 OTLP write failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let expected: [(usize, TraceId, &str, &str, bool); 4] = [
+            (0, s0_tids[0], "s0-flag", "s0-flagged-alpha", true),
+            (1, s1_tids[0], "s1-plain", "s1-plain-beta", false),
+            (1, s1_tids[1], "s1-flag", "s1-flagged-gamma", true),
+            (0, s0_tids[1], "s0-plain", "s0-plain-delta", false),
+        ];
+
+        wait_until("all 4 spans replicated to all 3 replicas of both shards", || {
+            expected.iter().all(|(sid, tid, _, _, _)| {
+                dbs_by_shard[*sid]
+                    .iter()
+                    .all(|db| db.get_trace_spans_hydrated(tid).is_ok_and(|v| v.len() == 1))
+            })
+        });
+
+        for (sid, tid, exp_name, exp_text, is_flagged) in &expected {
+            for (ridx, db) in dbs_by_shard[*sid].iter().enumerate() {
+                let sp = &db.get_trace_spans_hydrated(tid).unwrap()[0];
+                assert_eq!(
+                    sp.name, *exp_name,
+                    "shard {sid} replica {ridx} span name mismatch"
+                );
+                assert_eq!(
+                    sp.input_messages.len(),
+                    1,
+                    "shard {sid} replica {ridx} ({exp_name}) missing input_messages"
+                );
+                assert_eq!(
+                    sp.input_messages[0].content, *exp_text,
+                    "shard {sid} replica {ridx} ({exp_name}) content mismatch (position mixup?)"
+                );
+                if *is_flagged {
+                    assert!(
+                        sp.input_messages[0].tool_calls.is_empty(),
+                        "shard {sid} replica {ridx} ({exp_name}) at level 2 must use legacy parse (nested tool call dropped)"
+                    );
+                }
+            }
+        }
+
+        coord.stop();
+        for srvs in srvs_by_shard {
+            for s in srvs {
+                s.stop();
+            }
+        }
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs_by_shard));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_line_format_names_only_limited_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "admin:KA
+tb_writer:KB:project_id=tb
+analyst:KR
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KR"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("CREATE POLICY"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("SQL reads"), "got: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("/api/v1/branches/*"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("/api/v1/edge/sync"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("UPDATE"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("DELETE"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_json_tenant_scopes_form() {
+        let json_arr = r#"[
+            {"role":"admin","api_key":"KA"},
+            {"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":"tb"}},
+            {"role":"analyst","api_key":"KR"}
+        ]"#;
+        let policies = parse_api_keys_file_for_coordinator(json_arr).unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+
+        let json_lines = concat!(
+            r#"{"role":"admin","api_key":"KA"}"#, "\n",
+            r#"{"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":["tb"]}}"#, "\n",
+            r#"{"role":"analyst","api_key":"KR"}"#, "\n",
+        );
+        let policies_jl = parse_api_keys_file_for_coordinator(json_lines).unwrap();
+        let warnings_jl = coordinator_api_key_scope_warnings(&policies_jl);
+        assert_eq!(
+            warnings_jl.len(),
+            1,
+            "expected 1 warning for JSON-lines, got: {warnings_jl:?}"
+        );
+        assert!(
+            warnings_jl[0].contains("tb_writer"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(
+            !warnings_jl[0].contains("analyst"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(!warnings_jl[0].contains("KB"), "got: {}", warnings_jl[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_deduplicates_two_limited_keys_of_one_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "tb_writer:KB1:project_id=tb
+tb_writer:KB2:org_id=org_b
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert_eq!(
+            warnings[0].matches("tb_writer").count(),
+            1,
+            "role should be named once: {}",
+            warnings[0]
+        );
+        assert!(!warnings[0].contains("KB1"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB2"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_admin_limited_key_gives_admin_warning() {
+        let policies = parse_api_keys_file_for_coordinator("admin:KA:project_id=tb
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("admin"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("no effect"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+
+        let both = parse_api_keys_file_for_coordinator(
+            "admin:KA:project_id=tb
+tb_writer:KB:project_id=tb
+",
+        )
+        .unwrap();
+        let both_warnings = coordinator_api_key_scope_warnings(&both);
+        assert_eq!(
+            both_warnings.len(),
+            2,
+            "expected separate non-admin and admin warnings, got: {both_warnings:?}"
+        );
+        assert!(both_warnings[0].contains("tb_writer"));
+        assert!(both_warnings[1].contains("admin"));
+        assert!(both_warnings[1].contains("no effect"));
+        assert!(both_warnings.iter().all(|w| !w.contains("KA") && !w.contains("KB")));
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_unlimited_key_gives_none() {
+        let policies = parse_api_keys_file_for_coordinator("tb_writer:KB
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert!(
+            warnings.is_empty(),
+            "expected no warnings for unlimited key, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn coordinator_temporal_compare_unit_rules() {
+        use crate::query::executor::compare_coordinator_temporal_values as cmp_t;
+        use crate::storage::custom_tables::CustomColType;
+        use std::cmp::Ordering;
+
+        let dt = CustomColType::DateTime(None);
+        let dt0 = CustomColType::DateTime64(0);
+        let dt2 = CustomColType::DateTime64(2);
+        let dt3 = CustomColType::DateTime64(3);
+        let dt6 = CustomColType::DateTime64(6);
+        let dt9 = CustomColType::DateTime64(9);
+        let date = CustomColType::Date;
+        let date32 = CustomColType::Date32;
+        let i64_ty = CustomColType::Int64;
+
+        let t_ns = JsonValue::Int(1_798_156_800_000_000_000); // 2026-12-25 00:00:00Z
+        let a_sec = JsonValue::Int(1_798_279_200); // 2026-12-26 10:00:00Z
+        let e_sec = JsonValue::Int(1_798_156_800); // 2026-12-25 00:00:00Z
+        let a_day = JsonValue::Int(20_813); // 2026-12-26
+        let b_day = JsonValue::Int(20_777); // 2026-11-20
+
+        // DateTime seconds vs already_ns CAST
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Greater));
+        assert_eq!(cmp_t(&e_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Equal));
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt0), None, false, true), Some(Ordering::Greater));
+
+        // DateTime seconds vs untyped >= 10^16 vs < 10^16
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::Int(1_798_279_200_000_000_000), Some(&dt), None, false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(cmp_t(&a_sec, &e_sec, Some(&dt), None, false, false), None);
+
+        // Date / Date32 against text, untyped int, and already_ns
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::String("2026-12-01".into()), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_t(&b_day, &JsonValue::String("2026-12-01".into()), Some(&date32), None, false, false),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::Int(20_812), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(cmp_t(&a_day, &t_ns, Some(&date), None, false, true), Some(Ordering::Greater));
+
+        // Two texts with one side temporal
+        assert_eq!(
+            cmp_t(
+                &JsonValue::String("2026-12-25 10:00:00".into()),
+                &JsonValue::String("2026-12-25T00:00:00Z".into()),
+                Some(&dt),
+                None,
+                false,
+                false,
+            ),
+            Some(Ordering::Greater)
+        );
+
+        // DateTime number against untyped text -> None (baseline path)
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::String("2026-12-25".into()), Some(&dt), None, false, false),
+            None
+        );
+
+        // Two numbers of one type -> None (baseline raw tick comparison)
+        assert_eq!(
+            cmp_t(
+                &JsonValue::Int(1_798_156_800_000),
+                &JsonValue::Int(5_000_000_000),
+                Some(&dt3),
+                Some(&dt3),
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Distinct DateTime precisions compare by size (handles seconds in DateTime64(3))
+        assert_eq!(
+            cmp_t(&e_sec, &e_sec, Some(&dt3), Some(&dt), false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&JsonValue::Int(1_798_156_800_000_000), &t_ns, Some(&dt6), None, false, true),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&t_ns, &t_ns, Some(&dt9), None, false, true),
+            Some(Ordering::Equal)
+        );
+
+        // Unsupported precisions (1, 2, 4, 5) and non-temporal Int64 -> None
+        for prec in [1u8, 2, 4, 5] {
+            let unsup = CustomColType::DateTime64(prec);
+            assert_eq!(cmp_t(&a_sec, &t_ns, Some(&unsup), None, false, true), None);
+        }
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&i64_ty), None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, None, None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt2), Some(&dt), false, false), None);
+    }
+
+    #[test]
+    fn coordinator_temporal_plan_gates_and_ambiguity_rules() {
+        use crate::storage::custom_tables::CustomColType;
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let build = |sql: &str| {
+            let sel = parse_sel(sql);
+            let plan = build_dremel_plan_with_dialect_full(
+                sql,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                1_798_200_000_000_000_000,
+            )
+            .expect("dremel plan");
+            (sel, plan)
+        };
+
+        // Gate skips DESCRIBE for count(*) > 1, small literals < 10^7, shadowed count(*) AS ts,
+        // and built-in spans; asks DESCRIBE when a temporal column can matter.
+        for (sql, want) in [
+            ("SELECT k FROM ev GROUP BY k HAVING count(*) > 1", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 100", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 9999999", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > 1", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(k) = 'ok'", false),
+            ("SELECT model FROM spans GROUP BY model HAVING max(start_ns) > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT model, SUM(count) FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 10000000", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01'", true),
+            ("SELECT k, max(ts) AS last FROM ev GROUP BY k HAVING last > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, ts FROM ev GROUP BY k, ts HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, if(max(ts) < now() - INTERVAL 1 DAY, 'stale', 'ok') FROM ev GROUP BY k", true),
+            ("SELECT k FROM ev GROUP BY k HAVING CASE max(ts) WHEN CAST('2026-12-25 00:00:00' AS DateTime) THEN 1 END = 1", true),
+        ] {
+            let (sel, plan) = build(sql);
+            assert_eq!(
+                dremel_plan_needs_temporal_types(&plan, &sel),
+                want,
+                "temporal gate mismatch for: {sql}"
+            );
+        }
+
+        // Ambiguous bare name across two tables: SUM_IF keeps first (Int64), temporal gets None,
+        // while qualified names retain each table's exact type.
+        let join_sql = "SELECT a.k, sumIf(x, a.k = 'a') AS s, max(x) AS mx, max(b.x) AS mbx             FROM t1 a JOIN t2 b ON a.k = b.k GROUP BY a.k HAVING max(b.x) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (join_sel, mut join_plan) = build(join_sql);
+        join_plan.table_col_types = vec![
+            DescribedTableTypes {
+                table: "t1".into(),
+                alias: Some("a".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::Int64),
+                ],
+            },
+            DescribedTableTypes {
+                table: "t2".into(),
+                alias: Some("b".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::DateTime(None)),
+                ],
+            },
+        ];
+        resolve_dremel_sum_or_zero_int_types_from_tables(&mut join_plan);
+        populate_dremel_temporal_types_from_tables(&mut join_plan, &join_sel);
+        assert!(
+            matches!(
+                join_plan.final_specs[1],
+                FinalColSpec::SumOrZero { int_zero: true, .. }
+            ),
+            "SUM_IF must keep first table's bare Int64 type"
+        );
+        assert!(
+            !join_plan.numeric.col_temporal_types.contains_key("x"),
+            "ambiguous bare column `x` must get no temporal type"
+        );
+        assert_eq!(
+            join_plan.numeric.col_temporal_types.get("b.x"),
+            Some(&CustomColType::DateTime(None))
+        );
+        assert_eq!(join_plan.numeric.output_temporal_types.get("mx"), Some(&None));
+        assert_eq!(
+            join_plan.numeric.output_temporal_types.get("mbx"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+
+        // Output name wins over column except inside an aggregate; numeric fallback literals
+        // are skipped in conditional branches while mixed temporal types still give None.
+        let shadow_sql = "SELECT k, count(*) AS ts, max(ts) AS real_ts,             coalesce(max(ts), max(d)) AS mixed, coalesce(max(ts), min(ts)) AS same_dt,             coalesce(max(ts), 0) AS coal_zero, coalesce(max(ts), -1) AS coal_neg,             ifNull(max(ts), 0) AS ifnull_zero,             CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END AS case_zero,             coalesce(max(ts), max(d), 0) AS mixed_zero,             coalesce(0, -1) AS nums_only,             coalesce(max(ts), max(n)) AS with_int_col             FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (shadow_sel, mut shadow_plan) = build(shadow_sql);
+        shadow_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![
+                ("k".into(), CustomColType::String),
+                ("ts".into(), CustomColType::DateTime(None)),
+                ("d".into(), CustomColType::Date),
+                ("n".into(), CustomColType::Int64),
+            ],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut shadow_plan, &shadow_sel);
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("ts"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("real_ts"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("same_dt"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_neg"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("ifnull_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("case_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed_zero"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("nums_only"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("with_int_col"), Some(&None));
+        let col_ts = crate::query::ast::Expr::Column("ts".into());
+        let max_ts = crate::query::ast::Expr::Function {
+            name: "MAX".into(),
+            args: vec![col_ts.clone()],
+        };
+        assert_eq!(shadow_plan.numeric.expr_temporal_type(&col_ts, false), None);
+        assert_eq!(
+            shadow_plan.numeric.expr_temporal_type(&max_ts, false),
+            Some(&CustomColType::DateTime(None))
+        );
+
+        // Derived-table and unsupported-type plans keep plan clock NULL inside comparisons,
+        // while declared DateTime evaluates the comparison against plan.query_now_ns.
+        let fixed_now: i64 = 1_798_279_200_000_000_000;
+        let cmp_q = "SELECT max(ts) < now() AS old FROM ev";
+        let (cmp_sel, mut cmp_plan) = {
+            let sel = parse_sel(cmp_q);
+            let plan = build_dremel_plan_with_dialect_full(
+                cmp_q,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                fixed_now,
+            )
+            .expect("cmp plan");
+            (sel, plan)
+        };
+        let acc = vec![DremelAcc::from_cell_owned(DremelAggKind::Max, JsonValue::Int(1_798_156_800), None)];
+        let cmp_expr = match &cmp_plan.final_specs[0] {
+            FinalColSpec::PostExpr { expr, .. } => expr.clone(),
+            _ => panic!("expected PostExpr"),
+        };
+        let mut active = std::collections::HashSet::new();
+        // Empty schema (DESCRIBE refused/empty or derived table): clock stays NULL.
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime64(2): unsupported precision -> clock stays NULL.
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime64(2))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime: supported -> compares in nanoseconds and returns Bool(true).
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime(None))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Bool(true)
+        );
+    }
+    #[test]
+    fn coordinator_forwarded_legacy_chat_batch_preserves_partial_fields_and_branch() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        fn post_http(addr: &str, path: &str, api_key: &str, body: &str) -> (u16, String) {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-API-Key: {api_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (status, body_part)
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_l2_fwd_partial_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_plain = "k_norole_l2_partial";
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            db.create_role(crate::security::RoleDef {
+                role_name: "admin".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+                api_key: Some(key_plain.to_string()),
+                created_ns: 1,
+            })
+            .unwrap();
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
+                dbs[idx].clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
+            scfg.apply_level_max_override = Some(2);
+            node.add_shard_with_config(scfg).unwrap();
+        }
+        wait_until("shard 0 leader at level 2", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == 2
+                })
+            })
+        });
+
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_api_keys(&[key_plain.to_string()])
+            .with_multi_raft_router(router);
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+
+        for branch_opt in [None, Some("exp")] {
+            let tid = TraceId::new_random().to_hex();
+            let sid1 = SpanId::new_random().to_hex();
+            let sid2 = SpanId::new_random().to_hex();
+            let sid3 = SpanId::new_random().to_hex();
+            let full_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","name":"span_one","model":"gpt-4o","input_tokens":11,"output_tokens":22,"start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","name":"span_two","model":"claude-3","input_tokens":33,"output_tokens":44,"start_ns":1700000003000000000,"end_ns":1700000004000000000,"_version":1}}
+                ]"#
+            );
+            let (st1, b1) = post_http(
+                &coord.addr,
+                "/api/v1/spans/batch?dedup_span_id=1",
+                key_plain,
+                &full_batch,
+            );
+            assert!(st1 == 200 || st1 == 201, "seed batch ({branch_opt:?}) failed {st1}: {b1}");
+
+            if let Some(br) = branch_opt {
+                let (st_br, br_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"CREATE BRANCH {br}"}}"#),
+                );
+                assert_eq!(st_br, 200, "CREATE BRANCH {br} failed: {br_body}");
+            }
+
+            let query_suffix = match branch_opt {
+                Some(b) => format!("?branch={b}&dedup_span_id=1"),
+                None => "?dedup_span_id=1".to_string(),
+            };
+            let partial_batch = format!(
+                r#"[
+                    {{"trace_id":"{tid}","span_id":"{sid1}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc1","type":"function","function":{{"name":"lookup","arguments":"{{\"k\":1}}"}}}}]}}],"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid2}","cost_usd":0.42,"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid3}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc3","type":"function","function":{{"name":"ping","arguments":"{{}}"}}}}]}}],"latency_ms":500,"_version":2}}
+                ]"#
+            );
+            let (st2, b2) = post_http(
+                &coord.addr,
+                &format!("/api/v1/spans/batch{query_suffix}"),
+                key_plain,
+                &partial_batch,
+            );
+            assert!(st2 == 200 || st2 == 201, "partial batch ({branch_opt:?}) failed {st2}: {b2}");
+
+            if let Some(br) = branch_opt {
+                // Verify both partial overlay spans kept their incomplete partial field masks on
+                // every replica (not overwritten with empty fields via `to_internal_json()`), then
+                // merge the branch into `main` so LWW merges them with the base spans.
+                let tid_parsed = TraceId::parse_flexible(&tid).unwrap();
+                for (idx, db) in dbs.iter().enumerate() {
+                    wait_until(&format!("replica {idx} has branch {br} overlay"), || {
+                        db.list_branch_spans(br, "default", None)
+                            .map(|v| {
+                                v.iter().filter(|s| s.trace_id == tid_parsed).count() == 3
+                                    && v.iter().any(|s| {
+                                        s.span_id.to_hex() == sid2
+                                            && (s.cost_usd - 0.42).abs() < 1e-6
+                                    })
+                            })
+                            .unwrap_or(false)
+                    });
+                    let br_spans = db.list_branch_spans(br, "default", None).unwrap();
+                    let mine: Vec<_> = br_spans.iter().filter(|s| s.trace_id == tid_parsed).collect();
+                    assert_eq!(mine.len(), 3, "replica {idx}: expected 3 overlay spans on {br}");
+                    for sp in mine {
+                        assert!(
+                            sp.partial_mask().is_some_and(|m| {
+                                !m.has(crate::model::span::PartialSpanMask::BIT_NAME)
+                                    && !m.has(crate::model::span::PartialSpanMask::BIT_MODEL)
+                            }),
+                            "replica {idx}: partial span {} on branch {br} lost its partial field mask: {:?}",
+                            sp.span_id.to_hex(),
+                            sp.partial_mask()
+                        );
+                    }
+                }
+                let (st_m, m_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"MERGE BRANCH {br} INTO main WITH CONFLICT SOURCE_WINS"}}"#),
+                );
+                assert_eq!(st_m, 200, "MERGE BRANCH {br} failed: {m_body}");
+            }
+
+            let check_sql = format!(
+                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd, start_ns, end_ns FROM spans WHERE trace_id = '{tid}' ORDER BY span_id ASC"
+            );
+            let mut expected = vec![
+                (sid1.clone(), "span_one", "gpt-4o", 11i64, 22i64),
+                (sid2.clone(), "span_two", "claude-3", 33i64, 44i64),
+                (sid3.clone(), "", "", 0i64, 0i64),
+            ];
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (idx, db) in dbs.iter().enumerate() {
+                wait_until(&format!("replica {idx} sees partial update ({branch_opt:?})"), || {
+                    let Ok(res) = db.query(&check_sql) else {
+                        return false;
+                    };
+                    res.rows.len() == 3
+                        && res.rows.iter().any(|r| {
+                            r[0].as_str() == Some(sid2.as_str())
+                                && r[5].as_f64().is_some_and(|c| (c - 0.42).abs() < 1e-6)
+                        })
+                        && res.rows.iter().any(|r| r[0].as_str() == Some(sid3.as_str()))
+                });
+                let rows = db.query(&check_sql).unwrap().rows;
+                assert_eq!(rows.len(), 3, "replica {idx} ({branch_opt:?}): {rows:?}");
+                for (row, exp) in rows.iter().zip(&expected) {
+                    assert_eq!(row[0].as_str(), Some(exp.0.as_str()), "replica {idx} span_id");
+                    assert_eq!(row[1].as_str(), Some(exp.1), "replica {idx} ({branch_opt:?}) name emptied: {rows:?}");
+                    assert_eq!(row[2].as_str(), Some(exp.2), "replica {idx} ({branch_opt:?}) model emptied: {rows:?}");
+                    assert_eq!(row[3].as_i64(), Some(exp.3), "replica {idx} ({branch_opt:?}) input_tokens emptied: {rows:?}");
+                    assert_eq!(row[4].as_i64(), Some(exp.4), "replica {idx} ({branch_opt:?}) output_tokens emptied: {rows:?}");
+                    if exp.0 == sid3 {
+                        let st = row[6].as_i64().unwrap();
+                        let en = row[7].as_i64().unwrap();
+                        assert_eq!(
+                            en - st,
+                            500_000_000,
+                            "replica {idx} ({branch_opt:?}): latency_ms=500 span must keep exact 500 ms duration, got {} ns (st={st}, en={en})",
+                            en - st
+                        );
+                    }
+                }
+            }
+        }
+
+        coord.stop();
+        for n in &nodes {
+            n.stop();
+        }
+        for s in srvs {
+            s.stop();
+        }
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -1617,3 +1617,1094 @@ fn multi_raft_two_replica_table_dictionary_no_unreplicated_refresh_divergence() 
         );
     }
 }
+
+
+#[test]
+fn multiraft_two_shard_dict_insert_preserves_branch_header_and_row_policy() {
+    let dir = make_temp_dir("tdb_mr_dict_branch_rls");
+    let keys_file = dir.0.join("api_keys.txt");
+    fs::write(&keys_file, "admin:k_mr_admin\ningestor:k_mr_ing\n").expect("write keys file");
+    let keys_arg = keys_file.to_str().unwrap().to_string();
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster (branch+RLS)", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
+
+        let spawn_mr_shard = |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+            let peers = format!("{node_id}={raft_addr}");
+            let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "serve",
+                "--bind",
+                http_addr,
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--api-keys-file",
+                &keys_arg,
+                "--multi-raft-shard-id",
+                shard_id,
+                "--multi-raft-node-id",
+                node_id,
+                "--multi-raft-bind",
+                raft_addr,
+                "--multi-raft-peers",
+                &peers,
+                "--multi-raft-heartbeat-ms",
+                "40",
+                "--multi-raft-election-timeout-ms",
+                "160",
+            ]);
+            ChildGuard::spawn(
+                cmd,
+                dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                "Multi-Raft shard",
+            )
+        };
+
+        let s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let _coord = spawn_and_wait_with_retries("2-shard Multi-Raft coordinator (branch+RLS)", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--api-keys-file",
+            &keys_arg,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_2s_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = _coord[0].0.clone();
+
+    let admin_hdrs = [("X-API-Key", "k_mr_admin")];
+    let ing_hdrs = [("X-API-Key", "k_mr_ing")];
+
+    // Wait for both single-node Raft groups to elect leaders and create dictionary.
+    let create_sql = "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut created = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(&coord_addr, create_sql, &admin_hdrs);
+        if st == 200 {
+            created = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(created, "CREATE DICTIONARY via Multi-Raft coordinator failed");
+    let (st, body) = http_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[("Content-Type", "application/json"), ("X-API-Key", "k_mr_admin")],
+        br#"{"rows":[{"key":"a","value":"good"}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert dict rows failed ({st}): {body}");
+
+    // Pick a trace owned by shard 1.
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{http0},1=http://{http1}"
+    ))
+    .expect("parse 2-shard ring");
+    let t_s1 = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7400_0000_0000_0000u128 + i))
+        .find(|tid| {
+            let key = trajectdb::cluster::sharding::canonical_shard_key(tid);
+            ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+        })
+        .expect("find shard 1 trace");
+
+    // 1. Branch header puts the dictGet span row into the branch only (not main), on shard 1 only.
+    let (st, body) = http_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/branches",
+        &[("Content-Type", "application/json"), ("X-API-Key", "k_mr_admin")],
+        br#"{"name":"exp_b"}"#,
+    );
+    assert!((200..300).contains(&st), "POST /api/v1/branches exp_b failed ({st}): {body}");
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_s1}', '0000000000000201', dictGet('labels', 'value', 'a'))"
+        ),
+        &[("X-API-Key", "k_mr_admin"), ("X-TrajectDB-Branch", "exp_b")],
+    );
+    assert_eq!(st, 200, "branch INSERT with dictGet failed: {body}");
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200, "main count query failed: {body}");
+    assert_eq!(
+        query_rows_from_json(&body),
+        vec![vec!["0".to_string()]],
+        "branch-targeted dictGet INSERT must not write into main: {body}"
+    );
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!("SELECT name FROM spans WHERE trace_id = '{t_s1}'"),
+        &[("X-API-Key", "k_mr_admin"), ("X-TrajectDB-Branch", "exp_b")],
+    );
+    assert_eq!(st, 200, "branch read via coord failed: {body}");
+    assert_eq!(
+        query_rows_from_json(&body),
+        vec![vec!["good".to_string()]],
+        "branch-targeted dictGet INSERT must be readable on exp_b: {body}"
+    );
+    let (st, body) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &[("X-API-Key", "k_mr_admin"), ("X-TrajectDB-Branch", "exp_b")],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        query_rows_from_json(&body),
+        vec![vec!["0".to_string()]],
+        "branch span owned by shard 1 must not be on shard 0"
+    );
+    let (st, body) = http_sql(
+        &http1,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &[("X-API-Key", "k_mr_admin"), ("X-TrajectDB-Branch", "exp_b")],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        query_rows_from_json(&body),
+        vec![vec!["1".to_string()]],
+        "branch span owned by shard 1 must be on shard 1"
+    );
+
+    // 2. Shard-side row policy still refuses non-matching rows even when coordinator knows the key.
+    for ddl in [
+        "GRANT SELECT ON * TO ingestor",
+        "CREATE POLICY p_ing_spans ON spans FOR ingestor USING (tenant_id = 'tenant_a')",
+        "CREATE POLICY p_ing_scores ON scores FOR ingestor USING (tenant_id = 'tenant_a')",
+    ] {
+        let (st, body) = http_sql(&coord_addr, ddl, &admin_hdrs);
+        assert_eq!(st, 200, "DDL '{ddl}' failed: {body}");
+    }
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, tenant_id) VALUES ('{t_s1}', '0000000000000202', dictGet('labels', 'value', 'a'), 'tenant_b')"
+        ),
+        &ing_hdrs,
+    );
+    assert_eq!(
+        st, 403,
+        "span row policy must refuse tenant_b on Multi-Raft dictGet INSERT, got {st}: {body}"
+    );
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, tenant_id) VALUES ('{t_s1}', 'q_rls', 0.9, dictGet('labels', 'value', 'a'), 'tenant_b')"
+        ),
+        &ing_hdrs,
+    );
+    assert_eq!(
+        st, 403,
+        "score row policy must refuse tenant_b on Multi-Raft dictGet INSERT, got {st}: {body}"
+    );
+    for (label, addr) in [("shard0", &http0), ("shard1", &http1)] {
+        let (st, body) = http_sql(
+            addr,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+            &admin_hdrs,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            query_rows_from_json(&body),
+            vec![vec!["0".to_string()]],
+            "refused span must not exist on {label}"
+        );
+        let (st, body) = http_sql(
+            addr,
+            &format!("SELECT count() FROM scores WHERE trace_id = '{t_s1}'"),
+            &admin_hdrs,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            query_rows_from_json(&body),
+            vec![vec!["0".to_string()]],
+            "refused score must not exist on {label}"
+        );
+    }
+
+    // Matching tenant_a rows succeed and land only on shard 1.
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, tenant_id) VALUES ('{t_s1}', '0000000000000203', dictGet('labels', 'value', 'a'), 'tenant_a')"
+        ),
+        &ing_hdrs,
+    );
+    assert_eq!(st, 200, "allowed tenant_a span insert failed: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, tenant_id) VALUES ('{t_s1}', 'q_rls_ok', 0.9, dictGet('labels', 'value', 'a'), 'tenant_a')"
+        ),
+        &ing_hdrs,
+    );
+    assert_eq!(st, 200, "allowed tenant_a score insert failed: {body}");
+    let (st, body) = http_sql(
+        &http1,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&body), vec![vec!["1".to_string()]]);
+    let (st, body) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&body), vec![vec!["0".to_string()]]);
+    let (st, body) = http_sql(
+        &http1,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_s1}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&body), vec![vec!["1".to_string()]]);
+    let (st, body) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_s1}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&body), vec![vec!["0".to_string()]]);
+}
+
+#[test]
+fn multiraft_two_shard_dict_insert_partial_span_custom_policy_and_annotator() {
+    let dir = make_temp_dir("tdb_mr_dict_r2_parity");
+    let keys_file = dir.0.join("api_keys.txt");
+    fs::write(
+        &keys_file,
+        "admin:k_mr_admin\nteam_writer:k_mr_team\n",
+    )
+    .expect("write keys file");
+    let keys_arg = keys_file.to_str().unwrap().to_string();
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster (R2)", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
+
+        let spawn_mr_shard =
+            |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+                let peers = format!("{node_id}={raft_addr}");
+                let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--bind",
+                    http_addr,
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--api-keys-file",
+                    &keys_arg,
+                    "--multi-raft-shard-id",
+                    shard_id,
+                    "--multi-raft-node-id",
+                    node_id,
+                    "--multi-raft-bind",
+                    raft_addr,
+                    "--multi-raft-peers",
+                    &peers,
+                    "--multi-raft-heartbeat-ms",
+                    "40",
+                    "--multi-raft-election-timeout-ms",
+                    "160",
+                ]);
+                ChildGuard::spawn(
+                    cmd,
+                    dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                    "Multi-Raft shard",
+                )
+            };
+
+        let s0 = spawn_mr_shard("mr_r2_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_r2_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let _coord =
+        spawn_and_wait_with_retries("2-shard Multi-Raft coordinator (R2)", 5, |attempt| {
+            let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--api-keys-file",
+                &keys_arg,
+                "--multi-raft-shards",
+                &mr_spec,
+            ]);
+            let guard = ChildGuard::spawn(
+                cmd,
+                dir.0.join(format!("stderr_coord_r2_{attempt}.log")),
+                "Multi-Raft coordinator",
+            );
+            vec![(coord_addr, guard)]
+        });
+    let coord_addr = _coord[0].0.clone();
+
+    let admin_hdrs = [("X-API-Key", "k_mr_admin")];
+    let team_hdrs = [("X-API-Key", "k_mr_team")];
+
+    let create_sql = "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut created = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(&coord_addr, create_sql, &admin_hdrs);
+        if st == 200 {
+            created = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(created, "CREATE DICTIONARY via Multi-Raft coordinator failed");
+    let (st, body) = http_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[("Content-Type", "application/json"), ("X-API-Key", "k_mr_admin")],
+        br#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert dict rows failed ({st}): {body}");
+
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{http0},1=http://{http1}"
+    ))
+    .unwrap();
+    let mut s1_traces = Vec::new();
+    for i in 1u128..5000 {
+        let tid = format!("{:032x}", 0x7c00_0000_0000_0000u128 + i);
+        if ring
+            .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+            .map(|sg| sg.shard_id)
+            == Some(1)
+        {
+            s1_traces.push(tid);
+            if s1_traces.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    // 1. Partial span update on Multi-Raft shard 1 (!= shard 0) preserves all other columns.
+    let t_part = &s1_traces[0];
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, output_tokens, cost_usd, user_id, status, start_ns)              VALUES ('{t_part}', '0000000000000301', 'orig', 'gpt-4o', 100, 42, 0.25, 'u_mr', 'OK', 1760000000000000000)"
+        ),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200, "full span insert: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_part}', '0000000000000301', dictGet('labels', 'value', 'a'))"
+        ),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200, "partial dictGet span update: {body}");
+    let (st, b0) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_part}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&b0), vec![vec!["0".to_string()]]);
+    let (st, b1) = http_sql(
+        &http1,
+        &format!(
+            "SELECT name, model, input_tokens, output_tokens, cost_usd, user_id, status, start_ns              FROM spans WHERE trace_id = '{t_part}'"
+        ),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200, "read updated span on shard 1: {b1}");
+    let rows = query_rows_from_json(&b1);
+    assert_eq!(rows.len(), 1, "expected 1 row on shard 1: {b1}");
+    assert_eq!(rows[0][0], "good");
+    assert_eq!(rows[0][1], "gpt-4o");
+    assert_eq!(rows[0][2], "100");
+    assert_eq!(rows[0][3], "42");
+    let cost: f64 = rows[0][4].parse().expect("parse cost_usd");
+    assert!((cost - 0.25).abs() < 1e-9);
+    assert_eq!(rows[0][5], "u_mr");
+    assert_eq!(rows[0][6], "OK");
+    assert_eq!(rows[0][7], "1760000000000000000");
+
+    // 2. Policy on custom column (`team = 'eng'`) -> 403 for 'ops', 200 for 'eng'.
+    for ddl in [
+        "GRANT SELECT, INSERT ON spans TO team_writer",
+        "CREATE POLICY p_mr_team ON spans FOR team_writer USING (team = 'eng')",
+    ] {
+        let (st, body) = http_sql(&coord_addr, ddl, &admin_hdrs);
+        assert_eq!(st, 200, "DDL '{ddl}': {body}");
+    }
+    let t_pol = &s1_traces[1];
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team) VALUES ('{t_pol}', '0000000000000302', dictGet('labels', 'value', 'a'), 'ops')"
+        ),
+        &team_hdrs,
+    );
+    assert_eq!(st, 403, "Multi-Raft custom-column policy must reject team='ops' with 403: {body}");
+    let (st, b1) = http_sql(
+        &http1,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_pol}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&b1), vec![vec!["0".to_string()]]);
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team) VALUES ('{t_pol}', '0000000000000303', dictGet('labels', 'value', 'a'), 'eng')"
+        ),
+        &team_hdrs,
+    );
+    assert_eq!(st, 200, "Multi-Raft custom-column policy must allow team='eng': {body}");
+
+    // 3. Same `annotator_id` with two different Idempotency-Key headers on Multi-Raft -> 1 row, second value.
+    let t_ann = &s1_traces[2];
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, annotator_id, comment)              VALUES ('{t_ann}', 'q_ann_mr', 0.2, 'alice', dictGet('labels', 'value', 'a'))"
+        ),
+        &[("X-API-Key", "k_mr_admin"), ("Idempotency-Key", "k-mr-ann-1")],
+    );
+    assert_eq!(st, 200, "Multi-Raft first annotator score insert: {body}");
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, annotator_id, comment)              VALUES ('{t_ann}', 'q_ann_mr', 0.9, 'alice', dictGet('labels', 'value', 'b'))"
+        ),
+        &[("X-API-Key", "k_mr_admin"), ("Idempotency-Key", "k-mr-ann-2")],
+    );
+    assert_eq!(st, 200, "Multi-Raft second annotator score insert: {body}");
+    let (st, b0) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_ann}'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&b0), vec![vec!["0".to_string()]]);
+    let (st, b1) = http_sql(
+        &http1,
+        &format!("SELECT value_num, comment FROM scores WHERE trace_id = '{t_ann}' AND name = 'q_ann_mr'"),
+        &admin_hdrs,
+    );
+    assert_eq!(st, 200, "Multi-Raft read annotator score: {b1}");
+    let srows = query_rows_from_json(&b1);
+    assert_eq!(srows.len(), 1, "expected 1 annotator score row on shard 1: {b1}");
+    let val: f64 = srows[0][0].parse().expect("parse score value_num");
+    assert!((val - 0.9).abs() < 1e-9, "expected second value 0.9: {b1}");
+    assert_eq!(srows[0][1], "beta", "expected second dictGet comment beta: {b1}");
+}
+
+#[test]
+fn multiraft_level1_dict_insert_same_span_twice_returns_200_one_row() {
+    let dir = make_temp_dir("tdb_mr_dict_level1");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards =
+        spawn_and_wait_with_retries("2-shard level-1 Multi-Raft cluster", 5, |attempt| {
+            let ports = reserve_distinct_ports(4);
+            http0 = format!("127.0.0.1:{}", ports[0]);
+            raft0 = format!("127.0.0.1:{}", ports[1]);
+            http1 = format!("127.0.0.1:{}", ports[2]);
+            raft1 = format!("127.0.0.1:{}", ports[3]);
+
+            let spawn_mr_shard =
+                |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+                    let peers = format!("{node_id}={raft_addr}");
+                    let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+                    let mut cmd = Command::new(bin);
+                    cmd.env("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE", "1");
+                    cmd.args([
+                        "serve",
+                        "--bind",
+                        http_addr,
+                        "--data",
+                        data_dir.to_str().unwrap(),
+                        "--multi-raft-shard-id",
+                        shard_id,
+                        "--multi-raft-node-id",
+                        node_id,
+                        "--multi-raft-bind",
+                        raft_addr,
+                        "--multi-raft-peers",
+                        &peers,
+                        "--multi-raft-heartbeat-ms",
+                        "40",
+                        "--multi-raft-election-timeout-ms",
+                        "160",
+                    ]);
+                    ChildGuard::spawn(
+                        cmd,
+                        dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                        "level-1 Multi-Raft shard",
+                    )
+                };
+
+            let s0 = spawn_mr_shard("mr_l1_s0", "0", "1", &http0, &raft0);
+            let s1 = spawn_mr_shard("mr_l1_s1", "1", "2", &http1, &raft1);
+            vec![(http0.clone(), s0), (http1.clone(), s1)]
+        });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let _coord =
+        spawn_and_wait_with_retries("2-shard level-1 Multi-Raft coordinator", 5, |attempt| {
+            let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--multi-raft-shards",
+                &mr_spec,
+            ]);
+            let guard = ChildGuard::spawn(
+                cmd,
+                dir.0.join(format!("stderr_coord_l1_{attempt}.log")),
+                "level-1 Multi-Raft coordinator",
+            );
+            vec![(coord_addr, guard)]
+        });
+    let coord_addr = _coord[0].0.clone();
+
+    let create_sql = "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut created = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(&coord_addr, create_sql, &[]);
+        if st == 200 {
+            created = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(created, "CREATE DICTIONARY on level-1 Multi-Raft failed");
+    let (st, body) = http_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[("Content-Type", "application/json")],
+        br#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert dict rows failed ({st}): {body}");
+
+    // Confirm both shards are at apply_level == 1.
+    for (sid, raddr) in [(0u32, &raft0), (1u32, &raft1)] {
+        let (st, st_body) = http_raw(raddr, "GET", &format!("/raft/group/{sid}/status"), &[], &[]);
+        assert_eq!(st, 200, "status shard {sid}: {st_body}");
+        let v = json::parse(&st_body).expect("parse status");
+        assert_eq!(
+            v.get("apply_level").and_then(|x| x.as_u64()),
+            Some(1),
+            "shard {sid} must be at apply_level 1 under TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1: {st_body}"
+        );
+    }
+
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{http0},1=http://{http1}"
+    ))
+    .unwrap();
+    let t_s1 = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7d00_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring.route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace");
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, start_ns)              VALUES ('{t_s1}', '0000000000000401', dictGet('labels', 'value', 'a'), 'gpt-4o', 100, 1760000000000000000)"
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "first level-1 dictGet span INSERT failed: {body}");
+
+    let (st, body) = http_sql(
+        &coord_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_s1}', '0000000000000401', dictGet('labels', 'value', 'b'))"
+        ),
+        &[],
+    );
+    assert_eq!(
+        st, 200,
+        "second level-1 dictGet span INSERT with different value must return 200 (not 503): {body}"
+    );
+
+    let (st, b0) = http_sql(
+        &http0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_s1}'"),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows_from_json(&b0), vec![vec!["0".to_string()]]);
+
+    let (st, b1) = http_sql(
+        &http1,
+        &format!(
+            "SELECT name, model, input_tokens, start_ns FROM spans WHERE trace_id = '{t_s1}'"
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "read level-1 span on shard 1: {b1}");
+    let l1_rows = query_rows_from_json(&b1);
+    assert_eq!(
+        l1_rows.len(),
+        1,
+        "level-1 second dictGet INSERT must keep exactly 1 row on shard 1: {b1}"
+    );
+    assert_eq!(l1_rows[0][1], "gpt-4o");
+    assert_eq!(l1_rows[0][2], "100");
+    assert_eq!(l1_rows[0][3], "1760000000000000000");
+}
+
+#[test]
+fn multiraft_migration_split_source_and_seeded_source() {
+    let dir = make_temp_dir("mr_mig_split_dict");
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let mut http0 = String::new();
+    let mut http1 = String::new();
+    let mut raft0 = String::new();
+    let mut raft1 = String::new();
+    let _shards = spawn_and_wait_with_retries("2-shard Multi-Raft cluster", 5, |attempt| {
+        let ports = reserve_distinct_ports(4);
+        http0 = format!("127.0.0.1:{}", ports[0]);
+        raft0 = format!("127.0.0.1:{}", ports[1]);
+        http1 = format!("127.0.0.1:{}", ports[2]);
+        raft1 = format!("127.0.0.1:{}", ports[3]);
+
+        let spawn_mr_shard =
+            |name: &str, shard_id: &str, node_id: &str, http_addr: &str, raft_addr: &str| {
+                let peers = format!("{node_id}={raft_addr}");
+                let data_dir = Path::new(&dir.0).join(format!("{name}_{attempt}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--bind",
+                    http_addr,
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--multi-raft-shard-id",
+                    shard_id,
+                    "--multi-raft-node-id",
+                    node_id,
+                    "--multi-raft-bind",
+                    raft_addr,
+                    "--multi-raft-peers",
+                    &peers,
+                    "--multi-raft-heartbeat-ms",
+                    "40",
+                    "--multi-raft-election-timeout-ms",
+                    "160",
+                ]);
+                ChildGuard::spawn(
+                    cmd,
+                    dir.0.join(format!("stderr_{name}_{attempt}.log")),
+                    "Multi-Raft shard",
+                )
+            };
+
+        let s0 = spawn_mr_shard("mr_s0", "0", "1", &http0, &raft0);
+        let s1 = spawn_mr_shard("mr_s1", "1", "2", &http1, &raft1);
+        vec![(http0.clone(), s0), (http1.clone(), s1)]
+    });
+
+    let mr_spec = format!("0=1@http://{http0}|{raft0},1=2@http://{http1}|{raft1}");
+    let coord_nodes = spawn_and_wait_with_retries("2-shard Multi-Raft coordinator", 5, |attempt| {
+        let coord_addr = format!("127.0.0.1:{}", reserve_distinct_ports(1)[0]);
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+        ]);
+        let guard = ChildGuard::spawn(
+            cmd,
+            dir.0.join(format!("stderr_coord_mr_{attempt}.log")),
+            "Multi-Raft coordinator",
+        );
+        vec![(coord_addr, guard)]
+    });
+    let coord_addr = coord_nodes[0].0.clone();
+    let _coord = coord_nodes;
+
+    // Wait for both single-node Raft groups to elect leader via CREATE TABLE.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let (st, _) = http_sql(
+            &coord_addr,
+            "CREATE TABLE IF NOT EXISTS accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            &[],
+        );
+        if st == 200 {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(ready, "Multi-Raft coordinator failed to elect leaders");
+
+    let (st, body) = http_sql(&coord_addr, "INSERT INTO accounts VALUES ('u1','pro')", &[]);
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    let post_mig = |version: &str, name: &str, statements: &[&str]| -> (u16, String) {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("version".to_string(), JsonValue::String(version.to_string()));
+        m.insert("name".to_string(), JsonValue::String(name.to_string()));
+        m.insert(
+            "checksum".to_string(),
+            JsonValue::String(format!("abcd{version}")),
+        );
+        m.insert(
+            "statements".to_string(),
+            JsonValue::Array(
+                statements
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        let payload = JsonValue::Object(m).to_canonical_string();
+        http_raw(
+            &coord_addr,
+            "POST",
+            "/api/v1/admin/migrations/record",
+            &[],
+            payload.as_bytes(),
+        )
+    };
+
+    // Split source migration on Multi-Raft must NOT be refused; it returns 200 with a warning.
+    let (st, body) = post_mig(
+        "301",
+        "mr_split_acc_dict",
+        &[
+            "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(
+        st, 200,
+        "Multi-Raft migration creating dictionary over split table must return 200 with warning: {body}"
+    );
+    let mig_doc = json::parse(&body).expect("parse migration json");
+    let warnings = mig_doc
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .expect("expected warnings array on split-source Multi-Raft migration");
+    assert!(
+        warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'acc'")
+                && w.contains("accounts")
+                && w.contains("is not complete on every shard")
+                && !w.contains("could not be compared")
+        }),
+        "warnings must state accounts is not complete on every shard (and not 'could not be compared'): {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|w| w.contains("could not be compared")),
+        "Multi-Raft split-source migration must not emit 'could not be compared': {warnings:?}"
+    );
+
+    for addr in [&http0, &http1] {
+        let (st, raw) = http_raw(addr, "GET", "/api/v1/admin/migrations", &[], &[]);
+        assert_eq!(st, 200);
+        let doc = json::parse(&raw).unwrap();
+        assert_eq!(
+            doc.get("count").and_then(|v| v.as_u64()),
+            Some(1),
+            "migration 301 must be recorded on {addr}"
+        );
+    }
+
+    // Migration-seeded source on Multi-Raft must still succeed (both 1-step and 2-step).
+    let (st, body) = post_mig(
+        "302",
+        "mr_seeded_one",
+        &[
+            "CREATE TABLE mr_seeded (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+            "INSERT INTO mr_seeded VALUES ('u1','pro')",
+            "CREATE DICTIONARY mr_seeded_dict (user_id String, plan String) PRIMARY KEY user_id \
+             SOURCE(CLICKHOUSE(TABLE 'mr_seeded')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        ],
+    );
+    assert_eq!(st, 200, "Multi-Raft seeded migration must succeed: {body}");
+    assert!(
+        json::parse(&body).unwrap().get("warnings").is_none(),
+        "Multi-Raft seeded migration with equal rows must omit warnings: {body}"
+    );
+    for addr in [&http0, &http1] {
+        let (st, resp) = http_sql(addr, "SELECT dictGetString('mr_seeded_dict','plan','u1')", &[]);
+        assert_eq!(st, 200, "dictGetString on {addr}: {resp}");
+        assert_eq!(
+            query_rows_from_json(&resp),
+            vec![vec!["pro".to_string()]],
+            "Multi-Raft shard {addr} must have mr_seeded_dict populated: {resp}"
+        );
+    }
+}
+
+
+#[test]
+fn multiraft_three_replicas_leader_not_first_no_false_400() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorConfig,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
+    };
+    use trajectdb::cluster::raft::RaftRole;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::engine::{DbConfig, TrajectDb};
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir("mr_3rep_leader_not_first");
+
+    let spawn_3rep_shard = |shard_id: u32, base_node_id: u64| {
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut http_srvs = Vec::new();
+        let mut http_addrs = Vec::new();
+        for i in 0..3u64 {
+            let nid = base_node_id + i;
+            let data = dir.0.join(format!("s{shard_id}_n{nid}"));
+            let mut ncfg = MultiRaftNodeConfig::new(nid, "127.0.0.1:0", &data);
+            ncfg.heartbeat_ms = 40;
+            ncfg.election_timeout_ms = 160;
+            let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn MultiRaftClusterNode");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&data)).expect("open TrajectDb"));
+            let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).expect("spawn http server");
+            let http_addr = format!("http://{}", srv.addr);
+            nodes.push(node);
+            dbs.push(db);
+            http_srvs.push(srv);
+            http_addrs.push(http_addr);
+        }
+        for i in 0..3usize {
+            let self_id = nodes[i].node_id();
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != self_id)
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            nodes[i]
+                .add_shard(shard_id, peers, dbs[i].clone(), None)
+                .expect("add shard");
+        }
+        // Wait for elected leader to commit its initial no-op.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let leader_idx = loop {
+            if let Some(pos) = nodes.iter().position(|n| {
+                n.shard_status(shard_id)
+                    .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+            }) {
+                break pos;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for shard {shard_id} leader"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+        (nodes, dbs, http_srvs, http_addrs, leader_idx)
+    };
+
+    let (s0_nodes, s0_dbs, s0_srvs, s0_http, s0_leader) = spawn_3rep_shard(0, 1);
+    let (s1_nodes, s1_dbs, s1_srvs, s1_http, s1_leader) = spawn_3rep_shard(1, 11);
+
+    // Order BOTH shards so a follower is FIRST and the leader is LAST in the configured list.
+    let s0_lag = (s0_leader + 1) % 3;
+    let s0_other = (s0_leader + 2) % 3;
+    let s0_order = [s0_lag, s0_other, s0_leader];
+
+    let s1_lag = (s1_leader + 1) % 3;
+    let s1_other = (s1_leader + 2) % 3;
+    let s1_order = [s1_lag, s1_other, s1_leader];
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, s0_order.iter().map(|&i| s0_http[i].clone()).collect());
+    ring.add_shard(1, s1_order.iter().map(|&i| s1_http[i].clone()).collect());
+
+    let mut replicas: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    replicas.insert(
+        0,
+        s0_order
+            .iter()
+            .map(|&i| {
+                ShardReplicaEndpoint::new(
+                    s0_nodes[i].node_id(),
+                    0,
+                    s0_http[i].clone(),
+                    s0_nodes[i].addr().to_string(),
+                )
+            })
+            .collect(),
+    );
+    replicas.insert(
+        1,
+        s1_order
+            .iter()
+            .map(|&i| {
+                ShardReplicaEndpoint::new(
+                    s1_nodes[i].node_id(),
+                    1,
+                    s1_http[i].clone(),
+                    s1_nodes[i].addr().to_string(),
+                )
+            })
+            .collect(),
+    );
+    let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+    let cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_multi_raft_router(router)
+        .with_broadcast_dimension_tables(["accounts"]);
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    // 1. Create `accounts` across all replicas of both shards, and wait until the first-listed
+    //    follower on shard 0 has applied the physical table.
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE TABLE accounts (user_id String, plan String) ENGINE = MergeTree ORDER BY user_id",
+        &[],
+    );
+    assert_eq!(st, 200, "create accounts: {body}");
+    let lag0_http_addr = s0_http[s0_lag].strip_prefix("http://").unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, resp) = http_sql(&lag0_http_addr, "SELECT count() FROM accounts FINAL", &[]);
+        if st == 200 && query_rows_from_json(&resp) == vec![vec!["0".to_string()]] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first-listed follower did not apply CREATE TABLE accounts: {st} {resp}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // 2. Stop ONLY the Raft node of the first-listed follower (`s0_lag`) while keeping its HTTP
+    //    server live so it continues answering HTTP 200 with 0 rows for `accounts`!
+    s0_nodes[s0_lag].stop();
+
+    // 3. Insert a row through the coordinator (broadcast to both shards; shard 0 commits via
+    //    quorum `{s0_other, s0_leader}` while `s0_lag` stays at 0 rows).
+    let (st, body) = http_sql(&coord_addr, "INSERT INTO accounts VALUES ('u1','pro')", &[]);
+    assert_eq!(st, 200, "insert accounts: {body}");
+
+    // Confirm the first server in shard 0's configured list is still live AND behind (0 rows).
+    let (st, stale_resp) = http_sql(&lag0_http_addr, "SELECT count() FROM accounts FINAL", &[]);
+    assert_eq!(st, 200, "lagging follower HTTP must still answer 200: {stale_resp}");
+    assert_eq!(
+        query_rows_from_json(&stale_resp),
+        vec![vec!["0".to_string()]],
+        "first-listed follower must still hold 0 rows: {stale_resp}"
+    );
+
+    // 4. CREATE DICTIONARY through coordinator must ask the leader first (not the stale first
+    //    server in the list) -> 200, no false 400!
+    let (st, body) = http_sql(
+        &coord_addr,
+        "CREATE DICTIONARY acc (user_id String, plan String) PRIMARY KEY user_id \
+         SOURCE(CLICKHOUSE(TABLE 'accounts')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
+        &[],
+    );
+    assert_eq!(
+        st, 200,
+        "3-replica Multi-Raft CREATE DICTIONARY with leader not first must not return false 400: {body}"
+    );
+    assert!(
+        !body.contains("warnings"),
+        "complete listed table must not warn: {body}"
+    );
+
+    // Confirm lookups succeed on both shards' leaders.
+    let s0_leader_addr = s0_http[s0_leader].strip_prefix("http://").unwrap();
+    let s1_leader_addr = s1_http[s1_leader].strip_prefix("http://").unwrap();
+    for addr in [s0_leader_addr, s1_leader_addr] {
+        let (st, resp) = http_sql(addr, "SELECT dictGetString('acc','plan','u1')", &[]);
+        assert_eq!(st, 200, "dictGetString on leader {addr}: {resp}");
+        assert_eq!(
+            query_rows_from_json(&resp),
+            vec![vec!["pro".to_string()]],
+            "leader {addr} must resolve u1 -> pro: {resp}"
+        );
+    }
+
+    drop(coord);
+    for n in &s0_nodes {
+        n.stop();
+    }
+    for n in &s1_nodes {
+        n.stop();
+    }
+    drop(s0_srvs);
+    drop(s1_srvs);
+    drop(s0_dbs);
+    drop(s1_dbs);
+}

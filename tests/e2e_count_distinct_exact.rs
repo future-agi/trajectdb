@@ -499,3 +499,79 @@ fn exact_shard_union_and_opt_in_hll() {
     );
     coord.stop();
 }
+
+/// Two shards through the coordinator honor added-column `DEFAULT` values on `SELECT` filters
+/// identically before and after `flush()`, summing each shard's matches.
+#[test]
+fn test_added_column_default_filter_across_two_shards() {
+    let dir = TempDir::new("added_default_2shards");
+    let mut ring = ConsistentHashRing::new(64);
+    let mut dbs = Vec::new();
+    let mut srvs = Vec::new();
+
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tdb-def-shard-{sid}");
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("ALTER TABLE spans ADD COLUMN prompt_version LowCardinality(String) DEFAULT 'v1'")
+            .unwrap();
+        let tid = TraceId::new_random();
+        let base_id = u64::from(sid) * 100 + 1;
+        let s_none = llm_span(tid, base_id, "none", format!("s{sid}_0"));
+        let mut s_v1 = llm_span(tid, base_id + 1, "v1", format!("s{sid}_1"));
+        s_v1.attributes
+            .insert("prompt_version".into(), JsonValue::String("v1".into()));
+        let mut s_v2 = llm_span(tid, base_id + 2, "v2", format!("s{sid}_2"));
+        s_v2.attributes
+            .insert("prompt_version".into(), JsonValue::String("v2".into()));
+        db.ingest_spans(vec![s_none, s_v1, s_v2]).unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        srvs.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.to_string();
+
+    let case1_sums: &[(&str, i64)] = &[
+        ("prompt_version = 'v1'", 4),
+        ("prompt_version IN ('v1')", 4),
+        ("prompt_version != 'v2'", 4),
+        ("prompt_version LIKE 'v1%'", 4),
+        ("NOT (prompt_version = 'v2')", 4),
+        ("prompt_version NOT IN ('v2')", 4),
+        ("prompt_version = 'v2'", 2),
+        ("prompt_version IS NULL", 0),
+        ("prompt_version IS NOT NULL", 6),
+        ("prompt_version < 'v2'", 4),
+        ("upper(prompt_version) = 'V1'", 4),
+    ];
+
+    for flushed in [false, true] {
+        if flushed {
+            for db in &dbs {
+                db.flush().unwrap();
+            }
+        }
+        for &(pred, expected) in case1_sums {
+            let sql = format!("SELECT count() AS c FROM spans WHERE {pred}");
+            let got: Vec<Option<i64>> = coord_column(&addr, &sql, 0, "c")
+                .iter()
+                .map(JsonValue::as_i64)
+                .collect();
+            assert_eq!(
+                got,
+                vec![Some(expected)],
+                "2-shard coordinator flushed={flushed} sql={sql}"
+            );
+        }
+    }
+
+    coord.stop();
+    for srv in srvs {
+        srv.stop();
+    }
+}

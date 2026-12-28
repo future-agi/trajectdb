@@ -18,6 +18,8 @@ mod dst_fault_injection;
 mod e2e_apply_level_2_adoption;
 #[path = "e2e_apply_level_3_rolling_upgrade.rs"]
 mod e2e_apply_level_3_rolling_upgrade;
+#[path = "e2e_client_input_4xx_and_apply_permits.rs"]
+mod e2e_client_input_4xx_and_apply_permits;
 #[path = "e2e_compaction_limits_and_apply_parity.rs"]
 mod e2e_compaction_limits_and_apply_parity;
 #[path = "e2e_multiraft_legacy_alter_action_index.rs"]
@@ -151,3 +153,6 @@ mod e2e_derived_attrs_string_limit_by_and_coordinator;
 mod e2e_coordinator_cross_shard_dml_subquery;
 #[path = "e2e_multiraft_export_invalid_filename.rs"]
 mod e2e_multiraft_export_invalid_filename;
+
+#[path = "e2e_coordinator_clock_merge.rs"]
+mod e2e_coordinator_clock_merge;

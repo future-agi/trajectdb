@@ -32,6 +32,42 @@ pub fn format_f64_shortest(f: f64) -> String {
     f.to_string()
 }
 
+/// Strip an optional JSONPath root prefix from `path`.
+///
+/// Trims surrounding whitespace, strips a leading `$` only when it is the entire path or is
+/// followed by `.` or `[`, and then strips one leading `.`. Any other leading `$` belongs to
+/// the key name and is kept unless pre-level-3 replicated apply semantics
+/// (`legacy_dotted_attr_row_path_active()`) are active on a `full` build. Edge builds always
+/// keep a leading `$` that starts a key name.
+#[inline]
+pub(crate) fn strip_json_path_root(path: &str) -> &str {
+    let trimmed = path.trim();
+    let rest = if let Some(after_dollar) = trimmed.strip_prefix('$') {
+        if after_dollar.is_empty()
+            || after_dollar.starts_with('.')
+            || after_dollar.starts_with('[')
+        {
+            after_dollar
+        } else {
+            #[cfg(feature = "full")]
+            {
+                if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+                    after_dollar
+                } else {
+                    trimmed
+                }
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                trimmed
+            }
+        }
+    } else {
+        trimmed
+    };
+    rest.strip_prefix('.').unwrap_or(rest)
+}
+
 /// Internal sentinel object key used by [`JsonValue::to_internal_string`] and [`parse_internal`]
 /// to round-trip IEEE-754 non-finite `f64` bit patterns (`+inf`, `-inf`, quiet/signaling `NaN`
 /// with exact payloads) losslessly inside valid RFC-8259 JSON frames (WAL, `.ctseg`, `.tseg`).
@@ -95,6 +131,31 @@ impl JsonValue {
                 _ => {}
             }
         }
+    }
+}
+
+/// If one value is `JsonValue::Bool` and the other is a numeric scalar, return the pair with the
+/// `Bool` converted to `JsonValue::Int(1)` / `JsonValue::Int(0)`. Otherwise return `None`.
+#[inline]
+pub fn bool_as_number(a: &JsonValue, b: &JsonValue) -> Option<(JsonValue, JsonValue)> {
+    let is_num = |v: &JsonValue| {
+        #[cfg(feature = "full")]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_))
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            matches!(v, JsonValue::Int(_) | JsonValue::Float(_))
+        }
+    };
+    match (a, b) {
+        (JsonValue::Bool(v), other) if is_num(other) => {
+            Some((JsonValue::Int(i64::from(*v)), other.clone()))
+        }
+        (other, JsonValue::Bool(v)) if is_num(other) => {
+            Some((other.clone(), JsonValue::Int(i64::from(*v))))
+        }
+        _ => None,
     }
 }
 
@@ -340,8 +401,7 @@ impl JsonValue {
     /// Evaluate a JSONPath expression like `$.output.steps[1].error.code` or `output.code`.
     pub fn json_path(&self, path: &str) -> Option<&JsonValue> {
         let mut curr = self;
-        let trimmed = path.trim().strip_prefix('$').unwrap_or(path.trim());
-        let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+        let trimmed = strip_json_path_root(path);
         if trimmed.is_empty() {
             return Some(curr);
         }
@@ -1566,6 +1626,70 @@ mod tests {
         let canon = v.to_canonical_string();
         let reparsed = parse(&canon).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[test]
+    fn json_path_keeps_dollar_in_key() {
+        let v = parse(r#"{"$a":1,"b":2,"$items":[7]}"#).unwrap();
+        assert_eq!(v.json_path("$a"), Some(&JsonValue::Int(1)));
+        assert_eq!(v.json_path("$b"), None);
+        assert_eq!(v.json_path("$items[0]"), Some(&JsonValue::Int(7)));
+        assert_eq!(v.json_path("$"), Some(&v));
+        assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)));
+        assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)));
+        assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)));
+        assert_eq!(v.json_path("$.$items[0]"), Some(&JsonValue::Int(7)));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn json_path_dollar_key_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH, with_worker_legacy_dotted_attr_row_path,
+        };
+
+        let v = parse(r#"{"$a":1,"b":2,"$items":[7]}"#).unwrap();
+        let assert_new = |label: &str| {
+            assert_eq!(v.json_path("$a"), Some(&JsonValue::Int(1)), "{label}: $a");
+            assert_eq!(v.json_path("$b"), None, "{label}: $b");
+            assert_eq!(v.json_path("$items[0]"), Some(&JsonValue::Int(7)), "{label}: $items[0]");
+            assert_eq!(v.json_path("$"), Some(&v), "{label}: $");
+            assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)), "{label}: $.b");
+            assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)), "{label}: b");
+            assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)), "{label}: $.$a");
+        };
+        let assert_legacy = |label: &str| {
+            assert_eq!(v.json_path("$a"), None, "{label}: $a");
+            assert_eq!(v.json_path("$b"), Some(&JsonValue::Int(2)), "{label}: $b");
+            assert_eq!(v.json_path("$items[0]"), None, "{label}: $items[0]");
+            assert_eq!(v.json_path("$"), Some(&v), "{label}: $");
+            assert_eq!(v.json_path("$.b"), Some(&JsonValue::Int(2)), "{label}: $.b");
+            assert_eq!(v.json_path("b"), Some(&JsonValue::Int(2)), "{label}: b");
+            assert_eq!(v.json_path("$.$a"), Some(&JsonValue::Int(1)), "{label}: $.$a");
+        };
+
+        assert_new("direct");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 800, || {
+            assert_legacy("unstamped");
+        });
+        for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 800 + u64::from(level), || {
+                let _lvl = ApplyLevelScope::enter(level);
+                assert_legacy(&format!("level_{level}"));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 803, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            assert_new("level_3");
+            with_worker_legacy_dotted_attr_row_path(true, || {
+                assert_legacy("level_3_worker_legacy");
+            });
+            assert_new("level_3_after_worker_restore");
+        });
+        with_worker_legacy_dotted_attr_row_path(true, || {
+            assert_legacy("direct_worker_legacy");
+        });
+        assert_new("direct_after_worker_restore");
     }
 
     #[cfg(feature = "full")]

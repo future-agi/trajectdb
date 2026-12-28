@@ -9,7 +9,7 @@ const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
 const MFLIMIT: usize = 12;
 const MAX_DISTANCE: usize = 65535;
-const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+pub const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
 
 #[inline(always)]
 fn hash4(seq: u32) -> usize {
@@ -102,6 +102,16 @@ pub fn decompress_bounded(input: &[u8], max_decompressed: usize) -> Result<Vec<u
 #[cfg(feature = "full")]
 pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
     decompress_with_cap(input, u32::MAX as usize)
+}
+
+/// Decompress a single-block `.ttape` version 1 entry payload, enforcing the
+/// caller-supplied `max_raw_len` (capped at the 32-bit frame length field limit
+/// `u32::MAX`) before allocating output memory. Callers must verify both the
+/// full-tape CRC32C and the per-entry CRC32C and pass the entry header's
+/// `raw_len` so all other callers stay bounded by `MAX_DECOMPRESSED_SIZE`.
+#[cfg(feature = "full")]
+pub(crate) fn decompress_tape_v1_legacy(input: &[u8], max_raw_len: usize) -> Result<Vec<u8>> {
+    decompress_with_cap(input, max_raw_len.min(u32::MAX as usize))
 }
 
 /// Decompress framed LZ4 block back to original bytes.
@@ -406,5 +416,41 @@ mod tests {
         assert_eq!(decoded[0], 0x42);
         assert_eq!(decoded[orig_len / 2], 0x42);
         assert_eq!(decoded[orig_len - 1], 0x42);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn test_lz4_decompress_tape_v1_legacy_allows_over_256mib() {
+        let orig_len = MAX_DECOMPRESSED_SIZE + 1;
+        let last_lits = LAST_LITERALS;
+        let match_len = orig_len - 1 - last_lits;
+        let mut frame = Vec::new();
+        frame.push(1u8); // lz4
+        frame.extend_from_slice(&(orig_len as u32).to_le_bytes());
+        frame.push((1u8 << 4) | 15u8);
+        frame.push(0x27);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        write_extended_len((match_len - MIN_MATCH) - 15, &mut frame);
+        emit_last_literals(&[0x27; LAST_LITERALS], &mut frame);
+
+        assert!(decompress(&frame).is_err());
+        assert!(decompress_bounded(&frame, usize::MAX).is_err());
+
+        let mut oversized = Vec::with_capacity(6);
+        oversized.push(1u8);
+        oversized.extend_from_slice(&u32::MAX.to_le_bytes());
+        oversized.push(0u8);
+        let cap_err = decompress_tape_v1_legacy(&oversized, 100).unwrap_err();
+        assert!(
+            cap_err.to_string().contains("exceeds safety limit 100"),
+            "unexpected cap error: {cap_err}"
+        );
+        assert!(decompress_tape_v1_legacy(&frame, orig_len - 1).is_err());
+
+        let decoded = decompress_tape_v1_legacy(&frame, orig_len).unwrap();
+        assert_eq!(decoded.len(), orig_len);
+        assert_eq!(decoded[0], 0x27);
+        assert_eq!(decoded[orig_len / 2], 0x27);
+        assert_eq!(decoded[orig_len - 1], 0x27);
     }
 }

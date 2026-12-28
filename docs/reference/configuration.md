@@ -46,6 +46,8 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
 
+In a Multi-Raft cluster from apply level 3, SQL statements inside a replicated log entry may use four times the larger of `--max-query-memory-mb` and 1 GiB (`0` stays unlimited). Before appending to the Raft log, the shard leader tries the query of a replicated `DELETE`, `UPDATE`, or materialized view first and answers HTTP `429` before anything is written when the query needs more than `--max-query-memory-mb` (from apply level 3: more than the larger of the setting and 1 GiB; `0` is unlimited) or runs longer than `--max-query-ms`.
+
 ### Embedded fields
 
 The following [constructor expressions](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply before caller overrides.
@@ -80,6 +82,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `cold_store` | `None` |
 | `object_store_primary` | `false` |
 | `multi_raft_member` | `false` |
+| `single_server` | `false` |
 | `object_store_prefix` | `"trajectdb".to_string()` |
 | `block_cache_bytes` | `64 * 1024 * 1024` |
 | `nvme_cache_dir` | `None` |
@@ -549,6 +552,9 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 
 | Flag | Kind | Environment | Default or omission |
 | --- | --- | --- | --- |
+| `--data` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
+| `--drop-missing-segment` | repeatable | — | Unset |
 | `--finalize-stateless-manifest` | switch | — | Off |
 | `--gc-grace-secs` | value | `TRAJECTDB_GC_GRACE_SECS` | 3,600 s |
 | `--gcs-access-token` | value | — | Unset |
@@ -556,8 +562,17 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--gcs-endpoint` | value | `TRAJECTDB_GCS_ENDPOINT` | Unset |
 | `--gcs-use-gcloud-auth` | switch | `GCS_USE_GCLOUD_AUTH` | Off |
 | `--keep-manifests` | value | `TRAJECTDB_KEEP_MANIFESTS` | 32 manifests |
+| `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
+| `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
+| `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
+| `--kms-client-key` | value | `TRAJECTDB_KMS_CLIENT_KEY` | Unset |
+| `--kms-endpoint` | value | `TRAJECTDB_KMS_ENDPOINT` | Unset |
 | `--kms-key-env` | value | — | Unset |
 | `--kms-key-file` | value | `TRAJECTDB_KMS_KEY_FILE` | Unset |
+| `--kms-key-id` | value | `TRAJECTDB_KMS_KEY_ID` | trajectdb-master |
+| `--kms-local-secret` | value | `TRAJECTDB_KMS_LOCAL_SECRET` | Unset |
+| `--kms-provider` | value | `TRAJECTDB_KMS_PROVIDER` | Unset |
+| `--list-missing-segments` | switch | — | Off |
 | `--object-store` | value | `TRAJECTDB_OBJECT_STORE` | Unset |
 | `--object-store-dir` | value | `TRAJECTDB_OBJECT_STORE_DIR` | Unset |
 | `--object-store-prefix` | value | `TRAJECTDB_OBJECT_STORE_PREFIX` | trajectdb |

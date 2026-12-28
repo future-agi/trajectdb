@@ -6837,9 +6837,17 @@ impl StatelessS3ServerEngine {
         &self,
         keyring: Option<&KeyRing>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
     ) -> (usize, Vec<String>, bool) {
+        let is_stopped = || {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        };
         let mut checked = 0usize;
         let mut corruptions = Vec::new();
+        if is_stopped() {
+            return (checked, corruptions, true);
+        }
         let effective_kr = keyring.or(self.key_ring.as_deref());
         let manifest = match self.refresh_manifest() {
             Ok(Some(m)) => m,
@@ -6853,7 +6861,7 @@ impl StatelessS3ServerEngine {
             }
         };
         for seg in &manifest.segments {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if is_stopped() {
                 return (checked, corruptions, true);
             }
             checked += 1;
@@ -6878,7 +6886,7 @@ impl StatelessS3ServerEngine {
                 }
             }
             if let Some(ref tidx_key) = seg.tidx_object_key {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                if is_stopped() {
                     return (checked, corruptions, true);
                 }
                 match self.uncached_store.get(tidx_key) {

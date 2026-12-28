@@ -156,6 +156,7 @@ spec:
             - |
               REPORT_FILE="/artifacts/soak-72h-${POD_NAME}.json"
               SOAK_STATUS=0
+              GOT_SIG=0
               python3 /opt/trajectdb/chaos/chaos_soak_runner.py \
                 --duration-secs "${SOAK_DURATION_SECS}" \
                 --shards "${SOAK_SHARDS}" \
@@ -169,7 +170,17 @@ spec:
                 --report-path "${REPORT_FILE}" \
                 --metrics-port 9108 \
                 --max-rss-mb "${SOAK_MAX_RSS_MB}" \
-                --keep-work-dir || SOAK_STATUS=$?
+                --keep-work-dir &
+              PY_PID=$!
+              trap 'GOT_SIG=1; kill -TERM "${PY_PID}" 2>/dev/null || true' TERM INT
+              set +e
+              wait "${PY_PID}"
+              SOAK_STATUS=$?
+              if [ "${GOT_SIG}" -eq 1 ]; then
+                wait "${PY_PID}"
+                SOAK_STATUS=$?
+              fi
+              set -e
 
               if [ -f "${REPORT_FILE}" ] && command -v aws >/dev/null 2>&1; then
                 aws s3 cp "${REPORT_FILE}" \

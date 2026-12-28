@@ -3142,14 +3142,53 @@ fn parse_health_probe_request(hdr_bytes: &[u8]) -> (String, String, Option<Strin
     (path, query, accept_encoding, is_head)
 }
 
-fn serialize_health_response(mut resp: HttpResponse, is_head: bool) -> Vec<u8> {
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn sanitize_http_header_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+        .collect()
+}
+
+fn format_extra_headers(headers: &[(String, String)]) -> String {
     let mut extra = String::new();
-    for (k, v) in &resp.extra_headers {
+    for (k, v) in headers {
+        if !is_valid_http_header_name(k) {
+            continue;
+        }
         extra.push_str(k);
         extra.push_str(": ");
-        extra.push_str(v);
+        extra.push_str(&sanitize_http_header_value(v));
         extra.push_str("\r\n");
     }
+    extra
+}
+
+fn serialize_health_response(mut resp: HttpResponse, is_head: bool) -> Vec<u8> {
+    let extra = format_extra_headers(&resp.extra_headers);
     let body = std::mem::take(&mut resp.body);
     let head = format!(
         "HTTP/1.1 {} {}\r\n\
@@ -4784,9 +4823,10 @@ pub fn reader_replica(id: usize, group: &ReaderGroup) -> Option<&TrajectDb> {
     select_reader_replica(id, &group.replicas, group.require_checkpoint).map(|(db, _)| db)
 }
 
-/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint whose writer had applied
-/// every committed entry by `captured_ns`; `None` when the writer recorded no time. A time ahead
-/// of the local clock counts as age 0.
+/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint with freshness time
+/// `captured_ns` (when a leader had applied every committed entry, or when a follower had applied
+/// everything the leader had applied); `None` when the writer recorded no time. A time ahead of
+/// the local clock counts as age 0.
 pub(crate) fn checkpoint_age_ms(captured_ns: u64, now_ns: u64) -> Option<u64> {
     if captured_ns == 0 {
         None
@@ -5225,7 +5265,17 @@ fn serve_single_http_request(
                     let rl_key_owned: String = db
                         .rate_limit_principal_key(supplied.as_deref())
                         .unwrap_or_else(|| format!("ip:{peer_ip}"));
-                    match rl.check(&rl_key_owned) {
+                    // Keep metadata-only table-routing probes in their own bucket at the same RPS
+                    // limit so coordinator probes do not consume the caller's data-query quota
+                    // while direct calls to `/api/v1/internal/resolve-tables` remain rate-limited.
+                    let effective_rl_key = if req.method == "POST"
+                        && req.path == "/api/v1/internal/resolve-tables"
+                    {
+                        format!("resolve-tables:{rl_key_owned}")
+                    } else {
+                        rl_key_owned
+                    };
+                    match rl.check(&effective_rl_key) {
                         Ok(()) => None,
                         Err(retry_secs) => Some(
                             HttpResponse::error_json(
@@ -5796,13 +5846,7 @@ pub(crate) fn write_http_response_with_cors(
     } else {
         "Connection: close\r\n"
     };
-    let mut extra = String::new();
-    for (k, v) in &resp.extra_headers {
-        extra.push_str(k);
-        extra.push_str(": ");
-        extra.push_str(v);
-        extra.push_str("\r\n");
-    }
+    let extra = format_extra_headers(&resp.extra_headers);
 
     if let Some(chunk_iter) = resp.stream.take() {
         let head = format!(
@@ -8580,5 +8624,43 @@ mod internal_dremel_auth_tests {
         let err_400 = decompress_http_lz4_frames_bounded(&corrupt, &mut budget5, 1024)
             .expect_err("corrupt match offset must return 400");
         assert_eq!(err_400.0, 400);
+    }
+
+    #[test]
+    fn test_format_extra_headers_strips_control_and_non_ascii_chars() {
+        let headers = vec![
+            (
+                "X-TrajectDB-Warning".to_string(),
+                "line1\r\nX-Second: 1\0\t\u{00e9}ok".to_string(),
+            ),
+            ("Bad\r\nHeader".to_string(), "dropped".to_string()),
+            ("".to_string(), "empty-name".to_string()),
+            ("X-Ok".to_string(), "plain value".to_string()),
+        ];
+        let formatted = format_extra_headers(&headers);
+        assert_eq!(
+            formatted,
+            "X-TrajectDB-Warning: line1  X-Second: 1   ok\r\nX-Ok: plain value\r\n"
+        );
+        let resp = HttpResponse::empty(200)
+            .with_header("X-TrajectDB-Warning", "a\r\nX-Extra: b")
+            .with_header("Invalid:Name", "ignored");
+        let wire = String::from_utf8(serialize_health_response(resp, false)).unwrap();
+        let (head, _) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.lines()
+                .any(|l| l == "X-TrajectDB-Warning: a  X-Extra: b"),
+            "warning header must stay on one line: {head}"
+        );
+        assert!(
+            !head
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("x-extra:")),
+            "control characters in value must not start a new header line: {head}"
+        );
+        assert!(
+            !head.contains("Invalid:Name"),
+            "malformed header name must be omitted: {head}"
+        );
     }
 }

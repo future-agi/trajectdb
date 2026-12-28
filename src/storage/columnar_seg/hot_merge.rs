@@ -43,6 +43,8 @@ pub(crate) struct HotMergeOutput {
     pub lww_tombstone_lookup_failed: bool,
     pub lww_tombstone_kept_marked_rows: bool,
     pub dropped_by_lww_tombstone_marks: usize,
+    pub lww_tombstone_kept_late_count: usize,
+    pub lww_tombstone_kept_late_sample: Vec<String>,
 }
 
 struct MergedRow {
@@ -445,6 +447,8 @@ impl HotMergePlan {
             lww_tombstone_lookup_failed: false,
             lww_tombstone_kept_marked_rows: false,
             dropped_by_lww_tombstone_marks: 0,
+            lww_tombstone_kept_late_count: 0,
+            lww_tombstone_kept_late_sample: Vec::new(),
         };
         let mut lww_tomb_state = LwwTombstonePassState::default();
         let mut next_offset = 0u64;
@@ -582,10 +586,14 @@ impl HotMergePlan {
                 continue;
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
-            if !retain_tombstones
-                && let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
+            if let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
                 && !tombs.is_empty()
             {
+                let effective_policy = if retain_tombstones {
+                    LwwTombstoneMergePolicy::PartialBackfillBarrierOnly
+                } else {
+                    policy
+                };
                 let mut rows: Vec<(SpanLwwKey, MergedRow)> = merged.into_iter().collect();
                 reconcile_lww_tombstone_marks(
                     &mut rows,
@@ -594,17 +602,31 @@ impl HotMergePlan {
                     |r| &mut r.merger,
                     tombs,
                     tomb_kr.as_ref(),
-                    policy,
+                    effective_policy,
                     &mut output.superseded_refs,
                     &mut lww_tomb_state,
                     check_shutdown,
                 )?;
+                if lww_tomb_state.lookup_failed {
+                    for seg in output.segments.drain(..) {
+                        seg.mark_unlink_on_drop();
+                    }
+                    output.row_sources.clear();
+                    output.reclaimed_from.clear();
+                    output.superseded_refs.clear();
+                    output.dropped_tombstones = 0;
+                    break;
+                }
                 for (_, row) in rows {
                     let (_, del, _, sp) = row
                         .merger
                         .finalize_with_superseded_refs(&mut output.superseded_refs);
                     if del {
-                        output.dropped_tombstones += 1;
+                        if retain_tombstones {
+                            entries.push((sp.compact_tombstone_copy(), row.source));
+                        } else {
+                            output.dropped_tombstones += 1;
+                        }
                     } else {
                         entries.push((sp, row.source));
                     }
@@ -724,6 +746,8 @@ impl HotMergePlan {
         output.lww_tombstone_lookup_failed = lww_tomb_state.lookup_failed;
         output.lww_tombstone_kept_marked_rows = lww_tomb_state.kept_marked_rows;
         output.dropped_by_lww_tombstone_marks = lww_tomb_state.dropped_by_mark;
+        output.lww_tombstone_kept_late_count = lww_tomb_state.kept_late_count;
+        output.lww_tombstone_kept_late_sample = lww_tomb_state.kept_late_sample;
         Ok(output)
     }
 }
@@ -742,10 +766,10 @@ impl HotMergeOutput {
         store: &ColumnarStore,
         pinned: impl Fn(u64) -> bool,
     ) -> Result<Option<bool>> {
-        let current: HashMap<u64, &Arc<ColumnarSegment>> = store
+        let current: HashMap<(u64, &Path), &Arc<ColumnarSegment>> = store
             .segments
             .iter()
-            .map(|s| (s.zonemap.segment_id, s))
+            .map(|s| ((s.zonemap.segment_id, s.path.as_path()), s))
             .collect();
         let mut lww_mutated: HashMap<u64, &ColumnarSegment> = HashMap::new();
         for old in &self.inputs {
@@ -753,7 +777,7 @@ impl HotMergeOutput {
             if pinned(id) {
                 return Ok(None);
             }
-            let Some(&cur) = current.get(&id) else {
+            let Some(&cur) = current.get(&(id, old.path.as_path())) else {
                 return Ok(None);
             };
             if Arc::ptr_eq(old, cur) {
@@ -848,10 +872,22 @@ impl HotMergeOutput {
         if self.inputs.is_empty() {
             return Ok(());
         }
-        let ids: Vec<_> = self.inputs.iter().map(|s| s.zonemap.segment_id).collect();
+        // Match inputs by `(segment_id, path)` rather than `Arc::ptr_eq` or numeric ID alone:
+        // a concurrent LWW update during the merge clones the local segment's `Arc` (accepted by
+        // `prepare_commit`), while a remote bucket segment can share the same numeric `segment_id`
+        // under a different path and must stay mounted.
+        let targets: HashSet<(u64, &Path)> = self
+            .inputs
+            .iter()
+            .map(|s| (s.zonemap.segment_id, s.path.as_path()))
+            .collect();
         let staged = std::mem::take(&mut self.segments);
         let paths: Vec<_> = staged.iter().map(|s| s.path.clone()).collect();
-        if let Err(e) = store.swap_segments(staged, &ids, store.flushed_lsn) {
+        if let Err(e) = store.swap_segments_matching(
+            staged,
+            |seg| targets.contains(&(seg.zonemap.segment_id, seg.path.as_path())),
+            store.flushed_lsn,
+        ) {
             for path in paths {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(tidx_path_for_segment(&path));

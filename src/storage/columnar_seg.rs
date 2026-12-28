@@ -618,11 +618,18 @@ impl RowGroupMeta {
 /// Refcounted deferred unlink guard: keeps a retired local `.tseg` file alive on disk while any
 /// concurrent lock-free reader still holds an `Arc<ColumnarSegment>`, and unlinks it immediately
 /// once the last reference drops!
+#[derive(Default)]
+struct SegmentGuardState {
+    count: usize,
+    retired: bool,
+}
+
 static ACTIVE_SEGMENT_GUARDS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(PathBuf, String), usize>>,
+    std::sync::Mutex<HashMap<(PathBuf, String), SegmentGuardState>>,
 > = std::sync::OnceLock::new();
 
-fn active_segment_guards() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), usize>> {
+fn active_segment_guards(
+) -> &'static std::sync::Mutex<HashMap<(PathBuf, String), SegmentGuardState>> {
     ACTIVE_SEGMENT_GUARDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -638,46 +645,117 @@ fn segment_guard_key(path: &Path) -> Option<(PathBuf, String)> {
 /// outputs or deferred-unlink retired segments as orphaned `.tseg` files).
 pub(crate) fn is_active_segment_guard(dir: &Path, fname: &str) -> bool {
     let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let Ok(guard) = active_segment_guards().lock() else {
-        return false;
-    };
-    guard.get(&(canon_dir, fname.to_string())).is_some_and(|&n| n > 0)
+    let guard = active_segment_guards()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&(canon_dir, fname.to_string()))
+        .is_some_and(|state| state.count > 0)
 }
 
-struct SegmentDropGuard {
+fn remove_segment_files(path: &Path) {
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    let tdv = tdv_path_for_segment(path);
+    if tdv.exists() {
+        let _ = fs::remove_file(&tdv);
+    }
+    let staged_tdv = staged_tdv_path_for_segment(path);
+    if staged_tdv.exists() {
+        let _ = fs::remove_file(&staged_tdv);
+    }
+    let tidx = tidx_path_for_segment(path);
+    if tidx.exists() {
+        let _ = fs::remove_file(&tidx);
+    }
+}
+
+pub(crate) struct SegmentDropGuard {
     path: PathBuf,
     guard_key: Option<(PathBuf, String)>,
     unlink_on_drop: AtomicBool,
 }
 
-impl Drop for SegmentDropGuard {
-    fn drop(&mut self) {
-        if self.unlink_on_drop.load(Ordering::Acquire) {
-            if self.path.exists() {
-                let _ = fs::remove_file(&self.path);
-            }
-            let tdv = tdv_path_for_segment(&self.path);
-            if tdv.exists() {
-                let _ = fs::remove_file(&tdv);
-            }
-            let staged_tdv = staged_tdv_path_for_segment(&self.path);
-            if staged_tdv.exists() {
-                let _ = fs::remove_file(&staged_tdv);
-            }
-            let tidx = tidx_path_for_segment(&self.path);
-            if tidx.exists() {
-                let _ = fs::remove_file(&tidx);
+impl SegmentDropGuard {
+    pub(crate) fn acquire(path: &Path) -> Self {
+        Self::acquire_with_clear(path, false)
+    }
+
+    fn acquire_clearing_retired(path: &Path) -> Self {
+        Self::acquire_with_clear(path, true)
+    }
+
+    fn acquire_with_clear(path: &Path, clear_retired: bool) -> Self {
+        let guard_key = segment_guard_key(path);
+        if let Some(ref key) = guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = reg.entry(key.clone()).or_default();
+            state.count += 1;
+            if clear_retired {
+                state.retired = false;
             }
         }
-        if let Some(ref key) = self.guard_key
-            && let Ok(mut reg) = active_segment_guards().lock()
-            && let Some(cnt) = reg.get_mut(key)
-        {
-            if *cnt <= 1 {
-                reg.remove(key);
-            } else {
-                *cnt -= 1;
+        Self {
+            path: path.to_path_buf(),
+            guard_key,
+            unlink_on_drop: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn mark_retired(&self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.get_mut(key) {
+                state.retired = true;
             }
+        } else {
+            self.unlink_on_drop.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn clear_retired(&self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.get_mut(key) {
+                state.retired = false;
+            }
+        } else {
+            self.unlink_on_drop.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for SegmentDropGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_unlink = if let Some(state) = reg.get_mut(key) {
+                if state.count <= 1 {
+                    let retired = state.retired;
+                    reg.remove(key);
+                    retired
+                } else {
+                    state.count -= 1;
+                    false
+                }
+            } else {
+                false
+            };
+            if should_unlink {
+                remove_segment_files(&self.path);
+            }
+            drop(reg);
+        } else if self.unlink_on_drop.load(Ordering::Acquire) {
+            remove_segment_files(&self.path);
         }
     }
 }
@@ -1207,6 +1285,136 @@ fn deferred_user_map(users: &[(String, u64)]) -> HashMap<SpanIdentity<'_>, u64> 
         }
     }
     map
+}
+
+fn wrong_primary_prefix_for_waiting_erasure_err(remote_key: &str, prefix: &str) -> DbError {
+    DbError::InvalidArgument(format!(
+        "waiting erasure cannot reconcile cold segment '{remote_key}' against object-store manifest prefix '{prefix}' without primary mode and the matching prefix; restart with --object-store-primary and --object-store-prefix '{prefix}' (see docs/operations/troubleshooting.md#waiting-erasure-on-mount)"
+    ))
+}
+
+fn mixed_waiting_erasure_err(remote_key: &str, min_lsn: u64, max_lsn: u64) -> DbError {
+    DbError::InvalidArgument(format!(
+        "waiting erasure cannot be applied safely to remote segment '{remote_key}' (LSN range {min_lsn}..={max_lsn}) because the segment spans rows from both before and after the erasure; stop the server, move segments/{DEFERRED_GDPR_LEDGER_FILE} aside, start the server, and repeat each waiting erasure at once (erased rows stay readable until then, and repeating an erasure also erases newer rows; see docs/operations/troubleshooting.md#waiting-erasure-on-mount)"
+    ))
+}
+
+fn waiting_erasure_effective_lsn(
+    span: &Span,
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+) -> Option<u64> {
+    let u_lsn = user_map.get(&purge_identity(span)).copied();
+    let t_lsn = trace_map.get(&span.trace_id).copied();
+    match (u_lsn, t_lsn) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn check_straddling_segments_for_waiting_erasures(
+    segments: &[Arc<ColumnarSegment>],
+    users: &[(String, u64)],
+    traces: &[(TraceId, u64)],
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+    clean_keys: &mut HashSet<String>,
+) -> Result<()> {
+    for seg in segments {
+        let Some(rk) = seg.remote_key.as_deref() else {
+            continue;
+        };
+        if clean_keys.contains(rk) {
+            continue;
+        }
+        let seg_min = seg.zonemap.min_lsn;
+        let seg_max = seg.zonemap.max_lsn;
+        let may_straddle = users.iter().any(|(u, lsn)| {
+            seg_min <= *lsn
+                && seg_max > *lsn
+                && (seg.legacy_crc_pending() || SpanUserMatch::purge(u).may_match(seg))
+        }) || traces.iter().any(|(t, lsn)| {
+            seg_min <= *lsn
+                && seg_max > *lsn
+                && (seg.legacy_crc_pending() || seg.zonemap.may_match_trace(t))
+        });
+        if !may_straddle {
+            continue;
+        }
+        let spans = seg.read_all_spans()?;
+        let mut any_drop = false;
+        for s in &spans {
+            if let Some(e_lsn) = waiting_erasure_effective_lsn(s, user_map, trace_map) {
+                if seg_max <= e_lsn {
+                    any_drop = true;
+                } else if seg_min <= e_lsn {
+                    return Err(mixed_waiting_erasure_err(rk, seg_min, seg_max));
+                }
+            }
+        }
+        if !any_drop {
+            clean_keys.insert(rk.to_string());
+        }
+    }
+    Ok(())
+}
+
+struct WaitingErasureFilterResult {
+    kept: Vec<Span>,
+    dropped: usize,
+    dropped_ids: Vec<([u8; 24], u64)>,
+}
+
+fn filter_segment_for_waiting_erasures(
+    seg: &ColumnarSegment,
+    remote_key: &str,
+    users: &[(String, u64)],
+    traces: &[(TraceId, u64)],
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+) -> Result<WaitingErasureFilterResult> {
+    let seg_min = seg.zonemap.min_lsn;
+    let seg_max = seg.zonemap.max_lsn;
+    let may_match = seg.legacy_crc_pending()
+        || users
+            .iter()
+            .any(|(u, lsn)| seg_min <= *lsn && SpanUserMatch::purge(u).may_match(seg))
+        || traces
+            .iter()
+            .any(|(t, lsn)| seg_min <= *lsn && seg.zonemap.may_match_trace(t));
+    if !may_match {
+        return Ok(WaitingErasureFilterResult {
+            kept: Vec::new(),
+            dropped: 0,
+            dropped_ids: Vec::new(),
+        });
+    }
+    let spans = seg.read_all_spans()?;
+    let mut kept = Vec::with_capacity(spans.len());
+    let mut dropped = 0usize;
+    let mut dropped_ids = Vec::new();
+    for s in spans {
+        if let Some(e_lsn) = waiting_erasure_effective_lsn(&s, user_map, trace_map) {
+            if seg_max <= e_lsn {
+                let mut packed = [0u8; 24];
+                packed[..16].copy_from_slice(&s.trace_id.0);
+                packed[16..24].copy_from_slice(&s.span_id.0);
+                dropped_ids.push((packed, e_lsn));
+                dropped += 1;
+                continue;
+            } else if seg_min <= e_lsn {
+                return Err(mixed_waiting_erasure_err(remote_key, seg_min, seg_max));
+            }
+        }
+        kept.push(s);
+    }
+    Ok(WaitingErasureFilterResult {
+        kept,
+        dropped,
+        dropped_ids,
+    })
 }
 
 impl SegmentZoneMap {
@@ -2126,17 +2334,11 @@ impl std::fmt::Debug for ColumnarSegment {
 
 impl ColumnarSegment {
     fn new_drop_guard(path: &Path) -> Arc<SegmentDropGuard> {
-        let guard_key = segment_guard_key(path);
-        if let Some(ref key) = guard_key
-            && let Ok(mut reg) = active_segment_guards().lock()
-        {
-            *reg.entry(key.clone()).or_insert(0) += 1;
-        }
-        Arc::new(SegmentDropGuard {
-            path: path.to_path_buf(),
-            guard_key,
-            unlink_on_drop: AtomicBool::new(false),
-        })
+        Arc::new(SegmentDropGuard::acquire(path))
+    }
+
+    fn new_drop_guard_clearing_retired(path: &Path) -> Arc<SegmentDropGuard> {
+        Arc::new(SegmentDropGuard::acquire_clearing_retired(path))
     }
 
     pub(crate) fn non_lww_tdv_revision(&self) -> u64 {
@@ -2144,7 +2346,15 @@ impl ColumnarSegment {
     }
 
     pub(crate) fn mark_unlink_on_drop(&self) {
-        self.drop_guard.unlink_on_drop.store(true, Ordering::Release);
+        self.drop_guard.mark_retired();
+    }
+
+    pub(crate) fn has_remote_store(&self) -> bool {
+        self.remote_store.is_some()
+    }
+
+    pub(crate) fn remote_handle(&self) -> Option<(String, Arc<dyn ObjectStore>)> {
+        self.remote_key.clone().zip(self.remote_store.clone())
     }
 
     pub(crate) fn set_remote_fallback(&self, key: String, store: Arc<dyn ObjectStore>) {
@@ -3597,7 +3807,7 @@ impl ColumnarSegment {
             f.write_all(&file_buf)?;
             f.sync_data()?;
         }
-        let drop_guard = Self::new_drop_guard(&final_path);
+        let drop_guard = Self::new_drop_guard_clearing_retired(&final_path);
         remove_file_ignoring_not_found(&tdv_path_for_segment(&final_path))?;
         remove_file_ignoring_not_found(&staged_tdv_path_for_segment(&final_path))?;
         fs::rename(&tmp_path, &final_path)?;
@@ -3906,6 +4116,12 @@ impl ColumnarSegment {
         encryption_key: Option<[u8; 32]>,
     ) -> Result<Self> {
         Self::open_with_keyring(path, KeyRing::from_optional_key(encryption_key))
+    }
+
+    /// Return the byte offset and length of a named section in this segment's footer (tests only).
+    #[cfg(test)]
+    pub(crate) fn section_offset(&self, name: &str) -> Option<(u64, u32)> {
+        self.footer.section_offsets.get(name).copied()
     }
 
     /// Verify raw `.tseg` bytes in memory: magic, version, whole-file CRC32C, footer bounds,
@@ -4862,6 +5078,19 @@ impl ColumnarSegment {
 
     pub fn is_cold_remote(&self) -> bool {
         self.remote_key.is_some() && !self.path.exists()
+    }
+
+    /// Returns `true` when `other` matches this segment's ID, file length, row count,
+    /// start-time bounds, LSN bounds, and per-section CRC directory.
+    pub(crate) fn matches_remote_metadata(&self, other: &ColumnarSegment) -> bool {
+        self.zonemap.segment_id == other.zonemap.segment_id
+            && self.file_size_bytes == other.file_size_bytes
+            && self.zonemap.row_count == other.zonemap.row_count
+            && self.zonemap.min_start_ns == other.zonemap.min_start_ns
+            && self.zonemap.max_start_ns == other.zonemap.max_start_ns
+            && self.zonemap.min_lsn == other.zonemap.min_lsn
+            && self.zonemap.max_lsn == other.zonemap.max_lsn
+            && self.footer.section_crcs == other.footer.section_crcs
     }
 
     /// Verify the deferred whole-file CRC32C on legacy `.tseg` segments that predate per-section
@@ -6798,6 +7027,43 @@ impl ColumnarSegment {
         true
     }
 
+    /// Returns `true` when any shorter prefix of `key`, cut at `.` or `[`, is stored whole in
+    /// this segment — either as a dedicated attribute subcolumn (compared ASCII
+    /// case-insensitively) or potentially inside a non-empty overflow tail (counted as stored
+    /// whole whenever reading the tail would be required to know).
+    pub(crate) fn has_whole_attr_prefix(&self, key: &str) -> bool {
+        if self.zonemap.unique_attr_keys == 0 || key.starts_with(['.', '[']) {
+            return false;
+        }
+        let prefixes: Vec<&str> = key
+            .match_indices(['.', '['])
+            .map(|(idx, _)| &key[..idx])
+            .collect();
+        if prefixes.is_empty() {
+            return false;
+        }
+        if self.incomplete_attr_index() {
+            return true;
+        }
+        let matches_any = |col: &str| prefixes.iter().any(|p| col.eq_ignore_ascii_case(p));
+        if let Some(ref dir) = self.sa02_dir {
+            if dir.subcols.keys().any(|col| matches_any(col)) {
+                return true;
+            }
+            return dir.tail_section_len > 1
+                || dir.subcols.len() < self.zonemap.unique_attr_keys as usize
+                || self.zonemap.shredded_attr_keys < self.zonemap.unique_attr_keys;
+        }
+        let Some(cat) = self.cached_attribute_catalog() else {
+            return true;
+        };
+        if cat.keys().any(|col| matches_any(col)) {
+            return true;
+        }
+        cat.len() < self.zonemap.unique_attr_keys as usize
+            || self.zonemap.shredded_attr_keys < self.zonemap.unique_attr_keys
+    }
+
     pub fn has_row_groups(&self) -> bool {
         self.footer.section_offsets.contains_key("rg_dir")
     }
@@ -6897,12 +7163,28 @@ impl ColumnarSegment {
     #[inline]
     fn visit_span_rows(
         raw: &[u8],
-        mut pos: usize,
+        pos: usize,
         count: usize,
         base_row: usize,
         dv: Option<&DeletionVector>,
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        let _ = Self::visit_span_rows_until(raw, pos, count, base_row, dv, |row_idx, row| {
+            visit(row_idx, row)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_span_rows_until(
+        raw: &[u8],
+        mut pos: usize,
+        count: usize,
+        base_row: usize,
+        dv: Option<&DeletionVector>,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<std::ops::ControlFlow<()>> {
         for row_offset in 0..count {
             let slen = varint::decode_u64(raw, &mut pos)? as usize;
             let row_end = pos
@@ -6916,12 +7198,12 @@ impl ColumnarSegment {
                 (Some(d), Ok(r)) => d.contains(r),
                 _ => false,
             };
-            if !deleted {
-                visit(global_row, &raw[pos..row_end])?;
+            if !deleted && visit(global_row, &raw[pos..row_end])?.is_break() {
+                return Ok(std::ops::ControlFlow::Break(()));
             }
             pos = row_end;
         }
-        Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
     }
 
     /// DELETE needs both physical row numbers for the local deletion vector
@@ -6930,11 +7212,24 @@ impl ColumnarSegment {
         &self,
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut block = |section: &str, base| {
+        let _ = self.visit_live_span_bytes_until(|row_idx, row| {
+            visit(row_idx, row)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(())
+    }
+
+    /// Like [`Self::visit_live_span_bytes`], stopping cleanly without reading further row groups
+    /// when `visit` returns `ControlFlow::Break(())`.
+    pub(crate) fn visit_live_span_bytes_until(
+        &self,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<std::ops::ControlFlow<()>> {
+        let mut block = |section: &str, base| -> Result<std::ops::ControlFlow<()>> {
             let raw = decompress_section(&self.read_section_cow(section)?)?;
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
-            Self::visit_span_rows(
+            Self::visit_span_rows_until(
                 &raw,
                 pos,
                 count,
@@ -6947,9 +7242,11 @@ impl ColumnarSegment {
             return block("rows", 0);
         }
         for rg in self.read_row_group_dir()? {
-            block(&format!("rg_{}", rg.rg_idx), rg.start_row as usize)?;
+            if block(&format!("rg_{}", rg.rg_idx), rg.start_row as usize)?.is_break() {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
         }
-        Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
     }
 
     /// Stateless query scan. Account the compressed section and declared raw
@@ -7915,23 +8212,68 @@ pub(crate) enum SwapRemoteSegmentsOutcome {
 }
 
 const LWW_TOMBSTONE_LOOKUP_BATCH: usize = 8_192;
+const LWW_TOMBSTONE_LOG_SAMPLE_LIMIT: usize = 32;
 
-/// How full compaction handles live rows that match an active LWW delete mark.
+/// How segment compaction handles live rows that match an active LWW delete mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LwwTombstoneMergePolicy {
-    /// Standalone node without an attached WAN mesh: drop live rows at or below an active mark
-    /// and record their superseded payload references for reclamation.
+    /// Full merge on a standalone node without a WAN region: drop live rows at or below an active
+    /// mark (excluding zero `span_id`), record their superseded payload references for
+    /// reclamation, and apply marks below a higher live partial version as backfill barriers.
     DropMatched,
-    /// WAN replication mesh attached: keep matching live rows on disk and leave read-time LWW
-    /// dedup enabled whenever any live row matches an active mark (or a mark lookup fails).
+    /// Full merge on a WAN-replicated region store: keep matching live rows (`best_ver <= tv`) on
+    /// disk, leave read-time LWW dedup enabled, and apply marks below a higher live partial
+    /// version as backfill barriers.
     KeepMatchedAndLeaveUnreconciled,
+    /// Full merge on a Multi-Raft shard at apply level >= `LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`:
+    /// keep matched live rows (`best_ver <= tv`) on disk so replicated `DELETE` statements
+    /// evaluate identical stored rows across replicas, leave read-time LWW dedup enabled, log
+    /// affected `(trace_id, span_id)` pairs, and apply marks below a higher live partial version
+    /// as backfill barriers.
+    KeepAndPreserveDedup,
+    /// Partial merge (leaves files out) on a standalone node or a Multi-Raft shard at or above
+    /// `LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP` while `lww_read_dedup_needed` is on: never drop
+    /// rows and never clear dedup; only look up marks for open partial winners that have older
+    /// rows below them, pushing the mark as a backfill barrier when `tv < best_ver`.
+    PartialBackfillBarrierOnly,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct LwwTombstonePassState {
-    lookup_failed: bool,
-    kept_marked_rows: bool,
-    dropped_by_mark: usize,
+pub(crate) struct TenantPartitionedCompactionOutput {
+    pub report: HotCompactionReport,
+    pub superseded_refs: Vec<crate::model::ids::Hash256>,
+    pub kept_lww_tombstone_rows: bool,
+    pub lww_tombstone_lookup_failed: bool,
+}
+
+pub(crate) fn log_kept_lww_tombstone_rows(
+    caller: &str,
+    total_kept: usize,
+    sample_ids: &[String],
+) {
+    if total_kept == 0 {
+        return;
+    }
+    let extra = total_kept.saturating_sub(sample_ids.len());
+    if extra > 0 {
+        eprintln!(
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled (sample: [{}], +{extra} more); run DELETE FROM spans WHERE trace_id = '...' AND span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            sample_ids.join(", ")
+        );
+    } else {
+        eprintln!(
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled ({}); run DELETE FROM spans WHERE trace_id = '...' AND span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            sample_ids.join(", ")
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LwwTombstonePassState {
+    pub(crate) lookup_failed: bool,
+    pub(crate) kept_marked_rows: bool,
+    pub(crate) dropped_by_mark: usize,
+    pub(crate) kept_late_count: usize,
+    pub(crate) kept_late_sample: Vec<String>,
 }
 
 /// Reconcile live non-zero `span_id` rows against active LWW delete marks in sorted batches of
@@ -7941,9 +8283,9 @@ struct LwwTombstonePassState {
 /// lookup batch reads contiguous blocks of any on-disk `.rrun` mark files.
 ///
 /// On the first lookup error in the pass, logs a warning once, sets `state.lookup_failed`, and
-/// skips further mark lookups so remaining rows stay on disk and read-time LWW dedup stays on.
+/// stops so the caller publishes nothing and leaves span files unchanged and read-time dedup on.
 #[allow(clippy::too_many_arguments)]
-fn reconcile_lww_tombstone_marks<T>(
+pub(crate) fn reconcile_lww_tombstone_marks<T>(
     rows: &mut [(SpanLwwKey, T)],
     pass_name: &str,
     merger_ref: impl Fn(&T) -> &SpanLwwMerger,
@@ -7958,10 +8300,24 @@ fn reconcile_lww_tombstone_marks<T>(
     if state.lookup_failed || tombs.is_empty() {
         return Ok(());
     }
+    let partial_barrier_only = matches!(
+        policy,
+        LwwTombstoneMergePolicy::PartialBackfillBarrierOnly
+    );
     let mut live_indices: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, (k, item))| !k.span_id.is_zero() && !merger_ref(item).best_deleted())
+        .filter(|(_, (k, item))| {
+            if k.span_id.is_zero() {
+                return false;
+            }
+            let merger = merger_ref(item);
+            if partial_barrier_only {
+                merger.needs_older_backfill() && merger.has_older()
+            } else {
+                !merger.best_deleted()
+            }
+        })
         .map(|(idx, _)| idx)
         .collect();
     if live_indices.is_empty() {
@@ -7974,7 +8330,7 @@ fn reconcile_lww_tombstone_marks<T>(
             Ok(resolved) => resolved,
             Err(e) => {
                 eprintln!(
-                    "[WARN] compaction ({pass_name}): LWW delete mark lookup failed; keeping rows and leaving read-time LWW dedup enabled: {e}"
+                    "[WARN] compaction ({pass_name}): LWW delete mark lookup failed; publishing nothing and leaving read-time LWW dedup enabled: {e}"
                 );
                 state.lookup_failed = true;
                 return Ok(());
@@ -8002,7 +8358,43 @@ fn reconcile_lww_tombstone_marks<T>(
                     LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled => {
                         if merger.best_ver() <= tv {
                             state.kept_marked_rows = true;
-                        } else if merger.needs_older_backfill() {
+                        } else if merger.needs_older_backfill() && merger.has_older() {
+                            merger.push_tracking_refs(
+                                tv,
+                                true,
+                                u128::MAX,
+                                Span::default(),
+                                superseded_refs,
+                            );
+                        }
+                    }
+                    LwwTombstoneMergePolicy::KeepAndPreserveDedup => {
+                        if merger.best_ver() <= tv {
+                            state.kept_marked_rows = true;
+                            state.kept_late_count = state.kept_late_count.saturating_add(1);
+                            if state.kept_late_sample.len() < LWW_TOMBSTONE_LOG_SAMPLE_LIMIT {
+                                let best = merger.best_span();
+                                state.kept_late_sample.push(format!(
+                                    "trace_id={}, span_id={}",
+                                    best.display_trace_id(),
+                                    best.display_span_id(),
+                                ));
+                            }
+                        } else if merger.needs_older_backfill() && merger.has_older() {
+                            merger.push_tracking_refs(
+                                tv,
+                                true,
+                                u128::MAX,
+                                Span::default(),
+                                superseded_refs,
+                            );
+                        }
+                    }
+                    LwwTombstoneMergePolicy::PartialBackfillBarrierOnly => {
+                        if merger.best_ver() > tv
+                            && merger.needs_older_backfill()
+                            && merger.has_older()
+                        {
                             merger.push_tracking_refs(
                                 tv,
                                 true,
@@ -8033,11 +8425,65 @@ pub struct HotCompactionReport {
     pub fully_reconciled: bool,
 }
 
+/// Enrich `DbError::NotFound` when opening a remote segment listed in an object-store manifest
+/// with the missing object key, manifest prefix, and recovery documentation anchor while
+/// preserving `DbError::NotFound`.
+pub(crate) fn enrich_missing_manifest_segment_err(
+    err: DbError,
+    object_key: &str,
+    prefix: &str,
+) -> DbError {
+    match err {
+        DbError::NotFound(msg) => {
+            let clean_prefix = prefix.trim_matches('/');
+            let clean_prefix = if clean_prefix.is_empty() {
+                "trajectdb"
+            } else {
+                clean_prefix
+            };
+            DbError::NotFound(format!(
+                "missing remote segment '{object_key}' listed in manifest for prefix '{clean_prefix}' ({msg}); see docs/operations/troubleshooting.md#missing-manifest-segment"
+            ))
+        }
+        other => other,
+    }
+}
+
+/// `(remote_key, remote_store)` handle for a segment backed by an object store.
+pub type RemoteSegmentHandle = (String, Arc<dyn ObjectStore>);
+
+/// Replaced or removed segment identity returned by [`ColumnarStore::purge_mounted_segments_for_retention`].
+pub(crate) struct PurgedSegmentPair {
+    pub(crate) old_segment_id: u64,
+    pub(crate) old_path: PathBuf,
+    pub(crate) new_segment: Option<Arc<ColumnarSegment>>,
+}
+
+/// Output of [`ColumnarStore::purge_mounted_segments_for_retention`]: rewrite counts, retired/new
+/// segment pairs, and retired remote object handles to delete outside locks.
+pub(crate) struct MountedPurgeOutcome {
+    pub(crate) rewritten: usize,
+    pub(crate) removed_rows: usize,
+    pub(crate) pairs: Vec<PurgedSegmentPair>,
+    pub(crate) old_remotes: Vec<RemoteSegmentHandle>,
+    pub(crate) committed_manifest: Option<Box<crate::storage::compactor::ObjectStoreManifest>>,
+}
+
+/// Typed outcome of [`ColumnarStore::purge_mounted_segments_for_retention`].
+pub(crate) enum RetentionPurgeOutcome {
+    /// Segment replacements and any shared-manifest update committed cleanly.
+    Committed(MountedPurgeOutcome),
+    /// A target remote segment was no longer listed on the latest shared manifest; local staging
+    /// files and any replacement objects uploaded by this attempt were cleaned up and nothing was
+    /// committed.
+    ListChanged,
+}
+
 /// Output of [`ColumnarStore::replace_segment`]: the newly committed segment and any
 /// `(remote_key, remote_store)` handle read from the replaced segment prior to the swap.
 pub struct ReplacedSegment {
     pub segment: Arc<ColumnarSegment>,
-    pub old_remote: Option<(String, Arc<dyn ObjectStore>)>,
+    pub old_remote: Option<RemoteSegmentHandle>,
 }
 
 /// Manages active local & cold ObjectStore `.tseg` files via an atomic `MANIFEST`,
@@ -8059,6 +8505,11 @@ pub struct ColumnarStore {
     remote_manifest_writer_id: Option<String>,
     /// Cold segments recorded in MANIFEST before a cold `ObjectStore` is attached.
     pending_cold: Vec<(String, String, u64)>,
+    /// Cold segment entries under the primary prefix held back during
+    /// `reconcile_primary_references` while a waiting erasure runs; still emitted by
+    /// `write_manifest_refs` until `apply_waiting_erasures` finishes so an interrupted startup
+    /// keeps a cold reference and preserves the deferred erasure ledger.
+    waiting_erasure_refs: Vec<(String, String, u64)>,
     /// Durably persisted GDPR purge targets `(target, purge_lsn)` captured during crash recovery
     /// while cold segments were detached; automatically executed against newly mounted cold
     /// segments inside `attach_cold_store` without wiping newer post-purge hot segments!
@@ -8154,6 +8605,7 @@ impl ColumnarStore {
             max_mmap_segments,
             max_cached_zonemaps,
             false,
+            false,
         )
     }
 
@@ -8163,6 +8615,7 @@ impl ColumnarStore {
         max_mmap_segments: usize,
         max_cached_zonemaps: usize,
         read_only: bool,
+        skip_deferred_gdpr_recovery: bool,
     ) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -8310,6 +8763,9 @@ impl ColumnarStore {
                 max_mmap_segments > 0 && idx.saturating_add(max_mmap_segments) >= total_local;
             let seg =
                 ColumnarSegment::open_footer_only_with_options(&p, key_ring.clone(), allow_mmap)?;
+            if !read_only {
+                seg.drop_guard.clear_retired();
+            }
             next_segment_id = next_segment_id.max(seg.zonemap.segment_id + 1);
             flushed_lsn = flushed_lsn.max(seg.zonemap.max_lsn);
             if let Some(ref cat) = lazy_catalog
@@ -8361,6 +8817,7 @@ impl ColumnarStore {
             remote_manifest_prefix: None,
             remote_manifest_writer_id: None,
             pending_cold,
+            waiting_erasure_refs: Vec::new(),
             pending_cold_purge_users,
             pending_cold_purge_traces,
             tape_purges,
@@ -8387,7 +8844,10 @@ impl ColumnarStore {
         // Crash recovery: if a previous attach committed `MANIFEST` clearing `pending_cold` and
         // crashed before removing the deferred GDPR purge ledger, ensure eligible mounted segments
         // (`is_cold_remote() || min_lsn <= purge_lsn`) are clean and finalize clearing the ledger.
-        if store.pending_cold.is_empty() && store.has_deferred_gdpr_purges() {
+        if !skip_deferred_gdpr_recovery
+            && store.pending_cold.is_empty()
+            && store.has_deferred_gdpr_purges()
+        {
             let users = store.pending_cold_purge_users.clone();
             let traces = store.pending_cold_purge_traces.clone();
             let user_map = deferred_user_map(&users);
@@ -8568,6 +9028,11 @@ impl ColumnarStore {
     /// Return the active columnar compression profile for this store.
     pub fn compression_profile(&self) -> CompressionProfile {
         self.compression_profile
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_segment_id(&mut self, id: u64) {
+        self.next_segment_id = id;
     }
 
     /// Builder method configuring `max_mmap_segments` (immediately unmaps oldest excess segments).
@@ -9192,27 +9657,156 @@ impl ColumnarStore {
         self.segments.clone()
     }
 
-    /// Remove stale cache references only when a current, same-owner manifest
-    /// supersedes them. Keep independent cold tiers and pending purge work intact.
+    /// Clear all pending deferred GDPR purges and remove `deferred_gdpr_purges.ledger`.
+    pub(crate) fn clear_deferred_gdpr_purges(&mut self) -> Result<()> {
+        self.pending_cold_purge_users.clear();
+        self.pending_cold_purge_traces.clear();
+        self.persist_deferred_gdpr_ledger()
+    }
+
+    /// Record a WAL-replayed user erasure in the in-memory waiting-erasure list so post-replay
+    /// `apply_waiting_erasures` cleans remote segments under `require_listed = true` and the
+    /// segment LSN position rule instead of running `purge_user_during_replay_with` on remote files.
+    pub(crate) fn note_waiting_user_erasure(&mut self, user_id: &str, purge_lsn: u64) {
+        if !user_id.is_empty() {
+            upsert_deferred_user(&mut self.pending_cold_purge_users, user_id, purge_lsn);
+        }
+    }
+
+    /// Record a WAL-replayed trace erasure in the in-memory waiting-erasure list so post-replay
+    /// `apply_waiting_erasures` cleans remote segments under `require_listed = true` and the
+    /// segment LSN position rule.
+    pub(crate) fn note_waiting_trace_erasure(&mut self, trace_id: TraceId, purge_lsn: u64) {
+        upsert_deferred_trace(&mut self.pending_cold_purge_traces, trace_id, purge_lsn);
+    }
+
+    /// Purge only local hot segments (`remote_key.is_none()`) matching `target` at or before
+    /// `purge_lsn` during WAL replay while remote segments are deferred to `apply_waiting_erasures`.
+    pub(crate) fn purge_local_hot_user_for_waiting_replay(
+        &mut self,
+        target: SpanUserMatch<'_>,
+        purge_lsn: u64,
+        mut on_match: impl FnMut(&Span),
+    ) -> Result<(usize, usize)> {
+        self.purge_mounted_segments_matching(
+            |seg| seg.remote_key.is_none() && seg.zonemap.max_lsn <= purge_lsn && target.may_match(seg),
+            |_, s| {
+                let matched = target.matches(s);
+                if matched {
+                    on_match(s);
+                }
+                matched
+            },
+        )
+    }
+
+    /// Purge only local hot segments (`remote_key.is_none()`) matching `trace_id` at or before
+    /// `purge_lsn` during WAL replay while remote segments are deferred to `apply_waiting_erasures`.
+    pub(crate) fn purge_local_hot_trace_for_waiting_replay(
+        &mut self,
+        trace_id: TraceId,
+        purge_lsn: u64,
+    ) -> Result<(usize, usize)> {
+        self.purge_mounted_segments_matching(
+            |seg| {
+                seg.remote_key.is_none()
+                    && seg.zonemap.max_lsn <= purge_lsn
+                    && seg.zonemap.may_match_trace(&trace_id)
+            },
+            |_, s| s.trace_id == trace_id,
+        )
+    }
+
+    /// Remove stale cache references under the primary prefix when a same-owner
+    /// manifest supersedes them. Keep independent cold tiers intact.
+    ///
+    /// When a deferred erasure ledger is present, verifies first that no pending key outside
+    /// `prefix` belongs to another prefix with its own manifest list, refuses another owner,
+    /// and for the owning node moves all pending entries under `prefix` from `pending_cold` into
+    /// `waiting_erasure_refs` (returning `true` so post-mount `apply_waiting_erasures` cleans the
+    /// current list, removes retired objects, and clears `waiting_erasure_refs` in a final local
+    /// `MANIFEST` write before clearing the note).
     pub(crate) fn reconcile_primary_references(
         &mut self,
         store: Arc<dyn ObjectStore>,
         prefix: &str,
         node_id: &str,
         has_local_wal: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let has_note = self.has_deferred_gdpr_purges();
         let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix)
             .with_key_ring(self.key_ring.clone());
-        let Some(head) = catalog.load_latest()? else { return Ok(()) };
-        head.allow_watermark(prefix, Some(node_id), has_local_wal)?;
-        if head.storage_owner() != node_id || head.flushed_lsn < self.flushed_lsn {
-            return Ok(());
+        let namespace = format!("{}/segments/", catalog.prefix());
+
+        if has_note {
+            // First, before dropping anything: reject a pending key outside the configured prefix
+            // whose own prefix (the part before `/segments/`) has a manifest list of its own.
+            // Keys of a plain cold tier have no list there and stay as they are.
+            let mut checked_other_prefixes: HashSet<String> = HashSet::new();
+            for (_, key, _) in &self.pending_cold {
+                if key.starts_with(&namespace) {
+                    continue;
+                }
+                let Some(other_prefix) = key
+                    .rsplit_once("/segments/")
+                    .map(|(p, _)| p.trim_matches('/'))
+                    .filter(|p| !p.is_empty())
+                else {
+                    continue;
+                };
+                if !checked_other_prefixes.insert(other_prefix.to_string()) {
+                    continue;
+                }
+                let other_catalog =
+                    crate::storage::compactor::ManifestCatalog::new(store.clone(), other_prefix)
+                        .with_key_ring(self.key_ring.clone());
+                if other_catalog.load_latest()?.is_some() {
+                    return Err(wrong_primary_prefix_for_waiting_erasure_err(
+                        key,
+                        other_prefix,
+                    ));
+                }
+            }
         }
-        let namespace = format!("{}/segments/", prefix.trim_matches('/'));
-        let live: std::collections::HashSet<_> = head.all_segments(store.as_ref())?
-            .into_iter().map(|seg| seg.object_key).collect();
-        self.pending_cold.retain(|(_, key, _)| !key.starts_with(&namespace) || live.contains(key));
-        Ok(())
+
+        let Some(head) = catalog.load_latest()? else {
+            return Ok(false);
+        };
+        head.allow_watermark(prefix, Some(node_id), has_local_wal)?;
+        if head.storage_owner() != node_id {
+            if has_note {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot apply waiting erasures on object-store prefix '{}' owned by '{}' while starting as node '{}'; start the server once with --node-id '{}' (see docs/operations/troubleshooting.md#waiting-erasure-on-mount)",
+                    catalog.prefix(),
+                    head.storage_owner(),
+                    node_id,
+                    head.storage_owner()
+                )));
+            }
+            return Ok(false);
+        }
+
+        if has_note {
+            let pending = std::mem::take(&mut self.pending_cold);
+            self.waiting_erasure_refs.clear();
+            for entry in pending {
+                if entry.1.starts_with(&namespace) {
+                    self.waiting_erasure_refs.push(entry);
+                } else {
+                    self.pending_cold.push(entry);
+                }
+            }
+            return Ok(true);
+        }
+
+        let live: std::collections::HashSet<_> = head
+            .all_segments(store.as_ref())?
+            .into_iter()
+            .map(|seg| seg.object_key)
+            .collect();
+        self.pending_cold
+            .retain(|(_, key, _)| !key.starts_with(&namespace) || live.contains(key));
+        Ok(false)
     }
 
     /// Attach a remote `ObjectStore` (S3 / MinIO / LocalFS) so offloaded cold segments remain
@@ -9225,6 +9819,21 @@ impl ColumnarStore {
     /// - Keeps the durable deferred GDPR purge ledger intact until `self.pending_cold` is empty
     ///   and all pending segments have been cleanly processed.
     pub fn attach_cold_store(&mut self, store: Arc<dyn ObjectStore>) -> Result<usize> {
+        self.attach_cold_store_with_prefix(store, None, false)
+    }
+
+    /// Attach a remote `ObjectStore`, enriching missing-segment `NotFound` errors with manifest
+    /// recovery context for pending keys under `manifest_prefix` (or the already-attached
+    /// `remote_manifest_prefix`). When `note_waits` is `true`, still cleans any newly opened cold
+    /// segments (plain cold-tier files outside the primary prefix), skips purging already-mounted
+    /// segments, and keeps the deferred erasure ledger intact so post-mount
+    /// `apply_waiting_erasures` processes the mounted manifest list first.
+    pub(crate) fn attach_cold_store_with_prefix(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        manifest_prefix: Option<&str>,
+        note_waits: bool,
+    ) -> Result<usize> {
         self.cold_store = Some(store.clone());
         if let Some(ref mh) = self.merkle_handle
             && mh.has_remote_store()
@@ -9245,6 +9854,19 @@ impl ColumnarStore {
             }
         }
 
+        let effective_prefix: Option<String> = manifest_prefix
+            .or(self.remote_manifest_prefix.as_deref())
+            .map(|p| {
+                let clean = p.trim_matches('/');
+                if clean.is_empty() {
+                    "trajectdb".to_string()
+                } else {
+                    clean.to_string()
+                }
+            });
+        let prefix_namespace: Option<String> =
+            effective_prefix.as_deref().map(|p| format!("{p}/segments/"));
+
         let pending = std::mem::take(&mut self.pending_cold);
         let original_pending_snapshot = pending.clone();
         let mut opened_entries: Vec<((String, String, u64), ColumnarSegment)> = Vec::new();
@@ -9262,6 +9884,12 @@ impl ColumnarStore {
                 ) {
                     Ok(seg) => opened_entries.push((entry, seg)),
                     Err(e) => {
+                        let e = match (effective_prefix.as_deref(), prefix_namespace.as_deref()) {
+                            (Some(prefix), Some(ns)) if entry.1.starts_with(ns) => {
+                                enrich_missing_manifest_segment_err(e, &entry.1, prefix)
+                            }
+                            _ => e,
+                        };
                         remaining_pending.push(entry);
                         first_err = Some(e);
                     }
@@ -9278,6 +9906,8 @@ impl ColumnarStore {
             let store_ref = &store;
             let kr_ref = &self.key_ring;
             let pending_ref = &pending;
+            let prefix_ref = effective_prefix.as_deref();
+            let ns_ref = prefix_namespace.as_deref();
 
             std::thread::scope(|s| {
                 for _ in 0..workers {
@@ -9308,6 +9938,12 @@ impl ColumnarStore {
                                     }
                                 }
                                 Err(e) => {
+                                    let e = match (prefix_ref, ns_ref) {
+                                        (Some(prefix), Some(ns)) if rkey.starts_with(ns) => {
+                                            enrich_missing_manifest_segment_err(e, rkey, prefix)
+                                        }
+                                        _ => e,
+                                    };
                                     cancel_ref.store(true, Ordering::Release);
                                     if let Ok(mut eg) = err_ref.lock()
                                         && eg.is_none()
@@ -9356,7 +9992,7 @@ impl ColumnarStore {
             // (`is_cold_remote() || seg.zonemap.min_lsn <= purge_lsn`) BEFORE mounting new cold
             // segments so newly ingested post-purge local hot segments are NEVER wiped.
             // On failure, restore ALL pending entries untouched and return Err (zero exposure!).
-            if !self.segments.is_empty() {
+            if !note_waits && !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
                     |seg| {
                         if seg.legacy_crc_pending() {
@@ -9469,7 +10105,9 @@ impl ColumnarStore {
                         });
 
                     if let Some(prefix) = prefix_opt {
-                        use crate::storage::compactor::{ManifestCatalog, ManifestSegmentEntry};
+                        use crate::storage::compactor::{
+                            ManifestCatalog, ManifestSegmentEntry, ReplaceSegmentsCasOutcome,
+                        };
                         let catalog = ManifestCatalog::new(store.clone(), &prefix)
                             .with_key_ring(self.key_ring.clone());
                         let latest_opt = catalog.load_latest()?;
@@ -9539,22 +10177,45 @@ impl ColumnarStore {
                                     added_cat_inputs.push(segment_to_catalog_input(new_seg, &new_rkey));
                                     uploaded_meta = Some((new_rkey, tidx_rkey));
                                 }
-                                if let Err(e) = catalog.replace_segments_cas_with_catalog_v3(
+                                match catalog.replace_segments_cas_with_catalog_v3(
                                     self.remote_manifest_writer_id.as_deref(),
                                     std::slice::from_ref(&rkey),
                                     &added_entries,
                                     &added_cat_inputs,
                                     self.flushed_lsn.max(seg.zonemap.max_lsn),
                                     16,
+                                    true,
                                 ) {
-                                    for k in &uploaded_keys {
-                                        let _ = store.delete(k);
+                                    Ok(ReplaceSegmentsCasOutcome::Committed(_)) => {}
+                                    Ok(ReplaceSegmentsCasOutcome::ListChanged {
+                                        listed_add_keys,
+                                        write_sent: _,
+                                    }) => {
+                                        let keep_tidx: HashSet<String> = listed_add_keys
+                                            .iter()
+                                            .map(|k| tidx_key_for_segment_key(k))
+                                            .collect();
+                                        for k in &uploaded_keys {
+                                            if listed_add_keys.contains(k) || keep_tidx.contains(k) {
+                                                continue;
+                                            }
+                                            let _ = store.delete(k);
+                                        }
+                                        if let Some(ref p) = created_local {
+                                            let _ = fs::remove_file(p);
+                                            let _ = fs::remove_file(tidx_path_for_segment(p));
+                                        }
+                                        return Err(DbError::Storage(format!(
+                                            "object-store manifest changed while replacing segment '{rkey}' under prefix '{prefix}'; restart with --object-store-primary to load the latest manifest"
+                                        )));
                                     }
-                                    if let Some(ref p) = created_local {
-                                        let _ = fs::remove_file(p);
-                                        let _ = fs::remove_file(tidx_path_for_segment(p));
+                                    Err(e) => {
+                                        if let Some(ref p) = created_local {
+                                            let _ = fs::remove_file(p);
+                                            let _ = fs::remove_file(tidx_path_for_segment(p));
+                                        }
+                                        return Err(e);
                                     }
-                                    return Err(e);
                                 }
                                 if let (Some(seg_arc), Some((new_rkey, tidx_rkey))) =
                                     (replacement.as_mut(), uploaded_meta)
@@ -9577,6 +10238,14 @@ impl ColumnarStore {
                                     }
                                     temp_unlink = Some(local_p);
                                 }
+                            } else {
+                                if let Some(ref p) = created_local {
+                                    let _ = fs::remove_file(p);
+                                    let _ = fs::remove_file(tidx_path_for_segment(p));
+                                }
+                                return Err(wrong_primary_prefix_for_waiting_erasure_err(
+                                    &rkey, &prefix,
+                                ));
                             }
                         } else if self.remote_manifest_prefix.is_some() {
                             if let Some(ref p) = created_local {
@@ -9667,6 +10336,7 @@ impl ColumnarStore {
                 }
                 return Err(e);
             }
+            crate::fault_hooks::crash_point("attach_cold_after_manifest");
         }
 
         // Now atomically publish clean segments into `self.segments`!
@@ -9695,7 +10365,7 @@ impl ColumnarStore {
 
         // Clear the durable deferred GDPR purge ledger ONLY once ZERO pending cold segments remain
         // AND no error prevented processing any pending segment!
-        if has_deferred && self.pending_cold.is_empty() && first_err.is_none() {
+        if has_deferred && !note_waits && self.pending_cold.is_empty() && first_err.is_none() {
             self.pending_cold_purge_users.clear();
             self.pending_cold_purge_traces.clear();
             self.persist_deferred_gdpr_ledger()?;
@@ -9705,6 +10375,16 @@ impl ColumnarStore {
             return Err(e);
         }
         Ok(mounted)
+    }
+
+    /// Return `true` iff exactly one currently mounted segment carries `segment_id`.
+    pub fn segment_id_mounted_once(&self, segment_id: u64) -> bool {
+        self.segments
+            .iter()
+            .filter(|s| s.zonemap.segment_id == segment_id)
+            .take(2)
+            .count()
+            == 1
     }
 
     /// Transition a local hot segment to a queryable remote cold segment:
@@ -9848,6 +10528,7 @@ impl ColumnarStore {
             let dir_ref = &self.dir;
             let store_ref = &store;
             let kr_ref = &self.key_ring;
+            let prefix_ref = catalog.prefix();
             let to_fetch_ref = &to_fetch;
             let next_idx = AtomicUsize::new(0);
             let cancel = AtomicBool::new(false);
@@ -9890,6 +10571,11 @@ impl ColumnarStore {
                                     }
                                 }
                                 Err(e) => {
+                                    let e = enrich_missing_manifest_segment_err(
+                                        e,
+                                        &entry.object_key,
+                                        prefix_ref,
+                                    );
                                     cancel_ref.store(true, Ordering::Release);
                                     if let Ok(mut eg) = err_ref.lock()
                                         && eg.is_none()
@@ -10299,6 +10985,22 @@ impl ColumnarStore {
         max_lsn: u64,
     ) -> Result<()> {
         let remove_set: std::collections::HashSet<u64> = remove_ids.iter().copied().collect();
+        self.swap_segments_matching(
+            new_segs,
+            |seg| remove_set.contains(&seg.zonemap.segment_id),
+            max_lsn,
+        )
+    }
+
+    fn swap_segments_matching<F>(
+        &mut self,
+        new_segs: Vec<ColumnarSegment>,
+        should_remove: F,
+        max_lsn: u64,
+    ) -> Result<()>
+    where
+        F: Fn(&Arc<ColumnarSegment>) -> bool,
+    {
         let mut next_id = self.next_segment_id;
         for seg in &new_segs {
             next_id = next_id.max(seg.zonemap.segment_id + 1);
@@ -10310,7 +11012,7 @@ impl ColumnarStore {
         let mut staged_refs: Vec<&ColumnarSegment> =
             Vec::with_capacity(self.segments.len() + new_arcs.len());
         for seg in &self.segments {
-            if !remove_set.contains(&seg.zonemap.segment_id) {
+            if !should_remove(seg) {
                 staged_refs.push(seg.as_ref());
             }
         }
@@ -10353,14 +11055,23 @@ impl ColumnarStore {
         drop(staged_refs);
         let old_segs = std::mem::take(&mut self.segments);
         let mut final_segs = Vec::with_capacity(final_cap);
+        let mut removed_ids = Vec::new();
         for seg in old_segs {
-            if remove_set.contains(&seg.zonemap.segment_id) {
-                self.record_catalog_remove(seg.zonemap.segment_id);
+            if should_remove(&seg) {
+                removed_ids.push(seg.zonemap.segment_id);
                 if !seg.is_cold_remote() {
                     seg.mark_unlink_on_drop();
                 }
             } else {
                 final_segs.push(seg);
+            }
+        }
+        for removed_id in removed_ids {
+            if !final_segs
+                .iter()
+                .any(|kept| kept.zonemap.segment_id == removed_id)
+            {
+                self.record_catalog_remove(removed_id);
             }
         }
         for seg in &new_arcs {
@@ -10413,52 +11124,15 @@ impl ColumnarStore {
         )
     }
 
-    /// Write and append a single-segment replacement for `old_segment_id`, preserving its LSN range
-    /// and write-order origin ID, while leaving removal of `old_segment_id` to a caller that must
-    /// persist side metadata (such as `TierManager`) before retiring the replaced file.
-    pub(crate) fn flush_single_segment_replacement(
-        &mut self,
-        old_segment_id: u64,
-        spans: &[Span],
-        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
-    ) -> Result<&ColumnarSegment> {
-        let old_seg = self
-            .segments
-            .iter()
-            .find(|s| s.zonemap.segment_id == old_segment_id)
-            .cloned()
-            .ok_or_else(|| {
-                DbError::InvalidArgument(format!(
-                    "segment {old_segment_id} not found for replacement"
-                ))
-            })?;
-        let seg_id = self.next_segment_id;
-        let allow_mmap = self.prepare_mmap_slot();
-        let rh = merkle.map(|m| m.read_handle());
-        let max_lsn = old_seg.zonemap.max_lsn;
-        let seg = self.write_single_segment_replacement(
-            &old_seg,
-            seg_id,
-            spans,
-            self.key_ring.clone(),
-            rh.as_ref().or(self.merkle_handle.as_ref()),
-            allow_mmap,
-        )?;
-        self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
-        self.segments
-            .last()
-            .map(Arc::as_ref)
-            .ok_or_else(|| DbError::Storage("flushed replacement segment missing after commit".into()))
-    }
-
-    /// Atomically replace `old_segment_id` with a newly written segment containing `spans`
-    /// in a single `MANIFEST` commit.
+    /// Atomically replace the first mounted segment with `old_segment_id` with a newly written
+    /// segment containing `spans` in a single `MANIFEST` commit, preserving any other mounted
+    /// segment that shares the same numeric `segment_id`.
     ///
-    /// Writes the replacement `.tseg` unlisted, swaps `old_segment_id` -> new segment through
-    /// [`Self::swap_segments`], removes the unlisted replacement files if the `MANIFEST` swap
-    /// fails, and on success marks the replaced segment (including cold-remote segments) for
-    /// local unlink on drop while returning the new segment together with any
-    /// `(remote_key, remote_store)` handle read from the replaced segment before the swap.
+    /// Writes the replacement `.tseg` unlisted, swaps only the matched segment -> new segment via
+    /// [`Self::swap_segments_matching`], removes the unlisted replacement files via its drop guard
+    /// if the `MANIFEST` swap fails, and on success marks the replaced segment (including
+    /// cold-remote segments) for local unlink on drop while returning the new segment together
+    /// with any `(remote_key, remote_store)` handle read from the replaced segment before the swap.
     pub fn replace_segment(
         &mut self,
         old_segment_id: u64,
@@ -10475,15 +11149,46 @@ impl ColumnarStore {
                     "segment {old_segment_id} not found for replacement"
                 ))
             })?;
-        let old_remote = self.segments[old_pos]
-            .remote_key
-            .clone()
-            .zip(self.segments[old_pos].remote_store.clone());
+        self.replace_segment_at_pos(old_pos, spans, max_lsn, merkle)
+    }
+
+    /// Atomically replace the exact mounted segment matching `(old_segment_id, old_path)` in a
+    /// single `MANIFEST` commit, preserving any sibling segment sharing `old_segment_id`.
+    ///
+    /// Returns `Ok(None)` without error if the target `(old_segment_id, old_path)` is no longer
+    /// mounted (for example, already replaced or removed earlier in the same cycle).
+    pub fn replace_segment_by_path(
+        &mut self,
+        old_segment_id: u64,
+        old_path: &Path,
+        spans: &[Span],
+        max_lsn: u64,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<Option<ReplacedSegment>> {
+        let Some(old_pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == old_segment_id && s.path == old_path)
+        else {
+            return Ok(None);
+        };
+        self.replace_segment_at_pos(old_pos, spans, max_lsn, merkle)
+            .map(Some)
+    }
+
+    fn replace_segment_at_pos(
+        &mut self,
+        old_pos: usize,
+        spans: &[Span],
+        max_lsn: u64,
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<ReplacedSegment> {
+        let old_seg = Arc::clone(&self.segments[old_pos]);
+        let old_remote = old_seg.remote_handle();
 
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let old_seg = Arc::clone(&self.segments[old_pos]);
         let seg = self.write_single_segment_replacement(
             &old_seg,
             seg_id,
@@ -10494,24 +11199,27 @@ impl ColumnarStore {
         )?;
         let new_path = seg.path.clone();
         let commit_max_lsn = old_seg.zonemap.max_lsn.max(max_lsn);
-        if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], commit_max_lsn) {
-            let _ = fs::remove_file(&new_path);
-            let _ = fs::remove_file(tidx_path_for_segment(&new_path));
-            let _ = fs::remove_file(tdv_path_for_segment(&new_path));
-            let _ = fs::remove_file(staged_tdv_path_for_segment(&new_path));
+        let new_drop_guard = Arc::clone(&seg.drop_guard);
+        if let Err(e) =
+            self.swap_segments_matching(vec![seg], |s| Arc::ptr_eq(s, &old_seg), commit_max_lsn)
+        {
+            new_drop_guard.mark_retired();
+            drop(new_drop_guard);
             return Err(e);
         }
-        // `swap_segments` skips `mark_unlink_on_drop()` for cold-remote segments; retire any
-        // local sidecars (such as `.tdv`) on the replaced segment unconditionally once committed.
+        drop(new_drop_guard);
+        // `swap_segments_matching` skips `mark_unlink_on_drop()` for cold-remote segments; retire
+        // any local sidecars (such as `.tdv`) on the replaced segment unconditionally once
+        // committed.
         old_seg.mark_unlink_on_drop();
         drop(old_seg);
         let segment = self
             .segments
             .iter()
             .rev()
-            .find(|s| s.zonemap.segment_id == seg_id)
+            .find(|s| s.zonemap.segment_id == seg_id && s.path == new_path)
             .cloned()
-            .expect("swap_segments inserted the replacement segment");
+            .expect("swap_segments_matching inserted the replacement segment");
         Ok(ReplacedSegment {
             segment,
             old_remote,
@@ -10742,15 +11450,17 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
     ) -> Result<HotCompactionReport> {
+        let allow_empty_reconcile = self.write_order();
         Ok(self
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 target_rows,
                 watermark_barriers,
                 true,
+                allow_empty_reconcile,
                 None,
                 None,
             )?
-            .0)
+            .report)
     }
 
     pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers(
@@ -10758,16 +11468,18 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        allow_empty_reconcile: bool,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
             Option<&KeyRing>,
             LwwTombstoneMergePolicy,
         )>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<TenantPartitionedCompactionOutput> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
             lww_read_dedup_needed,
+            allow_empty_reconcile,
             None,
             lww_tombstones,
         )
@@ -10805,15 +11517,16 @@ impl ColumnarStore {
                 .iter()
                 .position(|s| s.zonemap.segment_id == seg_id)
             {
-                let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+                let out = self.compact_tenant_partitioned_hot_indices(
                     16_384,
                     vec![idx],
                     true,
+                    false,
                     shutdown_cancel,
                     None,
                 )?;
-                total_compacted += r.compacted;
-                all_superseded.extend(sup);
+                total_compacted += out.report.compacted;
+                all_superseded.extend(out.superseded_refs);
             }
         }
         Ok((total_compacted, all_superseded))
@@ -10824,13 +11537,14 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        allow_empty_reconcile: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
             Option<&KeyRing>,
             LwwTombstoneMergePolicy,
         )>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<TenantPartitionedCompactionOutput> {
         if self.stores_in_write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
                 "[trajectdb] compaction (compact_tenant_partitioned): merging waits until the cold store is attached ({} pending cold segment(s))",
@@ -10838,14 +11552,23 @@ impl ColumnarStore {
             );
             let (compacted, superseded) =
                 self.retire_fully_deleted_local_segments(|_| false, shutdown_cancel)?;
-            return Ok((
-                HotCompactionReport {
+            return Ok(TenantPartitionedCompactionOutput {
+                report: HotCompactionReport {
                     compacted,
                     fully_reconciled: false,
                 },
-                superseded,
-            ));
+                superseded_refs: superseded,
+                kept_lww_tombstone_rows: false,
+                lww_tombstone_lookup_failed: false,
+            });
         }
+        let partial_lww_tombstones = lww_tombstones.map(|(tombs, kr, _)| {
+            (
+                tombs,
+                kr,
+                LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+            )
+        });
         let covers_all = watermark_barriers.is_empty()
             && self.pending_cold.is_empty()
             && self.segments.iter().all(|s| !s.is_cold_remote());
@@ -10855,6 +11578,7 @@ impl ColumnarStore {
                     target_rows,
                     watermark_barriers,
                     shutdown_cancel,
+                    partial_lww_tombstones,
                 );
             }
             let hot_indices: Vec<usize> = self
@@ -10868,6 +11592,7 @@ impl ColumnarStore {
                 target_rows,
                 hot_indices,
                 false,
+                allow_empty_reconcile,
                 shutdown_cancel,
                 lww_tombstones,
             );
@@ -10908,6 +11633,7 @@ impl ColumnarStore {
         let force_retain = true;
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
+        let mut lookup_failed = false;
         for seg_ids in runs {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
@@ -10928,23 +11654,30 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+            let out = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 force_retain,
+                false,
                 shutdown_cancel,
-                None,
+                partial_lww_tombstones,
             )?;
-            total_compacted = total_compacted.saturating_add(r.compacted);
-            all_superseded.extend(sup);
+            if out.lww_tombstone_lookup_failed {
+                lookup_failed = true;
+                break;
+            }
+            total_compacted = total_compacted.saturating_add(out.report.compacted);
+            all_superseded.extend(out.superseded_refs);
         }
-        Ok((
-            HotCompactionReport {
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: total_compacted,
                 fully_reconciled: false,
             },
-            all_superseded,
-        ))
+            superseded_refs: all_superseded,
+            kept_lww_tombstone_rows: false,
+            lww_tombstone_lookup_failed: lookup_failed,
+        })
     }
 
     fn compact_tenant_partitioned_by_watermark_buckets(
@@ -10952,7 +11685,12 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
+    ) -> Result<TenantPartitionedCompactionOutput> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
             if s.is_cold_remote() {
@@ -10970,6 +11708,7 @@ impl ColumnarStore {
         let multi_bucket = by_bucket.len() > 1;
         let mut total_compacted = 0usize;
         let mut all_superseded = Vec::new();
+        let mut lookup_failed = false;
         for (_, seg_ids) in by_bucket {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
@@ -10990,23 +11729,30 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+            let out = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
+                false,
                 shutdown_cancel,
-                None,
+                lww_tombstones,
             )?;
-            total_compacted = total_compacted.saturating_add(r.compacted);
-            all_superseded.extend(sup);
+            if out.lww_tombstone_lookup_failed {
+                lookup_failed = true;
+                break;
+            }
+            total_compacted = total_compacted.saturating_add(out.report.compacted);
+            all_superseded.extend(out.superseded_refs);
         }
-        Ok((
-            HotCompactionReport {
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: total_compacted,
                 fully_reconciled: false,
             },
-            all_superseded,
-        ))
+            superseded_refs: all_superseded,
+            kept_lww_tombstone_rows: false,
+            lww_tombstone_lookup_failed: lookup_failed,
+        })
     }
 
     fn compact_tenant_partitioned_hot_indices(
@@ -11014,13 +11760,14 @@ impl ColumnarStore {
         target_rows: usize,
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
+        allow_empty_reconcile: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
         lww_tombstones: Option<(
             &crate::engine::LwwTombstoneSnapshot,
             Option<&KeyRing>,
             LwwTombstoneMergePolicy,
         )>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<TenantPartitionedCompactionOutput> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
@@ -11036,7 +11783,19 @@ impl ColumnarStore {
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
-            return Ok((HotCompactionReport::default(), Vec::new()));
+            let fully_reconciled = allow_empty_reconcile
+                && !force_retain_tombstones
+                && self.segments.is_empty()
+                && self.pending_cold.is_empty();
+            return Ok(TenantPartitionedCompactionOutput {
+                report: HotCompactionReport {
+                    compacted: 0,
+                    fully_reconciled,
+                },
+                superseded_refs: Vec::new(),
+                kept_lww_tombstone_rows: false,
+                lww_tombstone_lookup_failed: false,
+            });
         }
         let use_write_order = self.stores_in_write_order();
         if use_write_order {
@@ -11328,10 +12087,14 @@ impl ColumnarStore {
                     }
                 }
                 let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
-                if !retain_tombstones
-                    && let Some((tombs, tomb_kr, policy)) = lww_tombstones
+                if let Some((tombs, tomb_kr, policy)) = lww_tombstones
                     && !tombs.is_empty()
                 {
+                    let effective_policy = if retain_tombstones {
+                        LwwTombstoneMergePolicy::PartialBackfillBarrierOnly
+                    } else {
+                        policy
+                    };
                     let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> = merged.into_iter().collect();
                     reconcile_lww_tombstone_marks(
                         &mut rows,
@@ -11340,15 +12103,22 @@ impl ColumnarStore {
                         |m| m,
                         tombs,
                         tomb_kr,
-                        policy,
+                        effective_policy,
                         &mut superseded_refs,
                         &mut lww_tomb_state,
                         check_shutdown,
                     )?;
+                    if lww_tomb_state.lookup_failed {
+                        break;
+                    }
                     for (_, merger) in rows {
                         let (_, del, _, sp) =
                             merger.finalize_with_superseded_refs(&mut superseded_refs);
-                        if !del {
+                        if del {
+                            if retain_tombstones {
+                                spans.push(sp.compact_tombstone_copy());
+                            }
+                        } else {
                             spans.push(sp);
                         }
                     }
@@ -11498,11 +12268,28 @@ impl ColumnarStore {
         })();
 
         if let Err(e) = build_res {
+            drop(new_segs);
             for p in created_paths {
                 let _ = fs::remove_file(&p);
                 let _ = fs::remove_file(tidx_path_for_segment(&p));
             }
             return Err(e);
+        }
+        if lww_tomb_state.lookup_failed {
+            drop(new_segs);
+            for p in created_paths {
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(tidx_path_for_segment(&p));
+            }
+            return Ok(TenantPartitionedCompactionOutput {
+                report: HotCompactionReport {
+                    compacted: 0,
+                    fully_reconciled: false,
+                },
+                superseded_refs: Vec::new(),
+                kept_lww_tombstone_rows: false,
+                lww_tombstone_lookup_failed: true,
+            });
         }
 
         let mut staged_refs: Vec<&ColumnarSegment> = Vec::with_capacity(
@@ -11555,24 +12342,34 @@ impl ColumnarStore {
                 }
             }
         }
+        if lww_tomb_state.kept_late_count > 0 {
+            log_kept_lww_tombstone_rows(
+                "compact_tenant_partitioned",
+                lww_tomb_state.kept_late_count,
+                &lww_tomb_state.kept_late_sample,
+            );
+        }
         if lww_tomb_state.dropped_by_mark > 0 {
             eprintln!(
                 "[trajectdb] compaction (compact_tenant_partitioned): dropped {} span row(s) superseded by active LWW delete marks",
                 lww_tomb_state.dropped_by_mark
             );
         }
+        let kept_lww_tombstone_rows = lww_tomb_state.kept_marked_rows;
         let fully_reconciled = !retain_tombstones
             && self.pending_cold.is_empty()
             && !scope_split_across_groups
             && !lww_tomb_state.lookup_failed
-            && !lww_tomb_state.kept_marked_rows;
-        Ok((
-            HotCompactionReport {
+            && !kept_lww_tombstone_rows;
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: compacted_count,
                 fully_reconciled,
             },
             superseded_refs,
-        ))
+            kept_lww_tombstone_rows,
+            lww_tombstone_lookup_failed: false,
+        })
     }
 
     pub fn total_disk_bytes(&self) -> u64 {
@@ -11596,18 +12393,37 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
-    /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
-    /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
-    /// those delta masks onto newly built output segments instead of aborting.
-    pub(crate) fn soft_delete_lww_superseded_rows_in_segment(
+    /// Find the exact mounted segment matching `(segment_id, path)` and apply the specified row
+    /// indices to its `.tdv` sidecar.
+    pub fn soft_delete_rows_in_segment_by_path(
         &mut self,
         segment_id: u64,
+        path: &Path,
         rows: &[u32],
     ) -> Result<u64> {
         let Some(pos) = self
             .segments
             .iter()
-            .position(|s| s.zonemap.segment_id == segment_id)
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
+    }
+
+    /// Apply LWW-superseded row masks to the exact mounted segment matching `(segment_id, path)`
+    /// without bumping its non-LWW delete revision, so concurrent off-lock compactions can carry
+    /// forward those delta masks onto newly built output segments instead of aborting.
+    pub(crate) fn soft_delete_lww_superseded_rows_in_segment_by_path(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
         else {
             return Ok(0);
         };
@@ -11625,6 +12441,73 @@ impl ColumnarStore {
 
     pub fn has_pending_cold(&self) -> bool {
         !self.pending_cold.is_empty()
+    }
+
+    /// Returns `true` when any mounted cold-remote segment or detached `pending_cold` entry
+    /// carries `segment_id`.
+    pub(crate) fn has_bucket_segment_id(&self, segment_id: u64) -> bool {
+        self.segments
+            .iter()
+            .any(|s| s.zonemap.segment_id == segment_id && s.is_cold_remote())
+            || self.pending_cold.iter().any(|(fname, rkey, _)| {
+                infer_seg_id_from_path(Path::new(fname))
+                    .or_else(|| {
+                        Path::new(rkey)
+                            .file_name()
+                            .and_then(|n| infer_seg_id_from_path(Path::new(n)))
+                    })
+                    == Some(segment_id)
+            })
+    }
+
+    /// Checks whether `candidate` (opened from a tape archive) differs from any mounted
+    /// cold-remote segment or detached `pending_cold` entry carrying `segment_id`.
+    ///
+    /// Returns `Some(object_key)` naming the existing object-store file when a difference is found.
+    pub(crate) fn find_mismatched_bucket_object(
+        &self,
+        segment_id: u64,
+        candidate: &ColumnarSegment,
+        tier_record: Option<&crate::storage::tiering::SegmentTierRecord>,
+    ) -> Option<String> {
+        for seg in &self.segments {
+            if seg.zonemap.segment_id == segment_id
+                && seg.is_cold_remote()
+                && !seg.matches_remote_metadata(candidate)
+            {
+                let obj = seg
+                    .remote_key
+                    .clone()
+                    .unwrap_or_else(|| seg.path.to_string_lossy().into_owned());
+                return Some(obj);
+            }
+        }
+        for (fname, rkey, pending_size) in &self.pending_cold {
+            let pending_sid = infer_seg_id_from_path(Path::new(fname)).or_else(|| {
+                Path::new(rkey)
+                    .file_name()
+                    .and_then(|n| infer_seg_id_from_path(Path::new(n)))
+            });
+            if pending_sid != Some(segment_id) {
+                continue;
+            }
+            if candidate.zonemap.segment_id != segment_id
+                || candidate.file_size_bytes != *pending_size
+            {
+                return Some(rkey.clone());
+            }
+            if let Some(rec) = tier_record
+                && (rec.cold_key.as_deref() == Some(rkey.as_str())
+                    || rec.file_name == *fname
+                    || (rec.cold_key.is_none() && rec.file_name.is_empty()))
+                && (candidate.zonemap.row_count != rec.row_count
+                    || candidate.zonemap.min_start_ns != rec.min_start_ns
+                    || candidate.zonemap.max_start_ns != rec.max_start_ns)
+            {
+                return Some(rkey.clone());
+            }
+        }
+        None
     }
 
     /// open-time WAL replay of a delete must not skip a legacy segment on an unverified
@@ -11975,10 +12858,325 @@ impl ColumnarStore {
     pub(crate) fn purge_mounted_segments_with_progress<S>(
         &mut self,
         state: &mut S,
-        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
         before_commit: impl FnOnce(&mut S) -> Result<()>,
         remote_committed: &mut bool,
     ) -> Result<(usize, usize)> {
+        match self.purge_mounted_segments_inner(
+            state,
+            prepare,
+            before_commit,
+            remote_committed,
+            None,
+            None,
+            false,
+        )? {
+            RetentionPurgeOutcome::Committed(outcome) => {
+                Ok((outcome.rewritten, outcome.removed_rows))
+            }
+            RetentionPurgeOutcome::ListChanged => Err(DbError::Storage(
+                "unexpected manifest list change during non-retention purge".into(),
+            )),
+        }
+    }
+
+    /// Retention variant of [`Self::purge_mounted_segments_with_progress`]: also processes
+    /// manifest-backed segments that have a local copy on disk or zero live rows, unconditionally
+    /// schedules local unlink on drop for retired segments, returns replaced/removed file pairs
+    /// plus retired remote object handles for deferred deletion outside the DB write lock, sets
+    /// `remote_attempted` before calling the shared-manifest CAS commit, and appends any orphan
+    /// uploaded remote keys to `orphan_uploaded` for deletion after the caller drops its locks.
+    pub(crate) fn purge_mounted_segments_for_retention<S>(
+        &mut self,
+        state: &mut S,
+        prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        before_commit: impl FnOnce(&mut S) -> Result<()>,
+        remote_committed: &mut bool,
+        remote_attempted: &mut bool,
+        orphan_uploaded: &mut Vec<RemoteSegmentHandle>,
+    ) -> Result<RetentionPurgeOutcome> {
+        self.purge_mounted_segments_inner(
+            state,
+            prepare,
+            before_commit,
+            remote_committed,
+            Some(remote_attempted),
+            Some(orphan_uploaded),
+            true,
+        )
+    }
+
+    /// Apply all noted deferred GDPR erasures against mounted remote-backed segments on
+    /// `--object-store-primary` startup (after WAL replay).
+    ///
+    /// - Verifies pending legacy segment CRCs first and after each manifest remount.
+    /// - Selects segments strictly by `remote_key.is_some()` (never `is_cold_remote()`), leaving
+    ///   local hot segments untouched because local segments were cleaned when the note was saved.
+    /// - Applies the segment LSN position rule: `max_lsn <= erase_lsn` drops matching rows,
+    ///   `min_lsn > erase_lsn` keeps the segment untouched, and `min_lsn <= erase_lsn < max_lsn`
+    ///   with any matching row fails closed without modifying any segment.
+    /// - Under `prefix`: commits via `purge_mounted_segments_for_retention` in batches of at most
+    ///   64 changed files (remembering clean keys across rounds), switching to 1 file per call on
+    ///   `ListChanged` until a commit succeeds, and failing if the manifest owner or in-memory
+    ///   `flushed_lsn` changes or after 16 rounds without progress.
+    /// - Tracks the mounted manifest (adopting a `Committed` manifest only when its `parent_epoch`
+    ///   equals the tracked mounted epoch until the next `mount_latest_manifest`) so files
+    ///   published by another writer during startup stay visible to background refresh, while
+    ///   using the newest manifest for retired-object cleanup.
+    /// - Deletes returned old remote objects (`.tseg` + `.tidx`) after each `Committed` call,
+    ///   deletes any `waiting_erasure_refs` keys listed in `retired_segments` of the newest
+    ///   manifest, and clears `waiting_erasure_refs` with a final local `MANIFEST` write before
+    ///   returning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_waiting_erasures(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        node_id: &str,
+        has_local_wal: bool,
+        initial_manifest: Option<crate::storage::compactor::ObjectStoreManifest>,
+        mut on_before_commit: impl FnMut(&[([u8; 24], u64)]) -> Result<()>,
+    ) -> Result<Option<crate::storage::compactor::ObjectStoreManifest>> {
+        self.verify_pending_legacy_segments_before_replay()?;
+        let users = self.pending_cold_purge_users.clone();
+        let traces = self.pending_cold_purge_traces.clone();
+        if users.is_empty() && traces.is_empty() {
+            return Ok(initial_manifest);
+        }
+        let user_map = deferred_user_map(&users);
+        let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
+        let clean_prefix =
+            crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix)
+                .prefix()
+                .to_string();
+        let prefix_ns = format!("{clean_prefix}/segments/");
+        let expected_flushed_lsn = self.flushed_lsn;
+
+        let mut mounted_manifest = initial_manifest;
+        let mut newest_manifest = mounted_manifest.clone();
+        let mut mounted_diverged = false;
+        let mut clean_keys: HashSet<String> = HashSet::new();
+        let mut deleted_old_keys: HashSet<String> = HashSet::new();
+
+        // Check any straddling remote segment first so a mixed file refuses before any batch
+        // mutates the bucket, while recording clean straddling files so they are never read twice.
+        check_straddling_segments_for_waiting_erasures(
+            &self.segments,
+            &users,
+            &traces,
+            &user_map,
+            &trace_map,
+            &mut clean_keys,
+        )?;
+
+        const MAX_WAITING_ERASURE_BATCH: usize = 64;
+        const MAX_NO_PROGRESS_ROUNDS: usize = 16;
+        let mut batch_limit = MAX_WAITING_ERASURE_BATCH;
+        let mut rounds_without_progress = 0usize;
+
+        loop {
+            let has_unchecked_prefix = self.segments.iter().any(|seg| {
+                seg.remote_key
+                    .as_deref()
+                    .is_some_and(|rk| rk.starts_with(&prefix_ns) && !clean_keys.contains(rk))
+            });
+            if !has_unchecked_prefix {
+                break;
+            }
+
+            struct PrefixBatchState {
+                changed: usize,
+                dropped_ids: Vec<([u8; 24], u64)>,
+                newly_clean: Vec<String>,
+            }
+            let mut batch_state = PrefixBatchState {
+                changed: 0,
+                dropped_ids: Vec::new(),
+                newly_clean: Vec::new(),
+            };
+            let mut remote_committed = false;
+            let mut remote_attempted = false;
+            let mut orphan_uploaded: Vec<RemoteSegmentHandle> = Vec::new();
+            let outcome_res = self.purge_mounted_segments_for_retention(
+                &mut batch_state,
+                |st, seg| {
+                    let Some(rk) = seg.remote_key.as_deref() else {
+                        return Ok((Vec::new(), 0));
+                    };
+                    if !rk.starts_with(&prefix_ns) || clean_keys.contains(rk) {
+                        return Ok((Vec::new(), 0));
+                    }
+                    if st.changed >= batch_limit {
+                        return Ok((Vec::new(), 0));
+                    }
+                    let WaitingErasureFilterResult {
+                        kept,
+                        dropped,
+                        dropped_ids: seg_ids,
+                    } = filter_segment_for_waiting_erasures(
+                        seg,
+                        rk,
+                        &users,
+                        &traces,
+                        &user_map,
+                        &trace_map,
+                    )?;
+                    if dropped == 0 {
+                        st.newly_clean.push(rk.to_string());
+                        return Ok((Vec::new(), 0));
+                    }
+                    st.changed += 1;
+                    st.dropped_ids.extend(seg_ids);
+                    Ok((kept, dropped))
+                },
+                |st| {
+                    if !st.dropped_ids.is_empty() {
+                        on_before_commit(&st.dropped_ids)?;
+                    }
+                    Ok(())
+                },
+                &mut remote_committed,
+                &mut remote_attempted,
+                &mut orphan_uploaded,
+            );
+            for (rkey, s) in orphan_uploaded {
+                let _ = s.delete(&rkey);
+            }
+            let _ = remote_attempted;
+            let outcome = outcome_res?;
+
+            for rk in batch_state.newly_clean {
+                clean_keys.insert(rk);
+            }
+
+            match outcome {
+                RetentionPurgeOutcome::Committed(res) => {
+                    for (rkey, s) in res.old_remotes {
+                        let _ = s.delete(&rkey);
+                        let _ = s.delete(&tidx_key_for_segment_key(&rkey));
+                        deleted_old_keys.insert(rkey);
+                    }
+                    for pair in &res.pairs {
+                        if let Some(ref new_seg) = pair.new_segment
+                            && let Some(ref new_rk) = new_seg.remote_key
+                        {
+                            clean_keys.insert(new_rk.clone());
+                        }
+                    }
+                    if let Some(m) = res.committed_manifest {
+                        let committed = *m;
+                        if !mounted_diverged
+                            && mounted_manifest
+                                .as_ref()
+                                .is_some_and(|cur| committed.parent_epoch == cur.epoch)
+                        {
+                            mounted_manifest = Some(committed.clone());
+                        } else {
+                            mounted_diverged = true;
+                        }
+                        newest_manifest = Some(committed);
+                    }
+                    if res.rewritten > 0 {
+                        rounds_without_progress = 0;
+                        batch_limit = MAX_WAITING_ERASURE_BATCH;
+                    } else {
+                        break;
+                    }
+                }
+                RetentionPurgeOutcome::ListChanged => {
+                    rounds_without_progress += 1;
+                    if rounds_without_progress >= MAX_NO_PROGRESS_ROUNDS {
+                        return Err(DbError::Storage(format!(
+                            "waiting erasures exceeded {MAX_NO_PROGRESS_ROUNDS} manifest refresh rounds without progress under prefix '{clean_prefix}'"
+                        )));
+                    }
+                    let Some(new_manifest) = self.mount_latest_manifest(
+                        store.clone(),
+                        prefix,
+                        Some(node_id),
+                        has_local_wal,
+                    )? else {
+                        return Err(DbError::Storage(format!(
+                            "object-store manifest disappeared under prefix '{clean_prefix}' while applying waiting erasures"
+                        )));
+                    };
+                    if new_manifest.storage_owner() != node_id {
+                        return Err(DbError::InvalidArgument(format!(
+                            "object-store manifest owner changed under prefix '{clean_prefix}' while applying waiting erasures"
+                        )));
+                    }
+                    if self.flushed_lsn != expected_flushed_lsn {
+                        return Err(DbError::Storage(format!(
+                            "object-store manifest flushed_lsn changed from {expected_flushed_lsn} to {} under prefix '{clean_prefix}' while applying waiting erasures",
+                            self.flushed_lsn
+                        )));
+                    }
+                    mounted_manifest = Some(new_manifest.clone());
+                    newest_manifest = Some(new_manifest);
+                    mounted_diverged = false;
+                    self.verify_pending_legacy_segments_before_replay()?;
+                    check_straddling_segments_for_waiting_erasures(
+                        &self.segments,
+                        &users,
+                        &traces,
+                        &user_map,
+                        &trace_map,
+                        &mut clean_keys,
+                    )?;
+                    batch_limit = 1;
+                }
+            }
+        }
+
+        // Before the note is removed, delete the objects (with `.tidx`) of the keys that
+        // `reconcile_primary_references` held back and that `retired_segments` of the newest
+        // manifest names (without a compactor running, nothing else deletes them).
+        if let Some(ref manifest) = newest_manifest
+            && !self.waiting_erasure_refs.is_empty()
+        {
+            let retired_set: HashSet<&str> = manifest
+                .retired_segments
+                .iter()
+                .map(|r| r.object_key.as_str())
+                .collect();
+            let live_set: HashSet<&str> = self
+                .segments
+                .iter()
+                .filter_map(|s| s.remote_key.as_deref())
+                .collect();
+            for (_, key, _) in &self.waiting_erasure_refs {
+                if retired_set.contains(key.as_str())
+                    && !live_set.contains(key.as_str())
+                    && deleted_old_keys.insert(key.clone())
+                {
+                    let _ = store.delete(key);
+                    let _ = store.delete(&tidx_key_for_segment_key(key));
+                }
+            }
+        }
+
+        if !self.waiting_erasure_refs.is_empty() {
+            let saved_refs = std::mem::take(&mut self.waiting_erasure_refs);
+            if let Err(e) = self.commit_manifest() {
+                self.waiting_erasure_refs = saved_refs;
+                return Err(e);
+            }
+        }
+
+        Ok(mounted_manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn purge_mounted_segments_inner<S>(
+        &mut self,
+        state: &mut S,
+        mut prepare: impl FnMut(&mut S, &ColumnarSegment) -> Result<(Vec<Span>, usize)>,
+        before_commit: impl FnOnce(&mut S) -> Result<()>,
+        remote_committed: &mut bool,
+        mut remote_attempted: Option<&mut bool>,
+        mut deferred_orphan_uploads: Option<&mut Vec<RemoteSegmentHandle>>,
+        for_retention: bool,
+    ) -> Result<RetentionPurgeOutcome> {
         let mut replacements: HashMap<usize, Option<Arc<ColumnarSegment>>> = HashMap::new();
         let mut created_paths: Vec<PathBuf> = Vec::new();
         let mut old_remote_records: Vec<(usize, String, Arc<dyn ObjectStore>)> = Vec::new();
@@ -11994,7 +13192,7 @@ impl ColumnarStore {
                 }
                 rewritten += 1;
                 removed_rows += dropped;
-                if seg.is_cold_remote()
+                if (for_retention || seg.is_cold_remote())
                     && let (Some(rkey), Some(store)) = (&seg.remote_key, &seg.remote_store)
                 {
                     old_remote_records.push((idx, rkey.clone(), store.clone()));
@@ -12035,6 +13233,9 @@ impl ColumnarStore {
             // CAS-commit a new `ObjectStoreManifest` retiring `old_remote_records` FIRST!
             let mut local_temp_to_unlink: Vec<PathBuf> = Vec::new();
             let mut old_remote_to_delete: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
+            let mut committed_manifest_out: Option<
+                Box<crate::storage::compactor::ObjectStoreManifest>,
+            > = None;
 
             if !old_remote_records.is_empty() {
                 use crate::storage::compactor::{ManifestCatalog, ManifestSegmentEntry};
@@ -12064,7 +13265,15 @@ impl ColumnarStore {
                         .push((idx, rkey, store));
                 }
 
-                let remote_sync_res: Result<()> = (|| {
+                enum RemoteSyncOutcome {
+                    Proceed(Option<Box<crate::storage::compactor::ObjectStoreManifest>>),
+                    ListChanged,
+                }
+                let require_listed = for_retention && self.remote_manifest_prefix.is_some();
+                let remote_sync_res: Result<RemoteSyncOutcome> = (|| {
+                    let mut last_committed_manifest: Option<
+                        Box<crate::storage::compactor::ObjectStoreManifest>,
+                    > = None;
                     for (prefix, records) in by_prefix {
                         if prefix.is_empty() {
                             if self.remote_manifest_prefix.is_some() {
@@ -12099,14 +13308,23 @@ impl ColumnarStore {
                             .into_iter()
                             .map(|s| s.object_key)
                             .collect();
-                        let references_any = records
-                            .iter()
-                            .any(|(_, rkey, _)| active_remote_keys.contains(rkey));
-                        if !references_any && self.remote_manifest_prefix.is_none() {
-                            for (_, rkey, s) in records {
-                                old_remote_to_delete.push((rkey, s));
+                        if require_listed {
+                            if !records
+                                .iter()
+                                .all(|(_, rkey, _)| active_remote_keys.contains(rkey))
+                            {
+                                return Ok(RemoteSyncOutcome::ListChanged);
                             }
-                            continue;
+                        } else {
+                            let references_any = records
+                                .iter()
+                                .any(|(_, rkey, _)| active_remote_keys.contains(rkey));
+                            if !references_any && self.remote_manifest_prefix.is_none() {
+                                for (_, rkey, s) in records {
+                                    old_remote_to_delete.push((rkey, s));
+                                }
+                                continue;
+                            }
                         }
 
                         let mut remove_keys: Vec<String> = Vec::with_capacity(records.len());
@@ -12162,24 +13380,69 @@ impl ColumnarStore {
                         })();
                         if let Err(e) = upload_res {
                             for k in uploaded_keys_for_cleanup {
-                                let _ = store.delete(&k);
+                                if let Some(ref mut out) = deferred_orphan_uploads {
+                                    out.push((k, store.clone()));
+                                } else {
+                                    let _ = store.delete(&k);
+                                }
                             }
                             return Err(e);
                         }
 
                         // Atomically CAS-commit the new `ObjectStoreManifest` BEFORE touching local
                         // MANIFEST or deleting the purged old remote segment!
-                        catalog.replace_segments_cas_with_catalog_v3(
+                        crate::fault_hooks::crash_point(
+                            "purge_mounted_before_remote_manifest_commit",
+                        );
+                        let prev_attempted = remote_attempted.as_deref().copied().unwrap_or(false);
+                        if let Some(ref mut attempted) = remote_attempted {
+                            **attempted = true;
+                        }
+                        let cas_outcome = catalog.replace_segments_cas_with_catalog_v3(
                             self.remote_manifest_writer_id.as_deref(),
                             &remove_keys,
                             &added_entries,
                             &added_cat_inputs,
                             self.flushed_lsn,
                             16,
+                            require_listed,
                         )?;
+                        match cas_outcome {
+                            crate::storage::compactor::ReplaceSegmentsCasOutcome::Committed(m) => {
+                                last_committed_manifest = Some(m);
+                            }
+                            crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged {
+                                listed_add_keys,
+                                write_sent,
+                            } => {
+                                if !write_sent
+                                    && let Some(ref mut attempted) = remote_attempted
+                                {
+                                    **attempted = prev_attempted;
+                                }
+                                let keep_tidx: HashSet<String> = listed_add_keys
+                                    .iter()
+                                    .map(|k| tidx_key_for_segment_key(k))
+                                    .collect();
+                                for k in uploaded_keys_for_cleanup {
+                                    if listed_add_keys.contains(&k) || keep_tidx.contains(&k) {
+                                        continue;
+                                    }
+                                    if let Some(ref mut out) = deferred_orphan_uploads {
+                                        out.push((k, store.clone()));
+                                    } else {
+                                        let _ = store.delete(&k);
+                                    }
+                                }
+                                return Ok(RemoteSyncOutcome::ListChanged);
+                            }
+                        }
                         // The purged remote rows are gone from the active manifest now, even if
                         // a later prefix or the local MANIFEST commit fails.
                         *remote_committed = true;
+                        crate::fault_hooks::crash_point(
+                            "purge_mounted_after_remote_manifest_commit",
+                        );
 
                         // Transition each uploaded replacement segment to remote-backed so local
                         // MANIFEST records `cold_seg=...` and temp local `.tseg` is cleaned up!
@@ -12207,15 +13470,27 @@ impl ColumnarStore {
                             old_remote_to_delete.push((rkey, s));
                         }
                     }
-                    Ok(())
+                    Ok(RemoteSyncOutcome::Proceed(last_committed_manifest))
                 })();
 
-                if let Err(e) = remote_sync_res {
-                    for p in created_paths {
-                        let _ = fs::remove_file(&p);
-                        let _ = fs::remove_file(tidx_path_for_segment(&p));
+                match remote_sync_res {
+                    Ok(RemoteSyncOutcome::Proceed(m)) => {
+                        committed_manifest_out = m;
                     }
-                    return Err(e);
+                    Ok(RemoteSyncOutcome::ListChanged) => {
+                        for p in created_paths {
+                            let _ = fs::remove_file(&p);
+                            let _ = fs::remove_file(tidx_path_for_segment(&p));
+                        }
+                        return Ok(RetentionPurgeOutcome::ListChanged);
+                    }
+                    Err(e) => {
+                        for p in created_paths {
+                            let _ = fs::remove_file(&p);
+                            let _ = fs::remove_file(tidx_path_for_segment(&p));
+                        }
+                        return Err(e);
+                    }
                 }
             }
 
@@ -12241,23 +13516,66 @@ impl ColumnarStore {
             drop(staged_refs);
             let old_segs = std::mem::take(&mut self.segments);
             let mut final_segs = Vec::with_capacity(final_cap);
+            let mut removed_old_sids: HashSet<u64> = HashSet::with_capacity(replacements.len());
+            let mut newly_inserted_ids: HashSet<u64> = HashSet::new();
+            let mut pairs: Vec<PurgedSegmentPair> = Vec::with_capacity(replacements.len());
             for (idx, seg) in old_segs.into_iter().enumerate() {
                 match replacements.remove(&idx) {
                     None => final_segs.push(seg),
                     Some(Some(new_seg)) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
-                        self.record_catalog_insert(&new_seg.zonemap);
-                        if !seg.is_cold_remote() {
+                        let old_sid = seg.zonemap.segment_id;
+                        let old_path = seg.path.clone();
+                        removed_old_sids.insert(old_sid);
+                        if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
+                        if for_retention {
+                            pairs.push(PurgedSegmentPair {
+                                old_segment_id: old_sid,
+                                old_path,
+                                new_segment: Some(Arc::clone(&new_seg)),
+                            });
+                        }
+                        newly_inserted_ids.insert(new_seg.zonemap.segment_id);
                         final_segs.push(new_seg);
                     }
                     Some(None) => {
-                        self.record_catalog_remove(seg.zonemap.segment_id);
-                        if !seg.is_cold_remote() {
+                        let old_sid = seg.zonemap.segment_id;
+                        let old_path = seg.path.clone();
+                        removed_old_sids.insert(old_sid);
+                        if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
+                        if for_retention {
+                            pairs.push(PurgedSegmentPair {
+                                old_segment_id: old_sid,
+                                old_path,
+                                new_segment: None,
+                            });
+                        }
                     }
+                }
+            }
+            let surviving_ids: HashSet<u64> = final_segs
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            for &old_sid in &removed_old_sids {
+                if !surviving_ids.contains(&old_sid) {
+                    self.record_catalog_remove(old_sid);
+                } else {
+                    for s in &final_segs {
+                        if s.zonemap.segment_id == old_sid {
+                            self.record_catalog_insert(&s.zonemap);
+                        }
+                    }
+                }
+            }
+            for seg in &final_segs {
+                if newly_inserted_ids.contains(&seg.zonemap.segment_id)
+                    && !removed_old_sids.contains(&seg.zonemap.segment_id)
+                {
+                    self.record_catalog_insert(&seg.zonemap);
                 }
             }
             self.segments = final_segs;
@@ -12267,18 +13585,18 @@ impl ColumnarStore {
                 let _ = fs::remove_file(&local_p);
                 let _ = fs::remove_file(tidx_path_for_segment(&local_p));
             }
-            for (rkey, store) in old_remote_to_delete {
-                let _ = store.delete(&rkey);
-                let _ = store.delete(&tidx_key_for_segment_key(&rkey));
-            }
+            let returned_old_remotes = if for_retention {
+                old_remote_to_delete
+            } else {
+                for (rkey, store) in old_remote_to_delete {
+                    let _ = store.delete(&rkey);
+                    let _ = store.delete(&tidx_key_for_segment_key(&rkey));
+                }
+                Vec::new()
+            };
             if let Some(ref cat) = self.lazy_catalog {
-                let live_ids: HashSet<u64> = self
-                    .segments
-                    .iter()
-                    .map(|s| s.zonemap.segment_id)
-                    .collect();
                 let compact_res = if self.pending_cold.is_empty() {
-                    cat.retain_segments(&live_ids)
+                    cat.retain_segments(&surviving_ids)
                 } else {
                     cat.compact_if_dead()
                 };
@@ -12297,8 +13615,21 @@ impl ColumnarStore {
             } else if self.key_ring.is_some() {
                 let _ = fs::remove_file(self.dir.join("catalog.zidx"));
             }
+            return Ok(RetentionPurgeOutcome::Committed(MountedPurgeOutcome {
+                rewritten,
+                removed_rows,
+                pairs,
+                old_remotes: returned_old_remotes,
+                committed_manifest: committed_manifest_out,
+            }));
         }
-        Ok((rewritten, removed_rows))
+        Ok(RetentionPurgeOutcome::Committed(MountedPurgeOutcome {
+            rewritten,
+            removed_rows,
+            pairs: Vec::new(),
+            old_remotes: Vec::new(),
+            committed_manifest: None,
+        }))
     }
 
     /// Remove an offloaded/expired segment from the active manifest and delete its local hot copy
@@ -12353,6 +13684,85 @@ impl ColumnarStore {
         } else {
             Ok(false)
         }
+    }
+
+    /// Remove the first mounted segment matching `segment_id` from the active manifest and
+    /// schedule local unlink on drop, returning its path and any remote `(key, store)` handle so
+    /// callers can delete remote objects after releasing the DB write lock.
+    pub fn remove_segment_by_id_returning_remote(
+        &mut self,
+        segment_id: u64,
+    ) -> Result<(Option<PathBuf>, Option<RemoteSegmentHandle>)> {
+        let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok((None, None));
+        };
+        let (removed_path, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((Some(removed_path), remote_del))
+    }
+
+    /// Remove the exact mounted segment matching `(segment_id, path)` from the active manifest and
+    /// schedule local unlink on drop, returning any remote `(key, store)` handle so callers can
+    /// delete remote objects after releasing the DB write lock.
+    pub fn remove_segment_by_id_and_path_returning_remote(
+        &mut self,
+        segment_id: u64,
+        path: &Path,
+    ) -> Result<(bool, Option<RemoteSegmentHandle>)> {
+        let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id && s.path == path)
+        else {
+            return Ok((false, None));
+        };
+        let (_, remote_del) = self.remove_segment_at_pos_returning_remote(idx)?;
+        Ok((true, remote_del))
+    }
+
+    fn remove_segment_at_pos_returning_remote(
+        &mut self,
+        idx: usize,
+    ) -> Result<(PathBuf, Option<RemoteSegmentHandle>)> {
+        let segment_id = self.segments[idx].zonemap.segment_id;
+        let staged_refs: Vec<&ColumnarSegment> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != idx)
+            .map(|(_, s)| s.as_ref())
+            .collect();
+        self.commit_manifest_refs(&staged_refs, self.next_segment_id)?;
+        let seg = self.segments.remove(idx);
+        let removed_path = seg.path.clone();
+        if !self
+            .segments
+            .iter()
+            .any(|kept| kept.zonemap.segment_id == seg.zonemap.segment_id)
+        {
+            self.record_catalog_remove(seg.zonemap.segment_id);
+        }
+        let remote_del = seg.remote_handle();
+        seg.mark_unlink_on_drop();
+        drop(seg);
+        if let Some(ref cat) = self.lazy_catalog {
+            match cat.compact_if_dead() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cat.sync();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[WARN] catalog.zidx compaction failed after removing segment {segment_id}: {e}"
+                    );
+                    let _ = cat.sync();
+                }
+            }
+        }
+        Ok((removed_path, remote_del))
     }
 
     /// Ensure future local segment flushes allocate IDs strictly greater than `sid`
@@ -12535,8 +13945,28 @@ impl ColumnarStore {
         SwapRemoteSegmentsOutcome::Swapped { mounted_new }
     }
 
+    /// Remove stale `.tdv` and `.tdv.staged` sidecars beside `path` when `path` is not already
+    /// mounted or pending-cold in this store.
+    pub(crate) fn remove_stale_tdv_sidecars(&self, path: &Path) -> Result<()> {
+        let is_known_file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|fname| {
+                self.segments
+                    .iter()
+                    .any(|s| s.path.file_name().and_then(|n| n.to_str()) == Some(fname))
+                    || self.pending_cold.iter().any(|(f, _, _)| f == fname)
+            });
+        if !is_known_file {
+            remove_file_ignoring_not_found(&tdv_path_for_segment(path))?;
+            remove_file_ignoring_not_found(&staged_tdv_path_for_segment(path))?;
+        }
+        Ok(())
+    }
+
     /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
     pub fn register_restored_segment(&mut self, path: &Path) -> Result<u64> {
+        self.remove_stale_tdv_sidecars(path)?;
         let allow_mmap = self.prepare_mmap_slot();
         let mut seg = ColumnarSegment::open_footer_only_with_options(
             path,
@@ -12559,6 +13989,7 @@ impl ColumnarStore {
             let mut proposed: Vec<_> = self.segments.iter().map(Arc::as_ref).collect();
             proposed[pos] = seg.as_ref();
             self.write_manifest_refs(&proposed, self.next_segment_id, self.flushed_lsn)?;
+            seg.drop_guard.clear_retired();
             self.record_catalog_insert(&seg.zonemap);
             self.segments[pos] = seg;
             if let Some(catalog) = &self.lazy_catalog {
@@ -12566,6 +13997,7 @@ impl ColumnarStore {
             }
         } else {
             self.append_manifest_segments(std::slice::from_ref(&seg), seg.zonemap.max_lsn)?;
+            seg.drop_guard.clear_retired();
         }
         Ok(sid)
     }
@@ -12589,12 +14021,20 @@ impl ColumnarStore {
         next_seg_id: u64,
         flushed_lsn: u64,
     ) -> Result<()> {
+        #[cfg(test)]
+        if take_manifest_write_fail_once() {
+            return Err(DbError::Io(std::io::Error::other(
+                "injected test failure on MANIFEST write",
+            )));
+        }
         let mut content = String::new();
         content.push_str(&format!("flushed_lsn={flushed_lsn}\n"));
         content.push_str(&format!("next_seg={next_seg_id}\n"));
+        let mut written_cold_keys: HashSet<&str> = HashSet::new();
         for seg in segments {
             if let Some(name) = seg.path.file_name().and_then(|n| n.to_str()) {
                 if let Some(ref rkey) = seg.remote_key {
+                    written_cold_keys.insert(rkey.as_str());
                     content.push_str(&format!(
                         "cold_seg={name}|{rkey}|{}\n",
                         seg.file_size_bytes
@@ -12605,7 +14045,13 @@ impl ColumnarStore {
             }
         }
         for (fname, rkey, sz) in &self.pending_cold {
+            written_cold_keys.insert(rkey.as_str());
             content.push_str(&format!("cold_seg={fname}|{rkey}|{sz}\n"));
+        }
+        for (fname, rkey, sz) in &self.waiting_erasure_refs {
+            if written_cold_keys.insert(rkey.as_str()) {
+                content.push_str(&format!("cold_seg={fname}|{rkey}|{sz}\n"));
+            }
         }
         // Replaced plaintext remote objects a TDE upgrade has not deleted yet. Earlier releases
         // skip these lines when they read `MANIFEST`.
@@ -12628,6 +14074,68 @@ impl ColumnarStore {
         // best-effort parent directory sync must NEVER cause callers to unlink published segments!
         let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+struct FailManifestWriteOnce {
+    fail_on_nth: usize,
+    seen: usize,
+    fired: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_MANIFEST_WRITE_ONCE: std::cell::RefCell<Option<FailManifestWriteOnce>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_manifest_write_fail_once() -> bool {
+    FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+        if let Some(ref mut state) = *cell.borrow_mut() {
+            state.seen = state.seen.saturating_add(1);
+            if !state.fired && state.seen == state.fail_on_nth {
+                state.fired = true;
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Thread-local test switch that fails the `nth` (1-based) `ColumnarStore::write_manifest_refs`
+/// call once, even inside replicated Multi-Raft entries (where `fault_hooks` never fire).
+#[cfg(test)]
+pub(crate) struct ScopedFailManifestWriteOnce {
+    prev: Option<FailManifestWriteOnce>,
+}
+
+#[cfg(test)]
+impl ScopedFailManifestWriteOnce {
+    pub(crate) fn arm(nth: usize) -> Self {
+        assert!(nth >= 1, "nth must be 1-based");
+        let prev = FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+            cell.borrow_mut().replace(FailManifestWriteOnce {
+                fail_on_nth: nth,
+                seen: 0,
+                fired: false,
+            })
+        });
+        Self { prev }
+    }
+
+    pub(crate) fn fired(&self) -> bool {
+        FAIL_MANIFEST_WRITE_ONCE.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.fired))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedFailManifestWriteOnce {
+    fn drop(&mut self) {
+        FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
     }
 }
 
@@ -13037,7 +14545,7 @@ fn delete_remote_segment_object(store: &dyn ObjectStore, key: &str) -> bool {
     seg_deleted && tidx_deleted
 }
 
-fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
+pub(crate) fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
@@ -13057,6 +14565,59 @@ fn max_seg_id_on_disk(dir: &Path) -> u64 {
 }
 
 const SECTION_CRCS_MAGIC: &[u8; 4] = b"SCRC";
+
+#[cfg(test)]
+pub(crate) fn rewrite_segment_as_rows_only_for_test(path: &Path) -> Result<()> {
+    let base_seg = ColumnarSegment::open(path)?;
+    let spans = base_seg.read_all_spans()?;
+    let mut rows_raw = Vec::new();
+    varint::encode_u64(spans.len() as u64, &mut rows_raw);
+    for sp in &spans {
+        let sp_enc = sp.encode_bin();
+        varint::encode_u64(sp_enc.len() as u64, &mut rows_raw);
+        rows_raw.extend_from_slice(&sp_enc);
+    }
+    let sections: Vec<(String, Vec<u8>)> = vec![
+        ("zonemap".into(), lz4::compress(&base_seg.zonemap.encode())),
+        ("rows".into(), lz4::compress(&rows_raw)),
+    ];
+    let mut file_buf = Vec::new();
+    file_buf.extend_from_slice(SEG_MAGIC);
+    file_buf.extend_from_slice(&SEG_VERSION.to_le_bytes());
+    let mut section_offsets = BTreeMap::new();
+    let mut section_crcs = BTreeMap::new();
+    for (name, bytes) in sections {
+        let sec_crc = crc32c(&bytes);
+        let offset = file_buf.len() as u64;
+        let len = bytes.len() as u32;
+        file_buf.extend_from_slice(&bytes);
+        section_offsets.insert(name.clone(), (offset, len));
+        section_crcs.insert(name, sec_crc);
+    }
+    let raw_scrc = encode_section_crcs(&section_crcs);
+    let sc_off = file_buf.len() as u64;
+    let sc_len = raw_scrc.len() as u32;
+    file_buf.extend_from_slice(&raw_scrc);
+    section_offsets.insert("section_crcs".into(), (sc_off, sc_len));
+
+    let footer_offset = file_buf.len() as u64;
+    varint::encode_u64(section_offsets.len() as u64, &mut file_buf);
+    for (name, (off, len)) in &section_offsets {
+        varint::encode_u64(name.len() as u64, &mut file_buf);
+        file_buf.extend_from_slice(name.as_bytes());
+        file_buf.extend_from_slice(&off.to_le_bytes());
+        file_buf.extend_from_slice(&len.to_le_bytes());
+    }
+    let footer_len = (file_buf.len() as u64 - footer_offset) as u32;
+    file_buf.extend_from_slice(&footer_offset.to_le_bytes());
+    file_buf.extend_from_slice(&footer_len.to_le_bytes());
+    let crc = crc32c(&file_buf);
+    file_buf.extend_from_slice(&crc.to_le_bytes());
+    file_buf.extend_from_slice(SEG_MAGIC);
+    drop(base_seg);
+    fs::write(path, &file_buf)?;
+    Ok(())
+}
 
 fn encode_section_crcs(crcs: &BTreeMap<String, u32>) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + crcs.len() * 24);
@@ -15061,6 +16622,10 @@ mod tests {
             !tidx_path_for_segment(&failed_new_tseg).exists(),
             "failed replace_segment must delete unlisted replacement .tidx"
         );
+        assert!(
+            !is_active_segment_guard(&dir, "seg_00000002.tseg"),
+            "failed replace_segment must release the replacement drop guard after unlinking"
+        );
         assert!(old_path.exists(), "existing segment file must remain intact");
         assert_eq!(store.segments.len(), 1);
         assert_eq!(store.segments[0].zonemap.segment_id, old_id);
@@ -15929,6 +17494,360 @@ mod tests {
     }
 
     #[test]
+    fn replace_segment_preserves_sibling_with_duplicate_segment_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_replace_seg_dup_id_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+
+        let spans_a = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a1".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("a2".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("a3".into()))),
+        ];
+        let seg_a = store.flush_spans(&spans_a, 1, 3).unwrap();
+        assert_eq!(seg_a.zonemap.segment_id, 1);
+
+        // Mount a second segment with the SAME numeric segment_id (1) under a distinct filename.
+        let stage = dir.join("dup_stage");
+        fs::create_dir_all(&stage).unwrap();
+        let spans_b = vec![
+            mk_span(TraceId::new_random(), 4, Some(JsonValue::String("b1".into()))),
+            mk_span(TraceId::new_random(), 5, Some(JsonValue::String("b2".into()))),
+        ];
+        let written_b = ColumnarSegment::write(&stage, 1, 4, 5, &spans_b).unwrap();
+        let src_b = written_b.path.clone();
+        drop(written_b);
+        let peer_path = dir.join("seg_00000001_peer.tseg");
+        fs::copy(&src_b, &peer_path).unwrap();
+        let src_b_tidx = tidx_path_for_segment(&src_b);
+        if src_b_tidx.exists() {
+            fs::copy(&src_b_tidx, tidx_path_for_segment(&peer_path)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&stage);
+
+        let seg_b = ColumnarSegment::open(&peer_path).unwrap();
+        assert_eq!(seg_b.zonemap.segment_id, 1);
+        store.swap_segments(vec![seg_b], &[], 5).unwrap();
+        assert_eq!(store.segments.len(), 2);
+        assert_eq!(store.segments[0].zonemap.segment_id, 1);
+        assert_eq!(store.segments[1].zonemap.segment_id, 1);
+
+        // Replace the first segment (id=1): the sibling segment with id=1 must remain intact!
+        let kept_a = spans_a[1..].to_vec();
+        let replaced = store.replace_segment(1, &kept_a, 3, None).unwrap();
+        assert_eq!(replaced.segment.zonemap.segment_id, 2);
+        assert_eq!(
+            store.segments.len(),
+            2,
+            "replacing one duplicate-ID segment must keep the sibling mounted"
+        );
+        assert!(
+            peer_path.exists(),
+            "sibling duplicate-ID segment file must not be unlinked"
+        );
+        let manifest_txt = fs::read_to_string(dir.join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains("seg_00000001_peer.tseg"),
+            "MANIFEST must still list sibling segment; got: {manifest_txt}"
+        );
+        assert!(manifest_txt.contains("seg_00000002.tseg"));
+        assert!(!manifest_txt.contains("seg=seg_00000001.tseg\n"));
+
+        // Replacing the already-replaced path again must skip with Ok(None) and leave the sibling
+        // sharing the same numeric segment_id untouched!
+        let skipped = store
+            .replace_segment_by_path(1, &dir.join("seg_00000001.tseg"), &kept_a, 3, None)
+            .expect("already-replaced path must skip without error");
+        assert!(
+            skipped.is_none(),
+            "already-replaced path must return Ok(None)"
+        );
+        assert_eq!(store.segments.len(), 2);
+        assert!(peer_path.exists());
+
+        let total_rows: usize = store
+            .segments
+            .iter()
+            .map(|s| s.read_all_spans().unwrap().len())
+            .sum();
+        assert_eq!(total_rows, 4, "2 kept from A + 2 untouched from B");
+        drop(replaced);
+        drop(store);
+
+        let reopened = ColumnarStore::open(&dir).unwrap();
+        assert_eq!(reopened.segments.len(), 2);
+        let reopened_rows: usize = reopened
+            .segments
+            .iter()
+            .map(|s| s.read_all_spans().unwrap().len())
+            .sum();
+        assert_eq!(reopened_rows, 4);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn segment_id_mounted_once_counts_exact_mounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-mounted-once-{}",
+            crate::model::ids::TraceId::new_random().to_hex()
+        ));
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        let s1 = Span {
+            trace_id: crate::model::ids::TraceId::new_random(),
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "s1".into(),
+            start_ns: 100,
+            end_ns: 200,
+            ..Default::default()
+        };
+        store.flush_spans(std::slice::from_ref(&s1), 1, 1).unwrap();
+        assert!(store.segment_id_mounted_once(1));
+        assert!(!store.segment_id_mounted_once(2));
+
+        let stage = dir.join("stage_dup");
+        std::fs::create_dir_all(&stage).unwrap();
+        let written = ColumnarSegment::write(&stage, 1, 2, 2, &[s1]).unwrap();
+        let dup_path = dir.join("seg_00000001_dup.tseg");
+        std::fs::copy(&written.path, &dup_path).unwrap();
+        drop(written);
+        let _ = std::fs::remove_dir_all(&stage);
+
+        let dup_seg = ColumnarSegment::open(&dup_path).unwrap();
+        store.swap_segments(vec![dup_seg], &[], 0).unwrap();
+        assert!(!store.segment_id_mounted_once(1));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soft_delete_lww_superseded_rows_by_path_targets_exact_segment_and_keeps_non_lww_rev() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-lww-by-path-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ColumnarStore::open(&dir).unwrap();
+
+        let spans_first = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a1".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("a2".into()))),
+        ];
+        let seg_first = store.flush_spans(&spans_first, 1, 2).unwrap();
+        assert_eq!(seg_first.zonemap.segment_id, 1);
+
+        let stage = dir.join("stage_peer");
+        fs::create_dir_all(&stage).unwrap();
+        let spans_second = vec![
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("b1".into()))),
+            mk_span(TraceId::new_random(), 4, Some(JsonValue::String("b2".into()))),
+        ];
+        let written = ColumnarSegment::write(&stage, 1, 3, 4, &spans_second).unwrap();
+        let peer_path = dir.join("seg_00000001_peer.tseg");
+        fs::copy(&written.path, &peer_path).unwrap();
+        drop(written);
+        let _ = fs::remove_dir_all(&stage);
+
+        let peer_seg = ColumnarSegment::open(&peer_path).unwrap();
+        store.swap_segments(vec![peer_seg], &[], 4).unwrap();
+        assert_eq!(store.segments.len(), 2);
+        assert_eq!(store.segments[0].zonemap.segment_id, 1);
+        assert_eq!(store.segments[1].zonemap.segment_id, 1);
+
+        let newly = store
+            .soft_delete_lww_superseded_rows_in_segment_by_path(1, &peer_path, &[0])
+            .unwrap();
+        assert_eq!(newly, 1);
+        assert_eq!(
+            store.segments[0].live_row_count(),
+            2,
+            "first segment sharing segment_id 1 must remain untouched"
+        );
+        assert_eq!(
+            store.segments[1].live_row_count(),
+            1,
+            "targeted peer segment must mark row 0 superseded"
+        );
+        assert!(store.segments[1].is_row_deleted(0));
+        assert!(!store.segments[1].is_row_deleted(1));
+        assert_eq!(
+            store.segments[0].non_lww_tdv_revision(),
+            0,
+            "LWW supersede must not bump non_lww_tdv_revision on untouched segment"
+        );
+        assert_eq!(
+            store.segments[1].non_lww_tdv_revision(),
+            0,
+            "LWW supersede must not bump non_lww_tdv_revision so running merges carry forward delta"
+        );
+
+        let missing = store
+            .soft_delete_lww_superseded_rows_in_segment_by_path(
+                1,
+                &dir.join("seg_00000001_missing.tseg"),
+                &[0],
+            )
+            .unwrap();
+        assert_eq!(missing, 0);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_whole_attr_prefix_distinguishes_whole_and_split_parents() {
+        use crate::codec::json::JsonValue;
+        use crate::storage::attr_store::MAX_ATTR_NESTING_DEPTH;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_whole_prefix_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.attributes.insert(
+            "messages".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                "role".into(),
+                JsonValue::String("user".into()),
+            )]))]),
+        );
+        span.attributes.insert(
+            "nested".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "items".into(),
+                JsonValue::Array(vec![JsonValue::String("v".into())]),
+            )])),
+        );
+        span.attributes.insert(
+            "llm".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "provider".into(),
+                JsonValue::String("x".into()),
+            )])),
+        );
+        span.attributes.insert(
+            "split_msgs".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "0".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )])),
+            )])),
+        );
+        span.attributes.insert(
+            "llm.input_messages.0.message.role".into(),
+            JsonValue::String("user".into()),
+        );
+        span.attributes.insert(
+            "a.b".into(),
+            JsonValue::Array(vec![JsonValue::String("v".into())]),
+        );
+        span.attributes.insert(
+            "offloaded".into(),
+            JsonValue::String(format!("{}deadbeef", crate::engine::ATTR_CDC_JSON_PREFIX)),
+        );
+        // Object reaching `MAX_ATTR_NESTING_DEPTH` is stored whole at the depth limit.
+        let mut deep_val = JsonValue::Object(BTreeMap::from([(
+            "leaf".into(),
+            JsonValue::String("ok".into()),
+        )]));
+        for level in (1..=MAX_ATTR_NESTING_DEPTH).rev() {
+            deep_val = JsonValue::Object(BTreeMap::from([(format!("d{level}"), deep_val)]));
+        }
+        span.attributes.insert("deep".into(), deep_val);
+        let mut deep_child_path = String::from("deep");
+        for level in 1..=MAX_ATTR_NESTING_DEPTH {
+            deep_child_path.push_str(&format!(".d{level}"));
+        }
+        deep_child_path.push_str(".leaf.0");
+
+        let seg_fresh =
+            ColumnarSegment::write(&dir, 8204, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let seg_reopened = ColumnarSegment::open(&seg_fresh.path).unwrap();
+        assert!(seg_fresh.sa02_dir.is_some());
+        assert!(seg_reopened.sa02_dir.is_none());
+
+        for (label, seg) in [("fresh", &seg_fresh), ("reopened", &seg_reopened)] {
+            assert!(seg.has_whole_attr_prefix("messages.0.role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Messages.0.Role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("messages[0].role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("nested.items.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("nested.items[0]"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Nested.Items.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("messages."), "{label}");
+            assert!(seg.has_whole_attr_prefix("offloaded.0.role"), "{label}");
+            assert!(seg.has_whole_attr_prefix(&deep_child_path), "{label}");
+            assert!(!seg.has_whole_attr_prefix("messages"), "{label}");
+            assert!(
+                !seg.has_whole_attr_prefix("llm.input_messages.0.message.role"),
+                "{label}: split plain object `llm` is not stored whole"
+            );
+            assert!(
+                !seg.has_whole_attr_prefix("split_msgs.0.role"),
+                "{label}: split plain object `split_msgs` is not stored whole"
+            );
+            assert!(!seg.has_whole_attr_prefix(".messages.0"), "{label}");
+            assert!(!seg.has_whole_attr_prefix("[0].role"), "{label}");
+
+            // Flat dotted array `a.b` is stored whole under `a.b`, but its first segment `a`
+            // is NOT in `unindexed_attr_val_keys` (so row-path descent from `a` cannot happen).
+            assert!(seg.has_whole_attr_prefix("a.b.0.c"), "{label}");
+            assert!(seg.has_whole_attr_prefix("a.b[0].c"), "{label}");
+            assert!(!seg.has_whole_attr_prefix("a.bc.0"), "{label}");
+            assert!(!seg.zonemap.unindexed_attr_val_keys.contains("a"), "{label}");
+        }
+
+        // When a segment has a non-empty overflow tail (e.g. a mixed-type key), prefixes not in
+        // dedicated columns count as stored whole without reading the tail.
+        let mut s_tail_1 = mk_span(TraceId::new_random(), 2, None);
+        s_tail_1.attributes.insert(
+            "mixed".into(),
+            JsonValue::Array(vec![JsonValue::String("a".into())]),
+        );
+        s_tail_1.attributes.insert(
+            "split".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "0".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )])),
+            )])),
+        );
+        let mut s_tail_2 = mk_span(TraceId::new_random(), 3, None);
+        s_tail_2
+            .attributes
+            .insert("mixed".into(), JsonValue::Int(42));
+        let seg_tail_fresh =
+            ColumnarSegment::write(&dir, 8205, 2, 3, &[s_tail_1, s_tail_2]).unwrap();
+        let seg_tail_reopened = ColumnarSegment::open(&seg_tail_fresh.path).unwrap();
+        for (label, seg) in [
+            ("tail_fresh", &seg_tail_fresh),
+            ("tail_reopened", &seg_tail_reopened),
+        ] {
+            assert!(seg.has_whole_attr_prefix("mixed.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Mixed.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("split.0.role"), "{label}");
+        }
+
+        drop(seg_fresh);
+        drop(seg_reopened);
+        drop(seg_tail_fresh);
+        drop(seg_tail_reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reconcile_lww_tombstone_marks_respects_policy_counts_and_stale_snapshot() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_reconcile_lww_marks_{}",
@@ -16091,5 +18010,646 @@ mod tests {
         assert!(!fail_rows[0].1.best_deleted());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_lww_tombstone_marks_keep_and_preserve_dedup_barrier_and_display_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_reconcile_lww_keep_dedup_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sp_late = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-alpha","span_id":"step-1","name":"gone","output_text":"old_out","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v1_full = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-beta","span_id":"step-2","name":"deleted_name","output_text":"deleted_out","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v3_partial = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-custom-beta","span_id":"step-2","status":"OK","_version":3}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(sp_v3_partial.has_incomplete_partial_mask());
+
+        let mut tomb_store =
+            crate::engine::LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        tomb_store
+            .record_tombstone(&sp_late.lww_key(), 2, 1, None)
+            .unwrap();
+        tomb_store
+            .record_tombstone(&sp_v1_full.lww_key(), 2, 2, None)
+            .unwrap();
+        tomb_store.checkpoint(None, false).unwrap();
+        let snap = tomb_store.snapshot();
+
+        // 1. Late row (v1 <= mark v2) is kept, counted, and logged using SELECT display IDs (not hex).
+        let mut late_rows = vec![(
+            sp_late.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_late.clone()),
+        )];
+        let mut refs = Vec::new();
+        let mut late_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut late_rows,
+            "unit_keep_dedup_late",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepAndPreserveDedup,
+            &mut refs,
+            &mut late_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(late_state.kept_marked_rows);
+        assert_eq!(late_state.kept_late_count, 1);
+        assert_eq!(
+            late_state.kept_late_sample,
+            vec!["trace_id=trace-custom-alpha, span_id=step-1".to_string()]
+        );
+        assert!(!late_rows[0].1.best_deleted());
+
+        // 2. Living partial row (v3 > mark v2) with older v1 copy in the same merger:
+        //    mark v2 is pushed as a barrier so deleted v1 name/output_text do NOT backfill v3,
+        //    and kept_late_count stays 0.
+        let mut merger = SpanLwwMerger::new(1, false, 0, sp_v1_full.clone());
+        merger.push(3, false, 1, sp_v3_partial.clone());
+        let mut partial_rows = vec![(sp_v3_partial.lww_key(), merger)];
+        let mut partial_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut partial_rows,
+            "unit_keep_dedup_partial",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepAndPreserveDedup,
+            &mut refs,
+            &mut partial_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!partial_state.kept_marked_rows);
+        assert_eq!(partial_state.kept_late_count, 0);
+        let (_, del, _, finalized) = partial_rows.pop().unwrap().1.finalize();
+        assert!(!del);
+        assert_eq!(finalized.name, "");
+        assert_eq!(finalized.output_text, "");
+        assert_eq!(finalized.status, SpanStatus::Ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn reconcile_lww_tombstone_marks_partial_backfill_barrier_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_reconcile_lww_partial_barrier_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sp_late = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-a","span_id":"step-1","name":"gone","output_text":"old","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v1_full = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-b","span_id":"step-2","name":"chat","output_text":"old","status":"OK","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v3_partial = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-b","span_id":"step-2","status":"OK","_version":3}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v3_no_older = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-c","span_id":"step-3","status":"OK","_version":3}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v1_under_v5 = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-d","span_id":"step-4","name":"old","output_text":"v1","_version":1}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let sp_v3_under_v5 = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"trace-partial-d","span_id":"step-4","status":"OK","_version":3}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(sp_v3_partial.has_incomplete_partial_mask());
+        assert!(sp_v3_no_older.has_incomplete_partial_mask());
+        assert!(sp_v3_under_v5.has_incomplete_partial_mask());
+
+        let mut tomb_store =
+            crate::engine::LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        tomb_store
+            .record_tombstone(&sp_late.lww_key(), 2, 1, None)
+            .unwrap();
+        tomb_store
+            .record_tombstone(&sp_v1_full.lww_key(), 2, 2, None)
+            .unwrap();
+        tomb_store
+            .record_tombstone(&sp_v3_no_older.lww_key(), 2, 3, None)
+            .unwrap();
+        tomb_store
+            .record_tombstone(&sp_v3_under_v5.lww_key(), 5, 4, None)
+            .unwrap();
+        tomb_store.checkpoint(None, false).unwrap();
+        let snap = tomb_store.snapshot();
+
+        let mut merger_v3 = SpanLwwMerger::new(1, false, 0, sp_v1_full.clone());
+        merger_v3.push(3, false, 1, sp_v3_partial.clone());
+        assert!(merger_v3.needs_older_backfill());
+        assert!(merger_v3.has_older());
+
+        let merger_v3_no_older = SpanLwwMerger::new(3, false, 0, sp_v3_no_older.clone());
+        assert!(merger_v3_no_older.needs_older_backfill());
+        assert!(!merger_v3_no_older.has_older());
+
+        let mut merger_v3_under_v5 = SpanLwwMerger::new(1, false, 0, sp_v1_under_v5.clone());
+        merger_v3_under_v5.push(3, false, 1, sp_v3_under_v5.clone());
+
+        let mut rows = vec![
+            (
+                sp_late.lww_key(),
+                SpanLwwMerger::new(1, false, 0, sp_late.clone()),
+            ),
+            (sp_v3_partial.lww_key(), merger_v3),
+            (sp_v3_no_older.lww_key(), merger_v3_no_older),
+            (sp_v3_under_v5.lww_key(), merger_v3_under_v5),
+        ];
+        let mut refs = Vec::new();
+        let mut state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut rows,
+            "unit_partial_barrier",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+            &mut refs,
+            &mut state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!state.lookup_failed);
+        assert!(!state.kept_marked_rows);
+        assert_eq!(state.dropped_by_mark, 0);
+        assert_eq!(state.kept_late_count, 0);
+
+        let mut rows_it = rows.into_iter();
+        let (_, r0) = rows_it.next().unwrap();
+        let (_, r1) = rows_it.next().unwrap();
+        let (_, r2) = rows_it.next().unwrap();
+        let (_, r3) = rows_it.next().unwrap();
+
+        assert!(!r0.best_deleted());
+        let (_, del_b, _, fin_b) = r1.finalize();
+        assert!(!del_b);
+        assert_eq!(fin_b.name, "");
+        assert_eq!(fin_b.output_text, "");
+        assert_eq!(fin_b.status, SpanStatus::Ok);
+        assert!(!r2.best_deleted());
+        assert!(!r3.best_deleted());
+        assert_eq!(r3.best_span().trace_id, sp_v3_under_v5.trace_id);
+        assert_eq!(r3.best_span().span_id, sp_v3_under_v5.span_id);
+
+        tomb_store.checkpoint(None, true).unwrap();
+        let mut no_lookup_rows = vec![
+            (
+                sp_late.lww_key(),
+                SpanLwwMerger::new(1, false, 0, sp_late.clone()),
+            ),
+            (
+                sp_v3_no_older.lww_key(),
+                SpanLwwMerger::new(3, false, 0, sp_v3_no_older.clone()),
+            ),
+        ];
+        let mut no_lookup_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut no_lookup_rows,
+            "unit_partial_skip",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+            &mut refs,
+            &mut no_lookup_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!no_lookup_state.lookup_failed);
+
+        let mut fail_merger = SpanLwwMerger::new(1, false, 0, sp_v1_full);
+        fail_merger.push(3, false, 1, sp_v3_partial.clone());
+        let mut fail_rows = vec![(sp_v3_partial.lww_key(), fail_merger)];
+        let mut fail_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut fail_rows,
+            "unit_partial_fail",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+            &mut refs,
+            &mut fail_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(fail_state.lookup_failed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn segment_drop_guard_retired_with_second_handle_deletes_when_last_closes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-guard-retired-last-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spans = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+        ];
+        let seg1 = ColumnarSegment::write(&dir, 1, 1, 2, &spans).unwrap();
+        let path = seg1.path.clone();
+        let tdv = tdv_path_for_segment(&path);
+        let staged_tdv = staged_tdv_path_for_segment(&path);
+        let tidx = tidx_path_for_segment(&path);
+        let dv = DeletionVector::from_rows(1, &[0]);
+        fs::write(&tdv, dv.encode()).unwrap();
+        assert!(path.exists());
+        assert!(tdv.exists());
+
+        let seg2 = ColumnarSegment::open_footer_only(&path).unwrap();
+        fs::write(&staged_tdv, b"staged").unwrap();
+        assert!(staged_tdv.exists());
+        seg1.mark_unlink_on_drop();
+        drop(seg1);
+
+        assert!(path.exists(), "file must stay while second handle is open");
+        assert!(tdv.exists(), ".tdv must stay while second handle is open");
+        assert!(is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        drop(seg2);
+
+        assert!(!path.exists(), "retired .tseg must be deleted when last handle closes");
+        assert!(!tdv.exists(), "retired .tdv must be deleted when last handle closes");
+        assert!(!staged_tdv.exists(), "retired .tdv.staged must be deleted when last handle closes");
+        assert!(!tidx.exists(), "retired .tidx must be deleted when last handle closes");
+        assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_drop_guard_rewritten_name_clears_retired_and_keeps_new_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-guard-rewrite-keep-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_spans = vec![mk_span(
+            TraceId::new_random(),
+            1,
+            Some(JsonValue::String("old".into())),
+        )];
+        let seg1 = ColumnarSegment::write(&dir, 1, 1, 1, &old_spans).unwrap();
+        let path = seg1.path.clone();
+        let seg2 = ColumnarSegment::open_footer_only(&path).unwrap();
+
+        seg1.mark_unlink_on_drop();
+        drop(seg1);
+        assert!(path.exists(), "old file stays while second handle is open");
+
+        // Rewriting the same segment filename before the last old handle drops must clear
+        // `retired` so neither the old handle nor the new handle deletes the new file.
+        let new_spans = vec![
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("new1".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("new2".into()))),
+        ];
+        let seg3 = ColumnarSegment::write(&dir, 1, 2, 3, &new_spans).unwrap();
+        drop(seg2);
+        assert!(path.exists(), "dropping old retired handle must not delete rewritten file");
+        drop(seg3);
+        assert!(path.exists(), "dropping new handle must keep rewritten file");
+        assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        let reopened = ColumnarSegment::open(&path).unwrap();
+        assert_eq!(reopened.read_all_spans().unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_drop_guard_held_for_restore_deletes_unmounted_and_keeps_mounted() {
+        // Case A: retired file held by a restore guard and never mounted is deleted at release.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "cs-guard-hold-unmounted-{}",
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let spans = vec![
+                mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+                mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            ];
+            let path = store.flush_spans(&spans, 1, 2).unwrap().path.clone();
+            let reader = Arc::clone(&store.segments[0]);
+            assert!(store.remove_segment_by_id(1).unwrap());
+
+            let hold = SegmentDropGuard::acquire(&path);
+            drop(reader);
+            assert!(path.exists(), "retired file must remain while restore guard holds it");
+
+            drop(hold);
+            assert!(!path.exists(), "unmounted retired file must be deleted when restore guard releases");
+            assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case B: retired file held by a restore guard and mounted stays after release.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "cs-guard-hold-mounted-{}",
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let spans = vec![
+                mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+                mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            ];
+            let path = store.flush_spans(&spans, 1, 2).unwrap().path.clone();
+            let reader = Arc::clone(&store.segments[0]);
+            assert!(store.remove_segment_by_id(1).unwrap());
+
+            let hold = SegmentDropGuard::acquire(&path);
+            drop(reader);
+            assert!(path.exists(), "retired file must remain while restore guard holds it");
+
+            let sid = store.register_restored_segment(&path).unwrap();
+            assert_eq!(sid, 1);
+            drop(hold);
+            assert!(path.exists(), "mounted segment must stay after restore guard releases");
+
+            drop(store);
+            assert!(path.exists(), "mounted segment must remain on disk after store drop");
+            assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+            let reopened = ColumnarStore::open(&dir).unwrap();
+            assert_eq!(reopened.segments.len(), 1);
+            assert_eq!(reopened.segments[0].read_all_spans().unwrap().len(), 2);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn register_restored_segment_keeps_tdv_for_pending_cold_file() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cs-restore-pending-cold-tdv-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let spans = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("c".into()))),
+        ];
+        let (seg_path, seg_bytes) = {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let path = store.flush_spans(&spans, 1, 3).unwrap().path.clone();
+            let deleted = store.soft_delete_rows_in_segment(1, &[1]).unwrap();
+            assert_eq!(deleted, 1);
+            let bytes = fs::read(&path).unwrap();
+            let rkey = "cold/seg_00000001.tseg".to_string();
+            obj_store.put(&rkey, &bytes).unwrap();
+            assert!(store.mark_segment_cold(1, rkey, Arc::clone(&obj_store)).unwrap());
+            assert!(!path.exists(), "mark_segment_cold removes local .tseg");
+            assert!(tdv_path_for_segment(&path).exists(), "local .tdv must remain for cold segment");
+            (path, bytes)
+        };
+
+        // Reopen without attaching the cold object store so the file sits in `pending_cold`.
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(store.has_pending_cold());
+        assert!(store.segments.is_empty());
+
+        // Restore the .tseg file on disk and register it while it is still named in `pending_cold`.
+        fs::write(&seg_path, &seg_bytes).unwrap();
+        let sid = store.register_restored_segment(&seg_path).unwrap();
+        assert_eq!(sid, 1);
+        assert!(
+            tdv_path_for_segment(&seg_path).exists(),
+            "register_restored_segment must preserve .tdv for a file named in pending_cold"
+        );
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].deleted_row_count(), 1);
+        assert_eq!(store.segments[0].live_row_count(), 2);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bucket_segment_metadata_comparison_detects_mounted_and_pending_cold_differences() {
+        use crate::storage::tiering::{SegmentTierRecord, StorageTier};
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_bucket_meta_cmp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let dir_x = root.join("x");
+        let dir_y = root.join("y");
+        let dir_z = root.join("z");
+        let obj_store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+
+        let make_span = |name: &str, user: &str, start_ns: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: user.into(),
+            start_ns,
+            end_ns: start_ns + 100,
+            ..Span::default()
+        };
+        let ts = 1_700_000_000_000_000_000u64;
+
+        let mut store_x = ColumnarStore::open(&dir_x).unwrap();
+        let seg_x = store_x.flush_spans(&[make_span("span_alpha", "user_x", ts)], 1, 1).unwrap();
+        let x_bytes = fs::read(&seg_x.path).unwrap();
+        let x_size = x_bytes.len() as u64;
+        let rkey = "cold/node-x/segments/seg_00000001.tseg".to_string();
+        obj_store.put(&rkey, &x_bytes).unwrap();
+        assert!(store_x.mark_segment_cold(1, rkey.clone(), Arc::clone(&obj_store)).unwrap());
+        assert!(store_x.has_bucket_segment_id(1));
+        assert!(!store_x.has_bucket_segment_id(2));
+
+        let open_mem = |bytes: &[u8]| -> ColumnarSegment {
+            let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+            mem.put("segments/seg_00000001.tseg", bytes).unwrap();
+            ColumnarSegment::open_remote_with_keyring(
+                dir_x.join("seg_00000001.tseg"),
+                "segments/seg_00000001.tseg".into(),
+                bytes.len() as u64,
+                mem,
+                None,
+            )
+            .unwrap()
+        };
+
+        // Own copy matches mounted bucket segment.
+        let own_copy = open_mem(&x_bytes);
+        assert!(store_x.segments[0].matches_remote_metadata(&own_copy));
+        assert_eq!(store_x.find_mismatched_bucket_object(1, &own_copy, None), None);
+
+        // Foreign segment with identical times, row count, LSNs, and name/user lengths differs by section CRCs.
+        let mut store_y = ColumnarStore::open(&dir_y).unwrap();
+        let seg_y = store_y.flush_spans(&[make_span("span_bravo", "user_y", ts)], 1, 1).unwrap();
+        let y_bytes = fs::read(&seg_y.path).unwrap();
+        let y_cand = open_mem(&y_bytes);
+        assert!(!store_x.segments[0].matches_remote_metadata(&y_cand));
+        assert_eq!(
+            store_x.find_mismatched_bucket_object(1, &y_cand, None).as_deref(),
+            Some(rkey.as_str())
+        );
+
+        // Individual metadata differences (length, row count, start times, LSNs) are each caught.
+        let mut diff_len = own_copy.clone();
+        diff_len.file_size_bytes += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_len));
+
+        let mut diff_rows = own_copy.clone();
+        diff_rows.zonemap.row_count += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_rows));
+
+        let mut diff_time = own_copy.clone();
+        diff_time.zonemap.min_start_ns += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_time));
+
+        let mut diff_lsn = own_copy.clone();
+        diff_lsn.zonemap.max_lsn += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_lsn));
+
+        let mut diff_crc = own_copy.clone();
+        let (_, first_crc) = diff_crc
+            .footer
+            .section_crcs
+            .iter_mut()
+            .next()
+            .expect("expected non-empty footer.section_crcs");
+        *first_crc ^= 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_crc));
+
+        // Detached pending_cold: checks length plus tier record row count and start times.
+        drop(store_x);
+        let pending_store = ColumnarStore::open(&dir_x).unwrap();
+        assert!(pending_store.has_pending_cold());
+        assert!(pending_store.has_bucket_segment_id(1));
+
+        let rec_x = SegmentTierRecord {
+            segment_id: 1,
+            file_name: "seg_00000001.tseg".into(),
+            tier: StorageTier::Cold,
+            min_start_ns: ts,
+            max_start_ns: ts,
+            size_bytes: x_size,
+            row_count: 1,
+            cold_key: Some(rkey.clone()),
+            tape_path: None,
+            updated_ns: ts,
+        };
+        assert_eq!(
+            pending_store.find_mismatched_bucket_object(1, &own_copy, Some(&rec_x)),
+            None
+        );
+
+        // Two-span segment differs in length and row count.
+        let mut store_z = ColumnarStore::open(&dir_z).unwrap();
+        let seg_z = store_z
+            .flush_spans(
+                &[make_span("span_z1", "user_z", ts), make_span("span_z2", "user_z", ts + 5)],
+                1,
+                2,
+            )
+            .unwrap();
+        let z_cand = open_mem(&fs::read(&seg_z.path).unwrap());
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &z_cand, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+
+        // Same file length with differing tier-record start time or row count is caught.
+        let mut same_len_diff_time = own_copy.clone();
+        same_len_diff_time.zonemap.min_start_ns = ts + 42;
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &same_len_diff_time, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+        let mut same_len_diff_rows = own_copy.clone();
+        same_len_diff_rows.zonemap.row_count = 2;
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &same_len_diff_rows, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+
+        drop(pending_store);
+        drop(store_y);
+        drop(store_z);
+        let _ = fs::remove_dir_all(&root);
     }
 }

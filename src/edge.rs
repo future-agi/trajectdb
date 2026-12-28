@@ -13153,6 +13153,15 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
 
 fn eval_sql_pred(row: &BTreeMap<String, JsonValue>, pred: &SqlPred) -> bool {
     let val = row.get(&pred.col).unwrap_or(&JsonValue::Null);
+    let cmp = || {
+        if matches!(val, JsonValue::Bool(_))
+            && let Some((a, b)) = crate::codec::json::bool_as_number(val, &pred.val)
+        {
+            cmp_json_values(&a, &b)
+        } else {
+            cmp_json_values(val, &pred.val)
+        }
+    };
     match pred.op {
         SqlCmpOp::IsNull => matches!(val, JsonValue::Null),
         SqlCmpOp::IsNotNull => !matches!(val, JsonValue::Null),
@@ -13162,24 +13171,12 @@ fn eval_sql_pred(row: &BTreeMap<String, JsonValue>, pred: &SqlPred) -> bool {
             };
             sql_like_match(hay, pat)
         }
-        SqlCmpOp::Eq => cmp_json_values(val, &pred.val) == std::cmp::Ordering::Equal,
-        SqlCmpOp::Ne => cmp_json_values(val, &pred.val) != std::cmp::Ordering::Equal,
-        SqlCmpOp::Lt => {
-            !matches!(val, JsonValue::Null)
-                && cmp_json_values(val, &pred.val) == std::cmp::Ordering::Less
-        }
-        SqlCmpOp::Le => {
-            !matches!(val, JsonValue::Null)
-                && cmp_json_values(val, &pred.val) != std::cmp::Ordering::Greater
-        }
-        SqlCmpOp::Gt => {
-            !matches!(val, JsonValue::Null)
-                && cmp_json_values(val, &pred.val) == std::cmp::Ordering::Greater
-        }
-        SqlCmpOp::Ge => {
-            !matches!(val, JsonValue::Null)
-                && cmp_json_values(val, &pred.val) != std::cmp::Ordering::Less
-        }
+        SqlCmpOp::Eq => cmp() == std::cmp::Ordering::Equal,
+        SqlCmpOp::Ne => cmp() != std::cmp::Ordering::Equal,
+        SqlCmpOp::Lt => !matches!(val, JsonValue::Null) && cmp() == std::cmp::Ordering::Less,
+        SqlCmpOp::Le => !matches!(val, JsonValue::Null) && cmp() != std::cmp::Ordering::Greater,
+        SqlCmpOp::Gt => !matches!(val, JsonValue::Null) && cmp() == std::cmp::Ordering::Greater,
+        SqlCmpOp::Ge => !matches!(val, JsonValue::Null) && cmp() != std::cmp::Ordering::Less,
     }
 }
 
@@ -17423,6 +17420,65 @@ mod tests {
             assert_eq!(vec_hits.len(), 1);
             assert_eq!(vec_hits[0].id, "mem-active");
         }
+    }
+
+    #[test]
+    fn bool_number_edge() {
+        let mut db = TrajectEdgeDb::new();
+        for (i, (ok, n)) in [(1, (true, 1i64)), (2, (false, 0i64))] {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("ok".into(), JsonValue::Bool(ok));
+            attrs.insert("n".into(), JsonValue::Int(n));
+            db.ingest_span(EdgeSpan {
+                span_id: format!("sp-bool-{i}"),
+                trace_id: "tr-bool".into(),
+                name: "step".into(),
+                kind: "llm".into(),
+                timestamp_ms: 1_000 + i as u64,
+                attrs,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let eq1 = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.ok = 1")
+            .unwrap();
+        assert_eq!(eq1.rows, vec![vec![JsonValue::Int(1)]], "edge attrs.ok = 1");
+
+        let ne1 = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.ok != 1")
+            .unwrap();
+        assert_eq!(ne1.rows, vec![vec![JsonValue::Int(1)]], "edge attrs.ok != 1");
+
+        let gt0 = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.ok > 0")
+            .unwrap();
+        assert_eq!(gt0.rows, vec![vec![JsonValue::Int(1)]], "edge attrs.ok > 0");
+
+        let num_eq_true = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.n = true")
+            .unwrap();
+        assert_eq!(
+            num_eq_true.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "edge numeric attrs.n = true must stay non-coercing"
+        );
+        let num_eq_false = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.n = false")
+            .unwrap();
+        assert_eq!(
+            num_eq_false.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "edge numeric attrs.n = false must stay non-coercing"
+        );
+        let num_ne_true = db
+            .query_sql("SELECT COUNT(*) FROM spans WHERE attrs.n != true")
+            .unwrap();
+        assert_eq!(
+            num_ne_true.rows,
+            vec![vec![JsonValue::Int(2)]],
+            "edge numeric attrs.n != true must keep both spans"
+        );
     }
 }
 

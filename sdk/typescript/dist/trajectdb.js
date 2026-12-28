@@ -205,9 +205,6 @@ function sleepAbortable(ms, signal) {
             signal?.removeEventListener("abort", onAbort);
             resolve(true);
         }, ms);
-        if (typeof timer.unref === "function") {
-            timer.unref();
-        }
         signal?.addEventListener("abort", onAbort, { once: true });
     });
 }
@@ -388,17 +385,19 @@ export function parseJsonLossless(raw) {
     }
     return result;
 }
-/**
- * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
- * JSON integer tokens instead of throwing `TypeError`.
- */
-export function stringifyJsonLossless(value) {
-    const serialize = (val) => {
+function stringifyJsonLosslessTracked(value, skipTopLevelBigIntKeys) {
+    const ancestors = new Set();
+    let hasBigInt = false;
+    const serialize = (val, topLevelKey) => {
         if (val === null)
             return "null";
         const t = typeof val;
-        if (t === "bigint")
+        if (t === "bigint") {
+            if (!topLevelKey || !skipTopLevelBigIntKeys?.has(topLevelKey)) {
+                hasBigInt = true;
+            }
             return val.toString();
+        }
         if (t === "boolean" || t === "string")
             return JSON.stringify(val);
         if (t === "number")
@@ -406,28 +405,58 @@ export function stringifyJsonLossless(value) {
         if (t === "undefined" || t === "function" || t === "symbol")
             return undefined;
         if (typeof val.toJSON === "function") {
-            return serialize(val.toJSON());
-        }
-        if (Array.isArray(val)) {
-            const parts = [];
-            for (let i = 0; i < val.length; i++) {
-                const s = serialize(val[i]);
-                parts.push(s === undefined ? "null" : s);
+            const converted = val.toJSON();
+            if (converted === val) {
+                throw new TypeError("Converting circular structure to JSON");
             }
-            return `[${parts.join(",")}]`;
+            return serialize(converted, topLevelKey);
         }
-        const obj = val;
-        const entries = [];
-        for (const key of Object.keys(obj)) {
-            const s = serialize(obj[key]);
-            if (s !== undefined) {
-                entries.push(`${JSON.stringify(key)}:${s}`);
+        if (val instanceof String)
+            return JSON.stringify(val.valueOf());
+        if (val instanceof Number) {
+            const n = val.valueOf();
+            return Number.isFinite(n) ? String(n) : "null";
+        }
+        if (val instanceof Boolean)
+            return JSON.stringify(val.valueOf());
+        const objRef = val;
+        if (ancestors.has(objRef)) {
+            throw new TypeError("Converting circular structure to JSON");
+        }
+        ancestors.add(objRef);
+        try {
+            if (Array.isArray(val)) {
+                const parts = [];
+                for (let i = 0; i < val.length; i++) {
+                    const s = serialize(val[i]);
+                    parts.push(s === undefined ? "null" : s);
+                }
+                return `[${parts.join(",")}]`;
             }
+            const obj = val;
+            const isRoot = obj === value;
+            const entries = [];
+            for (const key of Object.keys(obj)) {
+                const s = serialize(obj[key], isRoot ? key : undefined);
+                if (s !== undefined) {
+                    entries.push(`${JSON.stringify(key)}:${s}`);
+                }
+            }
+            return `{${entries.join(",")}}`;
         }
-        return `{${entries.join(",")}}`;
+        finally {
+            ancestors.delete(objRef);
+        }
     };
     const out = serialize(value);
-    return out === undefined ? "null" : out;
+    return { json: out === undefined ? "null" : out, hasBigInt };
+}
+/**
+ * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
+ * JSON integer tokens instead of throwing `TypeError`.
+ */
+export function stringifyJsonLossless(value) {
+    return stringifyJsonLosslessTracked(value).json;
 }
 const I64_MAX = 9223372036854775807n;
 function normalizeInt64Field(value, field) {
@@ -463,15 +492,26 @@ function normalizeUInt64JsonField(value, field) {
     }
     return normalized;
 }
-function normalizeSpanPayload(span) {
+function normalizeSpanPayloadWithInfo(span) {
     const out = { ...span };
+    let stringNormalizedKeys;
     if (out.start_ns !== undefined) {
+        if (typeof out.start_ns === "string") {
+            stringNormalizedKeys = new Set(["start_ns"]);
+        }
         out.start_ns = normalizeUInt64JsonField(out.start_ns, "SpanPayload.start_ns");
     }
     if (out.end_ns !== undefined) {
+        if (typeof out.end_ns === "string") {
+            stringNormalizedKeys ??= new Set();
+            stringNormalizedKeys.add("end_ns");
+        }
         out.end_ns = normalizeUInt64JsonField(out.end_ns, "SpanPayload.end_ns");
     }
-    return out;
+    return { normalized: out, stringNormalizedKeys };
+}
+function normalizeSpanPayload(span) {
+    return normalizeSpanPayloadWithInfo(span).normalized;
 }
 /**
  * Normalize positional array rows into label-keyed objects when all column
@@ -543,18 +583,265 @@ export class AmbiguousWriteError extends Error {
         this.name = "AmbiguousWriteError";
     }
 }
+const DEFAULT_MAX_BATCH_AGE_MS = 15 * 60_000;
+const RETRYABLE_OUTAGE_ERROR_CODES = new Set([
+    "EAI_AGAIN",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ECONNABORTED",
+    "EPIPE",
+    "ETIMEDOUT",
+    "ESOCKETTIMEDOUT",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "ENETRESET",
+    "ERR_SOCKET_CLOSED",
+]);
+function isDnsLookupError(err) {
+    if (!(err instanceof Error))
+        return false;
+    const e = err;
+    if (e.syscall === "getaddrinfo")
+        return true;
+    return typeof e.code === "string" && (e.code === "ENOTFOUND" || e.code.startsWith("EAI_"));
+}
+function isRetryableOutageError(err) {
+    if (err instanceof AmbiguousWriteError) {
+        if (err.status !== undefined) {
+            return err.status === 409 || RETRYABLE_STATUS.has(err.status);
+        }
+        return isRetryableOutageError(err.cause);
+    }
+    if (err instanceof TrajectHttpError) {
+        return RETRYABLE_STATUS.has(err.status);
+    }
+    if (err instanceof Error) {
+        const code = err.code;
+        if (typeof code === "string" && RETRYABLE_OUTAGE_ERROR_CODES.has(code)) {
+            return true;
+        }
+    }
+    return false;
+}
+function getDecodedNonBlankString(rec, key) {
+    if (!Object.prototype.hasOwnProperty.call(rec, key)) {
+        return undefined;
+    }
+    const v = rec[key];
+    if (typeof v !== "string" || v.trim().length === 0) {
+        return undefined;
+    }
+    return v;
+}
+function normalizeHostnameForCompare(host) {
+    const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    return clean.toLowerCase();
+}
+function resolveAllowedRedirect(currentUrl, status, locationHeader) {
+    if (status !== 307 && status !== 308) {
+        return undefined;
+    }
+    const rawLoc = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+    if (typeof rawLoc !== "string") {
+        return undefined;
+    }
+    const loc = rawLoc.trim();
+    if (loc.length === 0) {
+        return undefined;
+    }
+    let nextUrl;
+    try {
+        nextUrl = new URL(loc, currentUrl);
+    }
+    catch {
+        return undefined;
+    }
+    if (nextUrl.username || nextUrl.password) {
+        return undefined;
+    }
+    if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+        return undefined;
+    }
+    if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
+        return undefined;
+    }
+    const curHost = normalizeHostnameForCompare(currentUrl.hostname);
+    const nextHost = normalizeHostnameForCompare(nextUrl.hostname);
+    if (curHost.length === 0 || curHost !== nextHost) {
+        return undefined;
+    }
+    return nextUrl;
+}
+function resolveParquetTargetPath(outPath) {
+    try {
+        const st = fs.statSync(outPath);
+        if (!st.isFile() && !st.isDirectory()) {
+            return {
+                targetPath: outPath,
+                targetStat: st,
+                exists: true,
+                isRegular: false,
+            };
+        }
+    }
+    catch {
+        // Fall through to symlink and target resolution below.
+    }
+    try {
+        const resolved = fs.realpathSync(outPath);
+        const st = fs.statSync(resolved);
+        if (st.isDirectory()) {
+            throw new Error(`TrajectDB parquet output path ${resolved} is a directory`);
+        }
+        return {
+            targetPath: resolved,
+            targetStat: st,
+            exists: true,
+            isRegular: st.isFile(),
+        };
+    }
+    catch (err) {
+        if (err?.code !== "ENOENT") {
+            throw err;
+        }
+    }
+    let curr = outPath;
+    const maxSymlinkHops = 40;
+    for (let hop = 0; hop < maxSymlinkHops; hop++) {
+        let st;
+        try {
+            st = fs.lstatSync(curr);
+        }
+        catch (err) {
+            if (err?.code === "ENOENT") {
+                try {
+                    const realDir = fs.realpathSync(path.dirname(curr));
+                    curr = path.join(realDir, path.basename(curr));
+                }
+                catch {
+                    // Parent directory does not exist yet or is inaccessible; keep curr.
+                }
+                return { targetPath: curr, exists: false, isRegular: true };
+            }
+            throw err;
+        }
+        if (st.isSymbolicLink()) {
+            const linkDest = fs.readlinkSync(curr);
+            curr = path.isAbsolute(linkDest) ? linkDest : path.resolve(path.dirname(curr), linkDest);
+            continue;
+        }
+        if (st.isDirectory()) {
+            throw new Error(`TrajectDB parquet output path ${curr} is a directory`);
+        }
+        return {
+            targetPath: curr,
+            targetStat: st,
+            exists: true,
+            isRegular: st.isFile(),
+        };
+    }
+    throw new Error(`TrajectDB parquet output path ${outPath}: too many levels of symbolic links`);
+}
+function writeParquetAtomic(outPath, data) {
+    const { targetPath, targetStat, exists, isRegular } = resolveParquetTargetPath(outPath);
+    if (exists && !isRegular) {
+        fs.writeFileSync(targetPath, data);
+        return;
+    }
+    const hasPosixUid = typeof process.geteuid === "function";
+    if (exists && targetStat && hasPosixUid && targetStat.uid !== process.geteuid()) {
+        fs.writeFileSync(targetPath, data);
+        return;
+    }
+    const existingMode = targetStat ? targetStat.mode & 0o777 : 0o666;
+    const dir = path.dirname(targetPath);
+    const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+    let fd;
+    const cleanupTmp = () => {
+        if (fd !== undefined) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch {
+                // ignore close cleanup errors
+            }
+            fd = undefined;
+        }
+        try {
+            fs.unlinkSync(tmpPath);
+        }
+        catch {
+            // ignore cleanup errors
+        }
+    };
+    try {
+        fd = fs.openSync(tmpPath, "wx", exists ? 0o600 : 0o666);
+    }
+    catch {
+        fs.writeFileSync(targetPath, data);
+        return;
+    }
+    if (exists && targetStat && hasPosixUid) {
+        try {
+            const tmpStat = fs.fstatSync(fd);
+            if (tmpStat.uid !== targetStat.uid || tmpStat.gid !== targetStat.gid) {
+                cleanupTmp();
+                fs.writeFileSync(targetPath, data);
+                return;
+            }
+        }
+        catch {
+            // ignore fstat failure and proceed
+        }
+    }
+    try {
+        fs.writeFileSync(fd, data);
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = undefined;
+    }
+    catch (err) {
+        cleanupTmp();
+        throw err;
+    }
+    if (exists) {
+        try {
+            fs.chmodSync(tmpPath, existingMode);
+        }
+        catch {
+            cleanupTmp();
+            fs.writeFileSync(targetPath, data);
+            return;
+        }
+    }
+    try {
+        fs.renameSync(tmpPath, targetPath);
+    }
+    catch {
+        cleanupTmp();
+        fs.writeFileSync(targetPath, data);
+    }
+}
 export class BatchSpanProcessor {
     client;
     maxBatchSize;
     flushIntervalMs;
     maxQueueSize;
+    maxBatchAgeMs;
     onDrop;
     onExportError;
     queue = [];
+    enqueuedCount = 0;
+    finishedCount = 0;
+    flushWaiters = [];
+    pendingBatch;
+    outageAttempt = 0;
+    outageUntilMs = 0;
     timer;
     activeDrain;
     activeAbort;
     closed = false;
+    aborted = false;
     exportedSpans = 0;
     droppedSpans = 0;
     failedSpans = 0;
@@ -563,14 +850,57 @@ export class BatchSpanProcessor {
         this.maxBatchSize = Math.max(1, opts.maxBatchSize ?? 256);
         this.flushIntervalMs = Math.max(50, opts.flushIntervalMs ?? 2_000);
         this.maxQueueSize = Math.max(1, opts.maxQueueSize ?? 10_000);
+        this.maxBatchAgeMs =
+            opts.maxBatchAgeMs !== undefined && opts.maxBatchAgeMs > 0
+                ? opts.maxBatchAgeMs
+                : DEFAULT_MAX_BATCH_AGE_MS;
         this.onDrop = opts.onDrop;
         this.onExportError = opts.onExportError;
         this.timer = setInterval(() => {
+            this.expirePendingBatchIfAgedOut();
+            if (this.pendingBatch && Date.now() < this.outageUntilMs) {
+                return;
+            }
             void this.triggerDrain();
         }, this.flushIntervalMs);
         if (typeof this.timer.unref === "function") {
             this.timer.unref();
         }
+    }
+    markFinished(count) {
+        if (count <= 0)
+            return;
+        this.finishedCount += count;
+        for (let i = this.flushWaiters.length - 1; i >= 0; i--) {
+            if (this.finishedCount >= this.flushWaiters[i].target) {
+                const waiter = this.flushWaiters.splice(i, 1)[0];
+                waiter.resolve();
+            }
+        }
+    }
+    parseSpansForCallback(items) {
+        return items.map((item) => (item.hasBigInt ? parseJsonLossless(item.json) : JSON.parse(item.json)));
+    }
+    notifyExportErrorRaw(items, err) {
+        if (this.onExportError && items.length > 0) {
+            this.notifyExportError(this.parseSpansForCallback(items), err);
+        }
+    }
+    expirePendingBatchIfAgedOut(nowMs = Date.now()) {
+        if (!this.pendingBatch) {
+            return false;
+        }
+        if (nowMs - this.pendingBatch.retainedAtMs < this.maxBatchAgeMs) {
+            return false;
+        }
+        const pb = this.pendingBatch;
+        this.pendingBatch = undefined;
+        this.outageAttempt = 0;
+        this.outageUntilMs = 0;
+        this.failedSpans += pb.items.length;
+        this.markFinished(pb.items.length);
+        this.notifyExportErrorRaw(pb.items, pb.lastErr ?? new Error("TrajectDB pending batch exceeded maximum retention age"));
+        return true;
     }
     get exported_spans() {
         return this.exportedSpans;
@@ -602,42 +932,120 @@ export class BatchSpanProcessor {
         }
     }
     enqueue(span) {
-        const normalized = normalizeSpanPayload(span);
         if (this.closed || this.queue.length >= this.maxQueueSize) {
             this.droppedSpans += 1;
-            this.notifyDrop(normalized);
+            this.notifyDrop(span);
             return false;
         }
-        this.queue.push(normalized);
-        if (this.queue.length >= this.maxBatchSize) {
+        let frozenJson;
+        let hasBigInt = false;
+        try {
+            const { normalized, stringNormalizedKeys } = normalizeSpanPayloadWithInfo(span);
+            const serialized = stringifyJsonLosslessTracked(normalized, stringNormalizedKeys);
+            frozenJson = serialized.json;
+            hasBigInt = serialized.hasBigInt;
+            const decoded = parseJsonLossless(frozenJson);
+            if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+                const rec = decoded;
+                const hasTraceId = getDecodedNonBlankString(rec, "trace_id") !== undefined;
+                const hasSpanId = getDecodedNonBlankString(rec, "span_id") !== undefined;
+                const idText = getDecodedNonBlankString(rec, "id");
+                if (!hasTraceId || !hasSpanId) {
+                    if (!hasTraceId) {
+                        rec.trace_id = newTraceId();
+                    }
+                    if (!hasSpanId) {
+                        rec.span_id = idText !== undefined ? idText : newSpanId();
+                    }
+                    frozenJson = stringifyJsonLossless(rec);
+                }
+            }
+        }
+        catch (err) {
+            this.failedSpans += 1;
+            this.notifyExportError([span], err);
+            return false;
+        }
+        this.queue.push({ json: frozenJson, hasBigInt });
+        this.enqueuedCount += 1;
+        this.expirePendingBatchIfAgedOut();
+        if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
             void this.triggerDrain();
         }
         return true;
     }
-    triggerDrain(deadlineMs) {
+    triggerDrain(deadlineMs, allowRequeue = true, enforceRequestTimeout = false) {
         if (this.activeDrain) {
             return this.activeDrain;
         }
         const run = (async () => {
-            while (this.queue.length > 0) {
+            while (!this.aborted) {
+                this.expirePendingBatchIfAgedOut();
+                if (this.pendingBatch === undefined && this.queue.length === 0) {
+                    break;
+                }
                 if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
                     break;
                 }
-                const batch = this.queue.splice(0, this.maxBatchSize);
+                let items;
+                let idempotencyKey;
+                let retainedAtMs;
+                if (this.pendingBatch !== undefined) {
+                    items = this.pendingBatch.items;
+                    idempotencyKey = this.pendingBatch.idempotencyKey;
+                    retainedAtMs = this.pendingBatch.retainedAtMs;
+                    this.pendingBatch = undefined;
+                }
+                else {
+                    items = this.queue.splice(0, this.maxBatchSize);
+                    idempotencyKey = crypto.randomUUID();
+                }
                 const controller = new AbortController();
                 this.activeAbort = controller;
-                const remainingMs = deadlineMs !== undefined ? Math.max(20, deadlineMs - Date.now()) : undefined;
+                const remainingMs = enforceRequestTimeout && deadlineMs !== undefined
+                    ? Math.max(20, deadlineMs - Date.now())
+                    : undefined;
                 try {
-                    await this.client._ingestSpansInternal(batch, {
+                    const rawBody = `{"spans":[${items.map((item) => item.json).join(",")}]}`;
+                    await this.client._ingestSpansRawInternal(rawBody, {
+                        idempotencyKey,
                         signal: controller.signal,
                         timeoutMs: remainingMs,
                     });
-                    this.exportedSpans += batch.length;
+                    this.exportedSpans += items.length;
+                    this.outageAttempt = 0;
+                    this.outageUntilMs = 0;
+                    this.markFinished(items.length);
                 }
                 catch (err) {
-                    this.failedSpans += batch.length;
-                    this.notifyExportError(batch, err);
-                    if (controller.signal.aborted) {
+                    const nowMs = Date.now();
+                    const batchRetainedAtMs = retainedAtMs ?? nowMs;
+                    if (allowRequeue &&
+                        this.client._maxRetries > 0 &&
+                        !this.closed &&
+                        !this.aborted &&
+                        !controller.signal.aborted &&
+                        isRetryableOutageError(err) &&
+                        nowMs - batchRetainedAtMs < this.maxBatchAgeMs) {
+                        this.pendingBatch = {
+                            items,
+                            idempotencyKey,
+                            retainedAtMs: batchRetainedAtMs,
+                            lastErr: err,
+                        };
+                        const backoffMs = Math.min(this.client._backoffMaxMs, this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10));
+                        this.outageAttempt += 1;
+                        this.outageUntilMs = nowMs + backoffMs;
+                        break;
+                    }
+                    if (retainedAtMs !== undefined) {
+                        this.outageAttempt = 0;
+                        this.outageUntilMs = 0;
+                    }
+                    this.failedSpans += items.length;
+                    this.markFinished(items.length);
+                    this.notifyExportErrorRaw(items, err);
+                    if (controller.signal.aborted || this.aborted) {
                         break;
                     }
                 }
@@ -648,28 +1056,78 @@ export class BatchSpanProcessor {
                 }
             }
         })();
-        this.activeDrain = run.finally(() => {
-            if (this.activeDrain === run) {
+        const tracked = run.finally(() => {
+            if (this.activeDrain === tracked) {
                 this.activeDrain = undefined;
             }
         });
-        return this.activeDrain;
+        this.activeDrain = tracked;
+        return tracked;
     }
     async flush(timeoutMs = 10_000) {
-        const deadlineMs = Date.now() + Math.max(0, timeoutMs);
-        const drain = this.triggerDrain(deadlineMs);
-        if (timeoutMs <= 0) {
-            return drain;
+        const target = this.enqueuedCount;
+        this.expirePendingBatchIfAgedOut();
+        if (this.finishedCount >= target) {
+            return true;
         }
-        await Promise.race([
-            drain,
-            new Promise((resolve) => {
-                const t = setTimeout(resolve, timeoutMs);
-                if (typeof t.unref === "function") {
-                    t.unref();
+        const deadlineMs = Date.now() + Math.max(0, timeoutMs);
+        if (timeoutMs <= 0) {
+            await this.triggerDrain(deadlineMs);
+            return this.finishedCount >= target;
+        }
+        let attemptedOwnDrain = false;
+        while (!this.aborted && this.finishedCount < target) {
+            this.expirePendingBatchIfAgedOut();
+            if (this.finishedCount >= target) {
+                return true;
+            }
+            const rem = deadlineMs - Date.now();
+            if (rem <= 0) {
+                break;
+            }
+            const hadActive = Boolean(this.activeDrain);
+            if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+                return this.finishedCount >= target;
+            }
+            if (!hadActive && attemptedOwnDrain && this.pendingBatch) {
+                // Outage retained pendingBatch on our own drain; avoid spinning until deadline.
+                return false;
+            }
+            const drain = hadActive ? this.activeDrain : this.triggerDrain(deadlineMs);
+            if (!hadActive) {
+                attemptedOwnDrain = true;
+            }
+            let waiterEntry;
+            const reachedTarget = new Promise((resolve) => {
+                waiterEntry = { target, resolve };
+                this.flushWaiters.push(waiterEntry);
+            });
+            let timerId;
+            try {
+                await Promise.race([
+                    drain,
+                    reachedTarget,
+                    new Promise((resolve) => {
+                        timerId = setTimeout(resolve, rem);
+                    }),
+                ]);
+            }
+            finally {
+                if (timerId !== undefined) {
+                    clearTimeout(timerId);
                 }
-            }),
-        ]);
+                if (waiterEntry !== undefined) {
+                    const idx = this.flushWaiters.indexOf(waiterEntry);
+                    if (idx >= 0) {
+                        this.flushWaiters.splice(idx, 1);
+                    }
+                }
+            }
+            if (this.finishedCount >= target) {
+                return true;
+            }
+        }
+        return this.finishedCount >= target;
     }
     async close(timeoutMs = 10_000) {
         await this.shutdown(timeoutMs);
@@ -682,35 +1140,65 @@ export class BatchSpanProcessor {
         }
         const totalMs = Math.max(0, timeoutMs);
         const deadlineMs = Date.now() + totalMs;
-        const drain = this.triggerDrain(deadlineMs);
         if (totalMs === 0) {
+            this.aborted = true;
             this.activeAbort?.abort();
-        }
-        else {
-            const graceMs = Math.max(10, Math.floor(totalMs * 0.7));
-            let finished = false;
-            const marked = drain.then(() => {
-                finished = true;
-            });
-            await Promise.race([
-                marked,
-                new Promise((resolve) => {
-                    const t = setTimeout(resolve, graceMs);
-                    if (typeof t.unref === "function") {
-                        t.unref();
-                    }
-                }),
-            ]);
-            if (!finished) {
-                this.activeAbort?.abort();
+            if (this.activeDrain) {
+                await this.activeDrain;
             }
         }
-        await drain;
+        else {
+            const graceEndMs = Date.now() + Math.max(10, Math.floor(totalMs * 0.7));
+            while (!this.aborted) {
+                const remGrace = graceEndMs - Date.now();
+                if (remGrace <= 0) {
+                    this.aborted = true;
+                    this.activeAbort?.abort();
+                    if (this.activeDrain) {
+                        await this.activeDrain;
+                    }
+                    break;
+                }
+                const hadActive = Boolean(this.activeDrain);
+                if (!hadActive && this.queue.length === 0 && !this.pendingBatch) {
+                    break;
+                }
+                const drain = hadActive ? this.activeDrain : this.triggerDrain(deadlineMs, false, true);
+                let finished = false;
+                const marked = drain.then(() => {
+                    finished = true;
+                });
+                let timerId;
+                await Promise.race([
+                    marked,
+                    new Promise((resolve) => {
+                        timerId = setTimeout(resolve, remGrace);
+                    }),
+                ]);
+                if (timerId !== undefined) {
+                    clearTimeout(timerId);
+                }
+                if (!finished) {
+                    this.aborted = true;
+                    this.activeAbort?.abort();
+                    await drain;
+                    break;
+                }
+            }
+        }
+        let leftover = [];
+        if (this.pendingBatch) {
+            leftover = leftover.concat(this.pendingBatch.items);
+            this.pendingBatch = undefined;
+        }
         if (this.queue.length > 0) {
-            const leftover = this.queue.splice(0, this.queue.length);
+            leftover = leftover.concat(this.queue.splice(0, this.queue.length));
+        }
+        if (leftover.length > 0) {
             const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
             this.failedSpans += leftover.length;
-            this.notifyExportError(leftover, err);
+            this.markFinished(leftover.length);
+            this.notifyExportErrorRaw(leftover, err);
         }
     }
 }
@@ -721,6 +1209,7 @@ export class TrajectClient {
     maxRetries;
     backoffBaseMs;
     backoffMaxMs;
+    tlsConfig;
     httpAgent;
     httpsAgent;
     batchProcessor;
@@ -731,15 +1220,17 @@ export class TrajectClient {
         this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
         this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
         this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
+        this.tlsConfig = {
+            caCertPem: opts.caCertPem,
+            caCertPath: opts.caCertPath,
+            clientCertPem: opts.clientCertPem,
+            clientCertPath: opts.clientCertPath,
+            clientKeyPem: opts.clientKeyPem,
+            clientKeyPath: opts.clientKeyPath,
+            rejectUnauthorized: opts.rejectUnauthorized ?? true,
+        };
         if (this.url.protocol === "https:") {
-            this.httpsAgent = new https.Agent({
-                keepAlive: true,
-                maxSockets: 16,
-                ca: opts.caCertPath ? fs.readFileSync(opts.caCertPath) : undefined,
-                cert: opts.clientCertPath ? fs.readFileSync(opts.clientCertPath) : undefined,
-                key: opts.clientKeyPath ? fs.readFileSync(opts.clientKeyPath) : undefined,
-                rejectUnauthorized: opts.rejectUnauthorized ?? true,
-            });
+            this.httpsAgent = this.buildHttpsAgent();
         }
         else {
             this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
@@ -749,10 +1240,36 @@ export class TrajectClient {
                 maxBatchSize: opts.batchSize,
                 flushIntervalMs: opts.batchFlushMs,
                 maxQueueSize: opts.maxQueueSize,
+                maxBatchAgeMs: opts.maxBatchAgeMs,
                 onDrop: opts.onDrop,
                 onExportError: opts.onExportError,
             });
         }
+    }
+    buildHttpsAgent() {
+        return new https.Agent({
+            keepAlive: true,
+            maxSockets: 16,
+            ca: this.tlsConfig.caCertPem ??
+                (this.tlsConfig.caCertPath ? fs.readFileSync(this.tlsConfig.caCertPath) : undefined),
+            cert: this.tlsConfig.clientCertPem ??
+                (this.tlsConfig.clientCertPath ? fs.readFileSync(this.tlsConfig.clientCertPath) : undefined),
+            key: this.tlsConfig.clientKeyPem ??
+                (this.tlsConfig.clientKeyPath ? fs.readFileSync(this.tlsConfig.clientKeyPath) : undefined),
+            rejectUnauthorized: this.tlsConfig.rejectUnauthorized,
+        });
+    }
+    getAgentForProtocol(protocol) {
+        if (protocol === "https:") {
+            if (!this.httpsAgent) {
+                this.httpsAgent = this.buildHttpsAgent();
+            }
+            return this.httpsAgent;
+        }
+        if (!this.httpAgent) {
+            this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+        }
+        return this.httpAgent;
     }
     get failedSpans() {
         return this.batchProcessor?.failedSpans ?? 0;
@@ -766,9 +1283,30 @@ export class TrajectClient {
         }
         return this.batchProcessor.enqueue(span);
     }
+    /** @internal */
+    get _maxRetries() {
+        return this.maxRetries;
+    }
+    /** @internal */
+    get _backoffBaseMs() {
+        return this.backoffBaseMs;
+    }
+    /** @internal */
+    get _backoffMaxMs() {
+        return this.backoffMaxMs;
+    }
+    /**
+     * Close the client. When `batchExport: true` is enabled, initiates a bounded
+     * flush of queued spans and destroys HTTP agents after the flush finishes.
+     * Prefer `await client.closeAsync()` when you want to await flush completion.
+     */
     close() {
         if (this.batchProcessor) {
-            void this.batchProcessor.shutdown(0);
+            void this.batchProcessor.shutdown(10_000).finally(() => {
+                this.httpAgent?.destroy();
+                this.httpsAgent?.destroy();
+            });
+            return;
         }
         this.httpAgent?.destroy();
         this.httpsAgent?.destroy();
@@ -785,6 +1323,15 @@ export class TrajectClient {
         const normalized = spans.map(normalizeSpanPayload);
         const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans: normalized }, "application/json", opts);
         return parseJsonLossless(r.data.toString("utf8"));
+    }
+    /** @internal */
+    async _ingestSpansRawInternal(rawJson, opts = {}) {
+        const r = await this.requestRaw("POST", "/api/v1/spans/batch", rawJson, "application/json", opts);
+        const parsed = parseJsonLossless(r.data.toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new SyntaxError("Expected JSON object response from /api/v1/spans/batch");
+        }
+        return parsed;
     }
     async requestRaw(method, reqPath, body, contentType, extraOpts) {
         const payload = body === undefined
@@ -809,10 +1356,12 @@ export class TrajectClient {
         }
         const basePath = this.url.pathname.replace(/\/$/, "");
         const targetPath = `${basePath}${reqPath}`;
+        const initialUrl = new URL(this.url.origin + targetPath);
         const signal = extraOpts?.signal;
         const effTimeoutMs = extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;
         let outcomeAmbiguous = false;
         let lastErr;
+        const MAX_REDIRECTS = 10;
         for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
             if (signal?.aborted) {
                 const abortErr = new Error("TrajectDB request aborted");
@@ -823,88 +1372,108 @@ export class TrajectClient {
             }
             let requestSent = false;
             try {
-                const res = await new Promise((resolve, reject) => {
-                    const headers = {
-                        Connection: "keep-alive",
-                    };
-                    if (payload !== undefined) {
-                        headers["Content-Type"] = contentType ?? "application/json";
-                        headers["Content-Length"] = payload.length;
-                    }
-                    if (this.apiKey) {
-                        headers["Authorization"] = `Bearer ${this.apiKey}`;
-                    }
-                    if (idempotencyKey) {
-                        headers["Idempotency-Key"] = idempotencyKey;
-                    }
-                    const reqOpts = {
-                        protocol: this.url.protocol,
-                        hostname: this.url.hostname,
-                        port: this.url.port || (this.url.protocol === "https:" ? 443 : 80),
-                        path: targetPath,
-                        method: upperMethod,
-                        headers,
-                        timeout: effTimeoutMs,
-                        agent: this.url.protocol === "https:" ? this.httpsAgent : this.httpAgent,
-                    };
-                    const transport = this.url.protocol === "https:" ? https : http;
-                    let settled = false;
-                    const cleanupAbort = () => {
-                        if (signal)
-                            signal.removeEventListener("abort", onAbort);
-                    };
-                    const doneResolve = (val) => {
-                        if (!settled) {
-                            settled = true;
-                            cleanupAbort();
-                            resolve(val);
+                let currentUrl = initialUrl;
+                let res;
+                for (let redirects = 0;; redirects++) {
+                    requestSent = false;
+                    const hopUrl = currentUrl;
+                    res = await new Promise((resolve, reject) => {
+                        const headers = {
+                            Connection: "keep-alive",
+                        };
+                        if (payload !== undefined) {
+                            headers["Content-Type"] = contentType ?? "application/json";
+                            headers["Content-Length"] = payload.length;
                         }
-                    };
-                    const doneReject = (err) => {
-                        if (!settled) {
-                            settled = true;
-                            cleanupAbort();
-                            reject(err);
+                        if (this.apiKey) {
+                            headers["Authorization"] = `Bearer ${this.apiKey}`;
                         }
-                    };
-                    const req = transport.request(reqOpts, (resp) => {
-                        requestSent = true;
-                        const chunks = [];
-                        resp.on("data", (c) => chunks.push(c));
-                        resp.on("end", () => doneResolve({
-                            status: resp.statusCode ?? 500,
-                            headers: resp.headers,
-                            data: Buffer.concat(chunks),
-                        }));
-                        resp.on("error", doneReject);
-                    });
-                    const onAbort = () => {
-                        req.destroy(new Error("TrajectDB request aborted"));
-                    };
-                    if (signal) {
-                        if (signal.aborted) {
-                            onAbort();
-                            return;
+                        if (idempotencyKey) {
+                            headers["Idempotency-Key"] = idempotencyKey;
                         }
-                        signal.addEventListener("abort", onAbort, { once: true });
-                    }
-                    req.on("socket", (socket) => {
-                        const connectEvt = this.url.protocol === "https:" ? "secureConnect" : "connect";
-                        if (!socket.connecting) {
+                        const rawHost = hopUrl.hostname;
+                        const cleanHost = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+                        const reqOpts = {
+                            protocol: hopUrl.protocol,
+                            hostname: cleanHost,
+                            port: hopUrl.port || (hopUrl.protocol === "https:" ? 443 : 80),
+                            path: `${hopUrl.pathname}${hopUrl.search}`,
+                            method: upperMethod,
+                            headers,
+                            timeout: effTimeoutMs,
+                            agent: this.getAgentForProtocol(hopUrl.protocol),
+                        };
+                        const transport = hopUrl.protocol === "https:" ? https : http;
+                        let settled = false;
+                        const cleanupAbort = () => {
+                            if (signal)
+                                signal.removeEventListener("abort", onAbort);
+                        };
+                        const doneResolve = (val) => {
+                            if (!settled) {
+                                settled = true;
+                                cleanupAbort();
+                                resolve(val);
+                            }
+                        };
+                        const doneReject = (err) => {
+                            if (!settled) {
+                                settled = true;
+                                cleanupAbort();
+                                reject(err);
+                            }
+                        };
+                        const req = transport.request(reqOpts, (resp) => {
                             requestSent = true;
+                            const chunks = [];
+                            resp.on("data", (c) => chunks.push(c));
+                            resp.on("end", () => doneResolve({
+                                status: resp.statusCode ?? 500,
+                                headers: resp.headers,
+                                data: Buffer.concat(chunks),
+                            }));
+                            resp.on("error", doneReject);
+                        });
+                        const onAbort = () => {
+                            req.destroy(new Error("TrajectDB request aborted"));
+                        };
+                        if (signal) {
+                            if (signal.aborted) {
+                                onAbort();
+                                return;
+                            }
+                            signal.addEventListener("abort", onAbort, { once: true });
                         }
-                        else {
-                            socket.once(connectEvt, () => {
+                        req.on("socket", (socket) => {
+                            const connectEvt = hopUrl.protocol === "https:" ? "secureConnect" : "connect";
+                            if (!socket.connecting) {
                                 requestSent = true;
-                            });
-                        }
+                            }
+                            else {
+                                socket.once(connectEvt, () => {
+                                    requestSent = true;
+                                });
+                            }
+                        });
+                        req.on("timeout", () => {
+                            const timeoutErr = new Error("TrajectDB request timeout");
+                            timeoutErr.code = "ETIMEDOUT";
+                            req.destroy(timeoutErr);
+                        });
+                        req.on("error", doneReject);
+                        if (payload)
+                            req.write(payload);
+                        req.end();
                     });
-                    req.on("timeout", () => req.destroy(new Error("TrajectDB request timeout")));
-                    req.on("error", doneReject);
-                    if (payload)
-                        req.write(payload);
-                    req.end();
-                });
+                    if ((res.status === 307 || res.status === 308) && redirects < MAX_REDIRECTS) {
+                        const nextUrl = resolveAllowedRedirect(currentUrl, res.status, res.headers["location"]);
+                        if (nextUrl) {
+                            currentUrl = nextUrl;
+                            continue;
+                        }
+                    }
+                    break;
+                }
                 const retryAfterRaw = res.headers["retry-after"];
                 const hasRetryAfter = typeof retryAfterRaw === "string"
                     ? retryAfterRaw.trim().length > 0
@@ -939,8 +1508,16 @@ export class TrajectClient {
                     if (keptGoing)
                         continue;
                 }
-                if (res.status >= 400) {
-                    const bodyStr = res.data.toString("utf8");
+                if (res.status < 200 || res.status >= 300) {
+                    let bodyStr = res.data.toString("utf8");
+                    if (res.status >= 300 && res.status < 400) {
+                        const locRaw = res.headers["location"];
+                        const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
+                        if (loc) {
+                            const prefix = `Unexpected HTTP ${res.status} redirect to ${loc}`;
+                            bodyStr = bodyStr ? `${prefix}: ${bodyStr}` : prefix;
+                        }
+                    }
                     if (RETRYABLE_STATUS.has(res.status) && outcomeAmbiguous && idempotencyKey) {
                         throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
                             `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey}): ${bodyStr}`, { idempotencyKey, path: reqPath, status: res.status, body: bodyStr });
@@ -955,11 +1532,14 @@ export class TrajectClient {
                 }
                 lastErr = err;
                 const errCode = err?.code;
-                const definitelyPreSend = !requestSent || (typeof errCode === "string" && PRESEND_ERROR_CODES.has(errCode));
+                const definitelyPreSend = !requestSent ||
+                    (typeof errCode === "string" && PRESEND_ERROR_CODES.has(errCode)) ||
+                    isDnsLookupError(err);
                 if (!definitelyPreSend && mutating && idempotencyKey) {
                     outcomeAmbiguous = true;
                 }
-                const mayRetry = definitelyPreSend || canRetryAfterSend;
+                const retryableTransport = isRetryableOutageError(err) || isDnsLookupError(err);
+                const mayRetry = (definitelyPreSend || canRetryAfterSend) && retryableTransport;
                 if (mayRetry && attempt < this.maxRetries && !signal?.aborted) {
                     const delayMs = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** attempt) *
                         (0.5 + Math.random() * 0.5);
@@ -983,7 +1563,7 @@ export class TrajectClient {
         const r = await this.requestRaw("GET", "/health");
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async ingestSpan(span) {
+    async ingestSpan(span, opts) {
         const nowNs = BigInt(Date.now()) * 1000000n;
         const enriched = normalizeSpanPayload({
             span_id: newSpanId(),
@@ -992,32 +1572,32 @@ export class TrajectClient {
             status: "OK",
             ...span,
         });
-        const r = await this.requestRaw("POST", "/api/v1/spans", enriched);
+        const r = await this.requestRaw("POST", "/api/v1/spans", enriched, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async ingestSpans(spans) {
+    async ingestSpans(spans, opts) {
         const normalized = spans.map(normalizeSpanPayload);
-        const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans: normalized });
+        const r = await this.requestRaw("POST", "/api/v1/spans/batch", { spans: normalized }, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async ingestOtlpJson(otlp) {
-        const r = await this.requestRaw("POST", "/v1/traces", otlp);
+    async ingestOtlpJson(otlp, opts) {
+        const r = await this.requestRaw("POST", "/v1/traces", otlp, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async logVoiceSession(session) {
-        const r = await this.requestRaw("POST", "/api/v1/voice/sessions", session);
+    async logVoiceSession(session, opts) {
+        const r = await this.requestRaw("POST", "/api/v1/voice/sessions", session, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async logVoiceTurn(turn) {
-        const r = await this.requestRaw("POST", "/api/v1/voice/turns", turn);
+    async logVoiceTurn(turn, opts) {
+        const r = await this.requestRaw("POST", "/api/v1/voice/turns", turn, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async logSensorFrame(frame) {
-        const r = await this.requestRaw("POST", "/api/v1/robotics/frames", frame);
+    async logSensorFrame(frame, opts) {
+        const r = await this.requestRaw("POST", "/api/v1/robotics/frames", frame, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async query(sql) {
-        const r = await this.requestRaw("POST", "/api/v1/query", { query: sql });
+    async query(sql, opts) {
+        const r = await this.requestRaw("POST", "/api/v1/query", { query: sql }, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
     async queryArrowIpc(sql) {
@@ -1027,21 +1607,29 @@ export class TrajectClient {
     async exportParquet(sql, outPath) {
         const r = await this.requestRaw("POST", "/api/v1/export/parquet", { sql });
         if (outPath) {
-            fs.writeFileSync(outPath, r.data);
+            try {
+                writeParquetAtomic(outPath, r.data);
+            }
+            catch (err) {
+                if (err instanceof Error) {
+                    err.data = r.data;
+                }
+                throw err;
+            }
         }
         return r.data;
     }
-    async flush() {
-        const r = await this.requestRaw("POST", "/api/v1/admin/flush", {});
+    async flush(opts) {
+        const r = await this.requestRaw("POST", "/api/v1/admin/flush", {}, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
-    async mcpCall(toolName, args = {}) {
+    async mcpCall(toolName, args = {}, opts) {
         const r = await this.requestRaw("POST", "/mcp", {
             jsonrpc: "2.0",
             id: crypto.randomUUID(),
             method: "tools/call",
             params: { name: toolName, arguments: args },
-        });
+        }, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
     // ── Factorized Merkle-DAG Query Algebra & Vectorized Analytics (v1.8.0) ────────────────────────

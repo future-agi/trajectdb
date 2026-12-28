@@ -586,6 +586,13 @@ impl SpanLwwMerger {
         !self.best.1 && self.best.4.has_incomplete_partial_mask()
     }
 
+    /// Returns `true` when at least one lower-precedence row is buffered for potential partial
+    /// field backfill.
+    #[inline]
+    pub fn has_older(&self) -> bool {
+        !self.older.is_empty()
+    }
+
     /// Push another candidate row for the same [`SpanLwwKey`] in arbitrary scan order.
     /// Returns `true` if this row became the new highest-precedence winner.
     pub fn push(&mut self, ver: u64, deleted: bool, rank: u128, span: Span) -> bool {
@@ -646,11 +653,25 @@ impl SpanLwwMerger {
         }
     }
 
+    /// Consume the merger and return the highest-ranked `(version, deleted, rank, span)` without
+    /// merging fields from older rows.
+    #[inline]
+    pub fn into_best(self) -> (u64, bool, u128, Span) {
+        (self.best.0, self.best.1, self.best.2, self.best.4)
+    }
+
     /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
     /// strictly version-DESC partial-field resolution independent of input scan order.
-    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+    pub fn finalize(self) -> (u64, bool, u128, Span) {
+        let (ver, del, rank, sp, _) = self.finalize_with_barrier_delete();
+        (ver, del, rank, sp)
+    }
+
+    /// Like [`Self::finalize`], also returning the highest in-batch delete tombstone that acted as
+    /// a barrier below an open partial winner (if any).
+    pub fn finalize_with_barrier_delete(mut self) -> (u64, bool, u128, Span, Option<Span>) {
         if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
-            return (self.best.0, self.best.1, self.best.2, self.best.4);
+            return (self.best.0, self.best.1, self.best.2, self.best.4, None);
         }
         self.older.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -658,17 +679,25 @@ impl SpanLwwMerger {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
         });
-        for (_, del, _, _, older_sp) in &self.older {
-            if *del {
+        let mut barrier_delete = None;
+        for (_, del, _, _, older_sp) in self.older {
+            if del {
                 // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                barrier_delete = Some(older_sp);
                 break;
             }
-            self.best.4.merge_partial_from(older_sp);
+            self.best.4.merge_partial_from(&older_sp);
             if !self.best.4.has_incomplete_partial_mask() {
                 break;
             }
         }
-        (self.best.0, self.best.1, self.best.2, self.best.4)
+        (
+            self.best.0,
+            self.best.1,
+            self.best.2,
+            self.best.4,
+            barrier_delete,
+        )
     }
 
     /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
@@ -801,6 +830,31 @@ impl SpanStatus {
     }
 }
 
+std::thread_local! {
+    static CHAT_INPUT_LEVEL_SENSITIVE_ACC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn mark_chat_input_level_sensitive() {
+    CHAT_INPUT_LEVEL_SENSITIVE_ACC.with(|c| c.set(true));
+}
+
+/// Run `f` while tracking whether any `legacy_chat_input_active()` parser branch encountered an
+/// input whose parsed output differs between levels 1-2 and level 3+.
+pub(crate) fn track_chat_input_level_sensitivity<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CHAT_INPUT_LEVEL_SENSITIVE_ACC.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CHAT_INPUT_LEVEL_SENSITIVE_ACC.with(|c| c.replace(false));
+    let _guard = Guard(prev);
+    let res = f();
+    let sensitive = CHAT_INPUT_LEVEL_SENSITIVE_ACC.with(std::cell::Cell::get);
+    (res, sensitive)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub id: String,
@@ -818,14 +872,47 @@ impl ToolCall {
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
-        let name = v.get("name").and_then(|x| x.as_str())?.to_string();
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let arguments = match v.get("arguments") {
-            Some(JsonValue::String(s)) => s.clone(),
-            Some(other) => other.to_canonical_string(),
-            None => String::new(),
+        if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+            let arguments = match v.get("arguments") {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(other) => other.to_canonical_string(),
+                None => String::new(),
+            };
+            return Some(Self {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        let nested = if let Some(func) = v.get("function").and_then(|x| x.as_object())
+            && let Some(name) = func.get("name").and_then(|x| x.as_str())
+        {
+            Some((name, func.get("arguments")))
+        } else if let Some(custom) = v.get("custom").and_then(|x| x.as_object())
+            && let Some(name) = custom.get("name").and_then(|x| x.as_str())
+        {
+            Some((name, custom.get("input")))
+        } else {
+            None
         };
-        Some(Self { id, name, arguments })
+        if let Some((name, raw_args)) = nested {
+            mark_chat_input_level_sensitive();
+            if crate::cluster::apply_level::legacy_chat_input_active() {
+                return None;
+            }
+            let arguments = match raw_args {
+                Some(JsonValue::String(s)) => s.clone(),
+                Some(JsonValue::Null) | None => String::new(),
+                Some(other) => other.to_canonical_string(),
+            };
+            return Some(Self {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+        None
     }
 }
 
@@ -922,6 +1009,21 @@ impl ChatMessage {
             Some(JsonValue::String(s)) => s.clone(),
             Some(JsonValue::Null) | None => {
                 let mut text = String::new();
+                let has_explicit_and_parts = !tool_calls.is_empty()
+                    && parts.as_deref().is_some_and(|ps| !ps.is_empty());
+                let dedup_parts = has_explicit_and_parts
+                    && !crate::cluster::apply_level::legacy_chat_input_active();
+                let explicit_call_keys: std::collections::HashSet<(&str, &str)> =
+                    if has_explicit_and_parts {
+                        tool_calls
+                            .iter()
+                            .filter(|c| !c.id.is_empty())
+                            .map(|c| (c.id.as_str(), c.name.as_str()))
+                            .collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                let mut part_tool_calls: Vec<ToolCall> = Vec::new();
                 for part in parts.as_deref().unwrap_or_default() {
                     match part.get("type").and_then(JsonValue::as_str) {
                         Some("text") => {
@@ -931,7 +1033,16 @@ impl ChatMessage {
                         }
                         Some("tool_call") => {
                             if let Some(call) = ToolCall::from_json(part) {
-                                tool_calls.push(call);
+                                let matches_explicit = has_explicit_and_parts
+                                    && !call.id.is_empty()
+                                    && explicit_call_keys
+                                        .contains(&(call.id.as_str(), call.name.as_str()));
+                                if matches_explicit {
+                                    mark_chat_input_level_sensitive();
+                                }
+                                if !(dedup_parts && matches_explicit) {
+                                    part_tool_calls.push(call);
+                                }
                             }
                         }
                         Some("tool_call_response") => {
@@ -947,6 +1058,7 @@ impl ChatMessage {
                         _ => {}
                     }
                 }
+                tool_calls.extend(part_tool_calls);
                 text
             }
             Some(other) => other.to_canonical_string(),
@@ -1468,6 +1580,12 @@ pub struct Span {
     /// on an `auto_on` replica).
     #[doc(hidden)]
     pub replaced_eqver_ambiguous_cost: bool,
+    /// Transient in-memory parser hint (never serialized or accepted from external input) set
+    /// whenever one of the `legacy_chat_input_active()` branches produced a different result from
+    /// the alternate apply level (below level 3 vs level 3+). Coordinators use this to carry
+    /// `expected_chat_input_level` only on affected batches and retain raw JSON only for them.
+    #[doc(hidden)]
+    pub chat_input_level_sensitive: bool,
     pub step_index: u32,
     pub tool_name: String,
     pub mcp_method: String,
@@ -1537,6 +1655,7 @@ impl Default for Span {
             cost_usd: 0.0,
             cost_provenance: CostProvenance::Legacy,
             replaced_eqver_ambiguous_cost: false,
+            chat_input_level_sensitive: false,
             step_index: 0,
             tool_name: String::new(),
             mcp_method: String::new(),
@@ -2278,6 +2397,7 @@ impl Span {
             cost_usd,
             cost_provenance,
             replaced_eqver_ambiguous_cost: false,
+            chat_input_level_sensitive: false,
             step_index,
             tool_name,
             mcp_method,
@@ -2692,6 +2812,57 @@ impl Span {
             _ => {
                 self.attributes.remove(ATTR_PARTIAL_MASK);
             }
+        }
+    }
+
+    /// Mark any held text field on `self` in [`ATTR_PARTIAL_MASK`] when this span carries a
+    /// partial mask.
+    ///
+    /// For each of the four blob-backed text fields (`input`, `output`, `tool_args`, `tool_result`),
+    /// sets its presence bit when its storage pointer, its inline text, or the matching attribute
+    /// (`input`, `output_text`, `tool_args`, `tool_result`) holds a non-empty text, and sets
+    /// `status_message` when non-empty. Existing bits are never removed, and spans without a
+    /// partial mask are left untouched.
+    pub fn mark_held_texts(&mut self) {
+        let Some(mut mask) = self.partial_mask() else {
+            return;
+        };
+        let has_non_empty_attr_text = |key: &str| {
+            self.attributes
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| !s.is_empty())
+        };
+        let orig_present = mask.present;
+        if self.context_dag_head.is_some()
+            || !self.input_messages.is_empty()
+            || has_non_empty_attr_text("input")
+        {
+            mask.present |= PartialSpanMask::BIT_INPUT;
+        }
+        if self.output_blob_ref.is_some()
+            || !self.output_text.is_empty()
+            || has_non_empty_attr_text("output_text")
+        {
+            mask.present |= PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        if self.tool_args_ref.is_some()
+            || !self.tool_args.is_empty()
+            || has_non_empty_attr_text("tool_args")
+        {
+            mask.present |= PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if self.tool_result_ref.is_some()
+            || !self.tool_result.is_empty()
+            || has_non_empty_attr_text("tool_result")
+        {
+            mask.present |= PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        if !self.status_message.is_empty() {
+            mask.present |= PartialSpanMask::BIT_STATUS_MESSAGE;
+        }
+        if mask.present != orig_present {
+            self.set_partial_mask(Some(&mask));
         }
     }
 
@@ -3200,37 +3371,120 @@ impl Span {
         if let Some(x) = v.get("mcp_resource_uri").and_then(|x| x.as_str()) {
             s.mcp_resource_uri = x.to_string();
         }
-        if let Some(arr) = v.get("input_messages").and_then(|x| x.as_array()) {
-            s.input_messages = arr.iter().filter_map(ChatMessage::from_json).collect();
-        }
+        let mut chat_input_sensitive = false;
         let mut parsed_input_attr: Option<String> = None;
-        if let Some(inp) = first_non_null(&["input", "input_text"]) {
-            let raw_input_str = match inp {
-                JsonValue::String(st) => st.clone(),
-                other => other.to_canonical_string(),
-            };
-            if !raw_input_str.is_empty() {
-                if s.input_messages.is_empty() {
-                    let parsed = parse_input_to_messages(inp, &raw_input_str);
-                    // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat `input` strings
-                    // that `parse_input_to_messages` merely wraps as a single fallback user message:
-                    // `attributes["input"]` already deduplicates them via 64 KiB FastCDC + Zstd!
-                    let is_large_opaque_dup = raw_input_str.len() >= 2048
-                        && parsed.len() == 1
-                        && parsed[0].role == "user"
-                        && parsed[0].content == raw_input_str;
-                    if !is_large_opaque_dup {
-                        s.input_messages = parsed;
+        let mut large_raw_attr_differs = false;
+        let ((), branch_sensitive) = track_chat_input_level_sensitivity(|| {
+            if let Some(arr) = v.get("input_messages").and_then(|x| x.as_array()) {
+                s.input_messages = arr.iter().filter_map(ChatMessage::from_json).collect();
+            }
+            if let Some(inp) = first_non_null(&["input", "input_text"]) {
+                let raw_input_str = match inp {
+                    JsonValue::String(st) => st.clone(),
+                    other => other.to_canonical_string(),
+                };
+                if !raw_input_str.is_empty() {
+                    if crate::cluster::apply_level::legacy_chat_input_active() {
+                        if s.input_messages.is_empty() {
+                            if let Some(parsed) = parse_input_to_messages_opt(inp) {
+                                let is_large_opaque_dup = raw_input_str.len() >= 2048
+                                    && parsed.messages.len() == 1
+                                    && parsed.messages[0].role == "user"
+                                    && parsed.messages[0].content == raw_input_str;
+                                if !is_large_opaque_dup {
+                                    s.input_messages = parsed.messages;
+                                }
+                                if raw_input_str.len() >= 2048 {
+                                    let legacy_omits = !s.input_messages.is_empty();
+                                    let non_legacy_omits = parsed.complete;
+                                    if is_large_opaque_dup {
+                                        mark_chat_input_level_sensitive();
+                                    }
+                                    if legacy_omits != non_legacy_omits {
+                                        large_raw_attr_differs = true;
+                                    }
+                                }
+                            } else if raw_input_str.len() < 2048 {
+                                s.input_messages =
+                                    vec![ChatMessage::new("user", raw_input_str.clone())];
+                            }
+                        } else if raw_input_str.len() >= 2048 {
+                            let non_legacy_omits = s
+                                .input_messages
+                                .iter()
+                                .any(|m| m.content == raw_input_str)
+                                || crate::cluster::apply_level::with_legacy_chat_input(false, || {
+                                    let (res, _) = track_chat_input_level_sensitivity(|| {
+                                        parse_input_to_messages_opt(inp).is_some_and(|parsed| {
+                                            parsed.complete && parsed.messages == s.input_messages
+                                        })
+                                    });
+                                    res
+                                });
+                            if !non_legacy_omits {
+                                large_raw_attr_differs = true;
+                            }
+                        }
+                        if s.input_messages.is_empty() || raw_input_str.len() < 2048 {
+                            parsed_input_attr = Some(raw_input_str);
+                        }
+                    } else {
+                        let omit_large_raw = if s.input_messages.is_empty() {
+                            if let Some(parsed) = parse_input_to_messages_opt(inp) {
+                                let is_large_opaque_dup = raw_input_str.len() >= 2048
+                                    && parsed.messages.len() == 1
+                                    && parsed.messages[0].role == "user"
+                                    && parsed.messages[0].content == raw_input_str;
+                                s.input_messages = parsed.messages;
+                                if raw_input_str.len() >= 2048 {
+                                    let legacy_omits = !is_large_opaque_dup;
+                                    if is_large_opaque_dup {
+                                        mark_chat_input_level_sensitive();
+                                    }
+                                    if legacy_omits != parsed.complete {
+                                        large_raw_attr_differs = true;
+                                    }
+                                }
+                                parsed.complete
+                            } else {
+                                if raw_input_str.len() < 2048 {
+                                    // Avoid 2× Merkle storage for huge (>= 2 KiB) opaque non-chat
+                                    // `input` strings: `attributes["input"]` already deduplicates them
+                                    // via 64 KiB FastCDC + Zstd.
+                                    s.input_messages =
+                                        vec![ChatMessage::new("user", raw_input_str.clone())];
+                                }
+                                false
+                            }
+                        } else if raw_input_str.len() >= 2048 {
+                            let omit = s.input_messages.iter().any(|m| m.content == raw_input_str)
+                                || {
+                                    let (res, _) = track_chat_input_level_sensitivity(|| {
+                                        parse_input_to_messages_opt(inp).is_some_and(|parsed| {
+                                            parsed.complete && parsed.messages == s.input_messages
+                                        })
+                                    });
+                                    res
+                                };
+                            if !omit {
+                                large_raw_attr_differs = true;
+                            }
+                            omit
+                        } else {
+                            false
+                        };
+                        // Avoid 2× storage only for large (>= 2 KiB) payloads already stored
+                        // losslessly in `input_messages` (complete parsed messages equal to stored
+                        // `input_messages`, or a stored message whose `content` equals the raw text);
+                        // keep `attributes["input"]` in every other case and for all < 2 KiB inputs.
+                        if raw_input_str.len() < 2048 || !omit_large_raw {
+                            parsed_input_attr = Some(raw_input_str);
+                        }
                     }
                 }
-                // Avoid 2× storage only for large (>= 2 KiB) chat payloads already stored in
-                // `input_messages`; always preserve small (< 2 KiB) `input` strings in
-                // `attributes["input"]` for ClickHouse / FutureAGI query parity.
-                if s.input_messages.is_empty() || raw_input_str.len() < 2048 {
-                    parsed_input_attr = Some(raw_input_str);
-                }
             }
-        }
+        });
+        chat_input_sensitive |= branch_sensitive;
         if let Some(x) = first_non_null(&["output_text", "output"]) {
             s.output_text = match x {
                 JsonValue::String(st) => st.clone(),
@@ -3271,10 +3525,31 @@ impl Span {
             s.attributes = obj.clone();
         }
         if let Some(inp_text) = parsed_input_attr {
-            s.attributes
-                .entry("input".into())
-                .or_insert(JsonValue::String(inp_text));
+            match s.attributes.entry("input".into()) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if large_raw_attr_differs {
+                        chat_input_sensitive = true;
+                    }
+                    e.insert(JsonValue::String(inp_text));
+                }
+                std::collections::btree_map::Entry::Occupied(mut e)
+                    if matches!(e.get(), JsonValue::Null) =>
+                {
+                    chat_input_sensitive = true;
+                    if !crate::cluster::apply_level::legacy_chat_input_active() {
+                        e.insert(JsonValue::String(inp_text));
+                    }
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+        } else if large_raw_attr_differs
+            && s.attributes
+                .get("input")
+                .is_none_or(|v| matches!(v, JsonValue::Null))
+        {
+            chat_input_sensitive = true;
         }
+        s.chat_input_level_sensitive = chat_input_sensitive;
 
         // Merge ClickHouse / FutureAGI `fi-collector` typed attribute maps cleanly into `s.attributes`:
         if let Some(obj) = v.get("attrs_string").and_then(|x| x.as_object()) {
@@ -3483,15 +3758,15 @@ impl Span {
             };
             if !raw_input_str.is_empty() {
                 if s.input_messages.is_empty() {
-                    if let Some(msgs) = parsed_msgs {
-                        s.input_messages = msgs;
+                    if let Some(parsed) = parsed_msgs {
+                        s.input_messages = parsed.messages;
                     } else if raw_input_str.len() < 2048 {
                         s.input_messages = vec![ChatMessage::new("user", raw_input_str.clone())];
                     }
                 }
                 s.attributes
                     .entry("input".into())
-                    .or_insert(JsonValue::String(raw_input_str));
+                    .or_insert_with(|| JsonValue::String(raw_input_str));
             }
         }
         if let Some(x) = moved_output {
@@ -4072,50 +4347,142 @@ fn take_first_non_null(
     None
 }
 
+struct ParsedInputMessages {
+    messages: Vec<ChatMessage>,
+    complete: bool,
+}
+
+fn is_empty_or_null(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Null => true,
+        JsonValue::String(s) => s.is_empty(),
+        JsonValue::Array(a) => a.is_empty(),
+        JsonValue::Object(o) => o.is_empty(),
+        JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => false,
+    }
+}
+
+fn tool_call_is_lossless(tc: &JsonValue) -> bool {
+    let Some(map) = tc.as_object() else {
+        return false;
+    };
+    if ToolCall::from_json(tc).is_none() {
+        return false;
+    }
+    if map.get("name").and_then(JsonValue::as_str).is_some() {
+        map.iter().all(|(k, v)| match k.as_str() {
+            "name" => v.as_str().is_some(),
+            "arguments" => true,
+            "id" => v.as_str().is_some() || is_empty_or_null(v),
+            "type" => v.as_str() == Some("function") || is_empty_or_null(v),
+            _ => is_empty_or_null(v),
+        })
+    } else if let Some(func) = map.get("function").and_then(JsonValue::as_object)
+        && func.get("name").and_then(JsonValue::as_str).is_some()
+    {
+        let func_ok = func.iter().all(|(fk, fv)| match fk.as_str() {
+            "name" => fv.as_str().is_some(),
+            "arguments" => true,
+            _ => is_empty_or_null(fv),
+        });
+        func_ok
+            && map.iter().all(|(k, v)| match k.as_str() {
+                "function" => true,
+                "id" => v.as_str().is_some() || is_empty_or_null(v),
+                "type" => v.as_str() == Some("function") || is_empty_or_null(v),
+                _ => is_empty_or_null(v),
+            })
+    } else {
+        false
+    }
+}
+
+fn input_message_is_lossless(it: &JsonValue) -> bool {
+    let Some(map) = it.as_object() else {
+        return false;
+    };
+    if !is_input_message(it) {
+        return false;
+    }
+    map.iter().all(|(k, v)| match k.as_str() {
+        "role" | "name" | "tool_call_id" => v.as_str().is_some() || is_empty_or_null(v),
+        "content" => true,
+        "parts" => v.as_array().is_some() || is_empty_or_null(v),
+        "tool_calls" => {
+            is_empty_or_null(v)
+                || v.as_array()
+                    .is_some_and(|arr| arr.iter().all(tool_call_is_lossless))
+        }
+        "type" => v.as_str() == Some("message") || is_empty_or_null(v),
+        _ => is_empty_or_null(v),
+    })
+}
+
 fn is_input_message(it: &JsonValue) -> bool {
     it.get("role").is_some()
         || it.get("content").is_some()
         || matches!(it.get("parts"), Some(JsonValue::Array(_)))
 }
 
-fn parse_input_str_messages_opt(st: &str) -> Option<Vec<ChatMessage>> {
+fn parse_input_str_messages_opt(st: &str) -> Option<ParsedInputMessages> {
     let trimmed = st.trim();
     if trimmed.starts_with('[')
         && let Ok(JsonValue::Array(arr)) = json::parse(trimmed)
     {
-        let msgs: Vec<ChatMessage> = arr
-            .into_iter()
-            .filter(is_input_message)
-            .filter_map(ChatMessage::from_json_owned)
-            .collect();
+        let mut msgs = Vec::new();
+        let mut complete = true;
+        for item in arr {
+            if !is_input_message(&item) {
+                complete = false;
+                continue;
+            }
+            if complete && !input_message_is_lossless(&item) {
+                complete = false;
+            }
+            if let Some(msg) = ChatMessage::from_json_owned(item) {
+                msgs.push(msg);
+            } else {
+                complete = false;
+            }
+        }
         if !msgs.is_empty() {
-            return Some(msgs);
+            return Some(ParsedInputMessages {
+                messages: msgs,
+                complete,
+            });
         }
     }
     None
 }
 
-fn parse_input_to_messages_opt(val: &JsonValue) -> Option<Vec<ChatMessage>> {
+fn parse_input_to_messages_opt(val: &JsonValue) -> Option<ParsedInputMessages> {
     if let Some(arr) = val.as_array() {
-        let msgs: Vec<ChatMessage> = arr
-            .iter()
-            .filter(|it| is_input_message(it))
-            .filter_map(ChatMessage::from_json)
-            .collect();
+        let mut msgs = Vec::new();
+        let mut complete = true;
+        for item in arr {
+            if !is_input_message(item) {
+                complete = false;
+                continue;
+            }
+            if complete && !input_message_is_lossless(item) {
+                complete = false;
+            }
+            if let Some(msg) = ChatMessage::from_json(item) {
+                msgs.push(msg);
+            } else {
+                complete = false;
+            }
+        }
         if !msgs.is_empty() {
-            return Some(msgs);
+            return Some(ParsedInputMessages {
+                messages: msgs,
+                complete,
+            });
         }
     } else if let JsonValue::String(st) = val {
         return parse_input_str_messages_opt(st);
     }
     None
-}
-
-fn parse_input_to_messages(val: &JsonValue, raw_str: &str) -> Vec<ChatMessage> {
-    if let Some(msgs) = parse_input_to_messages_opt(val) {
-        return msgs;
-    }
-    vec![ChatMessage::new("user", raw_str.to_string())]
 }
 
 /// Unpack ONLY small (`< 2 KiB` scalar) keys from `attributes_extra` into `dst` so large
@@ -4334,6 +4701,201 @@ mod cost_auto_tests {
     }
 
     #[test]
+    fn mark_held_texts_marks_pointers_texts_and_non_empty_status_without_clearing_bits() {
+        let h = Hash256([0x22; 32]);
+
+        // 1. Maskless span is left untouched.
+        let mut maskless = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            status_message: "err".into(),
+            ..Span::default()
+        };
+        maskless.mark_held_texts();
+        assert!(maskless.partial_mask().is_none());
+
+        // 2. Partial span with pointers + non-empty status_message marks all five bits and
+        //    preserves existing bits, clear_all_attrs, and cleared_attrs.
+        let mut by_ptrs = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            status_message: "err".into(),
+            ..Span::default()
+        };
+        let init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_START_NS,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::from(["old_key".to_string()]),
+        };
+        by_ptrs.set_partial_mask(Some(&init_mask));
+        by_ptrs.mark_held_texts();
+        let got_ptrs = by_ptrs.partial_mask().expect("still partial");
+        assert_eq!(
+            got_ptrs.present,
+            init_mask.present
+                | PartialSpanMask::BIT_INPUT
+                | PartialSpanMask::BIT_OUTPUT_TEXT
+                | PartialSpanMask::BIT_TOOL_ARGS
+                | PartialSpanMask::BIT_TOOL_RESULT
+                | PartialSpanMask::BIT_STATUS_MESSAGE
+        );
+        assert!(!got_ptrs.clear_all_attrs);
+        assert_eq!(got_ptrs.cleared_attrs, init_mask.cleared_attrs);
+
+        // 3. Partial span with inline texts and empty status_message marks only the four texts.
+        let mut by_texts = Span {
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "hello".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            status_message: String::new(),
+            ..Span::default()
+        };
+        by_texts.set_partial_mask(Some(&init_mask));
+        by_texts.mark_held_texts();
+        let got_texts = by_texts.partial_mask().expect("still partial");
+        assert!(got_texts.has(PartialSpanMask::BIT_INPUT));
+        assert!(got_texts.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got_texts.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(got_texts.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(!got_texts.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+
+        // 4. Existing marks on empty fields are never removed.
+        let mut keep_existing = Span {
+            tool_args_ref: Some(h),
+            output_text: String::new(),
+            status_message: String::new(),
+            ..Span::default()
+        };
+        let existing_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_OUTPUT_TEXT | PartialSpanMask::BIT_STATUS_MESSAGE,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+        keep_existing.set_partial_mask(Some(&existing_mask));
+        keep_existing.mark_held_texts();
+        let got_keep = keep_existing.partial_mask().expect("still partial");
+        assert!(got_keep.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got_keep.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+        assert!(got_keep.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(!got_keep.has(PartialSpanMask::BIT_INPUT));
+        assert!(!got_keep.has(PartialSpanMask::BIT_TOOL_RESULT));
+    }
+
+    #[test]
+    fn mark_held_texts_marks_non_empty_text_attributes_and_survives_partial_merge() {
+        let init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_START_NS,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+
+        // 1. Non-empty string attributes under input/output_text/tool_args/tool_result mark their
+        //    corresponding text bits even when pointers and inline struct fields are empty.
+        let mut from_attrs = Span {
+            name: "chat".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            ..Span::default()
+        };
+        from_attrs.attributes.insert(
+            "input".into(),
+            JsonValue::String("prompt from attrs".into()),
+        );
+        from_attrs.attributes.insert(
+            "output_text".into(),
+            JsonValue::String("out from attrs".into()),
+        );
+        from_attrs
+            .attributes
+            .insert("tool_args".into(), JsonValue::String(r#"{"q":1}"#.into()));
+        from_attrs.attributes.insert(
+            "tool_result".into(),
+            JsonValue::String("res from attrs".into()),
+        );
+        from_attrs
+            .attributes
+            .insert("env".into(), JsonValue::String("prod".into()));
+        from_attrs.set_partial_mask(Some(&init_mask));
+        from_attrs.mark_held_texts();
+
+        let got = from_attrs.partial_mask().expect("still partial");
+        assert!(got.has(PartialSpanMask::BIT_INPUT));
+        assert!(got.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(got.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(!got.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+
+        // 2. A later partial write inherits all four text attributes and preserves input_text().
+        let mut later_part = Span {
+            cost_usd: 0.1,
+            ..Span::default()
+        };
+        later_part.set_partial_mask(Some(&PartialSpanMask {
+            present: PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        }));
+        later_part.merge_partial_from(&from_attrs);
+        assert_eq!(later_part.input_text(), "prompt from attrs");
+        assert_eq!(
+            later_part
+                .attributes
+                .get("input")
+                .and_then(JsonValue::as_str),
+            Some("prompt from attrs")
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("output_text")
+                .and_then(JsonValue::as_str),
+            Some("out from attrs")
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("tool_args")
+                .and_then(JsonValue::as_str),
+            Some(r#"{"q":1}"#)
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("tool_result")
+                .and_then(JsonValue::as_str),
+            Some("res from attrs")
+        );
+        assert_eq!(
+            later_part.attributes.get("env").and_then(JsonValue::as_str),
+            Some("prod")
+        );
+
+        // 3. Empty string and non-string attributes do not set text bits.
+        let mut empty_or_non_str = Span::default();
+        empty_or_non_str
+            .attributes
+            .insert("input".into(), JsonValue::String(String::new()));
+        empty_or_non_str
+            .attributes
+            .insert("output_text".into(), JsonValue::Null);
+        empty_or_non_str
+            .attributes
+            .insert("tool_args".into(), JsonValue::Int(42));
+        empty_or_non_str
+            .attributes
+            .insert("tool_result".into(), JsonValue::Bool(true));
+        empty_or_non_str.set_partial_mask(Some(&init_mask));
+        empty_or_non_str.mark_held_texts();
+
+        let got_empty = empty_or_non_str.partial_mask().expect("still partial");
+        assert_eq!(got_empty.present, init_mask.present);
+    }
+
+    #[test]
     fn unmark_unloaded_texts_handles_pointers_maskless_and_explicit_empties() {
         let h = Hash256([0x11; 32]);
 
@@ -4454,5 +5016,166 @@ mod cost_auto_tests {
         assert_eq!(sp.tool_result_ref, Some(h));
         assert_eq!(sp.input_messages.len(), 1);
         assert_eq!(sp.tool_args, "{}");
+    }
+
+    #[test]
+    fn chat_message_dedups_parts_tool_calls_by_non_empty_id_in_linear_time() {
+        // 1. Distinct tool calls without an `id` (same name, different arguments) must both be
+        //    preserved, while matching non-empty `(id, name)` pairs are deduplicated.
+        let msg_json = crate::codec::json::parse(
+            r#"{
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"name": "search", "arguments": "{\"q\":\"first\"}"},
+                    {"id": "call_dup", "name": "search", "arguments": "{\"q\":\"dup\"}"},
+                    {"id": "call_keep", "name": "fetch", "arguments": "{\"url\":\"a\"}"}
+                ],
+                "parts": [
+                    {"type": "tool_call", "name": "search", "arguments": "{\"q\":\"second\"}"},
+                    {"type": "tool_call", "id": "call_dup", "name": "search", "arguments": "{\"q\":\"dup\"}"},
+                    {"type": "tool_call", "id": "call_other", "name": "search", "arguments": "{\"q\":\"third\"}"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let msg = ChatMessage::from_json(&msg_json).expect("parsed message");
+        assert_eq!(
+            msg.tool_calls.len(),
+            5,
+            "both id-less calls and non-duplicate keyed calls must survive: {:?}",
+            msg.tool_calls
+        );
+        assert_eq!(msg.tool_calls[0].id, "");
+        assert_eq!(msg.tool_calls[0].arguments, r#"{"q":"first"}"#);
+        assert_eq!(msg.tool_calls[1].id, "call_dup");
+        assert_eq!(msg.tool_calls[2].id, "call_keep");
+        assert_eq!(msg.tool_calls[3].id, "");
+        assert_eq!(msg.tool_calls[3].arguments, r#"{"q":"second"}"#);
+        assert_eq!(msg.tool_calls[4].id, "call_other");
+
+        // 2. O(N) scale check: 2,500 explicit tool calls + 2,500 part calls (2,000 duplicate
+        //    non-empty IDs, 250 unique non-empty IDs, 250 id-less calls).
+        let mut explicit = Vec::with_capacity(2500);
+        for i in 0..2500usize {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(format!("call_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            explicit.push(JsonValue::Object(m));
+        }
+        let mut parts = Vec::with_capacity(2500);
+        for i in 0..2000usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("id".into(), JsonValue::String(format!("call_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            parts.push(JsonValue::Object(m));
+        }
+        for i in 0..250usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("id".into(), JsonValue::String(format!("extra_{i}")));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String("{}".into()));
+            parts.push(JsonValue::Object(m));
+        }
+        for i in 0..250usize {
+            let mut m = BTreeMap::new();
+            m.insert("type".into(), JsonValue::String("tool_call".into()));
+            m.insert("name".into(), JsonValue::String("run_tool".into()));
+            m.insert("arguments".into(), JsonValue::String(format!("{{\"i\":{i}}}")));
+            parts.push(JsonValue::Object(m));
+        }
+        let mut big = BTreeMap::new();
+        big.insert("role".into(), JsonValue::String("assistant".into()));
+        big.insert("content".into(), JsonValue::Null);
+        big.insert("tool_calls".into(), JsonValue::Array(explicit));
+        big.insert("parts".into(), JsonValue::Array(parts));
+        let parsed_big = ChatMessage::from_json(&JsonValue::Object(big)).expect("big msg");
+        assert_eq!(
+            parsed_big.tool_calls.len(),
+            2500 + 250 + 250,
+            "2000 duplicate (id, name) pairs dropped; 250 unique IDs + 250 id-less calls kept"
+        );
+    }
+
+    #[test]
+    fn chat_input_level_sensitive_flags_all_four_branches_in_both_modes() {
+        use crate::cluster::apply_level::with_legacy_chat_input;
+
+        // Ordinary span: never flagged in either mode.
+        let plain = json::parse(
+            r#"{"trace_id":"11110000000000000000000000000001","span_id":"1111000000000001","name":"plain","input":"hello world"}"#,
+        )
+        .unwrap();
+        assert!(!Span::from_json(&plain).unwrap().chat_input_level_sensitive);
+        assert!(
+            !with_legacy_chat_input(true, || Span::from_json(&plain).unwrap())
+                .chat_input_level_sensitive
+        );
+
+        // Branch 1: nested OpenAI `function` and `custom` tool calls.
+        let nested_fn = json::parse(
+            r#"{"name":"b1","input_messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"q\":1}"}}]}]}"#,
+        )
+        .unwrap();
+        let nested_custom = json::parse(
+            r#"{"name":"b1c","input_messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c2","type":"custom","custom":{"name":"sql","input":"SELECT 1"}}]}]}"#,
+        )
+        .unwrap();
+        for payload in [&nested_fn, &nested_custom] {
+            assert!(Span::from_json(payload).unwrap().chat_input_level_sensitive);
+            assert!(
+                with_legacy_chat_input(true, || Span::from_json(payload).unwrap())
+                    .chat_input_level_sensitive
+            );
+        }
+
+        // Branch 2: `parts` tool_call duplicate of explicit `tool_calls`.
+        let dup_parts = json::parse(
+            r#"{"name":"b2","input_messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","name":"lookup","arguments":"{}"}],"parts":[{"type":"tool_call","id":"c1","name":"lookup","arguments":"{}"}]}]}"#,
+        )
+        .unwrap();
+        assert!(Span::from_json(&dup_parts).unwrap().chat_input_level_sensitive);
+        assert!(
+            with_legacy_chat_input(true, || Span::from_json(&dup_parts).unwrap())
+                .chat_input_level_sensitive
+        );
+
+        // Branch 3: large (>= 2 KiB) incomplete mixed `input` array.
+        let pad = "x".repeat(2100);
+        let large_mixed = json::parse(&format!(
+            r#"{{"name":"b3","input":[{{"role":"user","content":"{pad}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]}}"#
+        ))
+        .unwrap();
+        assert!(Span::from_json(&large_mixed).unwrap().chat_input_level_sensitive);
+        assert!(
+            with_legacy_chat_input(true, || Span::from_json(&large_mixed).unwrap())
+                .chat_input_level_sensitive
+        );
+
+        // Large (>= 2 KiB) complete matching `input` array: NOT flagged!
+        let large_complete = json::parse(&format!(
+            r#"{{"name":"b3ok","input":[{{"role":"user","content":"{pad}"}}]}}"#
+        ))
+        .unwrap();
+        assert!(!Span::from_json(&large_complete).unwrap().chat_input_level_sensitive);
+        assert!(
+            !with_legacy_chat_input(true, || Span::from_json(&large_complete).unwrap())
+                .chat_input_level_sensitive
+        );
+
+        // Branch 4: `"attributes": {"input": null}` with top-level `input`.
+        let null_attr = json::parse(
+            r#"{"name":"b4","input":"hello","attributes":{"input":null}}"#,
+        )
+        .unwrap();
+        assert!(Span::from_json(&null_attr).unwrap().chat_input_level_sensitive);
+        assert!(
+            with_legacy_chat_input(true, || Span::from_json(&null_attr).unwrap())
+                .chat_input_level_sensitive
+        );
     }
 }

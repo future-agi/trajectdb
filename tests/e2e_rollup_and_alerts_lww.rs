@@ -219,6 +219,575 @@ fn rollup_lww_state_survives_reopen_without_flush() {
     );
 }
 
+const TWO_PART_START_NS: u64 = 1_760_000_000_000_000_000;
+
+fn make_two_part_span(
+    span_hex: &str,
+    status: SpanStatus,
+    end_ns: u64,
+    user_id: &str,
+    cost_usd: f64,
+) -> Span {
+    Span {
+        trace_id: TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+        span_id: SpanId::from_hex(span_hex).unwrap(),
+        name: "chat".into(),
+        status,
+        user_id: user_id.into(),
+        start_ns: TWO_PART_START_NS,
+        end_ns,
+        cost_usd,
+        ..Default::default()
+    }
+}
+
+fn query_rollup_count_uniq(db: &TrajectDb, view: &str) -> (i64, i64) {
+    let qr = db
+        .query(&format!("SELECT count, uniq_user_id FROM rollup('{view}')"))
+        .expect("query rollup");
+    assert_eq!(qr.rows.len(), 1, "expected 1 row in rollup('{view}'), got {:?}", qr.rows);
+    (
+        qr.rows[0][0].as_i64().unwrap(),
+        qr.rows[0][1].as_i64().unwrap(),
+    )
+}
+
+#[test]
+fn rollup_two_part_span_hll_survives_reopen_without_flush() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_hll");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.ingest_spans(vec![part2]).expect("part2");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+        // Drop without flush.
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("first reopen");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+        // Drop without flush a second time.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("second reopen");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+}
+
+#[test]
+fn rollup_two_part_span_hll_survives_periodic_checkpoint_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_64");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.ingest_spans(vec![part2]).expect("part2");
+        // 62 more spans without user_id, one per batch, reach the 64-batch snapshot checkpoint.
+        for i in 0..62u64 {
+            let sid_hex = format!("{:016x}", 0x1000 + i);
+            db.ingest_spans(vec![make_two_part_span(
+                &sid_hex,
+                SpanStatus::Unset,
+                0,
+                "",
+                0.0,
+            )])
+            .expect("extra span batch");
+        }
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (63, 1));
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (63, 1));
+}
+
+#[test]
+fn rollup_two_part_span_error_filter_max_duration_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_err");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s WHERE status = 'ERROR' METRICS COUNT, MAX(duration_ms)")
+            .expect("create error view");
+        let part1 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Ok,
+            TWO_PART_START_NS,
+            "",
+            0.0,
+        );
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Error,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 ok");
+        db.ingest_spans(vec![part2]).expect("part2 error");
+        let qr = db
+            .query("SELECT count, max_duration_ms FROM rollup('v')")
+            .expect("read error view before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+        assert!((qr.rows[0][1].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT count, max_duration_ms FROM rollup('v')")
+        .expect("read error view after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert!((qr.rows[0][1].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+}
+
+#[test]
+fn rollup_max_cost_created_after_two_part_span_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_backfill");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.5,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 cost 0");
+        db.ingest_spans(vec![part2]).expect("part2 cost 0.5");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS MAX(cost_usd)")
+            .expect("create max cost view after ingest");
+        let qr = db
+            .query("SELECT max_cost_usd FROM rollup('v')")
+            .expect("read max cost before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert!((qr.rows[0][0].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT max_cost_usd FROM rollup('v')")
+        .expect("read max cost after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert!((qr.rows[0][0].as_f64().unwrap() - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn rollup_two_part_span_saved_before_second_part_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_save_before");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other before part2");
+        db.ingest_spans(vec![part2]).expect("part2");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+}
+
+#[test]
+fn rollup_max_cost_value_change_still_refuses_before_and_after_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_refuse");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS MAX(cost_usd)")
+            .expect("create max cost view");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 5.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            1.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1 cost 5");
+        db.ingest_spans(vec![part2]).expect("part2 cost 1");
+        let err_before = db
+            .query("SELECT * FROM rollup('v')")
+            .expect_err("value change must refuse reads before reopen");
+        assert!(
+            err_before.to_string().contains("non-retractable"),
+            "unexpected error before reopen: {err_before}"
+        );
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let err_after = db
+        .query("SELECT * FROM rollup('v')")
+        .expect_err("value change must still refuse reads after reopen");
+    assert!(
+        err_after.to_string().contains("non-retractable"),
+        "unexpected error after reopen: {err_after}"
+    );
+}
+
+#[test]
+fn rollup_two_part_span_min_max_ddsketch_attr_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_two_part_min_max_q");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(
+            "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, MIN(score) AS min_score, MAX(score) AS max_score, DDSKETCH(score) AS q_score",
+        )
+        .expect("create metric attr view");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let mut part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "",
+            0.0,
+        );
+        part2
+            .attributes
+            .insert("score".into(), JsonValue::Float(42.5));
+        db.ingest_spans(vec![part1]).expect("part1 without score");
+        db.ingest_spans(vec![part2]).expect("part2 with score");
+        let qr = db
+            .query("SELECT count, min_score, max_score FROM rollup('v')")
+            .expect("read before reopen");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+        assert!((qr.rows[0][1].as_f64().unwrap() - 42.5).abs() < 1e-9);
+        assert!((qr.rows[0][2].as_f64().unwrap() - 42.5).abs() < 1e-9);
+        db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+            .expect("create other");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    let qr = db
+        .query("SELECT count, min_score, max_score FROM rollup('v')")
+        .expect("read after reopen");
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    assert!((qr.rows[0][1].as_f64().unwrap() - 42.5).abs() < 1e-9);
+    assert!((qr.rows[0][2].as_f64().unwrap() - 42.5).abs() < 1e-9);
+    assert!(db.query("SELECT * FROM rollup('v')").is_ok());
+}
+
+#[test]
+fn rollup_hll_and_max_value_change_after_flush_or_restart_then_revert_stays_refused() {
+    for (is_hll, use_flush, save_before_crash) in [
+        (true, true, false),
+        (true, true, true),
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let dir = TempDirGuard::new("tdb_rollup_change_revert");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            if is_hll {
+                db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+                    .expect("create hll view");
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 1_000_000,
+                    "u1",
+                    0.0,
+                )])
+                .expect("part1 u1");
+            } else {
+                db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS MAX(cost_usd)")
+                    .expect("create max view");
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 1_000_000,
+                    "",
+                    5.0,
+                )])
+                .expect("part1 cost 5");
+            }
+            if use_flush {
+                db.flush().expect("flush after part1");
+            }
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after phase 1");
+            if is_hll {
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 2_000_000,
+                    "u2",
+                    0.0,
+                )])
+                .expect("part2 u2");
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 1_000_000,
+                    "u1",
+                    0.0,
+                )])
+                .expect("part1 u1 again");
+            } else {
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 2_000_000,
+                    "",
+                    1.0,
+                )])
+                .expect("part2 cost 1");
+                db.ingest_spans(vec![make_two_part_span(
+                    "00f067aa0ba902b7",
+                    SpanStatus::Unset,
+                    TWO_PART_START_NS + 1_000_000,
+                    "",
+                    5.0,
+                )])
+                .expect("part1 cost 5 again");
+            }
+            let err_before = db
+                .query("SELECT * FROM rollup('v')")
+                .expect_err("value change must refuse reads before crash");
+            assert!(
+                err_before.to_string().contains("non-retractable"),
+                "is_hll={is_hll} use_flush={use_flush} save={save_before_crash}: {err_before}"
+            );
+            if save_before_crash {
+                db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+                    .expect("save snapshot");
+            }
+            // Drop without flush (crash).
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after crash");
+        let err_after = db
+            .query("SELECT * FROM rollup('v')")
+            .expect_err("value change must stay refused after crash");
+        assert!(
+            err_after.to_string().contains("non-retractable"),
+            "is_hll={is_hll} use_flush={use_flush} save={save_before_crash}: {err_after}"
+        );
+    }
+}
+
+#[test]
+fn rollup_two_part_span_with_tenant_id_survives_reopen_global_and_tenant_scoped() {
+    let make_tagged = |span_hex: &str, tenant: Option<&str>, end_ns: u64, user_id: &str| {
+        let mut sp = make_two_part_span(span_hex, SpanStatus::Unset, end_ns, user_id, 0.0);
+        if let Some(t) = tenant {
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String(t.into()));
+        }
+        sp
+    };
+
+    // 1. Global view receiving tenant-tagged two-part spans (plus a mixed untagged+tagged batch).
+    {
+        let dir = TempDirGuard::new("tdb_rollup_tenant_global");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+                .expect("create global view");
+            db.ingest_spans(vec![make_tagged("00f067aa0ba902b7", Some("tenant_a"), 0, "")])
+                .expect("tagged part1");
+            db.ingest_spans(vec![make_tagged(
+                "00f067aa0ba902b7",
+                Some("tenant_a"),
+                TWO_PART_START_NS + 2_000_000_000,
+                "u1",
+            )])
+            .expect("tagged part2");
+            // Mixed batch: one untagged span + one tenant-tagged span in two parts.
+            db.ingest_spans(vec![
+                make_tagged("00f067aa0ba902b8", None, 0, ""),
+                make_tagged("00f067aa0ba902b9", Some("tenant_a"), 0, ""),
+            ])
+            .expect("mixed part1");
+            db.ingest_spans(vec![
+                make_tagged(
+                    "00f067aa0ba902b8",
+                    None,
+                    TWO_PART_START_NS + 2_000_000_000,
+                    "u2",
+                ),
+                make_tagged(
+                    "00f067aa0ba902b9",
+                    Some("tenant_a"),
+                    TWO_PART_START_NS + 2_000_000_000,
+                    "u3",
+                ),
+            ])
+            .expect("mixed part2");
+            assert_eq!(query_rollup_count_uniq(&db, "v"), (3, 3));
+            db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT")
+                .expect("create other");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen global");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (3, 3));
+    }
+
+    // 2. Only a tenant-scoped view for `tenant_a`.
+    {
+        let dir = TempDirGuard::new("tdb_rollup_tenant_only");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+            db.query(
+                "CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id) TENANT 'tenant_a'",
+            )
+            .expect("create tenant_a view");
+            db.ingest_spans(vec![make_tagged("00f067aa0ba902b7", Some("tenant_a"), 0, "")])
+                .expect("part1");
+            db.ingest_spans(vec![make_tagged(
+                "00f067aa0ba902b7",
+                Some("tenant_a"),
+                TWO_PART_START_NS + 2_000_000_000,
+                "u1",
+            )])
+            .expect("part2");
+            let qr = db
+                .query_rollup_view("v", "tenant_a", None, None)
+                .expect("query tenant_a before reopen");
+            let c_idx = qr.columns.iter().position(|c| c == "count").unwrap();
+            let u_idx = qr.columns.iter().position(|c| c == "uniq_user_id").unwrap();
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.rows[0][c_idx].as_i64(), Some(1));
+            assert_eq!(qr.rows[0][u_idx].as_i64(), Some(1));
+            db.query("CREATE ROLLUP VIEW other BUCKET 60s METRICS COUNT TENANT 'tenant_a'")
+                .expect("create other");
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen tenant_a");
+        let qr = db
+            .query_rollup_view("v", "tenant_a", None, None)
+            .expect("query tenant_a after reopen");
+        let c_idx = qr.columns.iter().position(|c| c == "count").unwrap();
+        let u_idx = qr.columns.iter().position(|c| c == "uniq_user_id").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][c_idx].as_i64(), Some(1));
+        assert_eq!(qr.rows[0][u_idx].as_i64(), Some(1));
+    }
+}
+
+#[test]
+fn rollup_created_after_restart_over_two_part_span_survives_reopen() {
+    let dir = TempDirGuard::new("tdb_rollup_after_restart");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        let part1 = make_two_part_span("00f067aa0ba902b7", SpanStatus::Unset, 0, "", 0.0);
+        let part2 = make_two_part_span(
+            "00f067aa0ba902b7",
+            SpanStatus::Unset,
+            TWO_PART_START_NS + 2_000_000_000,
+            "u1",
+            0.0,
+        );
+        db.ingest_spans(vec![part1]).expect("part1");
+        db.ingest_spans(vec![part2]).expect("part2");
+        // Restart before creating the view.
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen before create");
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT, HLL(user_id)")
+            .expect("create v after restart");
+        assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+        // Crash without flush.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after crash");
+    assert_eq!(query_rollup_count_uniq(&db, "v"), (1, 1));
+}
+
+#[test]
+fn rollup_two_concurrent_writers_and_crash_count_equals_table() {
+    use std::sync::Barrier;
+
+    const PER_WRITER: u64 = 80;
+    let dir = TempDirGuard::new("tdb_rollup_two_writers");
+    {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).expect("open db"));
+        db.query("CREATE ROLLUP VIEW v BUCKET 60s METRICS COUNT")
+            .expect("create v");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for w in 0..2u64 {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..PER_WRITER {
+                    let sid = format!("{:016x}", (w + 1) * 10_000 + i + 1);
+                    db.ingest_spans(vec![make_two_part_span(
+                        &sid,
+                        SpanStatus::Unset,
+                        TWO_PART_START_NS + 1_000,
+                        "",
+                        0.0,
+                    )])
+                    .expect("concurrent ingest");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let table_count = db
+            .query("SELECT count() FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        let rollup_count = db
+            .query("SELECT count FROM rollup('v')")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(table_count, (2 * PER_WRITER) as i64);
+        assert_eq!(rollup_count, table_count);
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after crash");
+    let table_count = db
+        .query("SELECT count() FROM spans")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let rollup_count = db
+        .query("SELECT count FROM rollup('v')")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(table_count, (2 * PER_WRITER) as i64);
+    assert_eq!(rollup_count, table_count);
+}
+
 fn make_plain_span(span_hex: &str, cost: f64) -> Span {
     let mut sp = make_lww_span(span_hex, cost, 1, false);
     sp.attributes.clear();
@@ -893,4 +1462,233 @@ fn rollup_evicted_bucket_and_filtered_lww_versions_stay_exact_with_base_table() 
     assert_eq!(qr_f.rows[0][0].as_i64(), Some(3), "filtered_v rows: {:?}", qr_f.rows);
     assert!((qr_f.rows[0][1].as_f64().unwrap() - 11.0).abs() < 1e-6);
     assert_eq!(query_base_count_sum(&db), (3, 11.0));
+}
+
+fn parse_json_span(raw: &str) -> Span {
+    let val = trajectdb::codec::json::parse(raw).expect("valid span json");
+    Span::from_json(&val).expect("Span::from_json")
+}
+
+fn query_model_rollup_tokens(db: &TrajectDb, view: &str) -> Vec<(String, i64, i64)> {
+    let qr = db
+        .query(&format!(
+            "SELECT model, count, sum_input_tokens FROM rollup('{view}') ORDER BY model"
+        ))
+        .expect("query rollup");
+    qr.rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap_or("").to_string(),
+                r[1].as_i64().unwrap(),
+                r[2].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn query_model_mv_tokens(db: &TrajectDb, target: &str) -> Vec<(String, i64, i64)> {
+    let qr = db
+        .query(&format!(
+            "SELECT model, countMerge(c), sumMerge(t) FROM {target} GROUP BY model ORDER BY model"
+        ))
+        .expect("query mv");
+    qr.rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap_or("").to_string(),
+                r[1].as_i64().unwrap(),
+                r[2].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn view_live_second_part_two_parts_single_batch_reopen_and_large_attr() {
+    let start_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+    let end_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#;
+
+    // (a) Separate batches + reopen without flush.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_sep");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+                .expect("create rollup r");
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+                .expect("create mv m");
+
+            db.ingest_spans(vec![parse_json_span(start_json)])
+                .expect("ingest start");
+            db.ingest_spans(vec![parse_json_span(end_json)])
+                .expect("ingest end");
+
+            let base = db
+                .query("SELECT model, input_tokens FROM spans WHERE trace_id = '4bf92f3577b34da6a3ce929d0e0e4736' AND span_id = '00f067aa0ba902b7'")
+                .expect("base select");
+            assert_eq!(base.rows.len(), 1);
+            assert_eq!(base.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(base.rows[0][1].as_i64(), Some(100));
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_t"), expected);
+            // Drop WITHOUT flush so open-time WAL replay runs on reopen.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_t"), expected);
+    }
+
+    // (b) Both parts in one batch + reopen without flush.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_one_batch");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+                .expect("create rollup r");
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+                .expect("create mv m");
+
+            db.ingest_spans(vec![parse_json_span(start_json), parse_json_span(end_json)])
+                .expect("ingest both in one batch");
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_t"), expected);
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen one-batch");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_t"), expected);
+    }
+
+    // (c) Large attribute (>= 4 KiB, Merkle-offloaded on part 1) read by rollup & MV stays hydrated
+    //     when part 2 joins live and on open-time replay.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_large_attr");
+        let big_topic = "topic_".to_string() + &"x".repeat(5000);
+        let start_big = format!(
+            r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"attributes":{{"topic":"{big_topic}"}}}}"#
+        );
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query(&format!(
+                "CREATE ROLLUP VIEW r_attr BUCKET 60s GROUP BY model WHERE attributes.topic = '{big_topic}' METRICS COUNT, SUM(input_tokens)"
+            ))
+            .expect("create r_attr");
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW m_attr TO m_attr_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans WHERE attributes['topic'] = '{big_topic}' GROUP BY model"
+            ))
+            .expect("create m_attr");
+
+            db.ingest_spans(vec![parse_json_span(&start_big)])
+                .expect("ingest start_big");
+            db.ingest_spans(vec![parse_json_span(end_json)])
+                .expect("ingest end");
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r_attr"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_attr_t"), expected);
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen large attr");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r_attr"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_attr_t"), expected);
+    }
+}
+
+#[test]
+fn view_live_second_part_end_first_keeps_output_tokens() {
+    let dir = TempDirGuard::new("tdb_two_part_end_first");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+    db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(output_tokens)")
+        .expect("create rollup r");
+    db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(output_tokens) AS out_t FROM spans GROUP BY model")
+        .expect("create mv m");
+
+    let end_first = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","output_tokens":20,"status":"OK"}"#;
+    let start_later = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+
+    db.ingest_spans(vec![parse_json_span(end_first)])
+        .expect("ingest end first");
+    db.ingest_spans(vec![parse_json_span(start_later)])
+        .expect("ingest start later");
+
+    let r_qr = db
+        .query("SELECT model, sum_output_tokens FROM rollup('r') ORDER BY model")
+        .expect("query rollup r");
+    assert_eq!(r_qr.rows.len(), 1, "rollup rows: {:?}", r_qr.rows);
+    assert_eq!(r_qr.rows[0][0].as_str(), Some("gpt-4o"));
+    assert_eq!(r_qr.rows[0][1].as_i64(), Some(20));
+
+    let mv_qr = db
+        .query("SELECT model, sumMerge(out_t) FROM m_t GROUP BY model ORDER BY model")
+        .expect("query mv m_t");
+    assert_eq!(mv_qr.rows.len(), 1, "mv rows: {:?}", mv_qr.rows);
+    assert_eq!(mv_qr.rows[0][0].as_str(), Some("gpt-4o"));
+    assert_eq!(mv_qr.rows[0][1].as_i64(), Some(20));
+}
+
+#[test]
+fn view_live_second_part_delete_v2_blocks_v0_end_part() {
+    let start_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+    let delete_v2_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"_version":2,"is_deleted":1}"#;
+    let end_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#;
+
+    for use_lww_delete in [false, true] {
+        let dir = TempDirGuard::new(if use_lww_delete {
+            "tdb_two_part_del_v2_lww"
+        } else {
+            "tdb_two_part_del_v2_plain"
+        });
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+        db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+            .expect("create rollup r");
+        db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+            .expect("create mv m");
+
+        db.ingest_spans(vec![parse_json_span(start_json)])
+            .expect("ingest start");
+        assert_eq!(
+            query_model_rollup_tokens(&db, "r"),
+            vec![("gpt-4o".to_string(), 1, 100)]
+        );
+        assert_eq!(
+            query_model_mv_tokens(&db, "m_t"),
+            vec![("gpt-4o".to_string(), 1, 100)]
+        );
+
+        let del_span = parse_json_span(delete_v2_json);
+        if use_lww_delete {
+            db.ingest_spans_lww(vec![del_span])
+                .expect("ingest delete via ingest_spans_lww");
+        } else {
+            db.ingest_spans(vec![del_span])
+                .expect("ingest delete via ingest_spans");
+        }
+        assert!(
+            query_model_rollup_tokens(&db, "r").is_empty(),
+            "use_lww_delete={use_lww_delete}: rollup must be empty after delete"
+        );
+        assert!(
+            query_model_mv_tokens(&db, "m_t").is_empty(),
+            "use_lww_delete={use_lww_delete}: mv must be empty after delete"
+        );
+
+        // Late v0 end part must change neither view.
+        db.ingest_spans(vec![parse_json_span(end_json)])
+            .expect("ingest late v0 end part");
+        assert!(
+            query_model_rollup_tokens(&db, "r").is_empty(),
+            "use_lww_delete={use_lww_delete}: late v0 end must not change rollup"
+        );
+        assert!(
+            query_model_mv_tokens(&db, "m_t").is_empty(),
+            "use_lww_delete={use_lww_delete}: late v0 end must not change mv"
+        );
+    }
 }

@@ -160,6 +160,13 @@ spec:
           requests:
             storage: {{ .Values.raft.storageSize }}
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- $pdb := .Values.pdb | default dict }}
+{{- $pdbRaft := $pdb.raft | default dict }}
+{{- $hasRaftMax := and (hasKey $pdbRaft "maxUnavailable") (not (kindIs "invalid" $pdbRaft.maxUnavailable)) (ne (toString $pdbRaft.maxUnavailable) "") }}
+{{- $hasRaftMin := and (hasKey $pdbRaft "minAvailable") (not (kindIs "invalid" $pdbRaft.minAvailable)) (ne (toString $pdbRaft.minAvailable) "") }}
+{{- if and $hasRaftMax $hasRaftMin }}
+{{- fail "pdb.raft cannot set both minAvailable and maxUnavailable (Kubernetes forbids setting both)" }}
+{{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -169,7 +176,13 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.raft.minAvailable }}
+  {{- if $hasRaftMax }}
+  maxUnavailable: {{ $pdbRaft.maxUnavailable }}
+  {{- else if $hasRaftMin }}
+  minAvailable: {{ $pdbRaft.minAvailable }}
+  {{- else }}
+  minAvailable: {{ include "trajectdb.raftPdbMinAvailable" . }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ include "trajectdb.fullname" . }}-raft

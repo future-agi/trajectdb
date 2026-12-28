@@ -1365,6 +1365,7 @@ impl Snapshot {
         let mut replicated_qctx;
         let qctx = if crate::cluster::apply_level::forwarded_apply_level()
             .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS)
+            && crate::engine::active_leader_trial().is_none()
             && qctx.deadline.is_some()
         {
             replicated_qctx = qctx.clone();
@@ -1383,7 +1384,25 @@ impl Snapshot {
         let qvec = spec.query_vector.as_deref().unwrap();
         let mut hints = PushdownHints::default();
         if let Some(w) = &stmt.where_clause {
-            crate::query::planner::extract_pushdown_hints(w, &mut hints);
+            match super::reduced_where_for_plan_hints(
+                w,
+                extensions,
+                ctx,
+                ctx.span_alter_step_covered,
+            ) {
+                Some(Some(rw)) => {
+                    let folded = crate::query::planner::fold_constant_expr(rw);
+                    if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+                        crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                    } else {
+                        crate::query::planner::extract_pushdown_hints(&folded, &mut hints);
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                }
+            }
         }
         let mut winners: HashMap<SpanLwwKey, (SpanRank, Position, bool)> = HashMap::new();
         if self.lww {

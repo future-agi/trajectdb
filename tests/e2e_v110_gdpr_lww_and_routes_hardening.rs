@@ -201,7 +201,7 @@ impl ObjectStore for FailPhase5bColdStore {
     fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
         if self.fail_phase5b.load(Ordering::Acquire) {
             // Phase 3 reads projected trace_id, span_id, and matched row group (reads 0..2);
-            // Phase 5b `purge_matching_pruned` calls `read_all_spans()` starting at read #3!
+            // Phase 5b `purge_mounted_segments_with` calls `read_all_spans()` starting at read #3!
             let n = self.reads_during_lww.fetch_add(1, Ordering::Relaxed);
             if n >= 3 {
                 self.injected_errors.fetch_add(1, Ordering::Relaxed);

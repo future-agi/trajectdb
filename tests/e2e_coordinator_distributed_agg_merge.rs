@@ -2881,3 +2881,701 @@ fn hierarchical_coordinators_defer_vector_width_errors_to_root() {
         "direct JSON 1024D error on mixer A must name 1024 and 768: {resp_ma}"
     );
 }
+
+
+#[test]
+fn coordinator_avg_and_sum_over_span_bool_attr_across_two_shards() {
+    let dir = make_temp_dir("coord_span_bool_avg");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let ingest = |addr: &str, seed: u64, model: &str, cost_usd: f64, cache_hit: Option<bool>| {
+        let attrs = match cache_hit {
+            Some(b) => format!(r#","attributes":{{"cache_hit":{b}}}"#),
+            None => String::new(),
+        };
+        let body = format!(
+            r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"bool_span_{seed}","kind":"LLM","status":"OK","model":"{model}","cost_usd":{cost_usd},"start_ns":{},"end_ns":{}{attrs}}}"#,
+            0xB000 + seed,
+            0x7000 + seed,
+            1_700_000_000_000_000_000u64 + seed * 1_000,
+            1_700_000_000_000_000_500u64 + seed * 1_000,
+        );
+        let (st, resp) = http_request(addr, "POST", "/api/v1/spans", &body);
+        assert!(st == 200 || st == 201 || st == 202, "ingest failed ({st}): {resp}");
+    };
+
+    // Two spans on shard 0 (true, true) and one span on shard 1 (false).
+    ingest(&a0, 1, "m1", 0.1, Some(true));
+    ingest(&a0, 2, "m1", 0.2, Some(true));
+    ingest(&a1, 3, "m1", 0.3, Some(false));
+
+    let sql_avg = "SELECT avg(cache_hit) FROM spans";
+    let doc_avg = run_sql_ok(&coord, sql_avg);
+    let rows_avg = extract_rows(&doc_avg, sql_avg);
+    assert_eq!(rows_avg.len(), 1);
+    let avg_val = rows_avg[0][0]
+        .as_f64()
+        .unwrap_or_else(|| panic!("expected numeric avg(cache_hit), got {:?}", rows_avg[0][0]));
+    assert!(
+        (avg_val - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avg(cache_hit) over two shards must be ~0.667, got {avg_val}"
+    );
+
+    let sql_all = "SELECT sum(cache_hit), avg(cache_hit), sumIf(cache_hit, cost_usd >= 0), avgIf(cache_hit, cost_usd >= 0), median(cache_hit) FROM spans";
+    let doc_all = run_sql_ok(&coord, sql_all);
+    let rows_all = extract_rows(&doc_all, sql_all);
+    assert_eq!(rows_all.len(), 1);
+    assert!(
+        (rows_all[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator sum(cache_hit) expected 2, got {:?}",
+        rows_all[0][0]
+    );
+    assert!(
+        (rows_all[0][1].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avg(cache_hit) expected 2/3, got {:?}",
+        rows_all[0][1]
+    );
+    assert!(
+        (rows_all[0][2].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator sumIf(cache_hit) expected 2, got {:?}",
+        rows_all[0][2]
+    );
+    assert!(
+        (rows_all[0][3].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avgIf(cache_hit) expected 2/3, got {:?}",
+        rows_all[0][3]
+    );
+    assert_eq!(
+        rows_all[0][4],
+        JsonValue::Null,
+        "coordinator median(cache_hit) must remain NULL"
+    );
+
+    // Derived-table aggregates evaluated by the coordinator itself must match single-server
+    // semantics for stored Bool while keeping SUMKAHAN, median, and stddev unchanged.
+    let sql_derived = "SELECT sum(c), avg(c), sumIf(c, k >= 0), avgIf(c, k >= 0)                        FROM (SELECT cache_hit AS c, cost_usd AS k FROM spans)";
+    let doc_derived = run_sql_ok(&coord, sql_derived);
+    let rows_derived = extract_rows(&doc_derived, sql_derived);
+    assert_eq!(rows_derived.len(), 1);
+    assert!(
+        (rows_derived[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sum(c) expected 2, got {:?}",
+        rows_derived[0][0]
+    );
+    assert!(
+        (rows_derived[0][1].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator derived avg(c) expected 2/3, got {:?}",
+        rows_derived[0][1]
+    );
+    assert!(
+        (rows_derived[0][2].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumIf(c, k >= 0) expected 2, got {:?}",
+        rows_derived[0][2]
+    );
+    assert!(
+        (rows_derived[0][3].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator derived avgIf(c, k >= 0) expected 2/3, got {:?}",
+        rows_derived[0][3]
+    );
+
+    let sql_derived_extra = "SELECT sumOrNull(c), sumOrNullIf(c, k >= 0),                                     sumKahan(c), sumKahanIf(c, k >= 0), median(c), stddev(c)                              FROM (SELECT cache_hit AS c, cost_usd AS k FROM spans)";
+    let doc_extra = run_sql_ok(&coord, sql_derived_extra);
+    let rows_extra = extract_rows(&doc_extra, sql_derived_extra);
+    assert_eq!(rows_extra.len(), 1);
+    assert!(
+        (rows_extra[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumOrNull(c) expected 2, got {:?}",
+        rows_extra[0][0]
+    );
+    assert!(
+        (rows_extra[0][1].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumOrNullIf(c, k >= 0) expected 2, got {:?}",
+        rows_extra[0][1]
+    );
+    assert_eq!(
+        rows_extra[0][2],
+        JsonValue::Null,
+        "coordinator derived sumKahan(c) must remain NULL"
+    );
+    assert!(
+        (rows_extra[0][3].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6,
+        "coordinator derived sumKahanIf(c, k >= 0) must remain 0.0, got {:?}",
+        rows_extra[0][3]
+    );
+    assert_eq!(
+        rows_extra[0][4],
+        JsonValue::Null,
+        "coordinator derived median(c) must remain NULL"
+    );
+    assert_eq!(
+        rows_extra[0][5],
+        JsonValue::Null,
+        "coordinator derived stddev(c) must remain NULL"
+    );
+
+    // Add NULL and false-only groups across shards and verify GROUP BY parity.
+    ingest(&a0, 4, "m2", 0.1, None);
+    ingest(&a1, 5, "m2", 0.2, Some(false));
+    ingest(&a0, 6, "m3", 0.1, None);
+
+    let sql_gb = "SELECT model, sum(cache_hit), avg(cache_hit) FROM spans GROUP BY model ORDER BY model ASC";
+    let doc_gb = run_sql_ok(&coord, sql_gb);
+    let rows_gb = extract_rows(&doc_gb, sql_gb);
+    assert_eq!(rows_gb.len(), 3);
+    assert_eq!(rows_gb[0][0], JsonValue::String("m1".into()));
+    assert!((rows_gb[0][1].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6);
+    assert!((rows_gb[0][2].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(rows_gb[1][0], JsonValue::String("m2".into()));
+    assert!((rows_gb[1][1].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6);
+    assert!((rows_gb[1][2].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6);
+    assert_eq!(rows_gb[2][0], JsonValue::String("m3".into()));
+    assert_eq!(rows_gb[2][1], JsonValue::Null);
+    assert_eq!(rows_gb[2][2], JsonValue::Null);
+}
+
+fn read_coordinator_scatter_queries_total(coord_addr: &str) -> u64 {
+    let (st, body) = http_request(coord_addr, "GET", "/metrics", "");
+    assert_eq!(st, 200, "GET /metrics on {coord_addr} failed ({st}): {body}");
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("trajectdb_coordinator_scatter_queries_total ") {
+            return rest
+                .trim()
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("bad scatter metric line `{line}`: {e}"));
+        }
+    }
+    panic!("trajectdb_coordinator_scatter_queries_total missing from /metrics: {body}");
+}
+
+fn spawn_describe_status_proxy(
+    upstream_addr: String,
+    override_status: u16,
+    override_body: String,
+) -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut client, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let upstream = upstream_addr.clone();
+            let body_override = override_body.clone();
+            std::thread::spawn(move || {
+                let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = client.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        let need = he + content_len.unwrap_or(0);
+                        if buf.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                if req_str.to_ascii_uppercase().contains("DESCRIBE TABLE") {
+                    let reason = match override_status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {override_status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_override}",
+                        body_override.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    return;
+                }
+                if let Ok(mut up) = TcpStream::connect(&upstream) {
+                    let _ = up.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    // Force Connection: close on upstream so the shard closes right after its
+                    // HTTP/1.1 response instead of holding the socket open for keep-alive.
+                    let fwd_req = if let Some(he) = header_end {
+                        let hdr_txt = String::from_utf8_lossy(&buf[..he - 4]);
+                        let mut out = String::with_capacity(buf.len() + 32);
+                        for (i, line) in hdr_txt.split("\r\n").enumerate() {
+                            if i > 0
+                                && line
+                                    .split_once(':')
+                                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                            {
+                                continue;
+                            }
+                            out.push_str(line);
+                            out.push_str("\r\n");
+                        }
+                        out.push_str("Connection: close\r\n\r\n");
+                        let mut bytes = out.into_bytes();
+                        bytes.extend_from_slice(&buf[he..]);
+                        bytes
+                    } else {
+                        buf
+                    };
+                    let _ = up.write_all(&fwd_req);
+                    let mut resp_buf = Vec::new();
+                    let _ = up.read_to_end(&mut resp_buf);
+                    let _ = client.write_all(&resp_buf);
+                }
+            });
+        }
+    });
+
+    (addr, stop)
+}
+
+#[test]
+fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node() {
+    let dir = make_temp_dir("coord_datetime_compare_parity");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // 1. Core `ev (k String, ts DateTime, d Date)` across 3 shards vs 1 server.
+    let ev_ddl = "CREATE TABLE ev (k String, ts DateTime, d Date) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, ev_ddl);
+    run_sql_ok(&single, ev_ddl);
+
+    // Place rows across all 3 shards directly so each shard holds data while preserving
+    // identical per-group rows on the single-server reference.
+    let ev_rows = [
+        (&a0, "INSERT INTO ev VALUES ('a', 1798279200, 20813)"),
+        (&a1, "INSERT INTO ev VALUES ('b', 1797760800, 20777)"),
+        (&a2, "INSERT INTO ev VALUES ('c', '2026-12-25 10:00:00', '2026-12-25')"),
+        (&a0, "INSERT INTO ev VALUES ('e', 1798156800, 20812)"),
+    ];
+    for (shard_addr, ins) in ev_rows {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+
+    let t = "CAST('2026-12-25 00:00:00' AS DateTime)";
+
+    let cases: Vec<(&str, String, Vec<Vec<JsonValue>>)> = vec![
+        (
+            "having_max_ts_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "if_max_ts_lt_t",
+            format!("SELECT k, if(max(ts) < {t}, 'stale', 'ok') AS st FROM ev GROUP BY k ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::String("ok".into())],
+                vec![JsonValue::String("b".into()), JsonValue::String("stale".into())],
+                vec![JsonValue::String("c".into()), JsonValue::String("ok".into())],
+                vec![JsonValue::String("e".into()), JsonValue::String("ok".into())],
+            ],
+        ),
+        (
+            "having_max_d_ge_iso",
+            "SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+        (
+            "having_max_ts_ge_iso_z",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) >= '2026-12-25T00:00:00Z' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+        (
+            "having_max_ts_between_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING max(ts) BETWEEN {t} AND {t} ORDER BY k"),
+            vec![vec![JsonValue::String("e".into())]],
+        ),
+        (
+            "having_case_max_ts_when_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING CASE max(ts) WHEN {t} THEN 1 END = 1 ORDER BY k"),
+            vec![vec![JsonValue::String("e".into())]],
+        ),
+        (
+            "having_max_ts_in_ns",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) IN (1798279200000000000) ORDER BY k".into(),
+            vec![vec![JsonValue::String("a".into())]],
+        ),
+        (
+            "having_max_if_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING maxIf(ts, k != 'b') > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_any_last_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING anyLast(ts) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+
+        (
+            "having_coalesce_max_ts_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), min(ts)) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_coalesce_max_ts_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), 0) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_coalesce_max_ts_neg_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), -1) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_ifnull_max_ts_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING ifNull(max(ts), 0) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_case_else_zero_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        // Unchanged: ts against raw seconds and against text
+        (
+            "unchanged_ts_against_seconds",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) > 1798156800 ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "unchanged_ts_against_text",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) >= '2026-12-25' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+    ];
+
+    for (label, sql, expected) in cases {
+        let rows = assert_rows_parity(&coord, &single, &sql, 1e-9, label);
+        assert_eq!(rows, expected, "unexpected rows for {label}: `{sql}`");
+    }
+
+    // Output alias `last > T` with `max(ts) AS last`: matching groups equal single server
+    // (`a`, `c`), while shard cells stay unconverted as integers/strings.
+    let alias_sql =
+        format!("SELECT k, max(ts) AS last FROM ev GROUP BY k HAVING last > {t} ORDER BY k");
+    let alias_coord_rows = extract_rows(&run_sql_ok(&coord, &alias_sql), &alias_sql);
+    let alias_single_rows = extract_rows(&run_sql_ok(&single, &alias_sql), &alias_sql);
+    let alias_coord_keys: Vec<JsonValue> = alias_coord_rows.iter().map(|r| r[0].clone()).collect();
+    let alias_single_keys: Vec<JsonValue> = alias_single_rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        alias_coord_keys, alias_single_keys,
+        "output alias `last > T` must return the same groups as single server"
+    );
+    assert_eq!(
+        alias_coord_keys,
+        vec![JsonValue::String("a".into()), JsonValue::String("c".into())]
+    );
+    assert_eq!(
+        alias_coord_rows[0][1],
+        JsonValue::Int(1_798_279_200),
+        "numeric DateTime cell on shard must remain unconverted"
+    );
+
+    // 2. `jobs (k String, created DateTime, updated DateTime64(3))` with `('a', now(), now())`
+    //    inserted through coordinator (where `now()` can store seconds in DateTime64(3)) as well
+    //    as on single server.
+    let jobs_ddl =
+        "CREATE TABLE jobs (k String, created DateTime, updated DateTime64(3)) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, jobs_ddl);
+    run_sql_ok(&single, jobs_ddl);
+    run_sql_ok(&coord, "INSERT INTO jobs VALUES ('a', now(), now())");
+    run_sql_ok(&single, "INSERT INTO jobs VALUES ('a', now(), now())");
+
+    for (label, sql) in [
+        (
+            "jobs_updated_ge_created",
+            "SELECT k FROM jobs GROUP BY k HAVING max(updated) >= max(created)",
+        ),
+        (
+            "jobs_updated_gt_2020_cast",
+            "SELECT k FROM jobs GROUP BY k HAVING max(updated) > CAST('2020-01-01 00:00:00' AS DateTime)",
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, 1e-9, label);
+        assert_eq!(rows, vec![vec![JsonValue::String("a".into())]], "{label}");
+    }
+
+    // 3. Unchanged: Int64 column named `ts` is never scaled as DateTime.
+    let int_ddl = "CREATE TABLE ev_int (k String, ts Int64) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, int_ddl);
+    run_sql_ok(&single, int_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_int VALUES ('a', 1798279200)"),
+        (&a1, "INSERT INTO ev_int VALUES ('b', 1797760800)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let int_rows = assert_rows_parity(
+        &coord,
+        &single,
+        &format!("SELECT k FROM ev_int GROUP BY k HAVING max(ts) > {t} ORDER BY k"),
+        1e-9,
+        "unchanged_int64_ts",
+    );
+    assert!(int_rows.is_empty(), "Int64 column ts must stay unscaled: {int_rows:?}");
+
+    // 4. Unchanged: `count(*) AS ts ... HAVING ts > 1` (output alias shadows DateTime column `ts`).
+    let cnt_ddl = "CREATE TABLE ev_cnt (k String, ts DateTime) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, cnt_ddl);
+    run_sql_ok(&single, cnt_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_cnt VALUES ('a', 1798279200)"),
+        (&a1, "INSERT INTO ev_cnt VALUES ('a', 1798279300)"),
+        (&a2, "INSERT INTO ev_cnt VALUES ('b', 1797760800)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let cnt_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k, count(*) AS ts FROM ev_cnt GROUP BY k HAVING ts > 1 ORDER BY k",
+        1e-9,
+        "unchanged_count_as_ts",
+    );
+    assert_eq!(
+        cnt_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(2)]]
+    );
+
+    // 5. Unchanged: `max(x) > min(x)` over DateTime64(3) values 5000000000 and 1798156800000.
+    let dt3_ddl = "CREATE TABLE dt3_vals (k String, x DateTime64(3)) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, dt3_ddl);
+    run_sql_ok(&single, dt3_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO dt3_vals VALUES ('g', 5000000000)"),
+        (&a1, "INSERT INTO dt3_vals VALUES ('g', 1798156800000)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let dt3_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k FROM dt3_vals GROUP BY k HAVING max(x) > min(x)",
+        1e-9,
+        "unchanged_dt3_same_type_minmax",
+    );
+    assert_eq!(dt3_rows, vec![vec![JsonValue::String("g".into())]]);
+
+    // 6. Scatter query counter: `max(ts) > T` executes exactly one more scatter query (DESCRIBE)
+    //    than `count(*) > 1`, while a written number below 10^7 avoids DESCRIBE.
+    let m0 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(&coord, "SELECT k FROM ev GROUP BY k HAVING count(*) > 1");
+    let m1 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(&coord, "SELECT k FROM ev GROUP BY k HAVING max(ts) > 100");
+    let m2 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(
+        &coord,
+        &format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t}"),
+    );
+    let m3 = read_coordinator_scatter_queries_total(&coord);
+
+    let delta_count = m1 - m0;
+    let delta_small_num = m2 - m1;
+    let delta_time = m3 - m2;
+    assert_eq!(
+        delta_small_num, delta_count,
+        "written number < 10^7 must not issue DESCRIBE (delta_small_num={delta_small_num}, delta_count={delta_count})"
+    );
+    assert_eq!(
+        delta_time,
+        delta_count + 1,
+        "max(ts) > T must rise by exactly one more scatter query than count(*) > 1 (delta_time={delta_time}, delta_count={delta_count})"
+    );
+
+    // 7. DESCRIBE error handling: 400 / 403 / 404 / empty fall back to baseline comparison;
+    //    503 propagates for temporal comparisons while non-temporal sumIf continues with HTTP 200.
+    let sum_ddl = "CREATE TABLE ev_sum (k String, n Int64) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, sum_ddl);
+    run_sql_ok(&single, sum_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_sum VALUES ('x', 10)"),
+        (&a1, "INSERT INTO ev_sum VALUES ('x', 20)"),
+        (&a2, "INSERT INTO ev_sum VALUES ('y', 5)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+
+    let q_gt_t = format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t} ORDER BY k");
+    for (status, body, expect_status) in [
+        (400u16, r#"{"error":"describe bad request"}"#, 200u16),
+        (403u16, r#"{"error":"describe forbidden"}"#, 200u16),
+        (404u16, r#"{"error":"describe not found"}"#, 200u16),
+        (200u16, r#"{"columns":["name","type"],"rows":[]}"#, 200u16),
+        (503u16, r#"{"error":"describe unavailable"}"#, 503u16),
+    ] {
+        let mut stops = Vec::new();
+        let mut paddrs = Vec::new();
+        for upstream in [&a0, &a1, &a2] {
+            let (paddr, stop) =
+                spawn_describe_status_proxy(upstream.clone(), status, body.to_string());
+            paddrs.push(paddr);
+            stops.push(stop);
+        }
+        let (_pc, pcoord) = spawn_coordinator(&paddrs, &[]);
+        let (st, resp) = run_sql_status(&pcoord, &q_gt_t);
+        assert_eq!(
+            st, expect_status,
+            "DESCRIBE status {status} should yield HTTP {expect_status}, got {st}: {resp}"
+        );
+        if status == 503 {
+            let sum_if_sql = "SELECT sumIf(n, k = 'x') AS total FROM ev_sum";
+            let (st_sum, resp_sum) = run_sql_status(&pcoord, sum_if_sql);
+            assert_eq!(
+                st_sum, 200,
+                "sumIf without temporal comparison must return 200 on 503 DESCRIBE, got {st_sum}: {resp_sum}"
+            );
+            assert_eq!(
+                extract_rows(&trajectdb::codec::json::parse(&resp_sum).unwrap(), sum_if_sql),
+                vec![vec![JsonValue::Int(30)]],
+                "sumIf under 503 DESCRIBE must return merged sum"
+            );
+            let sum_if_grp_sql = "SELECT k, sumIf(n, k = 'x') AS total FROM ev_sum GROUP BY k ORDER BY k";
+            let (st_grp, resp_grp) = run_sql_status(&pcoord, sum_if_grp_sql);
+            assert_eq!(
+                st_grp, 200,
+                "grouped sumIf without temporal comparison must return 200 on 503 DESCRIBE, got {st_grp}: {resp_grp}"
+            );
+        }
+        for s in stops {
+            s.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // 8. Rollup views are not custom tables: HAVING on time_bucket_ns and filtered SUM over
+    //    `rollup('v')` return HTTP 200 and match single-server rows across multiple shards.
+    let create_rollup_body =
+        r#"{"name":"v","bucket_secs":60,"group_by":["model"],"metrics":["COUNT"]}"#;
+    for target in [&coord, &single] {
+        let (st_cr, body_cr) =
+            http_request(target, "POST", "/api/v1/streaming/rollups", create_rollup_body);
+        assert!(
+            st_cr == 200 || st_cr == 201,
+            "create streaming rollup 'v' on {target} failed ({st_cr}): {body_cr}"
+        );
+    }
+    let new_ts_ns: u64 = 1_798_156_800_000_000_000 + 1_000_000_000; // 2026-12-25 00:00:01Z
+    let old_ts_ns: u64 = 1_798_156_740_000_000_000 + 1_000_000_000; // 2026-12-24 23:59:01Z
+    let mut rollup_spans = Vec::new();
+    for i in 1..=24u64 {
+        let (model, ts_ns) = if i <= 12 { ("x", new_ts_ns) } else { ("y", old_ts_ns) };
+        rollup_spans.push(format!(
+            r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"rv_{i}","model":"{model}","start_ns":{ts_ns},"end_ns":{}}}"#,
+            u128::from(i) * 0x9e37_79b9_7f4a_7c15_u128,
+            i,
+            ts_ns + 1_000
+        ));
+    }
+    let rollup_batch = format!("[{}]", rollup_spans.join(","));
+    for target in [&coord, &single] {
+        let (st_ing, body_ing) =
+            http_request(target, "POST", "/api/v1/spans/batch", &rollup_batch);
+        assert!(
+            (200..=299).contains(&st_ing),
+            "ingest rollup spans on {target} failed ({st_ing}): {body_ing}"
+        );
+    }
+    let populated_shards = [&a0, &a1, &a2]
+        .iter()
+        .filter(|sa| !extract_rows(&run_sql_ok(sa, "SELECT * FROM rollup('v')"), "rollup shard").is_empty())
+        .count();
+    assert!(
+        populated_shards >= 2,
+        "expected at least 2 shards with partial rollup('v') rows, got {populated_shards}"
+    );
+    for (label, sql, expected) in [
+        (
+            "rollup_having_time_bucket_ns",
+            "SELECT model, SUM(count) AS total FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000 ORDER BY model",
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(12)]],
+        ),
+        (
+            "rollup_sum_filter_grouped",
+            "SELECT model, SUM(count) FILTER (WHERE model = 'x') AS x_cnt FROM rollup('v') GROUP BY model ORDER BY model",
+            vec![
+                vec![JsonValue::String("x".into()), JsonValue::Int(12)],
+                vec![JsonValue::String("y".into()), JsonValue::Float(0.0)],
+            ],
+        ),
+        (
+            "rollup_sum_filter_total",
+            "SELECT SUM(count) FILTER (WHERE model = 'x') AS x_cnt FROM rollup('v')",
+            vec![vec![JsonValue::Int(12)]],
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, 1e-9, label);
+        assert_eq!(rows, expected, "unexpected rows for {label}: `{sql}`");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
