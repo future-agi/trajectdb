@@ -5403,16 +5403,30 @@ struct FlatI64Set {
 
 impl FlatI64Set {
     const EMPTY: i64 = i64::MIN;
+    const SLOT_BYTES: usize = std::mem::size_of::<i64>();
+
+    /// Slot count of a set that [`Self::with_capacity`] sizes for `est` values.
+    #[inline]
+    fn slots_for(est: usize) -> usize {
+        (est.saturating_mul(2)).max(16).next_power_of_two()
+    }
 
     #[inline]
     fn with_capacity(est: usize) -> Self {
-        let cap = (est.saturating_mul(2)).max(16).next_power_of_two();
+        let cap = Self::slots_for(est);
         Self {
             slots: vec![Self::EMPTY; cap],
             mask: cap - 1,
             len: 0,
             has_min: false,
         }
+    }
+
+    /// [`Self::with_capacity`] that first charges the table to `mem`.
+    #[inline]
+    fn with_capacity_charged(est: usize, mem: &CtAtomicMemGuard) -> Result<Self> {
+        mem.reserve(Self::slots_for(est) * Self::SLOT_BYTES)?;
+        Ok(Self::with_capacity(est))
     }
 
     #[inline]
@@ -5423,6 +5437,38 @@ impl FlatI64Set {
             len: 0,
             has_min: false,
         }
+    }
+
+    /// Bytes of the slot table, which is what the `_charged` methods charge.
+    #[inline]
+    fn slot_bytes(&self) -> usize {
+        self.slots.len() * Self::SLOT_BYTES
+    }
+
+    /// [`Self::insert`] that charges the slot table to `mem`. Only an insert that grows the table
+    /// touches `mem`.
+    #[inline(always)]
+    fn insert_charged(&mut self, v: i64, mem: &CtAtomicMemGuard) -> Result<()> {
+        // Same growth rule as `insert`. `EMPTY` is kept in `has_min` and needs no slot.
+        let grows = v != Self::EMPTY
+            && (self.slots.is_empty() || (self.len + 1) * 3 >= self.slots.len() * 2);
+        if grows {
+            return self.insert_growing_charged(v, mem);
+        }
+        self.insert(v);
+        Ok(())
+    }
+
+    /// Insert `v` into a set whose table is about to grow. The new table is charged before it is
+    /// allocated and the old one is given back after the values have moved, so both count while
+    /// both exist.
+    #[cold]
+    fn insert_growing_charged(&mut self, v: i64, mem: &CtAtomicMemGuard) -> Result<()> {
+        let old_bytes = self.slot_bytes();
+        mem.reserve((old_bytes * 2).max(16 * Self::SLOT_BYTES))?;
+        self.insert(v);
+        mem.release(old_bytes);
+        Ok(())
     }
 
     #[inline(always)]
@@ -5560,6 +5606,18 @@ impl FlatI64Set {
                 self.insert(v);
             }
         }
+    }
+
+    /// [`Self::merge_from`] that charges table growth to `mem` like [`Self::insert_charged`].
+    #[inline]
+    fn merge_from_charged(&mut self, other: &Self, mem: &CtAtomicMemGuard) -> Result<()> {
+        self.has_min |= other.has_min;
+        for &v in &other.slots {
+            if v != Self::EMPTY {
+                self.insert_charged(v, mem)?;
+            }
+        }
+        Ok(())
     }
 }
 
