@@ -292,6 +292,21 @@ The leader then records what became of the entry as `mutation.outcome`, on a bes
 
 An intent without an outcome record is open: treat its write as possibly committed. That happens when the caller's wait ran out, when the leader stopped or lost its leadership first, when the outcome record itself could not be written, and when an append failed in a way that may have left the entry in the log file. The last case is a failed write or sync of the log file that could not be taken back, or a failed sync of its folder. The leader then retires at once. The node refuses further writes for that shard and does not campaign, so that no second entry gets the same log index, and prints an `ERROR` line that names the shard. It takes part again after a restart, which reads the log file anew, or as soon as another leader sends it entries, because it then writes the file anew. After a restart the entry can still commit. A shard with a single replica therefore has no leader until that node is restarted. Check the disk first.
 
+#### Reconcile committed deletes with the ledger {#audit-reconcile}
+
+`GET /api/v1/audit/reconcile` on a coordinator with `--multi-raft-shards` lists the committed deletes, updates, purges, drops and migrations whose intent is missing. Every replica notes, for each such entry it applies, which node proposed it and the sequence number and hash of its intent. The report compares these notes with the ledgers of the named nodes. A delete is audited when that ledger holds the record with that number and hash; statements are never compared by their text. `unaudited` lists the others by `shard_id`, `term`, `index`, `op` and `actor`. A delete gets there, for example, when it was committed under `--audit-on-failure continue` while the ledger was broken, or when its record was removed later.
+
+An empty `unaudited` list proves nothing unless `complete` is `true`. It is `true` only when all of this holds for every shard:
+
+- Every replica answered (`unanswered` is empty) and listed its deletes from the first log entry through `committed_index`, the last entry that was committed when the report began (`uncovered` is empty).
+- A leader confirmed that point with a committed entry of its own term (`commit_confirmed`).
+- Every record could be looked up (`unchecked` is `0`). The records of a node that is not a replica any more, or whose ledger needs an operator, cannot.
+- The report stayed within its budget (`budget_reached` is `false`).
+
+One report reads at most 500,000 notes from all replicas of all shards together, and uses at most 128 MiB of memory for the notes it keeps, the ledger lookups and the listed deletes. When it reaches a limit it stops, reports what it has checked, and sets `budget_reached` to `true` and `complete` to `false`. `complete` stays `false` for a shard with a replica that was built from a snapshot, or that applied entries on a release without these notes, because that replica cannot list its earlier deletes. `uncovered` names the replica and the range. The answer is HTTP `502` when no replica of a shard answered.
+
+An [open intent](#audit-multi-raft-intents) is the opposite case, an intent whose write may not have committed, and is not part of the report. Neither are rows sent as rows (tombstones) and rebalance prunes, which take no intent.
+
 ### Audit action names for SQL, logins, purges and residency deletes {#audit-actions}
 
 Each record has an `action` field. Match on it when you write SIEM rules. One operation can write several records under different actions. For example, a `PURGE TRACE` statement writes two `mutation.intent` records (one for the statement, one for the purge), one `trace.purge` record and one `sql.query` record, so count records per action.

@@ -11325,6 +11325,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         // Each shard keeps its own audit ledger: read and verify all of them, not shard 0 only.
         ("GET", "/api/v1/audit/logs") => scatter_gather_audit_logs(state, req, &fwd_hdrs),
         ("GET", "/api/v1/audit/verify") => scatter_gather_audit_verify(state, &fwd_hdrs),
+        ("GET", "/api/v1/audit/reconcile") => {
+            scatter_gather_audit_reconcile(state, req, &fwd_hdrs)
+        }
         ("POST", "/api/v1/contamination/check")
         | ("POST", "/api/v1/experiments/diff")
         | ("POST", "/api/v1/security/verify-proof")
@@ -18460,6 +18463,141 @@ fn scatter_gather_audit_logs(
     HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }
 
+/// Longest time `GET /api/v1/audit/reconcile` spends on one shard.
+const AUDIT_RECONCILE_SHARD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `GET /api/v1/audit/reconcile` through a coordinator: the committed deletes, updates, purges
+/// and drops of every Multi-Raft shard that have no audit record.
+///
+/// Whoever may read `/api/v1/audit/logs` of a shard may read its report: the coordinator asks the
+/// shard for one log entry with the caller's credentials first. `unaudited` lists up to `limit`
+/// deletes, by their position in the log and never with their statement. `complete` is true only
+/// when every replica of each shard listed its deletes from the first entry through the last one
+/// that was committed when the report began. Otherwise each shard says what was not covered, and
+/// `budget_reached` whether the report stopped at its [`AuditReportBudget`], which does not depend
+/// on `limit`: it always has room for the 10,000 deletes that `limit` can ask for.
+///
+/// [`AuditReportBudget`]: crate::cluster::multi_raft::AuditReportBudget
+fn scatter_gather_audit_reconcile(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let limit = parse_query_param(&req.query, "limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 10_000);
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    for (sid, eps) in &shards {
+        match send_with_safe_failover(
+            state,
+            eps,
+            "GET",
+            "/api/v1/audit/logs?limit=1&format=json",
+            &[],
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((200..=299, _)) => {}
+            Ok((code, body)) => {
+                return HttpResponse::bytes(code, "application/json; charset=utf-8", body);
+            }
+            Err(e) => {
+                return HttpResponse::error_json(502, &format!("shard {sid} unreachable: {e}"));
+            }
+        }
+    }
+    let Some(ref router) = state.multi_raft_router else {
+        return HttpResponse::error_json(
+            501,
+            "the audit report compares the ledgers with the Raft log and needs --multi-raft-shards",
+        );
+    };
+    let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+    audit_reconcile_report(router, &shard_ids, limit, &mut Default::default())
+}
+
+/// The answer of `GET /api/v1/audit/reconcile` for `shards`, which share one `budget`.
+fn audit_reconcile_report(
+    router: &ShardLeaderRouter,
+    shards: &[u32],
+    limit: usize,
+    budget: &mut crate::cluster::multi_raft::AuditReportBudget,
+) -> HttpResponse {
+    let int = |n: usize| JsonValue::Int(n as i64);
+    let index = crate::cluster::raft::encode_lossless_u64_json;
+    let limit = limit.min(budget.listed_deletes());
+    let mut complete = true;
+    let mut unread = false;
+    let mut budget_reached = false;
+    let (mut audited, mut unaudited_count) = (0usize, 0usize);
+    let mut unaudited: Vec<JsonValue> = Vec::new();
+    let mut per_shard: Vec<JsonValue> = Vec::with_capacity(shards.len());
+    for sid in shards {
+        let mut entry: BTreeMap<String, JsonValue> = BTreeMap::new();
+        entry.insert("shard_id".into(), JsonValue::Int(i64::from(*sid)));
+        match router.reconcile_shard_audit(*sid, AUDIT_RECONCILE_SHARD_TIMEOUT, budget) {
+            Ok(report) => {
+                complete &= report.complete();
+                budget_reached |= report.budget_reached;
+                unread |= report.answered == 0;
+                audited += report.audited;
+                unaudited_count += report.unaudited.len();
+                entry.insert("complete".into(), JsonValue::Bool(report.complete()));
+                entry.insert("checked_from_index".into(), index(report.checked_from_index));
+                entry.insert("checked_through_index".into(), index(report.checked_through_index));
+                entry.insert("committed_index".into(), index(report.committed_index));
+                entry.insert("commit_confirmed".into(), JsonValue::Bool(report.commit_confirmed));
+                entry.insert("budget_reached".into(), JsonValue::Bool(report.budget_reached));
+                let uncovered = report.uncovered.iter().map(|gap| {
+                    JsonValue::Object(BTreeMap::from([
+                        ("node_id".to_string(), index(gap.node_id)),
+                        ("from_index".to_string(), index(gap.from_index)),
+                        ("through_index".to_string(), index(gap.through_index)),
+                    ]))
+                });
+                entry.insert("uncovered".into(), JsonValue::Array(uncovered.collect()));
+                entry.insert("audited".into(), int(report.audited));
+                entry.insert("unaudited_count".into(), int(report.unaudited.len()));
+                entry.insert("unchecked".into(), int(report.unchecked));
+                entry.insert(
+                    "unanswered".into(),
+                    JsonValue::Array(report.unanswered.into_iter().map(JsonValue::String).collect()),
+                );
+                let room = limit - unaudited.len();
+                unaudited.extend(report.unaudited.into_iter().take(room).map(|delete| {
+                    JsonValue::Object(BTreeMap::from([
+                        ("shard_id".to_string(), JsonValue::Int(i64::from(delete.shard_id))),
+                        ("term".to_string(), index(delete.term)),
+                        ("index".to_string(), index(delete.index)),
+                        ("op".to_string(), JsonValue::String(delete.op)),
+                        ("actor".to_string(), JsonValue::String(delete.actor)),
+                    ]))
+                }));
+            }
+            Err(e) => {
+                complete = false;
+                unread = true;
+                entry.insert("complete".into(), JsonValue::Bool(false));
+                entry.insert("error".into(), JsonValue::String(e.to_string()));
+            }
+        }
+        per_shard.push(JsonValue::Object(entry));
+    }
+    let mut out = BTreeMap::new();
+    out.insert("complete".into(), JsonValue::Bool(complete));
+    out.insert("budget_reached".into(), JsonValue::Bool(budget_reached));
+    out.insert("audited".into(), int(audited));
+    out.insert("unaudited_count".into(), int(unaudited_count));
+    out.insert("unaudited".into(), JsonValue::Array(unaudited));
+    out.insert("shards".into(), JsonValue::Array(per_shard));
+    HttpResponse::json(if unread { 502 } else { 200 }, JsonValue::Object(out).to_canonical_string())
+}
+
 /// `GET /api/v1/audit/verify` through a coordinator.
 ///
 /// Each shard verifies its own hash chain. The reply lists every shard's report under `shards`
@@ -19002,6 +19140,118 @@ mod shard_fanout_routing_tests {
             )
             .unwrap(),
         );
+    }
+
+    /// The report of unaudited deletes has the rights of the audit log: whom a shard refuses there
+    /// gets the same answer here, before any replica is asked. This is how an admin role with
+    /// row-level security policies is refused.
+    #[test]
+    fn audit_reconcile_refuses_admin_role_with_row_policies() {
+        let refusal = r#"{"error":"forbidden: role has row-level security policies"}"#;
+        let shard = |status: u16, body: &'static str| {
+            spawn_http_stub(move |line, _body| {
+                if line.starts_with("GET /api/v1/audit/logs?limit=1&format=json") {
+                    (status, body.to_string())
+                } else {
+                    (200, "{}".to_string())
+                }
+            })
+        };
+        let path = "/api/v1/audit/reconcile";
+        let headers = [("x-caller".to_string(), "scoped-admin".to_string())];
+
+        let (addr, seen) = shard(403, refusal);
+        let coord = coordinator_over(&[addr.as_str()]);
+        let resp = scatter_gather_audit_reconcile(coord.state(), &get_request(path, ""), &headers);
+        assert_eq!(resp.status, 403);
+        assert_eq!(String::from_utf8_lossy(&resp.body), refusal);
+        assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("GET /api/v1/audit/logs")));
+
+        // Allowed, but this coordinator has no Raft log to compare with.
+        let (addr, _) = shard(200, r#"{"count":0,"entries":[]}"#);
+        let coord = coordinator_over(&[addr.as_str()]);
+        let resp = scatter_gather_audit_reconcile(coord.state(), &get_request(path, ""), &headers);
+        assert_eq!(resp.status, 501);
+
+        // No replica answers: the report says so and claims nothing.
+        let replica = crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+            1,
+            0,
+            format!("http://{addr}"),
+            "127.0.0.1:9",
+        );
+        let router = Arc::new(crate::cluster::multi_raft::ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, vec![replica])]),
+            None,
+            "localhost",
+        ));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        cfg.shard_connect_timeout_ms = 500;
+        let coord =
+            spawn_coordinator_with_config(parse_shard_spec(&format!("0=http://{addr}")).unwrap(), cfg)
+                .unwrap();
+        let resp = scatter_gather_audit_reconcile(coord.state(), &get_request(path, ""), &headers);
+        assert_eq!(resp.status, 502);
+        let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(doc.get("complete").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(doc.get("unaudited_count").and_then(|v| v.as_i64()), Some(0));
+        let shard = &doc.get("shards").and_then(|s| s.as_array()).unwrap()[0];
+        assert_eq!(shard.get("unanswered").and_then(|u| u.as_array()).map(|u| u.len()), Some(1));
+    }
+
+    /// All shards of one report share its budget. When it runs out, the report and each shard that
+    /// was cut say so, with any `limit`, and a report within the budget is complete.
+    #[test]
+    fn audit_reconcile_budget_is_shared_by_the_shards_and_independent_of_the_limit() {
+        // Each replica leads its shard and has 30 deletes, at the entries 1 to 30.
+        let respond = |_line: &str, body: &[u8]| {
+            let body = json::parse(std::str::from_utf8(body).unwrap()).unwrap();
+            let number = |key: &str| body.get(key).and_then(|v| v.as_u64()).unwrap();
+            let deletes: Vec<String> = (number("after") + 1..=30)
+                .take(number("limit") as usize)
+                .map(|i| {
+                    format!(
+                        r#"{{"index":{i},"term":1,"intent":{{"node":1,"actor":"a","op":"delete"}}}}"#
+                    )
+                })
+                .collect();
+            let head = r#""from":1,"through":30,"committed":30,"term":1,"leads":true"#;
+            (200, format!(r#"{{{head},"deletes":[{}]}}"#, deletes.join(",")))
+        };
+        let replicas = (0..3u32)
+            .map(|sid| {
+                let (addr, _) = spawn_http_stub(respond);
+                let replica = crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    1,
+                    sid,
+                    addr.as_str(),
+                    addr.as_str(),
+                );
+                (sid, vec![replica])
+            })
+            .collect();
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "");
+        for (notes, listed, cut) in [(40, 40, [false, true, true]), (1_000, 90, [false; 3])] {
+            for limit in [1, 10_000] {
+                let mut budget = crate::cluster::multi_raft::AuditReportBudget::new(notes, 1 << 21);
+                let resp = audit_reconcile_report(&router, &[0, 1, 2], limit, &mut budget);
+                assert_eq!(resp.status, 200);
+                let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+                let flag = |v: &JsonValue, key: &str| v.get(key).and_then(|b| b.as_bool()).unwrap();
+                let any_cut = cut.contains(&true);
+                assert_eq!((flag(&doc, "budget_reached"), flag(&doc, "complete")), (any_cut, !any_cut));
+                assert_eq!(doc.get("unaudited_count").and_then(|v| v.as_u64()), Some(listed));
+                let shown = doc.get("unaudited").and_then(|u| u.as_array()).unwrap().len();
+                assert_eq!(shown, limit.min(listed as usize));
+                let shards = doc.get("shards").and_then(|s| s.as_array()).unwrap();
+                for (shard, cut) in shards.iter().zip(cut) {
+                    assert_eq!(flag(shard, "budget_reached"), cut);
+                    assert_eq!(flag(shard, "complete"), !cut);
+                    let gaps = shard.get("uncovered").and_then(|u| u.as_array()).unwrap().len();
+                    assert_eq!(gaps, usize::from(cut));
+                }
+            }
+        }
     }
 
     /// Audit verification through a coordinator reports every shard's chain; one broken or

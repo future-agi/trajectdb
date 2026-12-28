@@ -11267,6 +11267,67 @@ impl AuditLogger {
         Ok(report.valid && found)
     }
 
+    /// The `mutation.intent` records with the sequence numbers `seqs`, which must ascend. A
+    /// number is left out when the ledger has no such record, or a record that no longer matches
+    /// its own hash. A ledger that needs an operator is an error, because its records cannot be
+    /// judged. Only the file name and its length are taken under the append lock; the records are
+    /// then found by binary search, because the numbers ascend through the file.
+    pub(crate) fn intent_records(&self, seqs: &[u64]) -> Result<Vec<AuditEvent>> {
+        let (path, end, mac_key) = {
+            let g = self
+                .shared
+                .inner
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(problem) = g.checkpoint_problem.as_ref().filter(|_| !g.transient_problem) {
+                return Err(DbError::Storage(format!("audit checkpoint unavailable: {problem}")));
+            }
+            (g.path.clone(), g.committed_bytes, g.mac_key)
+        };
+        if end == 0 || seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ledger = BufReader::with_capacity(4 * 1024, File::open(path)?);
+        let mut found = Vec::new();
+        let mut from = 0u64;
+        for &seq in seqs {
+            // The record starts in `from..to`, and `from` is the start of a record.
+            let mut to = end;
+            while from < to {
+                let middle = from + (to - from) / 2;
+                let Some((next, event)) = ledger_record_from(&mut ledger, middle, end)? else {
+                    to = middle;
+                    continue;
+                };
+                match event.seq.cmp(&seq) {
+                    std::cmp::Ordering::Less => from = next,
+                    std::cmp::Ordering::Greater => to = middle,
+                    std::cmp::Ordering::Equal => {
+                        from = next;
+                        let hash = compute_audit_entry_hash_keyed(
+                            &mac_key,
+                            event.seq,
+                            event.ts_ns,
+                            &event.prev_hash,
+                            &event.actor,
+                            &event.role,
+                            &event.tenant,
+                            &event.action,
+                            &event.resource,
+                            &event.outcome,
+                        );
+                        if event.action == "mutation.intent" && ct_str_eq(&hash, &event.entry_hash)
+                        {
+                            found.push(event);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Return the last matching events in ascending sequence order. Only
     /// the snapshot is taken under the append lock. A sparse action filter
     /// can scan the entire ledger, retaining one block, a line and the page.
@@ -11343,6 +11404,36 @@ impl AuditLogger {
         events.reverse();
         Ok(events)
     }
+}
+
+/// The first ledger record that starts at or after byte `offset`, with the offset behind it, or
+/// `None` when no record starts before `end`.
+fn ledger_record_from(
+    ledger: &mut BufReader<File>,
+    offset: u64,
+    end: u64,
+) -> Result<Option<(u64, AuditEvent)>> {
+    let mut start = offset;
+    let mut line = Vec::new();
+    if offset > 0 {
+        // Read from one byte earlier: that byte ends the line before when `offset` starts one.
+        ledger.seek(SeekFrom::Start(offset - 1))?;
+        start = offset - 1 + ledger.read_until(b'\n', &mut line)? as u64;
+        line.clear();
+    } else {
+        ledger.seek(SeekFrom::Start(0))?;
+    }
+    if start >= end {
+        return Ok(None);
+    }
+    let next = start + ledger.read_until(b'\n', &mut line)? as u64;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let unreadable = || DbError::Corruption(format!("unreadable audit record at byte {start}"));
+    let text = std::str::from_utf8(&line).map_err(|_| unreadable())?;
+    let event = json::parse(text.trim()).ok().and_then(|v| AuditEvent::from_json(&v).ok());
+    Ok(Some((next, event.ok_or_else(unreadable)?)))
 }
 
 // ============================================================================

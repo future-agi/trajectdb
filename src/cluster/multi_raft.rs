@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -6378,6 +6378,9 @@ impl MultiRaftCmd {
             if let Some(issuer) = issuer {
                 fields.insert("issued_by".into(), issuer.to_json());
             }
+            if let Some(ref intent) = flags.audit_intent {
+                fields.insert(AUDIT_INTENT_ENVELOPE_KEY.into(), intent.to_json());
+            }
             if flags.strict_write_values && self.runs_sql_writes() {
                 fields.insert(STRICT_WRITE_VALUES_LOG_KEY.into(), JsonValue::Bool(true));
             }
@@ -6667,6 +6670,65 @@ impl MultiRaftCmd {
     }
 }
 
+/// Raft route that lists the deletes a replica applied.
+const AUDIT_DELETES_ACTION: &str = "audit_deletes";
+/// Raft route that looks up audit intents in the ledger of a replica by their numbers.
+const AUDIT_INTENTS_ACTION: &str = "audit_intents";
+/// Most deletes in one answer of [`AUDIT_DELETES_ACTION`].
+const AUDIT_DELETES_PAGE: usize = 5_000;
+const AUDIT_INTENTS_PAGE: usize = 1_000;
+
+/// Envelope key that names the audit intent of an entry ([`EntryAuditIntent`]). Apply never reads
+/// it, and earlier builds ignore the unknown key, so it changes no result.
+const AUDIT_INTENT_ENVELOPE_KEY: &str = "audit_intent";
+
+/// Which audit record a shard leader wrote before it appended an entry, and what the entry removes
+/// or changes. Every replica notes it for entries that delete, so that a report can find deletes
+/// without a record ([`ShardLeaderRouter::reconcile_shard_audit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryAuditIntent {
+    /// The node that proposed the entry and whose ledger holds the record.
+    node: u64,
+    actor: String,
+    /// Sequence number and hash of the record. `None` when the entry went on without one
+    /// (`--audit-on-failure continue`).
+    record: Option<(u64, String)>,
+    /// What the entry does to stored data ([`audited_delete_op`]), or `None` when it deletes
+    /// nothing.
+    op: Option<String>,
+}
+
+impl EntryAuditIntent {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("node".into(), encode_lossless_u64_json(self.node));
+        m.insert("actor".into(), JsonValue::String(self.actor.clone()));
+        if let Some((seq, hash)) = &self.record {
+            m.insert("seq".into(), encode_lossless_u64_json(*seq));
+            m.insert("hash".into(), JsonValue::String(hash.clone()));
+        }
+        if let Some(op) = &self.op {
+            m.insert("op".into(), JsonValue::String(op.clone()));
+        }
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        let text = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+        Some(Self {
+            node: lossless_u64(v.get("node")?)?,
+            actor: text("actor").unwrap_or_default(),
+            record: v.get("seq").and_then(lossless_u64).zip(text("hash")),
+            op: text("op"),
+        })
+    }
+}
+
+/// Read a number written by [`encode_lossless_u64_json`].
+fn lossless_u64(v: &JsonValue) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
 /// Optional leader-written flags included in a Multi-Raft log entry's envelope by
 /// [`MultiRaftCmd::to_log_bytes_issued`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -6680,6 +6742,7 @@ struct LogEnvelopeFlags {
     prepared_statements: Option<BTreeMap<String, Option<StampedPreparedStatement>>>,
     oidc_roles: Vec<crate::engine::OidcRoleValues>,
     any_policy: Option<EntryAnyPolicy>,
+    audit_intent: Option<EntryAuditIntent>,
 }
 
 /// What a Multi-Raft log entry's envelope carries next to its command
@@ -12221,6 +12284,9 @@ pub struct ShardRaftGroup {
     /// consumed by the applier thread right behind `group.apply_committed()` to wake peer workers.
     apply_published_wake: AtomicBool,
     test_leader_local_read_hook: Mutex<Option<LeaderLocalReadTestHook>>,
+    /// The deletes this replica applied, for the audit report. Taken after `runtime`, never
+    /// before it.
+    delete_notes: Mutex<DeleteNotes>,
     /// Lowercased role names currently running a >64-trace dataset ownership scan on this shard
     /// group. Capped at `MAX_CONCURRENT_PROMOTE_SCANS` total and at most one active scan per role.
     active_promote_scans: Mutex<Vec<String>>,
@@ -13013,7 +13079,17 @@ impl ShardRaftGroup {
             set_db_shard_halt_reason(&cfg.db, cfg.shard_id, Some("snapshot_install_pending"));
         }
 
+        let delete_notes = DeleteNotes::open(
+            persist_dir.join(DELETE_NOTES_FILE),
+            cfg.shard_id,
+            // Not the key for loading the other files, which is absent while they are migrated to
+            // at-rest encryption: this file is sealed when it is opened.
+            group_key_ring.clone(),
+            persisted_applied,
+        );
+
         Ok(Arc::new(Self {
+            delete_notes: Mutex::new(delete_notes),
             shard_id: cfg.shard_id,
             node_id: cfg.node_id,
             self_raft_addr: cfg.self_raft_addr,
@@ -15268,6 +15344,7 @@ impl ShardRaftGroup {
                             )?;
                         }
                         clear_drop_choice(&self.persist_dir.join(DROP_CHOICE_STATE_FILE))?;
+                        self.restart_delete_notes(req.last_included_index);
                         persist_applied_index(
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
@@ -16337,6 +16414,7 @@ impl ShardRaftGroup {
                         )?;
                     }
                     clear_drop_choice(&self.persist_dir.join(DROP_CHOICE_STATE_FILE))?;
+                    self.restart_delete_notes(req.last_included_index);
                     persist_applied_index(
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
@@ -17487,6 +17565,46 @@ impl ShardRaftGroup {
         Ok((applied, cut))
     }
 
+    /// A snapshot replaced the entries through `index`, so the notes start behind it.
+    fn restart_delete_notes(&self, index: u64) {
+        self.delete_notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset(index);
+    }
+
+    fn note_applied_deletes(&self, entries: &[RaftLogEntry], last: u64) {
+        let notes: Vec<DeleteNote> =
+            entries.iter().filter_map(|entry| DeleteNote::of_entry(&self.db, entry)).collect();
+        self.delete_notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(&notes, last);
+    }
+
+    /// The range of entries whose deletes this replica noted, how far its log is committed, and up
+    /// to `limit` notes with an index above `after`.
+    fn applied_deletes(&self, after: u64, limit: usize) -> Result<AppliedDeletes> {
+        let (through, committed, term, leads) = {
+            let rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let (committed, term) = (rt.node.commit_index, rt.node.current_term);
+            let leads = rt.node.role == RaftRole::Leader && rt.node.term_at(committed) == term;
+            (rt.persisted_applied_index, committed, term, leads)
+        };
+        // Only the file is opened under the lock, because apply needs it.
+        let view = self
+            .delete_notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .view()?;
+        let from = view.from;
+        Ok(AppliedDeletes {
+            from,
+            through: through.max(from.saturating_sub(1)),
+            committed,
+            term,
+            leads,
+            notes: view.read(after, limit)?,
+        })
+    }
+
     /// Execute one pass-bounded slice of committed entries with `applied_index.state` persisted
     /// at the end of the slice. Returns `(spans_applied, entries_done, level_raised)`.
     fn apply_committed_slice(
@@ -17665,6 +17783,9 @@ impl ShardRaftGroup {
                     return Err(err);
                 }
             }
+            // Note the deletes of this pass before the applied index is saved, so an entry that
+            // counts as applied is also noted. A fault here never stops apply.
+            self.note_applied_deletes(&entries[..done], last_idx);
             // A committed fence must be durable in `raft_meta.state` before its applied
             // watermark. If either write fails, return before publishing the
             // watermark so `applied_index.state` stays put and the next pass retries these
@@ -22779,6 +22900,17 @@ impl ShardRaftGroup {
         // The audit intent of a mutation, recorded after the last check below. Span batches and
         // rows sent as rows take none.
         let mut pending_intent: Option<crate::engine::audit::PendingIntent> = None;
+        // What the command deletes or changes, for the note every replica keeps of it. For a
+        // command that could delete the entry always says so or says that it does not, so that no
+        // replica has to read it for itself.
+        let mut delete_op: Option<&'static str> = None;
+        let names_delete_op = match &cmd {
+            MultiRaftCmd::ExecuteDdl { .. } | MultiRaftCmd::DeleteByFilter { .. } => true,
+            MultiRaftCmd::ApplyLocalHttpWrite { method, path, .. } => {
+                is_audited_http_route(method, path)
+            }
+            _ => false,
+        };
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -23074,6 +23206,7 @@ impl ShardRaftGroup {
                     &stmt,
                     sql,
                 );
+                delete_op = audited_delete_op(&self.db, &stmt, caller_role.as_deref(), kms_level);
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -23403,6 +23536,7 @@ impl ShardRaftGroup {
                         operation,
                     )
                 });
+                delete_op = operation.map(|_| "purge");
             }
             MultiRaftCmd::ApplyLocalHttpWrite {
                 method,
@@ -24479,7 +24613,7 @@ impl ShardRaftGroup {
                         }
                     }
                 }
-                pending_intent = replicated_http_write_intent(
+                (pending_intent, delete_op) = replicated_http_write_intent(
                     &self.db,
                     &auth_req,
                     &verified,
@@ -25730,6 +25864,15 @@ impl ShardRaftGroup {
                     prepared_statements,
                     oidc_roles,
                     any_policy,
+                    audit_intent: names_delete_op.then(|| EntryAuditIntent {
+                        node: self.node_id,
+                        actor: audit_intent
+                            .as_ref()
+                            .map(|intent| intent.actor().to_string())
+                            .unwrap_or_default(),
+                        record: audit_intent.as_ref().and_then(|i| i.record().cloned()),
+                        op: delete_op.map(str::to_string),
+                    }),
                 },
             );
             let encoded_est = APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES
@@ -28878,6 +29021,98 @@ impl MultiRaftTransport {
         ShardGroupStatus::from_json(&v)
     }
 
+    /// Send one read of the audit report to a replica and return its JSON answer. An answer of
+    /// more than `max_reply` bytes is refused as `PayloadTooLarge` before it is read.
+    fn send_audit_read(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        action: &str,
+        body: BTreeMap<String, JsonValue>,
+        max_reply: usize,
+        timeout: Duration,
+    ) -> Result<JsonValue> {
+        let path = format!("/raft/group/{shard_id}/{action}");
+        let body = JsonValue::Object(body).to_canonical_string();
+        let (status, reply) = self.send_http_request_limited(
+            raft_addr,
+            "POST",
+            &path,
+            body.as_bytes(),
+            timeout,
+            None,
+            max_reply,
+        )?;
+        if status != 200 {
+            return Err(DbError::Http(format!("{raft_addr}{path} returned HTTP {status}")));
+        }
+        parse_json_bytes(&reply)
+    }
+
+    /// Ask a replica for up to `limit` notes of applied deletes with an index above `after`.
+    #[allow(clippy::too_many_arguments)]
+    fn send_audit_deletes(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        after: u64,
+        limit: usize,
+        max_reply: usize,
+        deadline: Instant,
+    ) -> Result<AppliedDeletes> {
+        let page = self.send_audit_read(
+            raft_addr,
+            shard_id,
+            AUDIT_DELETES_ACTION,
+            BTreeMap::from([
+                ("after".to_string(), encode_lossless_u64_json(after)),
+                ("limit".to_string(), encode_lossless_u64_json(limit as u64)),
+            ]),
+            max_reply,
+            audit_read_timeout(deadline)?,
+        )?;
+        AppliedDeletes::from_json(&page).ok_or_else(|| {
+            DbError::Corruption(format!("unreadable audit_deletes reply from {raft_addr}"))
+        })
+    }
+
+    /// The numbers and hashes of the intents among `seqs`, at most [`AUDIT_INTENTS_PAGE`], that
+    /// the ledger of a replica holds.
+    fn send_audit_intents(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        seqs: impl Iterator<Item = u64>,
+        max_reply: usize,
+        deadline: Instant,
+    ) -> Result<HashMap<u64, String>> {
+        let seqs = seqs.map(encode_lossless_u64_json).collect();
+        let mut reply = self.send_audit_read(
+            raft_addr,
+            shard_id,
+            AUDIT_INTENTS_ACTION,
+            BTreeMap::from([("seqs".to_string(), JsonValue::Array(seqs))]),
+            max_reply,
+            audit_read_timeout(deadline)?,
+        )?;
+        let records = match &mut reply {
+            JsonValue::Object(reply) => reply.remove("records"),
+            _ => None,
+        };
+        let Some(JsonValue::Array(records)) = records else {
+            return Err(DbError::Corruption(format!(
+                "unreadable audit_intents reply from {raft_addr}"
+            )));
+        };
+        Ok(records
+            .iter()
+            .filter_map(|record| {
+                let seq = record.get("seq").and_then(lossless_u64)?;
+                Some((seq, record.get("hash")?.as_str()?.to_string()))
+            })
+            .collect())
+    }
+
     /// Send a Raft §3.10 `TimeoutNow` leadership-transfer trigger to `raft_addr` for `shard_id`,
     /// prompting the chosen up-to-date follower to start an immediate election without waiting
     /// for its election timeout.
@@ -29063,6 +29298,29 @@ impl MultiRaftTransport {
         io_timeout: Duration,
         overall_deadline: Option<Instant>,
     ) -> Result<(u16, Vec<u8>)> {
+        self.send_http_request_limited(
+            raft_addr,
+            method,
+            path,
+            body,
+            io_timeout,
+            overall_deadline,
+            MAX_RPC_BODY_BYTES,
+        )
+    }
+
+    /// [`Self::send_http_request_inner`] that refuses a reply body above `max_reply` bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn send_http_request_limited(
+        &self,
+        raft_addr: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+        max_reply: usize,
+    ) -> Result<(u16, Vec<u8>)> {
         let allow_keep_alive = !path.ends_with("/propose");
         for attempt in 0..2 {
             let attempt_timeout = match overall_deadline {
@@ -29176,10 +29434,10 @@ impl MultiRaftTransport {
             }
 
             let resp_body = if let Some(cl) = content_length {
-                if cl > MAX_RPC_BODY_BYTES {
-                    return Err(DbError::PayloadTooLarge(
-                        "Multi-Raft RPC response exceeds 32 MiB".into(),
-                    ));
+                if cl > max_reply {
+                    return Err(DbError::PayloadTooLarge(format!(
+                        "Multi-Raft RPC response exceeds {max_reply} bytes"
+                    )));
                 }
                 let mut buf = vec![0u8; cl];
                 if cl > 0 {
@@ -29192,12 +29450,12 @@ impl MultiRaftTransport {
             } else {
                 let mut buf = Vec::new();
                 reader
-                    .take((MAX_RPC_BODY_BYTES + 1) as u64)
+                    .take(max_reply as u64 + 1)
                     .read_to_end(&mut buf)?;
-                if buf.len() > MAX_RPC_BODY_BYTES {
-                    return Err(DbError::PayloadTooLarge(
-                        "Multi-Raft RPC response exceeds 32 MiB".into(),
-                    ));
+                if buf.len() > max_reply {
+                    return Err(DbError::PayloadTooLarge(format!(
+                        "Multi-Raft RPC response exceeds {max_reply} bytes"
+                    )));
                 }
                 buf
             };
@@ -29715,6 +29973,47 @@ impl MultiRaftTransport {
                         );
                         m.insert("processed".into(), JsonValue::Bool(false));
                         HttpResponse::json(500, JsonValue::Object(m).to_canonical_string())
+                    }
+                    Err(e) => HttpResponse::error_json(500, &e.to_string()),
+                }
+            }
+            // The two reads of the audit report. They name entries, records and actors, never
+            // the text of a statement.
+            ("POST", AUDIT_DELETES_ACTION) => {
+                let Ok(v) = parse_json_bytes(&req.body) else {
+                    return HttpResponse::error_json(400, "invalid JSON in audit_deletes");
+                };
+                let number = |key: &str| v.get(key).and_then(lossless_u64);
+                let limit = number("limit")
+                    .and_then(|limit| usize::try_from(limit).ok())
+                    .map_or(AUDIT_DELETES_PAGE, |limit| limit.min(AUDIT_DELETES_PAGE));
+                match group.applied_deletes(number("after").unwrap_or(0), limit) {
+                    Ok(deletes) => HttpResponse::json(200, deletes.to_json().to_canonical_string()),
+                    Err(e) => HttpResponse::error_json(500, &e.to_string()),
+                }
+            }
+            ("POST", AUDIT_INTENTS_ACTION) => {
+                let seqs = parse_json_bytes(&req.body).ok().and_then(|v| {
+                    v.get("seqs")?.as_array()?.iter().map(lossless_u64).collect::<Option<Vec<_>>>()
+                });
+                let Some(mut seqs) = seqs.filter(|s| s.len() <= AUDIT_INTENTS_PAGE) else {
+                    return HttpResponse::error_json(400, "invalid seqs in audit_intents");
+                };
+                seqs.sort_unstable();
+                seqs.dedup();
+                match group.db.audit_logger().intent_records(&seqs) {
+                    Ok(events) => {
+                        let records = events.into_iter().map(|event| {
+                            JsonValue::Object(BTreeMap::from([
+                                ("seq".to_string(), encode_lossless_u64_json(event.seq)),
+                                ("hash".to_string(), JsonValue::String(event.entry_hash)),
+                            ]))
+                        });
+                        let body = JsonValue::Object(BTreeMap::from([(
+                            "records".to_string(),
+                            JsonValue::Array(records.collect()),
+                        )]));
+                        HttpResponse::json(200, body.to_canonical_string())
                     }
                     Err(e) => HttpResponse::error_json(500, &e.to_string()),
                 }
@@ -32201,6 +32500,228 @@ impl ShardLeaderTracker {
     }
 }
 
+/// What is left of `deadline` for one read of the audit report.
+fn audit_read_timeout(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(DbError::Timeout("the audit report ran out of time".into()));
+    }
+    Ok(left.min(Duration::from_secs(10)))
+}
+
+/// Memory to set aside for one row of a page while it is read: the JSON values of the row and what
+/// is made of them, for a row of up to 512 bytes of text ([`AuditReportBudget::reply_limit`]).
+const AUDIT_ROW_BYTES: usize = 4096;
+/// Largest reply to a read that asks for no rows.
+const AUDIT_HEAD_REPLY_BYTES: usize = 64 * 1024;
+/// Memory of one delete that is listed in the answer, without its texts: the JSON object with its
+/// keys, and its place in the answer's text.
+const AUDIT_LISTED_DELETE_BYTES: usize = 1600;
+
+/// What one request for the audit report may still use, for all replicas of all shards together.
+///
+/// Every note that a replica sends is counted, also one that another replica sent before, so the
+/// time of a report does not grow with the number of replicas and shards. Its memory is charged
+/// for everything that is kept for a note until the answer is written: the note itself, its place
+/// in the ledger lookups, its entry in the report and its texts in the answer. Two parts are set
+/// aside from the start, so that notes cannot use them up: one for the pages of the ledger
+/// lookups, which are dropped one by one, and one for the deletes that the answer lists. A report
+/// that runs out is not complete, whatever number of deletes the caller asked for.
+#[derive(Debug, Clone)]
+pub struct AuditReportBudget {
+    notes: usize,
+    /// What is left for notes. The parts that are set aside are not in it.
+    bytes: usize,
+    ledger_page_bytes: usize,
+    listed_bytes: usize,
+    /// Time to wait for replicas that have not applied every committed entry yet.
+    wait: Duration,
+}
+
+impl Default for AuditReportBudget {
+    fn default() -> Self {
+        Self::new(500_000, 128 * 1024 * 1024)
+    }
+}
+
+impl AuditReportBudget {
+    /// Allow `notes` notes, and `bytes` bytes of memory for the whole report.
+    pub fn new(notes: usize, bytes: usize) -> Self {
+        let (ledger_page_bytes, listed_bytes) = (bytes / 32, bytes / 8);
+        Self {
+            notes,
+            bytes: bytes - ledger_page_bytes - listed_bytes,
+            ledger_page_bytes,
+            listed_bytes,
+            wait: Duration::from_secs(2),
+        }
+    }
+
+    /// Number of deletes that the answer may list.
+    pub fn listed_deletes(&self) -> usize {
+        self.listed_bytes / AUDIT_LISTED_DELETE_BYTES
+    }
+
+    /// Number of notes to ask for next, 0 when nothing is left. A page never needs more memory
+    /// than is left, so pages get smaller towards the end.
+    fn next_page(&self) -> usize {
+        self.notes.min(AUDIT_DELETES_PAGE).min(self.bytes / AUDIT_ROW_BYTES)
+    }
+
+    /// Number of records to look up at once in a ledger, 0 when the budget is too small for one.
+    fn ledger_page(&self) -> usize {
+        AUDIT_INTENTS_PAGE.min(self.ledger_page_bytes / AUDIT_ROW_BYTES)
+    }
+
+    /// Largest reply that may be read when `bytes` bytes are left. While it is read, a text is
+    /// held up to three times: in the reply, in its JSON value and in what is made of it.
+    fn reply_limit(bytes: usize) -> usize {
+        (bytes / 8).min(MAX_RPC_BODY_BYTES)
+    }
+
+    /// Nothing more is read with this budget.
+    fn spend_all(&mut self) {
+        self.notes = 0;
+    }
+
+    /// Count one note. `false` when no note is left.
+    fn take_note(&mut self) -> bool {
+        let left = self.notes > 0;
+        self.notes = self.notes.saturating_sub(1);
+        left
+    }
+
+    /// Charge the memory of everything that is kept for `note`. `false` when it does not fit:
+    /// then nothing is left for later notes either.
+    fn keep(&mut self, note: &DeleteNote) -> bool {
+        // An allocation of its own takes up to 16 bytes more than its text.
+        let text = |s: &str| s.len() + 16;
+        // The answer holds actor and operation once more.
+        let bytes = AuditReportBudget::NOTE_BYTES
+            + 2 * text(&note.intent.actor)
+            + 2 * note.intent.op.as_deref().map_or(0, text)
+            + note.intent.record.as_ref().map_or(0, |(_, hash)| text(hash));
+        if bytes > self.bytes {
+            self.spend_all();
+            return false;
+        }
+        self.bytes -= bytes;
+        true
+    }
+
+    /// Kept for each delete besides its texts: its entry in the ordered map, whose nodes can be
+    /// less than half full, its place in the ledger lookups, and its entry in the report.
+    const NOTE_BYTES: usize = 3 * std::mem::size_of::<((u64, u64), EntryAuditIntent)>()
+        + std::mem::size_of::<LedgerLookup>()
+        + std::mem::size_of::<UnauditedDelete>();
+
+    /// Sleep for a moment, or return `false` when the time to wait is used up.
+    fn wait_a_moment(&mut self) -> bool {
+        let pause = self.wait.min(Duration::from_millis(25));
+        self.wait -= pause;
+        thread::sleep(pause);
+        !pause.is_zero()
+    }
+}
+
+/// A delete to look up in the ledger of the node that proposed it: that node, the number of the
+/// record, and the index and term of the entry. They sort by node and number.
+type LedgerLookup = (u64, u64, (u64, u64));
+
+/// Committed entries whose deletes a replica did not list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncoveredRange {
+    pub node_id: u64,
+    pub from_index: u64,
+    pub through_index: u64,
+}
+
+/// The parts of `1..=committed` outside of `from..=through`. A replica that covers nothing has
+/// `from` behind `through`.
+fn uncovered_ranges(
+    node_id: u64,
+    (from, through): (u64, u64),
+    committed: u64,
+) -> Vec<UncoveredRange> {
+    let gaps = if from > through {
+        [(1, committed), (1, 0)]
+    } else {
+        [(1, committed.min(from.saturating_sub(1))), (through.saturating_add(1), committed)]
+    };
+    gaps.into_iter()
+        .filter(|(first, last)| first <= last)
+        .map(|(from_index, through_index)| UncoveredRange { node_id, from_index, through_index })
+        .collect()
+}
+
+/// A committed delete without an audit record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnauditedDelete {
+    pub shard_id: u32,
+    pub term: u64,
+    pub index: u64,
+    pub op: String,
+    pub actor: String,
+}
+
+/// The committed deletes of one shard compared with the audit ledgers of its replicas
+/// ([`ShardLeaderRouter::reconcile_shard_audit`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShardAuditReport {
+    /// First and last log entry the report covers. Nothing is known about earlier entries.
+    pub checked_from_index: u64,
+    pub checked_through_index: u64,
+    /// Deletes in that range whose record is in the ledger of the node that proposed them.
+    pub audited: usize,
+    pub unaudited: Vec<UnauditedDelete>,
+    /// Deletes whose record could not be looked up, because that ledger could not be read or the
+    /// [`AuditReportBudget`] did not allow it.
+    pub unchecked: usize,
+    /// Replicas that did not answer, each with its error.
+    pub unanswered: Vec<String>,
+    /// Number of replicas that listed their deletes.
+    pub answered: usize,
+    /// Highest entry that a replica knew to be committed when the report began.
+    pub committed_index: u64,
+    /// Whether the leader of the newest term is among the replicas and has committed an entry of
+    /// its term. Before that, for example after a restart, an entry can be committed without any
+    /// replica knowing it.
+    pub commit_confirmed: bool,
+    /// What each replica did not list of the entries through `committed_index`.
+    pub uncovered: Vec<UncoveredRange>,
+    /// Whether the [`AuditReportBudget`] ran out before every note was read and looked up.
+    pub budget_reached: bool,
+}
+
+impl ShardAuditReport {
+    /// Whether the report covers every entry of the shard that was committed when it began: every
+    /// replica listed its deletes from the first entry through the last committed one.
+    pub fn complete(&self) -> bool {
+        self.answered > 0
+            && self.commit_confirmed
+            && !self.budget_reached
+            && self.checked_from_index <= 1
+            && self.checked_through_index >= self.committed_index
+            && self.uncovered.is_empty()
+            && self.unchecked == 0
+            && self.unanswered.is_empty()
+    }
+}
+
+/// The range that replicas cover together, each with the first entry it covers and the last one it
+/// applied, as far as their ranges meet, counted from the newest entry. A replica that covers
+/// nothing yet has a first entry behind its last one. It still says how far the log goes.
+fn covered_range(ranges: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let through = ranges.iter().map(|r| r.1).max()?;
+    let mut from = ranges.iter().filter(|r| r.1 == through).map(|r| r.0).min()?;
+    while let Some(earlier) =
+        ranges.iter().filter(|&&(f, t)| f < from && t + 1 >= from).map(|r| r.0).min()
+    {
+        from = earlier;
+    }
+    Some((from, through))
+}
+
 /// Leader-aware, automatic-failover Multi-Raft write router (reusable by Coordinator in Wave 2!).
 ///
 /// Routes writes to each shard's cached Raft leader, transparently follows `NotLeader` redirects,
@@ -32946,6 +33467,252 @@ impl ShardLeaderRouter {
             fields.push(("admin_assertion", a.to_json()));
         }
         self.propose_cmd_with_failover_inner(shard_id, &cmd, None, &fields, timeout, false, false)
+    }
+
+    /// Compare the committed deletes of a shard with the audit ledgers of its replicas.
+    ///
+    /// Every replica lists the deletes it applied, and which record of which node belongs to each.
+    /// A delete is audited when the ledger of that node holds the record with that number and
+    /// hash. Statements are never compared by their text, so two equal deletes are told apart.
+    ///
+    /// The replicas first say how far the log is committed, and each has to list its deletes that
+    /// far. The ledgers are then read page by page, and of each page only the result is kept.
+    /// `budget` limits what is read and kept, over all shards that the caller passes it to.
+    pub fn reconcile_shard_audit(
+        &self,
+        shard_id: u32,
+        timeout: Duration,
+        budget: &mut AuditReportBudget,
+    ) -> Result<ShardAuditReport> {
+        let deadline = Instant::now() + timeout;
+        let replicas = self.tracker.candidate_replicas(shard_id);
+        if replicas.is_empty() {
+            return Err(no_registered_replicas_error(shard_id));
+        }
+        let mut report = ShardAuditReport::default();
+        let mut heads: Vec<(&ShardReplicaEndpoint, AppliedDeletes)> = Vec::new();
+        for replica in &replicas {
+            let head = self.transport.send_audit_deletes(
+                &replica.raft_addr,
+                shard_id,
+                0,
+                0,
+                AUDIT_HEAD_REPLY_BYTES,
+                deadline,
+            );
+            match head {
+                Ok(head) => heads.push((replica, head)),
+                Err(e) => report.unanswered.push(format!("node {}: {e}", replica.node_id)),
+            }
+        }
+        report.committed_index = heads.iter().map(|(_, head)| head.committed).max().unwrap_or(0);
+        let newest_term = heads.iter().map(|(_, head)| head.term).max();
+        report.commit_confirmed =
+            heads.iter().any(|(_, head)| head.leads && Some(head.term) == newest_term);
+
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut deletes: BTreeMap<(u64, u64), EntryAuditIntent> = BTreeMap::new();
+        for (replica, head) in heads {
+            let read = self.read_applied_deletes(
+                replica,
+                shard_id,
+                head,
+                report.committed_index,
+                deadline,
+                budget,
+                &mut deletes,
+            );
+            match read {
+                Ok((range, all)) => {
+                    report.answered += 1;
+                    report.budget_reached |= !all;
+                    report.uncovered.extend(uncovered_ranges(
+                        replica.node_id,
+                        range,
+                        report.committed_index,
+                    ));
+                    ranges.push(range);
+                }
+                Err(e) => report.unanswered.push(format!("node {}: {e}", replica.node_id)),
+            }
+        }
+        let Some((from, through)) = covered_range(&ranges) else {
+            return Ok(report);
+        };
+        (report.checked_from_index, report.checked_through_index) = (from, through);
+        deletes.retain(|&(index, _), _| index >= from && index <= through);
+
+        self.check_ledgers(shard_id, &replicas, &mut deletes, &mut report, budget, deadline);
+
+        report.unaudited.reserve_exact(deletes.len());
+        for ((index, term), intent) in deletes {
+            report.unaudited.push(UnauditedDelete {
+                shard_id,
+                term,
+                index,
+                op: intent.op.unwrap_or_default(),
+                actor: intent.actor,
+            });
+        }
+        Ok(report)
+    }
+
+    /// Look up the records of `deletes` in the ledgers of the nodes that proposed them. A delete
+    /// whose record is there, or whose record could not be looked up, is counted in `report` and
+    /// removed, so that the deletes without a record are left.
+    fn check_ledgers(
+        &self,
+        shard_id: u32,
+        replicas: &[ShardReplicaEndpoint],
+        deletes: &mut BTreeMap<(u64, u64), EntryAuditIntent>,
+        report: &mut ShardAuditReport,
+        budget: &AuditReportBudget,
+        deadline: Instant,
+    ) {
+        let mut lookups: Vec<LedgerLookup> = Vec::with_capacity(deletes.len());
+        lookups.extend(deletes.iter().filter_map(|(&entry, intent)| {
+            intent.record.as_ref().map(|&(seq, _)| (intent.node, seq, entry))
+        }));
+        lookups.sort_unstable();
+        let mut rows = budget.ledger_page();
+        for of_node in lookups.chunk_by(|a, b| a.0 == b.0) {
+            let node = of_node[0].0;
+            let mut unchecked = of_node;
+            if let Some(replica) = replicas.iter().find(|r| r.node_id == node) {
+                while rows > 0 && !unchecked.is_empty() {
+                    let (page, later) = unchecked.split_at(rows.min(unchecked.len()));
+                    let found = self.transport.send_audit_intents(
+                        &replica.raft_addr,
+                        shard_id,
+                        page.iter().map(|&(_, seq, _)| seq),
+                        AuditReportBudget::reply_limit(budget.ledger_page_bytes),
+                        deadline,
+                    );
+                    let found = match found {
+                        Ok(found) => found,
+                        Err(DbError::PayloadTooLarge(_)) => {
+                            // Fewer at once, and none when not even one fits.
+                            rows /= 4;
+                            continue;
+                        }
+                        Err(e) => {
+                            report.unanswered.push(format!("node {node}: ledger: {e}"));
+                            break;
+                        }
+                    };
+                    for (_, seq, entry) in page {
+                        let record = deletes.get(entry).and_then(|intent| intent.record.as_ref());
+                        if record.is_some_and(|(_, hash)| found.get(seq) == Some(hash)) {
+                            report.audited += 1;
+                            deletes.remove(entry);
+                        }
+                    }
+                    unchecked = later;
+                }
+                report.budget_reached |= rows == 0 && !unchecked.is_empty();
+            } else {
+                let gone = format!("node {node}: not a replica of this shard any more");
+                report.unanswered.push(gone);
+            }
+            report.unchecked += unchecked.len();
+            for (_, _, entry) in unchecked {
+                deletes.remove(entry);
+            }
+        }
+    }
+
+    /// Add the deletes that `replica` applied to `deletes`, page by page, and return the range of
+    /// entries they cover, and whether that is all it has. When `budget` runs out the range ends
+    /// at the last delete that was read. Waits a moment for a replica that has not applied the
+    /// entries through `committed` yet.
+    #[allow(clippy::too_many_arguments)]
+    fn read_applied_deletes(
+        &self,
+        replica: &ShardReplicaEndpoint,
+        shard_id: u32,
+        mut head: AppliedDeletes,
+        committed: u64,
+        deadline: Instant,
+        budget: &mut AuditReportBudget,
+        deletes: &mut BTreeMap<(u64, u64), EntryAuditIntent>,
+    ) -> Result<((u64, u64), bool)> {
+        let read = |after: u64, limit: usize, max_reply: usize| {
+            self.transport.send_audit_deletes(
+                &replica.raft_addr,
+                shard_id,
+                after,
+                limit,
+                max_reply,
+                deadline,
+            )
+        };
+        while head.through < committed && budget.wait_a_moment() {
+            head = read(0, 0, AUDIT_HEAD_REPLY_BYTES)?;
+        }
+        let (mut from, mut through) = (head.from, head.through);
+        let mut after = 0;
+        let mut first_page = true;
+        let mut max_page = AUDIT_DELETES_PAGE;
+        loop {
+            let limit = budget.next_page().min(max_page);
+            let mut last_page = false;
+            let page = match limit {
+                0 => None,
+                _ => match read(after, limit, AuditReportBudget::reply_limit(budget.bytes)) {
+                    Ok(page) => Some(page),
+                    // Texts so long that this page does not fit in what is left.
+                    Err(DbError::PayloadTooLarge(_)) if limit > 1 => {
+                        max_page = limit.div_ceil(4);
+                        continue;
+                    }
+                    Err(DbError::PayloadTooLarge(_)) => {
+                        budget.spend_all();
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            let mut spent = page.is_none();
+            if let Some(page) = page {
+                // Older notes can go, and the notes can start again, between two pages.
+                from = from.max(page.from);
+                // The replica can have applied more since it was asked how far it is.
+                if std::mem::take(&mut first_page) {
+                    through = through.max(page.through);
+                }
+                last_page = page.notes.len() < limit;
+                for note in page.notes {
+                    if !budget.take_note() {
+                        spent = true;
+                        break;
+                    }
+                    if note.index <= after {
+                        continue;
+                    }
+                    // Prefer the note that names a record: a replica that read an entry of an
+                    // earlier build knows none. A note that another replica sent takes no memory.
+                    let known = deletes.get(&(note.index, note.term));
+                    let better = known.is_none_or(|known| {
+                        known.record.is_none() && note.intent.record.is_some()
+                    });
+                    if better && !budget.keep(&note) {
+                        spent = true;
+                        break;
+                    }
+                    after = note.index;
+                    if better {
+                        deletes.insert((note.index, note.term), note.intent);
+                    }
+                }
+            }
+            if spent {
+                let read_through = through.min(after).max(from.saturating_sub(1));
+                return Ok(((from, read_through), false));
+            }
+            if last_page {
+                return Ok(((from, through), true));
+            }
+        }
     }
 
     /// `true` when `err` is the error a non-retrying propose returns after an attempt whose
@@ -34584,23 +35351,20 @@ fn audited_mcp_operation(tool: &str, args: Option<&JsonValue>) -> Option<&'stati
     }
 }
 
-/// The audit intent a leader records before it appends a replicated HTTP write, or `None` for a
-/// write that takes none: the statement of a SQL request, or a fixed name for a migration and for
-/// a REST delete or drop ([`audited_rest_operation`]). A migration that is already applied changes
-/// nothing. SQL that does not parse is refused by the handler on every replica.
-fn replicated_http_write_intent(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &crate::engine::AuthenticatedPrincipal,
-    apply_level: u32,
-    migration_already_applied: bool,
-) -> Option<crate::engine::audit::PendingIntent> {
-    use crate::engine::audit::{AuditLabels, PendingIntent};
-    let labels = AuditLabels::of_principal(principal);
+/// What a replicated HTTP write is in the audit ledger, read as its handler reads the request.
+enum AuditedHttpWrite {
+    Statement(Box<crate::query::ast::Statement>, String),
+    /// A write with a fixed name: a migration or a REST write ([`audited_rest_operation`]).
+    Operation(&'static str),
+}
+
+/// Read `req` for the audit ledger, or `None` for a write that is not recorded there. SQL that
+/// does not parse is refused by the handler on every replica.
+fn audited_http_write(req: &HttpRequest, apply_level: u32) -> Option<AuditedHttpWrite> {
     if let Some(operation) = audited_rest_operation(&req.method, &req.path) {
-        return Some(PendingIntent::for_operation(labels, operation));
+        return Some(AuditedHttpWrite::Operation(operation));
     }
-    if !req.method.eq_ignore_ascii_case("POST") {
+    if !is_audited_http_route(&req.method, &req.path) {
         return None;
     }
     let body = || {
@@ -34618,35 +35382,129 @@ fn replicated_http_write_intent(
             let tool = params.get("name")?.as_str()?;
             if tool != "trajectdb_query_sql" {
                 return audited_mcp_operation(tool, params.get("arguments"))
-                    .map(|operation| PendingIntent::for_operation(labels, operation));
+                    .map(AuditedHttpWrite::Operation);
             }
             let args = params.get("arguments")?;
             let sql = args.get("query").or_else(|| args.get("sql"))?.as_str()?;
             (sql.to_string(), replicated_request_sql_dialect(req))
         }
-        path @ ("/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback") => {
+        path => {
             let body = body()?;
             body.get("version").and_then(|v| v.as_str())?;
-            let operation = if path.ends_with("/record") {
-                if migration_already_applied {
-                    return None;
-                }
-                "migration.record"
-            } else {
-                if body.get("clear_progress").and_then(|v| v.as_bool()) == Some(true) {
-                    return None;
-                }
-                "migration.rollback"
-            };
-            return Some(PendingIntent::for_operation(labels, operation));
+            if path.ends_with("/record") {
+                return Some(AuditedHttpWrite::Operation(MIGRATION_RECORD_OPERATION));
+            }
+            // Clearing the progress of a node changes nothing on a replica.
+            let clears = body.get("clear_progress").and_then(|v| v.as_bool()) == Some(true);
+            return (!clears).then_some(AuditedHttpWrite::Operation("migration.rollback"));
         }
-        _ => return None,
     };
-    let stmt = {
-        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
-        crate::query::parser::parse_query_with_dialect(sql.trim(), dialect).ok()?
-    };
-    PendingIntent::for_statement(db, labels, &stmt, &sql)
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let stmt = crate::query::parser::parse_query_with_dialect(sql.trim(), dialect).ok()?;
+    Some(AuditedHttpWrite::Statement(Box::new(stmt), sql))
+}
+
+/// Whether [`audited_http_write`] reads requests of this route.
+fn is_audited_http_route(method: &str, path: &str) -> bool {
+    audited_rest_operation(method, path).is_some()
+        || (method.eq_ignore_ascii_case("POST")
+            && matches!(
+                path,
+                "/api/v1/query"
+                    | "/"
+                    | "/mcp"
+                    | "/api/v1/admin/migrations/record"
+                    | "/api/v1/admin/migrations/rollback"
+            ))
+}
+
+/// Name under which a new migration is recorded in the audit ledger.
+const MIGRATION_RECORD_OPERATION: &str = "migration.record";
+
+/// What a write with a fixed name does to stored data, as in [`audited_delete_op`].
+fn audited_operation_delete_op(operation: &str) -> Option<&'static str> {
+    match operation {
+        "trace.purge" => Some("purge"),
+        "retention.apply" => Some("delete"),
+        MIGRATION_RECORD_OPERATION | "migration.rollback" => Some("migration"),
+        name if name.ends_with(".drop") => Some("drop"),
+        _ => None,
+    }
+}
+
+/// The audit intent a leader records before it appends a replicated HTTP write, and what the write
+/// deletes ([`audited_delete_op`]). Records the statement of a SQL request, or a fixed name for a
+/// migration and for a REST delete or drop ([`audited_rest_operation`]). A migration that is
+/// already applied changes nothing.
+fn replicated_http_write_intent(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &crate::engine::AuthenticatedPrincipal,
+    apply_level: u32,
+    migration_already_applied: bool,
+) -> (Option<crate::engine::audit::PendingIntent>, Option<&'static str>) {
+    use crate::engine::audit::{AuditLabels, PendingIntent};
+    let labels = AuditLabels::of_principal(principal);
+    match audited_http_write(req, apply_level) {
+        None => (None, None),
+        Some(AuditedHttpWrite::Operation(MIGRATION_RECORD_OPERATION))
+            if migration_already_applied =>
+        {
+            (None, None)
+        }
+        Some(AuditedHttpWrite::Operation(operation)) => (
+            Some(PendingIntent::for_operation(labels, operation)),
+            audited_operation_delete_op(operation),
+        ),
+        Some(AuditedHttpWrite::Statement(stmt, sql)) => (
+            PendingIntent::for_statement(db, labels, &stmt, &sql),
+            audited_delete_op(db, &stmt, principal.resolved_role.as_deref(), apply_level),
+        ),
+    }
+}
+
+/// What `stmt` does to stored data: `delete`, `update`, `purge` or `drop`, or `None` when it only
+/// adds data or reads. `EXECUTE` of a statement that is not known here is `execute`.
+fn audited_delete_op(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    active_role: Option<&str>,
+    apply_level: u32,
+) -> Option<&'static str> {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::DeleteFrom { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::ApplyRetention => Some("delete"),
+        Statement::UpdateTable { .. } => Some("update"),
+        Statement::DeleteUser { .. } | Statement::PurgeTrace { .. } => Some("purge"),
+        Statement::DropTable { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::DropMaterializedView { .. }
+        | Statement::DropRollupView { .. }
+        | Statement::DropDictionary { .. }
+        | Statement::DropExternalTable { .. }
+        | Statement::DropBranch { .. }
+        | Statement::ShredEncryptionKey { .. } => Some("drop"),
+        Statement::AlterTable { actions, .. } => actions.iter().find_map(|action| match action {
+            AlterTableAction::DeleteWhere { .. } | AlterTableAction::ClearColumn { .. } => {
+                Some("delete")
+            }
+            AlterTableAction::Update { .. } => Some("update"),
+            AlterTableAction::DropColumn { .. } => Some("drop"),
+            _ => None,
+        }),
+        Statement::ExplainAnalyze(inner) => {
+            audited_delete_op(db, inner, active_role, apply_level)
+        }
+        Statement::ExecutePrepared { .. } => {
+            match resolve_executed_statement(db, stmt, active_role, apply_level) {
+                Some(run) => audited_delete_op(db, &run, active_role, apply_level),
+                None => Some("execute"),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The refusal text in the body of a request that was refused because its audit record could not
@@ -39701,6 +40559,511 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
     fs::rename(&tmp, path)?;
     crate::storage::kernel_io::sync_dir(parent)?;
     Ok(())
+}
+
+const DELETE_NOTES_FILE: &str = "audit_deletes.state";
+const DELETE_NOTES_MAGIC: &str = "tdb-audit-deletes-1";
+/// Length of the first line of the file: the magic and two numbers of 20 digits.
+const DELETE_NOTES_HEADER_LEN: usize = DELETE_NOTES_MAGIC.len() + 2 * 21 + 1;
+/// Most deletes a file keeps. Beyond it the older half goes, and with it the range it covers.
+const MAX_DELETE_NOTES: usize = 50_000;
+
+/// One applied entry that deletes or changes stored data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeleteNote {
+    index: u64,
+    term: u64,
+    intent: EntryAuditIntent,
+}
+
+impl DeleteNote {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("index".into(), encode_lossless_u64_json(self.index));
+        m.insert("term".into(), encode_lossless_u64_json(self.term));
+        m.insert("intent".into(), self.intent.to_json());
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            index: lossless_u64(v.get("index")?)?,
+            term: lossless_u64(v.get("term")?)?,
+            intent: EntryAuditIntent::from_json(v.get("intent")?)?,
+        })
+    }
+
+    /// The note of `entry`, or `None` when it deletes nothing. A leader on this build says so in
+    /// the envelope. For an entry of an earlier build the statement is read here.
+    fn of_entry(db: &TrajectDb, entry: &RaftLogEntry) -> Option<Self> {
+        let head = delete_note_head(&entry.command);
+        if head.as_ref().is_some_and(|head| !head.may_delete) {
+            return None;
+        }
+        let named = head
+            .and_then(|head| head.audit_intent)
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .and_then(|raw| json::parse(raw).ok())
+            .and_then(|v| EntryAuditIntent::from_json(&v));
+        let intent = match named {
+            Some(intent) => intent,
+            None => Self::read_entry(db, &entry.command)?,
+        };
+        intent.op.is_some().then_some(Self { index: entry.index, term: entry.term, intent })
+    }
+
+    /// Read what an entry without a named intent deletes, and for whom.
+    fn read_entry(db: &TrajectDb, command: &[u8]) -> Option<EntryAuditIntent> {
+        let (cmd, envelope) = MultiRaftCmd::decode_log_entry(command).ok()?;
+        let issuer = || {
+            let v = json::parse(std::str::from_utf8(command).ok()?).ok()?;
+            let by = v.get("issued_by")?;
+            by.get("actor").or_else(|| by.get("transport"))?.as_str().map(str::to_string)
+        };
+        let level = envelope.apply_level;
+        let (op, actor) = match cmd {
+            MultiRaftCmd::DeleteByFilter { trace_id, user_id, .. } => {
+                ((trace_id.is_some() || user_id.is_some()).then_some("purge"), issuer())
+            }
+            MultiRaftCmd::ExecuteDdl { sql, caller_role, .. } => {
+                if sql_starts_with_insert(&sql) {
+                    return None;
+                }
+                let stmt = {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    crate::query::parser::parse_query(&sql).ok()?
+                };
+                let op = audited_delete_op(db, &stmt, caller_role.as_deref(), level);
+                (op, caller_role.or_else(issuer))
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                method, path, query, body_b64, headers, principal, ..
+            } => {
+                let req = HttpRequest {
+                    method,
+                    path,
+                    query,
+                    headers: headers.into_iter().collect(),
+                    body: crate::codec::base64::base64_decode(&body_b64).ok()?,
+                };
+                let role = principal.as_ref().and_then(|p| p.resolved_role.clone());
+                let op = match audited_http_write(&req, level)? {
+                    AuditedHttpWrite::Operation(name) => audited_operation_delete_op(name),
+                    AuditedHttpWrite::Statement(stmt, _) => {
+                        audited_delete_op(db, &stmt, role.as_deref(), level)
+                    }
+                };
+                (op, principal.map(|p| p.actor))
+            }
+            _ => return None,
+        };
+        Some(EntryAuditIntent {
+            node: 0,
+            actor: actor.unwrap_or_else(|| "admin".into()),
+            record: None,
+            op: Some(op?.to_string()),
+        })
+    }
+}
+
+/// A replica's answer to [`AUDIT_DELETES_ACTION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedDeletes {
+    /// First entry that the notes cover, and the last one the replica applied. A replica that
+    /// covers nothing yet has `from` behind `through`.
+    from: u64,
+    through: u64,
+    /// The commit index the replica knows, and its term.
+    committed: u64,
+    term: u64,
+    /// Whether it leads and has committed an entry of its term, so that `committed` is not behind
+    /// an entry that an earlier leader committed.
+    leads: bool,
+    notes: Vec<DeleteNote>,
+}
+
+impl AppliedDeletes {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("from".into(), encode_lossless_u64_json(self.from));
+        m.insert("through".into(), encode_lossless_u64_json(self.through));
+        m.insert("committed".into(), encode_lossless_u64_json(self.committed));
+        m.insert("term".into(), encode_lossless_u64_json(self.term));
+        m.insert("leads".into(), JsonValue::Bool(self.leads));
+        let deletes = self.notes.iter().map(DeleteNote::to_json).collect();
+        m.insert("deletes".into(), JsonValue::Array(deletes));
+        JsonValue::Object(m)
+    }
+
+    /// `None` when any part is missing: a guess could make a report look complete.
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        let number = |key: &str| v.get(key).and_then(lossless_u64);
+        Some(Self {
+            from: number("from")?,
+            through: number("through")?,
+            committed: number("committed")?,
+            term: number("term")?,
+            leads: v.get("leads")?.as_bool()?,
+            notes: v
+                .get("deletes")?
+                .as_array()?
+                .iter()
+                .map(DeleteNote::from_json)
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+/// What the top level of a log command says about deletes, read without decoding the command.
+struct DeleteNoteHead<'a> {
+    may_delete: bool,
+    /// The raw value of [`AUDIT_INTENT_ENVELOPE_KEY`].
+    audit_intent: Option<&'a [u8]>,
+}
+
+/// Read [`DeleteNoteHead`], or `None` when the bytes have an unusual form. The keys of an entry are
+/// sorted, so the scan ends at `op` before the rows of a span, score or custom-table batch, and at
+/// the named intent before the body of an HTTP write.
+fn delete_note_head(bytes: &[u8]) -> Option<DeleteNoteHead<'_>> {
+    let text = |range: std::ops::Range<usize>| {
+        let raw = &bytes[range];
+        (raw.len() >= 2 && raw[0] == b'"' && !raw.contains(&b'\\'))
+            .then(|| std::str::from_utf8(&raw[1..raw.len() - 1]).ok())
+            .flatten()
+    };
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let (mut op, mut method, mut path) = (None, None, None);
+    loop {
+        let key_end = skip_json_string(bytes, i)?;
+        let key = &bytes[i + 1..key_end - 1];
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        let value_end = skip_json_value(bytes, i)?;
+        if key == AUDIT_INTENT_ENVELOPE_KEY.as_bytes() {
+            return Some(DeleteNoteHead {
+                may_delete: true,
+                audit_intent: Some(&bytes[i..value_end]),
+            });
+        } else if key == b"op" {
+            let name = text(i..value_end)?;
+            if !name.starts_with("apply_local_http_write") {
+                let may_delete = name == "delete_by_filter" || name.starts_with("execute_ddl");
+                return Some(DeleteNoteHead { may_delete, audit_intent: None });
+            }
+            op = Some(());
+        } else if key == b"method" {
+            method = Some(text(i..value_end)?);
+        } else if key == b"path" {
+            path = Some(text(i..value_end)?);
+        }
+        if let (Some(()), Some(method), Some(path)) = (op, method, path) {
+            let may_delete = is_audited_http_route(method, path);
+            return Some(DeleteNoteHead { may_delete, audit_intent: None });
+        }
+        i = skip_json_ws(bytes, value_end);
+        match bytes.get(i)? {
+            b',' => i = skip_json_ws(bytes, i + 1),
+            _ => return None,
+        }
+    }
+}
+
+/// The deletes this replica applied, in a file of its own, so that a report still knows them after
+/// a restart and after the log was compacted.
+///
+/// The first line says which entries the file covers: `from` is the first, and `through` the last
+/// one that was applied or was about to be. Each further line is the log index of a delete and its
+/// note. `through` is written after the notes are synced and before the applied index of the pass
+/// is saved. When it is behind the applied index, after a failed write, a power loss or a time on
+/// an earlier release, some deletes can be missing: the file then starts again behind the applied
+/// index instead of covering a range it does not know.
+struct DeleteNotes {
+    path: PathBuf,
+    shard_id: u32,
+    key_ring: Option<KeyRing>,
+    from: u64,
+    count: usize,
+    /// End of the last complete record.
+    len: u64,
+    /// A write failed, so the file misses entries.
+    broken: bool,
+}
+
+/// The records of a [`DeleteNotes`] file at one moment. It can be read while the replica goes on:
+/// new records come behind `len`, and a rewrite replaces the file.
+struct DeleteNotesView {
+    file: fs::File,
+    shard_id: u32,
+    key_ring: Option<KeyRing>,
+    from: u64,
+    len: u64,
+}
+
+impl DeleteNotesView {
+    /// Up to `limit` notes with an index above `after`.
+    fn read(self, after: u64, limit: usize) -> Result<Vec<DeleteNote>> {
+        let header = DELETE_NOTES_HEADER_LEN as u64;
+        let mut file = self.file;
+        file.seek(SeekFrom::Start(header))?;
+        let mut notes = Vec::new();
+        for line in BufReader::new(file.take(self.len.saturating_sub(header))).split(b'\n') {
+            let line = line?;
+            if notes.len() == limit {
+                break;
+            }
+            if delete_note_line_index(&line)? > after {
+                notes.push(decode_delete_note(&line, self.shard_id, self.key_ring.as_ref())?);
+            }
+        }
+        Ok(notes)
+    }
+}
+
+fn unreadable_delete_note() -> DbError {
+    DbError::Corruption(format!("unreadable record in {DELETE_NOTES_FILE}"))
+}
+
+/// The log index at the start of a record.
+fn delete_note_line_index(line: &[u8]) -> Result<u64> {
+    line.split(|b| *b == b' ')
+        .next()
+        .and_then(|index| std::str::from_utf8(index).ok()?.parse().ok())
+        .ok_or_else(unreadable_delete_note)
+}
+
+fn delete_note_aad(shard_id: u32, index: u64) -> Vec<u8> {
+    format!("raft:audit_deletes:{shard_id}:{index}").into_bytes()
+}
+
+fn encode_delete_note(
+    note: &DeleteNote,
+    shard_id: u32,
+    key_ring: Option<&KeyRing>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let plain = note.to_json().to_canonical_string();
+    let text = match key_ring {
+        Some(keys) => {
+            let sealed = keys.encrypt(&delete_note_aad(shard_id, note.index), plain.as_bytes())?;
+            crate::codec::base64::base64_encode(&sealed)
+        }
+        None => plain,
+    };
+    out.extend_from_slice(format!("{} {text}\n", note.index).as_bytes());
+    Ok(())
+}
+
+fn decode_delete_note(
+    line: &[u8],
+    shard_id: u32,
+    key_ring: Option<&KeyRing>,
+) -> Result<DeleteNote> {
+    let index = delete_note_line_index(line)?;
+    let text = std::str::from_utf8(line).map_err(|_| unreadable_delete_note())?;
+    let (_, text) = text.trim_end().split_once(' ').ok_or_else(unreadable_delete_note)?;
+    let opened;
+    let plain = if text.starts_with('{') {
+        text
+    } else {
+        let keys = key_ring.ok_or_else(unreadable_delete_note)?;
+        let sealed = crate::codec::base64::base64_decode(text)?;
+        opened = keys.decrypt(&delete_note_aad(shard_id, index), &sealed)?;
+        std::str::from_utf8(&opened).map_err(|_| unreadable_delete_note())?
+    };
+    DeleteNote::from_json(&json::parse(plain)?)
+        .filter(|note| note.index == index)
+        .ok_or_else(unreadable_delete_note)
+}
+
+impl DeleteNotes {
+    /// Open the file of a shard group that has applied its entries through `applied`. A fault is
+    /// logged, and the notes start again at the next applied entry.
+    fn open(path: PathBuf, shard_id: u32, key_ring: Option<KeyRing>, applied: u64) -> Self {
+        let mut notes = Self {
+            path,
+            shard_id,
+            key_ring: key_ring.filter(|k| k.has_master_key()),
+            from: applied + 1,
+            count: 0,
+            len: 0,
+            broken: false,
+        };
+        match notes.load(applied) {
+            Ok(true) => {}
+            Ok(false) => notes.reset(applied),
+            Err(e) => {
+                notes.report(&e);
+                notes.reset(applied);
+            }
+        }
+        notes
+    }
+
+    /// Take over an existing file. `false` when there is none or when it misses entries.
+    fn load(&mut self, applied: u64) -> Result<bool> {
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let Some((from, through)) = Self::read_header(&mut reader)? else {
+            return Ok(false);
+        };
+        if through < applied || from > applied + 1 {
+            return Ok(false);
+        }
+        self.from = from;
+        self.len = DELETE_NOTES_HEADER_LEN as u64;
+        let mut plain = false;
+        let mut last = Vec::new();
+        let mut line = Vec::new();
+        // A record without its line end belongs to an entry that is applied, and noted, again.
+        // So does a record behind the applied index.
+        while reader.read_until(b'\n', &mut line)? > 0
+            && line.last() == Some(&b'\n')
+            && delete_note_line_index(&line)? <= applied
+        {
+            plain |= line.windows(2).any(|w| w == b" {");
+            self.len += line.len() as u64;
+            self.count += 1;
+            std::mem::swap(&mut last, &mut line);
+            line.clear();
+        }
+        if !last.is_empty() {
+            // Shows whether this is the right key.
+            decode_delete_note(&last, self.shard_id, self.key_ring.as_ref())?;
+        }
+        // At-rest encryption was turned on since: seal the older records.
+        if plain && self.key_ring.is_some() {
+            let kept = self.view()?.read(0, usize::MAX)?;
+            self.rewrite(from, applied, &kept)?;
+        } else {
+            let mut file = OpenOptions::new().write(true).open(&self.path)?;
+            file.set_len(self.len)?;
+            if through != applied {
+                file.write_all(Self::header(from, applied).as_bytes())?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn read_header(reader: &mut impl BufRead) -> Result<Option<(u64, u64)>> {
+        let mut header = vec![0u8; DELETE_NOTES_HEADER_LEN];
+        if let Err(e) = reader.read_exact(&mut header) {
+            return if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Ok(None)
+            } else {
+                Err(e.into())
+            };
+        }
+        let header = String::from_utf8_lossy(&header).into_owned();
+        let mut words = header.split_whitespace();
+        if words.next() != Some(DELETE_NOTES_MAGIC) {
+            return Ok(None);
+        }
+        let mut number = || words.next().and_then(|w| w.parse::<u64>().ok());
+        Ok(number().zip(number()))
+    }
+
+    fn header(from: u64, through: u64) -> String {
+        format!("{DELETE_NOTES_MAGIC} {from:020} {through:020}\n")
+    }
+
+    fn view(&self) -> Result<DeleteNotesView> {
+        if self.broken {
+            return Err(DbError::Storage("the notes of applied deletes are not available".into()));
+        }
+        Ok(DeleteNotesView {
+            file: fs::File::open(&self.path)?,
+            shard_id: self.shard_id,
+            key_ring: self.key_ring.clone(),
+            from: self.from,
+            len: self.len,
+        })
+    }
+
+    /// Note `notes` and that the entries through `last` are applied. Called before the applied
+    /// index is saved. A record is synced, so it survives with the applied index; a pass without
+    /// a delete writes only the first line and does not sync.
+    fn record(&mut self, notes: &[DeleteNote], last: u64) {
+        if self.broken {
+            // The entries of this pass are covered again; those before it are not.
+            let first = notes.first().map_or(last, |n| n.index.min(last));
+            self.reset(first.saturating_sub(1));
+            if self.broken {
+                return;
+            }
+        }
+        if let Err(e) = self.try_record(notes, last) {
+            self.report(&e);
+            self.broken = true;
+        }
+    }
+
+    fn try_record(&mut self, notes: &[DeleteNote], last: u64) -> Result<()> {
+        let mut records = Vec::new();
+        for note in notes {
+            encode_delete_note(note, self.shard_id, self.key_ring.as_ref(), &mut records)?;
+        }
+        let mut file = OpenOptions::new().write(true).open(&self.path)?;
+        if !records.is_empty() {
+            // Cut a record that an earlier pass left incomplete.
+            file.set_len(self.len)?;
+            file.seek(SeekFrom::Start(self.len))?;
+            file.write_all(&records)?;
+            // Synced before the first line covers this pass, so the file never claims a record
+            // that did not reach the disk.
+            file.sync_data()?;
+            self.len += records.len() as u64;
+            self.count += notes.len();
+        }
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(Self::header(self.from, last).as_bytes())?;
+        if self.count > MAX_DELETE_NOTES {
+            let mut kept = self.view()?.read(0, usize::MAX)?;
+            let dropped = kept.len() - MAX_DELETE_NOTES / 2;
+            let from = kept[dropped - 1].index + 1;
+            kept.drain(..dropped);
+            self.rewrite(from, last, &kept)?;
+        }
+        Ok(())
+    }
+
+    /// Start again behind `applied`, for example after a snapshot replaced the entries before it.
+    fn reset(&mut self, applied: u64) {
+        match self.rewrite(applied + 1, applied, &[]) {
+            Ok(()) => self.broken = false,
+            Err(e) => {
+                self.report(&e);
+                self.broken = true;
+            }
+        }
+    }
+
+    fn rewrite(&mut self, from: u64, through: u64, notes: &[DeleteNote]) -> Result<()> {
+        let mut data = Self::header(from, through).into_bytes();
+        for note in notes {
+            encode_delete_note(note, self.shard_id, self.key_ring.as_ref(), &mut data)?;
+        }
+        atomic_write_file(&self.path, &data)?;
+        (self.from, self.count, self.len) = (from, notes.len(), data.len() as u64);
+        Ok(())
+    }
+
+    fn report(&self, e: &DbError) {
+        eprintln!(
+            "[trajectdb][multi-raft][shard={}] the notes of applied deletes restart: {e}",
+            self.shard_id
+        );
+    }
 }
 
 const INSTALL_PENDING_STATE_FILE: &str = "install_pending.state";
@@ -61620,30 +62983,38 @@ mod tests {
             is_leader: bool,
             propose: impl Fn(usize) -> (u16, String) + Send + 'static,
         ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
-            listener.set_nonblocking(true).unwrap();
             let proposals = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (proposals_bg, stop_bg) = (proposals.clone(), stop.clone());
+            let proposals_bg = proposals.clone();
             let role = if is_leader { "LEADER" } else { "FOLLOWER" };
             let status_body = format!(
                 r#"{{"shard_id":0,"node_id":{node_id},"role":"{role}","current_term":1,"commit_index":0,"last_applied":0,"snapshot_index":0,"log_len":0}}"#
             );
+            Self::serve(proposals, move |request| {
+                if request.starts_with("POST ") && request.contains("/propose ") {
+                    propose(proposals_bg.fetch_add(1, Ordering::AcqRel))
+                } else {
+                    (200, status_body.clone())
+                }
+            })
+        }
+
+        /// Answer every request with what `answer` returns for its text.
+        fn serve(
+            proposals: Arc<AtomicUsize>,
+            answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
             let thread = std::thread::spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut s, _)) => {
                             let _ = s.set_nonblocking(false);
                             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                            let request = read_mock_request(&mut s);
-                            let (status, body) = if request.starts_with("POST ")
-                                && request.contains("/propose ")
-                            {
-                                propose(proposals_bg.fetch_add(1, Ordering::AcqRel))
-                            } else {
-                                (200, status_body.clone())
-                            };
+                            let (status, body) = answer(&read_mock_request(&mut s));
                             let reason = match status {
                                 200 => "OK",
                                 400 => "Bad Request",
@@ -83697,6 +85068,1038 @@ mod tests {
         let failing = apply_on_follower("failing_audit", 3, true);
         assert_eq!(healthy, (1, 1));
         assert_eq!(failing, healthy, "a follower's audit state must not change apply");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serve `group` on a listener of its own and return the node with a router to it.
+    fn serve_for_report(
+        dir: &Path,
+        group: &Arc<ShardRaftGroup>,
+    ) -> (Arc<MultiRaftClusterNode>, ShardLeaderRouter) {
+        let node = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(
+            group.node_id,
+            "127.0.0.1:0",
+            dir.join("node"),
+        ))
+        .unwrap();
+        node.manager.add_shard_group(group.clone()).unwrap();
+        let addr = node.addr().to_string();
+        let replica = ShardReplicaEndpoint::new(group.node_id, 0, addr.as_str(), addr.as_str());
+        let router =
+            ShardLeaderRouter::with_replicas(HashMap::from([(0u32, vec![replica])]), None, "");
+        (node, router)
+    }
+
+    fn audit_report(router: &ShardLeaderRouter) -> ShardAuditReport {
+        router
+            .reconcile_shard_audit(0, Duration::from_secs(20), &mut AuditReportBudget::default())
+            .unwrap()
+    }
+
+    fn committed_index(outcome: ProposeOutcome) -> u64 {
+        match outcome {
+            ProposeOutcome::Committed(receipt) => receipt.index,
+            other => panic!("not committed: {other:?}"),
+        }
+    }
+
+    /// The key that names the audit intent changes nothing about an entry: it decodes to the same
+    /// command, travels on the same route, and a replica ends with the same rows.
+    #[test]
+    fn audit_intent_key_changes_no_apply_result() {
+        let dir = temp_dir("audit_intent_key");
+        let intent = EntryAuditIntent {
+            node: 1,
+            actor: "admin".into(),
+            record: Some((7, "ab".repeat(32))),
+            op: Some("delete".into()),
+        };
+        let mut ends = Vec::new();
+        for named in [false, true] {
+            let mut end = Vec::new();
+            for level in [1, 2, 3] {
+                let sub = dir.join(format!("{named}_{level}"));
+                let (db, group) = open_test_follower_at_level(&sub, level).unwrap();
+                let entries: Vec<RaftLogEntry> = [
+                    "CREATE TABLE ct (id Int64, note String) ENGINE = MergeTree ORDER BY id",
+                    "INSERT INTO ct VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+                    "DELETE FROM ct WHERE id = 1",
+                    "ALTER TABLE ct UPDATE note = 'z' WHERE id = 2",
+                    "DROP TABLE missing",
+                ]
+                .into_iter()
+                .zip(1u64..)
+                .map(|(sql, index)| {
+                    let cmd = MultiRaftCmd::execute_ddl(1, sql.into(), None);
+                    let flags = LogEnvelopeFlags {
+                        audit_intent: named.then(|| intent.clone()),
+                        ..LogEnvelopeFlags::default()
+                    };
+                    let bytes = cmd.to_log_bytes_issued(level, None, flags);
+                    let plain = cmd.to_log_bytes(level);
+                    assert_eq!(
+                        MultiRaftCmd::decode_log_entry(&bytes).unwrap().0,
+                        MultiRaftCmd::decode_log_entry(&plain).unwrap().0
+                    );
+                    assert_eq!(log_command_is_legacy(&bytes), log_command_is_legacy(&plain));
+                    RaftLogEntry { index, term: 1, command: bytes }
+                })
+                .collect();
+                let request = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    leader_commit: entries.len() as u64,
+                    entries,
+                };
+                assert!(group.handle_append_entries_deferred(&request).unwrap().0.success);
+                group.apply_committed().unwrap();
+                let errors: Vec<(u64, String)> = {
+                    let rt = group.runtime.lock().unwrap();
+                    rt.applied_errors.iter().map(|(i, e)| (*i, format!("{e:?}"))).collect()
+                };
+                let rows = db.query("SELECT id, note FROM ct ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 2, "level {level}");
+                end.push((group.last_applied_index(), rows, errors));
+                let ops: Vec<String> = group
+                    .applied_deletes(0, 100)
+                    .unwrap()
+                    .notes
+                    .into_iter()
+                    .filter_map(|n| n.intent.op)
+                    .collect();
+                // Without the key the replica reads the operation from the statement.
+                let expected: &[&str] = if named {
+                    &["delete", "delete", "delete", "delete", "delete"]
+                } else {
+                    &["delete", "update", "drop"]
+                };
+                assert_eq!(ops, expected, "level {level}");
+                drop((group, db));
+            }
+            ends.push(end);
+        }
+        assert_eq!(ends[0], ends[1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a replica reads from entries of a leader that does not name the intent.
+    #[test]
+    fn delete_note_names_the_operation_of_an_unnamed_entry() {
+        let dir = temp_dir("delete_note_ops");
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+        db.query("PREPARE wipe AS TRUNCATE TABLE ct").unwrap();
+        let http = |method: &str, path: &str, body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_principal_for_note()),
+        };
+        let ddl = |sql: &str| MultiRaftCmd::execute_ddl(1, sql.into(), None);
+        for (cmd, op) in [
+            (ddl("DELETE FROM ct WHERE id = 1"), Some("delete")),
+            (ddl("ALTER TABLE ct ADD COLUMN n Int64, DELETE WHERE id = 1"), Some("delete")),
+            (ddl("ALTER TABLE ct CLEAR COLUMN note"), Some("delete")),
+            (ddl("UPDATE ct SET note = 'x' WHERE id = 1"), Some("update")),
+            (ddl("PURGE TRACE '0102030405060708090a0b0c0d0e0f10'"), Some("purge")),
+            (ddl("DELETE USER 'u1'"), Some("purge")),
+            (ddl("DROP TABLE ct"), Some("drop")),
+            (ddl("ALTER TABLE ct DROP COLUMN note"), Some("drop")),
+            (ddl("EXECUTE wipe"), Some("delete")),
+            (ddl("EXECUTE unknown_here"), Some("execute")),
+            (ddl("INSERT INTO ct VALUES (1, 'DELETE FROM ct')"), None),
+            (ddl("CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id"), None),
+            (http("DELETE", "/api/v1/traces/0102030405060708090a0b0c0d0e0f10", ""), Some("purge")),
+            (http("POST", "/api/v1/query", "DELETE FROM ct WHERE id = 1"), Some("delete")),
+            (http("POST", "/api/v1/query", r#"{"query":"DROP TABLE ct"}"#), Some("drop")),
+            (http("POST", "/", "ALTER TABLE ct DELETE WHERE id = 1"), Some("delete")),
+            (
+                http("POST", "/api/v1/admin/migrations/record", r#"{"version":"1","sql":"x"}"#),
+                Some("migration"),
+            ),
+            (http("POST", "/api/v1/query", "INSERT INTO ct VALUES (1, 'a')"), None),
+            (http("POST", "/api/v1/spans", r#"{"op":"DELETE"}"#), None),
+            (http("DELETE", "/v1/namespaces/ns/tables/t", ""), Some("drop")),
+            (http("POST", "/api/v1/branches/drop", r#"{"name":"b"}"#), Some("drop")),
+            (http("DELETE", "/api/v1/cluster/geo/policies/t1", ""), None),
+            (
+                http(
+                    "POST",
+                    "/mcp",
+                    r#"{"params":{"name":"manage_branch","arguments":{"action":"drop"}}}"#,
+                ),
+                Some("drop"),
+            ),
+            (ddl("APPLY RETENTION"), Some("delete")),
+            (
+                MultiRaftCmd::DeleteByFilter {
+                    fencing_term: 1,
+                    trace_id: None,
+                    user_id: Some("u1".into()),
+                },
+                Some("purge"),
+            ),
+            (MultiRaftCmd::Noop, None),
+            (MultiRaftCmd::from_spans(1, &[Span { name: "DELETE".into(), ..Span::default() }]), None),
+        ] {
+            let command = cmd.to_log_bytes(3);
+            let note = DeleteNote::of_entry(&db, &RaftLogEntry { index: 9, term: 2, command });
+            assert_eq!(note.as_ref().and_then(|n| n.intent.op.as_deref()), op, "{cmd:?}");
+            if let Some(note) = note {
+                assert_eq!((note.index, note.term, note.intent.record), (9, 2, None));
+            }
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn admin_principal_for_note() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        }
+    }
+
+    /// The notes cover a range only while they miss nothing in it.
+    #[test]
+    fn delete_notes_never_cover_a_range_they_do_not_know() {
+        let dir = temp_dir("delete_notes_range");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DELETE_NOTES_FILE);
+        let note = |index: u64| DeleteNote {
+            index,
+            term: 1,
+            intent: EntryAuditIntent {
+                node: 1,
+                actor: "someone".into(),
+                record: Some((index, "00".into())),
+                op: Some("delete".into()),
+            },
+        };
+        let open = |applied: u64| DeleteNotes::open(path.clone(), 0, None, applied);
+        let all = |notes: &DeleteNotes| {
+            let found = notes.view().unwrap().read(0, usize::MAX).unwrap();
+            (notes.from, found.iter().map(|n| n.index).collect::<Vec<_>>())
+        };
+
+        // A group that already applied entries before it had notes starts behind them.
+        let mut notes = open(40);
+        assert_eq!(all(&notes), (41, vec![]));
+        notes.record(&[note(41), note(43)], 45);
+        notes.record(&[], 50);
+        assert_eq!(all(&notes), (41, vec![41, 43]));
+        // A restart keeps them. The applied index can be one pass behind.
+        assert_eq!(all(&open(50)), (41, vec![41, 43]));
+        let mut notes = open(45);
+        assert_eq!(all(&notes), (41, vec![41, 43]));
+        notes.record(&[], 50);
+
+        // A crash in the middle of a record: its entry is applied and noted again.
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"51 {\"ind").unwrap();
+        let mut notes = open(50);
+        assert_eq!(all(&notes), (41, vec![41, 43]));
+        notes.record(&[note(51)], 51);
+        assert_eq!(all(&open(51)), (41, vec![41, 43, 51]));
+
+        // A crash before the applied index was saved: the same, and no delete is noted twice.
+        notes.record(&[note(52), note(54)], 55);
+        let mut notes = open(51);
+        assert_eq!(all(&notes), (41, vec![41, 43, 51]));
+        notes.record(&[note(52), note(54)], 55);
+        assert_eq!(all(&open(55)), (41, vec![41, 43, 51, 52, 54]));
+        // After such a crash an earlier release applied entries 52 and 53 without a note.
+        open(51);
+        assert_eq!(all(&open(53)), (54, vec![]));
+        fs::remove_file(&path).unwrap();
+        let mut notes = open(40);
+        notes.record(&[note(41), note(43), note(51)], 51);
+
+        // A reader that started earlier sees its own moment while the file goes on.
+        let view = notes.view().unwrap();
+        notes.record(&[note(52)], 52);
+        notes.reset(52);
+        let seen: Vec<u64> =
+            view.read(41, 10).unwrap().iter().map(|n| n.index).collect();
+        assert_eq!(seen, vec![43, 51]);
+        fs::remove_file(&path).unwrap();
+        let mut notes = open(40);
+        notes.record(&[note(41), note(43), note(51)], 51);
+
+        // An earlier release applied entries 52 to 60 without a note.
+        assert_eq!(all(&open(60)), (61, vec![]));
+
+        // A write that failed: the range starts again with the next pass, also after a restart.
+        let mut notes = open(60);
+        notes.record(&[note(61)], 61);
+        let aside = dir.join("aside");
+        fs::rename(&path, &aside).unwrap();
+        notes.record(&[note(62)], 62);
+        assert!(notes.broken);
+        fs::rename(&aside, &path).unwrap();
+        assert_eq!(all(&open(62)), (63, vec![]));
+        notes.record(&[note(64)], 65);
+        assert!(!notes.broken);
+        assert_eq!(all(&notes), (64, vec![64]));
+
+        // A damaged file starts again too.
+        fs::write(&path, b"something else entirely, longer than the first line of a notes file\n")
+            .unwrap();
+        assert_eq!(all(&open(70)), (71, vec![]));
+
+        // Beyond the limit the older half goes, and the range says so.
+        let mut notes = open(70);
+        let many: Vec<DeleteNote> =
+            (0..=MAX_DELETE_NOTES as u64).map(|i| note(100 + 2 * i)).collect();
+        let last = many.last().unwrap().index;
+        notes.record(&many, last);
+        let (from, kept) = all(&notes);
+        assert_eq!(kept.len(), MAX_DELETE_NOTES / 2);
+        assert_eq!((from, *kept.last().unwrap()), (kept[0] - 1, last));
+        assert_eq!(all(&open(last)), (from, kept));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covered_range_counts_back_from_the_newest_entry() {
+        for (ranges, covered) in [
+            (vec![], None),
+            // A new group, and groups that applied entries before they had notes.
+            (vec![(1, 0), (1, 0)], Some((1, 0))),
+            (vec![(301, 300)], Some((301, 300))),
+            (vec![(301, 300), (301, 300), (1, 100)], Some((301, 300))),
+            // Ranges that overlap, that touch, and that leave a gap.
+            (vec![(201, 300), (1, 250)], Some((1, 300))),
+            (vec![(201, 300), (1, 200)], Some((1, 300))),
+            (vec![(301, 300), (1, 300)], Some((1, 300))),
+            (vec![(201, 300), (1, 199)], Some((201, 300))),
+            (vec![(251, 300), (101, 260), (1, 100)], Some((1, 300))),
+        ] {
+            assert_eq!(covered_range(&ranges), covered, "{ranges:?}");
+        }
+        let unknown = ShardAuditReport {
+            checked_from_index: 301,
+            checked_through_index: 300,
+            answered: 3,
+            ..ShardAuditReport::default()
+        };
+        assert!(!unknown.complete());
+        assert!(!ShardAuditReport::default().complete(), "no replica answered");
+        let whole = ShardAuditReport {
+            checked_from_index: 1,
+            checked_through_index: 300,
+            answered: 3,
+            committed_index: 300,
+            commit_confirmed: true,
+            ..ShardAuditReport::default()
+        };
+        assert!(whole.complete());
+        for partial in [
+            ShardAuditReport { committed_index: 301, ..whole.clone() },
+            ShardAuditReport { commit_confirmed: false, ..whole.clone() },
+            ShardAuditReport { budget_reached: true, ..whole.clone() },
+            ShardAuditReport { uncovered: uncovered_ranges(2, (1, 299), 300), ..whole.clone() },
+        ] {
+            assert!(!partial.complete(), "{partial:?}");
+        }
+    }
+
+    #[test]
+    fn uncovered_ranges_name_both_ends_of_what_a_replica_misses() {
+        for (range, committed, expected) in [
+            ((1, 300), 300, vec![]),
+            ((1, 305), 300, vec![]),
+            ((1, 0), 0, vec![]),
+            ((1, 299), 300, vec![(300, 300)]),
+            ((101, 200), 300, vec![(1, 100), (201, 300)]),
+            // Nothing is covered: a new replica, and one that starts behind a snapshot.
+            ((1, 0), 300, vec![(1, 300)]),
+            ((301, 300), 300, vec![(1, 300)]),
+        ] {
+            let gaps: Vec<(u64, u64)> = uncovered_ranges(7, range, committed)
+                .into_iter()
+                .map(|gap| (gap.from_index, gap.through_index))
+                .collect();
+            assert_eq!(gaps, expected, "{range:?} of {committed}");
+        }
+    }
+
+    /// Turning on at-rest encryption for an existing shard folder seals the notes at once, those
+    /// from before and those that the same process adds.
+    #[test]
+    fn delete_notes_are_sealed_when_a_plain_shard_folder_is_encrypted() {
+        let dir = temp_dir("delete_notes_migrated");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let open = |keys: Option<KeyRing>| {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            )
+            .with_legacy_plaintext_raft_migration(true);
+            cfg.key_ring = keys;
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            assert!(group.trigger_election().unwrap().is_none());
+            group.apply_committed().unwrap();
+            group
+        };
+        let delete = |group: &ShardRaftGroup| {
+            let issuer = ProposalIssuer {
+                transport: "local".into(),
+                actor: Some("someone-private".into()),
+                reason: None,
+            };
+            let cmd = MultiRaftCmd::DeleteByFilter {
+                fencing_term: 0,
+                trace_id: None,
+                user_id: Some("u1".into()),
+            };
+            group.propose_cmd_local_issued(cmd, None, Some(&issuer)).unwrap().unwrap();
+        };
+        let file = |group: &ShardRaftGroup| {
+            String::from_utf8_lossy(&fs::read(group.persist_dir.join(DELETE_NOTES_FILE)).unwrap())
+                .into_owned()
+        };
+        let group = open(None);
+        delete(&group);
+        assert!(file(&group).contains("someone-private"));
+        drop(group);
+        let group = open(Some(KeyRing::new(1, [7u8; 32])));
+        assert!(!file(&group).contains("someone-private"), "older notes");
+        delete(&group);
+        assert!(!file(&group).contains("someone-private"), "new notes");
+        let AppliedDeletes { from, notes, .. } = group.applied_deletes(0, 10).unwrap();
+        assert_eq!((from, notes.len()), (1, 2));
+        assert!(notes.iter().all(|n| n.intent.actor == "someone-private"));
+        drop((group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Drops and deletes over REST are recorded and noted like their SQL forms. A migration that
+    /// is sent again changes nothing, so it is no delete without a record.
+    #[test]
+    fn audit_report_covers_rest_drops_and_no_repeated_migration() {
+        let dir = temp_dir("audit_report_rest");
+        let (db, group, trace) = audited_leader(&dir, false);
+        let http = |method: &str, path: &str, body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let migration = r#"{"version":"001","sql":"DELETE FROM ct WHERE id = 1"}"#;
+        let trace_path = format!("/api/v1/traces/{}", trace.to_hex());
+        let mut ops = Vec::new();
+        for (cmd, op) in [
+            (http("POST", "/api/v1/branches", r#"{"name":"b1"}"#), None),
+            (http("DELETE", "/api/v1/branches/b1", ""), Some("drop")),
+            (http("POST", "/api/v1/admin/retention", "{}"), Some("delete")),
+            (http("POST", "/api/v1/admin/migrations/record", migration), Some("migration")),
+            (http("POST", "/api/v1/admin/migrations/record", migration), None),
+            (http("POST", "/api/v1/query", "INSERT INTO ct VALUES (8, 'h')"), None),
+            (http("DELETE", &trace_path, ""), Some("purge")),
+            (MultiRaftCmd::execute_ddl(0, "APPLY RETENTION".into(), None), Some("delete")),
+        ] {
+            committed_index(propose_and_wait(&group, cmd).unwrap());
+            ops.extend(op);
+        }
+        let noted: Vec<String> = group
+            .applied_deletes(0, 100)
+            .unwrap()
+            .notes
+            .into_iter()
+            .filter_map(|n| n.intent.op)
+            .collect();
+        assert_eq!(noted, ops);
+        let intents: Vec<String> =
+            audit_records(&db, "mutation.intent").into_iter().map(|e| e.resource).collect();
+        for name in ["branch.drop", "retention.apply", "migration.record", "trace.purge"] {
+            assert_eq!(intents.iter().filter(|r| *r == name).count(), 1, "{name}: {intents:?}");
+        }
+        let (node, router) = serve_for_report(&dir, &group);
+        let report = audit_report(&router);
+        assert!(report.complete(), "{report:?}");
+        assert_eq!((report.audited, report.unaudited.len()), (ops.len(), 0), "{report:?}");
+
+        // A ledger that needs an operator says nothing about its records.
+        let ledger = db.audit_logger().path();
+        fs::OpenOptions::new().append(true).open(&ledger).unwrap().write_all(b"x\n").unwrap();
+        let delete = MultiRaftCmd::execute_ddl(0, "DELETE FROM ct WHERE id = 3".into(), None);
+        let err = group.propose_cmd_local(delete, None).unwrap_err();
+        assert!(matches!(&err, DbError::Storage(m) if m.contains("58030")), "{err:?}");
+        let report = audit_report(&router);
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!((report.unaudited.len(), report.unchecked), (0, ops.len()), "{report:?}");
+        node.stop();
+        drop((node, router, group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With at-rest encryption the notes name no actor in plain text, also after the encryption
+    /// was turned on for an existing file.
+    #[test]
+    fn delete_notes_are_sealed_with_the_master_key() {
+        let dir = temp_dir("delete_notes_sealed");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DELETE_NOTES_FILE);
+        let note = |index: u64| DeleteNote {
+            index,
+            term: 1,
+            intent: EntryAuditIntent {
+                node: 1,
+                actor: "someone-private".into(),
+                record: None,
+                op: Some("purge".into()),
+            },
+        };
+        let mut notes = DeleteNotes::open(path.clone(), 0, None, 0);
+        notes.record(&[note(1)], 1);
+        assert!(fs::read_to_string(&path).unwrap().contains("someone-private"));
+        let keys = KeyRing::new(1, [7u8; 32]);
+        for expected in [vec![1], vec![1, 2]] {
+            let applied = expected.len() as u64;
+            let mut notes = DeleteNotes::open(path.clone(), 0, Some(keys.clone()), applied);
+            assert!(!fs::read_to_string(&path).unwrap().contains("someone-private"));
+            let found = notes.view().unwrap().read(0, 10).unwrap();
+            assert_eq!(found.iter().map(|n| n.index).collect::<Vec<_>>(), expected);
+            assert_eq!(found[0], note(1));
+            if expected.len() == 1 {
+                notes.record(&[note(2)], 2);
+            }
+        }
+        // Without the key nothing can be read, so nothing is covered.
+        assert_eq!(DeleteNotes::open(path, 0, None, 2).from, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The report knows the deletes after a restart and after the log was compacted. When the
+    /// notes are lost it says from which entry on it was checked, and is not complete.
+    #[test]
+    fn audit_reconcile_after_restart_and_log_compaction_reports_checked_from_index_not_valid() {
+        let dir = temp_dir("audit_report_restart");
+        let (db, group, trace) = audited_leader(&dir, false);
+        let sql = |sql: &str| MultiRaftCmd::execute_ddl(0, sql.into(), None);
+        let reopen = |old: Arc<ShardRaftGroup>| {
+            drop(old);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+            assert!(group.trigger_election().unwrap().is_none());
+            group.apply_committed().unwrap();
+            group
+        };
+        let delete = "DELETE FROM ct WHERE id = 1";
+        let first = committed_index(propose_and_wait(&group, sql(delete)).unwrap());
+        let second = committed_index(propose_and_wait(&group, sql(delete)).unwrap());
+        propose_and_wait(&group, sql("INSERT INTO ct VALUES (7, 'g')")).unwrap();
+        propose_and_wait(
+            &group,
+            MultiRaftCmd::DeleteByFilter {
+                fencing_term: 0,
+                trace_id: Some(trace.to_hex()),
+                user_id: None,
+            },
+        )
+        .unwrap();
+        assert!(first < second);
+
+        group.force_compact_snapshot().unwrap();
+        assert!(group.runtime.lock().unwrap().node.snapshot_index >= second);
+        let group = reopen(group);
+        let (node, router) = serve_for_report(&dir, &group);
+        let report = audit_report(&router);
+        assert!(report.complete(), "{report:?}");
+        assert_eq!((report.checked_from_index, report.audited), (1, 3), "{report:?}");
+        assert!(report.unaudited.is_empty(), "{report:?}");
+        assert!(report.checked_through_index > second);
+
+        // A delete that went on without its record is named by its position.
+        db.audit_logger()
+            .set_failure_policy(crate::security::enterprise::AuditFailurePolicy::Continue);
+        let fault = audit_io_fault(&db);
+        fs::create_dir_all(&fault).unwrap();
+        let missing = committed_index(propose_and_wait(&group, sql(delete)).unwrap());
+        fs::remove_dir(&fault).unwrap();
+        let report = audit_report(&router);
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(report.audited, 3);
+        let named: Vec<(u64, &str, &str)> = report
+            .unaudited
+            .iter()
+            .map(|d| (d.index, d.op.as_str(), d.actor.as_str()))
+            .collect();
+        assert_eq!(named, [(missing, "delete", "admin")]);
+        node.stop();
+        drop((node, router));
+
+        // Without the notes, the entries before the restart are not known.
+        fs::remove_file(group.persist_dir.join(DELETE_NOTES_FILE)).unwrap();
+        let group = reopen(group);
+        let (node, router) = serve_for_report(&dir, &group);
+        let report = audit_report(&router);
+        assert!(!report.complete(), "{report:?}");
+        assert!(report.checked_from_index > missing, "{report:?}");
+        assert_eq!((report.audited, report.unaudited.len()), (0, 0), "{report:?}");
+        node.stop();
+        drop((node, router, group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Three running replicas of shard 0, their databases, and a router to them.
+    fn three_audited_nodes(
+        dir: &Path,
+    ) -> (Vec<Arc<MultiRaftClusterNode>>, Vec<Arc<TrajectDb>>, ShardLeaderRouter) {
+        let nodes: Vec<Arc<MultiRaftClusterNode>> = (1..=3u64)
+            .map(|id| {
+                let data = dir.join(format!("node_{id}"));
+                let mut cfg = MultiRaftNodeConfig::new(id, "127.0.0.1:0", data);
+                cfg.heartbeat_ms = 60;
+                cfg.election_timeout_ms = 600;
+                MultiRaftClusterNode::spawn(cfg).unwrap()
+            })
+            .collect();
+        let dbs: Vec<Arc<TrajectDb>> = nodes
+            .iter()
+            .map(|node| {
+                let peers = nodes
+                    .iter()
+                    .filter(|p| p.node_id() != node.node_id())
+                    .map(|p| (p.node_id(), p.addr().to_string()))
+                    .collect();
+                let mut cfg = DbConfig::new(dir.join(format!("db_{}", node.node_id())));
+                cfg.auto_sketch_embeddings = false;
+                let db = Arc::new(TrajectDb::open(cfg).unwrap());
+                node.add_shard(0, peers, db.clone(), None).unwrap();
+                db
+            })
+            .collect();
+        let replicas = nodes
+            .iter()
+            .map(|n| {
+                let addr = n.addr().to_string();
+                ShardReplicaEndpoint::new(n.node_id(), 0, addr.as_str(), addr.as_str())
+            })
+            .collect();
+        let router = ShardLeaderRouter::with_replicas(HashMap::from([(0u32, replicas)]), None, "");
+        (nodes, dbs, router)
+    }
+
+    /// Entries that are committed while no replica, or not every replica, has applied them are not
+    /// in any list yet. The report says which entries are missing and is not complete, and it is
+    /// complete again once they are applied.
+    #[test]
+    fn audit_report_is_not_complete_while_committed_entries_are_not_applied() {
+        let dir = temp_dir("audit_report_unapplied");
+        let (nodes, dbs, router) = three_audited_nodes(&dir);
+        let groups: Vec<Arc<ShardRaftGroup>> =
+            nodes.iter().map(|n| n.manager().get_group(0).unwrap()).collect();
+        let sql = |sql: &str| MultiRaftCmd::execute_ddl(0, sql.into(), None);
+        for statement in [
+            "CREATE TABLE ct (id Int64) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO ct VALUES (1), (2), (3)",
+            "DELETE FROM ct WHERE id = 1",
+        ] {
+            router
+                .propose_cmd_with_failover(0, &sql(statement), None, Duration::from_secs(20))
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for("the first delete was not reported", &|| {
+            let report = audit_report(&router);
+            report.complete() && report.audited == 1 && report.uncovered.is_empty()
+        });
+
+        for held in [3usize, 1] {
+            let leader = groups
+                .iter()
+                .position(|g| g.status().unwrap().role == RaftRole::Leader)
+                .expect("a leader");
+            // Hold apply on every replica, then on one follower only.
+            let stopped: Vec<usize> =
+                if held == 3 { vec![0, 1, 2] } else { vec![(leader + 1) % 3] };
+            let guards: Vec<_> =
+                stopped.iter().map(|&i| groups[i].apply_lock.lock().unwrap()).collect();
+            let applied: Vec<u64> = groups.iter().map(|g| g.last_applied_index()).collect();
+            let audited = audit_report(&router).audited;
+            let delete = sql(&format!("DELETE FROM ct WHERE id = {}", held + 10));
+            let (index, _, _) = groups[leader].propose_cmd_local(delete, None).unwrap().unwrap();
+            nodes[leader].manager().wake_peers();
+            wait_for("the delete was not committed", &|| {
+                groups.iter().all(|g| g.commit_index() >= index)
+            });
+            wait_for("a replica that is not held did not apply the delete", &|| {
+                (0..groups.len())
+                    .filter(|i| !stopped.contains(i))
+                    .all(|i| groups[i].last_applied_index() >= index)
+            });
+            let mut short_wait = AuditReportBudget {
+                wait: Duration::from_millis(100),
+                ..AuditReportBudget::default()
+            };
+            let report =
+                router.reconcile_shard_audit(0, Duration::from_secs(20), &mut short_wait).unwrap();
+            assert!(!report.complete(), "{report:?}");
+            assert_eq!(report.answered, 3, "{report:?}");
+            assert!(report.unanswered.is_empty() && report.unaudited.is_empty(), "{report:?}");
+            assert!(report.committed_index >= index && report.commit_confirmed, "{report:?}");
+            assert_eq!(report.checked_through_index >= index, held == 1, "{report:?}");
+            let mut gaps = report.uncovered.clone();
+            gaps.sort_by_key(|gap| gap.node_id);
+            let expected: Vec<UncoveredRange> = stopped
+                .iter()
+                .map(|&i| UncoveredRange {
+                    node_id: groups[i].node_id,
+                    from_index: applied[i] + 1,
+                    through_index: report.committed_index,
+                })
+                .collect();
+            assert_eq!(gaps, expected, "{report:?}");
+            drop(guards);
+            for node in &nodes {
+                node.manager().notify_applier();
+            }
+            wait_for("the report stayed incomplete after apply", &|| {
+                let report = audit_report(&router);
+                report.complete() && report.audited == audited + 1
+            });
+        }
+        for node in &nodes {
+            node.stop();
+        }
+        drop((router, groups, nodes, dbs));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A replica for the audit report that has `count` deletes at every second entry. It counts
+    /// the notes it sent, and leads when `leads` is set.
+    fn replica_with_deletes(
+        node: u64,
+        count: u64,
+        leads: bool,
+        sent: Arc<AtomicUsize>,
+    ) -> MockReplica {
+        MockReplica::serve(Arc::default(), move |request| {
+            let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+            let body = json::parse(body).unwrap();
+            let number = |key: &str| body.get(key).and_then(lossless_u64).unwrap();
+            assert!(request.contains(AUDIT_DELETES_ACTION), "{request}");
+            let first = number("after") / 2 + 1;
+            let notes: Vec<DeleteNote> = (first..=count)
+                .take(number("limit") as usize)
+                .map(|n| DeleteNote {
+                    index: 2 * n,
+                    term: 1,
+                    intent: EntryAuditIntent {
+                        node,
+                        actor: "someone".into(),
+                        record: None,
+                        op: Some("delete".into()),
+                    },
+                })
+                .collect();
+            sent.fetch_add(notes.len(), Ordering::SeqCst);
+            let reply = AppliedDeletes {
+                from: 1,
+                through: 2 * count,
+                committed: 2 * count,
+                term: 1,
+                leads,
+                notes,
+            };
+            (200, reply.to_json().to_canonical_string())
+        })
+    }
+
+    /// However many replicas a shard has and however many deletes they list, one report reads no
+    /// more than its budget. It covers what it read and says that it is not complete.
+    #[test]
+    fn audit_report_of_many_replicas_stays_within_its_budget() {
+        const REPLICAS: u64 = 64;
+        const DELETES: u64 = MAX_DELETE_NOTES as u64;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let mocks: Vec<MockReplica> = (1..=REPLICAS)
+            .map(|id| replica_with_deletes(id, DELETES, id == 1, sent.clone()))
+            .collect();
+        let shard = |replicas: &[MockReplica]| -> ShardLeaderRouter {
+            let replicas: Vec<(u64, &MockReplica)> = (1..).zip(replicas).collect();
+            mock_router(&replicas)
+        };
+        let report = |router: &ShardLeaderRouter, budget: &mut AuditReportBudget| {
+            sent.store(0, Ordering::SeqCst);
+            let report =
+                router.reconcile_shard_audit(0, Duration::from_secs(60), budget).unwrap();
+            (report, sent.load(Ordering::SeqCst))
+        };
+        let all = shard(&mocks);
+
+        let mut budget = AuditReportBudget::new(12_000, usize::MAX);
+        let (cut, read) = report(&all, &mut budget);
+        assert_eq!(read, 12_000, "of {} offered", REPLICAS * DELETES);
+        assert!(cut.budget_reached && !cut.complete());
+        assert_eq!(cut.answered, REPLICAS as usize);
+        assert!(cut.unanswered.is_empty());
+        // The first replica was read as far as the budget went, the others not at all.
+        assert_eq!((cut.checked_from_index, cut.checked_through_index), (1, 24_000));
+        assert_eq!((cut.unaudited.len(), cut.audited, cut.unchecked), (12_000, 0, 0));
+        assert_eq!(cut.uncovered.len(), REPLICAS as usize);
+        assert_eq!(cut.uncovered[0].from_index, 24_001);
+        assert!(cut.uncovered[1..].iter().all(|gap| gap.from_index == 1));
+        assert!(cut.uncovered.iter().all(|gap| gap.through_index == 2 * DELETES));
+
+        // What is left counts for the next shard of the same request: here nothing.
+        let (after, read) = report(&all, &mut budget);
+        assert_eq!(read, 0);
+        assert!(after.budget_reached && !after.complete());
+        assert_eq!((after.answered, after.unaudited.len()), (REPLICAS as usize, 0));
+        assert_eq!((after.checked_from_index, after.checked_through_index), (1, 0));
+
+        // The memory counts too, and the pages get smaller before it runs out.
+        let (cut, read) = report(&all, &mut AuditReportBudget::new(usize::MAX, 100_000));
+        assert_eq!(read, cut.unaudited.len(), "every note that was sent fitted");
+        assert!(cut.budget_reached && !cut.complete());
+        assert!(cut.unaudited.len() * AuditReportBudget::NOTE_BYTES < 100_000);
+        assert!(cut.unaudited.len() > 100);
+
+        // With enough budget the same kind of replicas gives a complete report.
+        let few: Vec<MockReplica> =
+            (1..=3).map(|id| replica_with_deletes(id, 6_000, id == 1, sent.clone())).collect();
+        let (whole, read) = report(&shard(&few), &mut AuditReportBudget::default());
+        assert_eq!(read, 18_000);
+        assert!(whole.complete(), "{:?}", whole.uncovered);
+        assert_eq!(whole.unaudited.len(), 6_000);
+
+        // Without a leader the replicas can miss a committed entry, so nothing is complete.
+        let (unled, _) = report(&shard(&few[1..]), &mut AuditReportBudget::default());
+        assert!(!unled.commit_confirmed && !unled.complete());
+        assert!(unled.uncovered.is_empty());
+    }
+
+    /// Replica 1, which leads and has `count` deletes, each with a record whose hash has
+    /// `hash_len` characters. Its ledger holds every record, with hashes of `ledger_hash_len`
+    /// characters. `largest` is the largest reply it sent, for notes and for records.
+    fn replica_with_records(
+        count: u64,
+        hash_len: usize,
+        ledger_hash_len: usize,
+        largest: Arc<[AtomicUsize; 2]>,
+    ) -> MockReplica {
+        MockReplica::serve(Arc::default(), move |request| {
+            let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+            let body = json::parse(body).unwrap();
+            let number = |key: &str| body.get(key).and_then(lossless_u64).unwrap();
+            let (kind, reply) = if request.contains(AUDIT_DELETES_ACTION) {
+                let notes = (number("after") + 1..=count)
+                    .take(number("limit") as usize)
+                    .map(|n| DeleteNote {
+                        index: n,
+                        term: 1,
+                        intent: EntryAuditIntent {
+                            node: 1,
+                            actor: "someone".into(),
+                            record: Some((n, format!("{n:0hash_len$}"))),
+                            op: Some("delete".into()),
+                        },
+                    })
+                    .collect();
+                let (from, through, committed) = (1, count, count);
+                let reply =
+                    AppliedDeletes { from, through, committed, term: 1, leads: true, notes };
+                (0, reply.to_json().to_canonical_string())
+            } else {
+                assert!(request.contains(AUDIT_INTENTS_ACTION), "{request}");
+                let seqs = body.get("seqs").and_then(|s| s.as_array()).unwrap();
+                assert!(seqs.len() <= AUDIT_INTENTS_PAGE);
+                let records: Vec<String> = seqs
+                    .iter()
+                    .map(|seq| {
+                        let seq = lossless_u64(seq).unwrap();
+                        format!(r#"{{"hash":"{seq:0ledger_hash_len$}","seq":{seq}}}"#)
+                    })
+                    .collect();
+                (1, format!(r#"{{"records":[{}]}}"#, records.join(",")))
+            };
+            largest[kind].fetch_max(reply.len(), Ordering::SeqCst);
+            (200, reply)
+        })
+    }
+
+    /// Every delete can be a different one with a record of its own. What is kept for them, the
+    /// ledger lookups and the report come out of the same budget, so a report stops within its
+    /// memory, says so, and has still looked up every delete that it read.
+    #[test]
+    fn audit_report_of_many_different_records_stops_within_its_memory() {
+        const OFFERED: u64 = 500_000;
+        let run = |count: u64, hash_len: usize, ledger_hash_len: usize, bytes: usize| {
+            let largest: Arc<[AtomicUsize; 2]> = Arc::default();
+            let replica = replica_with_records(count, hash_len, ledger_hash_len, largest.clone());
+            let report = mock_router(&[(1, &replica)])
+                .reconcile_shard_audit(
+                    0,
+                    Duration::from_secs(120),
+                    &mut AuditReportBudget::new(OFFERED as usize + 1, bytes),
+                )
+                .unwrap();
+            assert!(report.unanswered.is_empty(), "{:?}", report.unanswered);
+            (report, [0, 1].map(|kind| largest[kind].load(Ordering::SeqCst)))
+        };
+        let default_bytes = 128 * 1024 * 1024;
+        for (hash_len, bytes, at_least) in
+            [(64, default_bytes, 150_000), (64, 1 << 20, 1_000), (20_000, 8 << 20, 100)]
+        {
+            let (cut, largest) = run(OFFERED, hash_len, hash_len, bytes);
+            assert!(cut.budget_reached && !cut.complete(), "{hash_len} {bytes}");
+            let kept = cut.audited + cut.unaudited.len() + cut.unchecked;
+            assert_eq!(kept as u64, cut.checked_through_index);
+            assert!(kept >= at_least, "{hash_len} {bytes}: only {kept} deletes were read");
+            let row = std::mem::size_of::<((u64, u64), EntryAuditIntent)>()
+                + std::mem::size_of::<LedgerLookup>()
+                + std::mem::size_of::<UnauditedDelete>()
+                + hash_len;
+            // Pages of long texts are refused before they are read, and asked for again in parts.
+            let largest = if hash_len == 64 { largest[0] + largest[1] } else { 0 };
+            assert!(kept * row + largest < bytes, "{hash_len} {bytes}: {kept}");
+            assert!(cut.unaudited.is_empty(), "{hash_len} {bytes}");
+            assert_eq!(cut.unchecked, 0, "{hash_len} {bytes}");
+        }
+
+        // An answer of a ledger that does not fit, even for one record, is not read.
+        let (cut, _) = run(2_000, 64, 60_000, 8 << 20);
+        assert!(cut.budget_reached && !cut.complete());
+        assert_eq!((cut.audited, cut.unaudited.len(), cut.unchecked), (0, 0, 2_000));
+
+        // Within the budget the same replica gives a complete report. A ledger with other hashes
+        // proves nothing.
+        let (whole, _) = run(12_345, 64, 64, default_bytes);
+        assert!(whole.complete(), "{:?}", whole.uncovered);
+        assert_eq!((whole.audited, whole.unaudited.len()), (12_345, 0));
+        let (other, _) = run(1_234, 64, 65, default_bytes);
+        assert!(other.complete());
+        assert_eq!((other.audited, other.unaudited.len()), (0, 1_234));
+    }
+
+    /// Three nodes: deletes with the same text are told apart, each is looked up in the ledger of
+    /// the leader that proposed it, and a record that was removed names exactly its delete.
+    #[test]
+    fn three_node_audit_report_follows_a_leader_change_and_finds_a_removed_record() {
+        let dir = temp_dir("audit_report_three_nodes");
+        let (nodes, dbs, router) = three_audited_nodes(&dir);
+        let leader = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let found = nodes.iter().find_map(|n| {
+                    let st = n.shard_status(0).ok()?;
+                    (st.role == RaftRole::Leader).then_some((st.node_id, st.current_term))
+                });
+                if let Some(found) = found {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "no leader");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let propose = |sql: &str| {
+            leader();
+            let cmd = MultiRaftCmd::execute_ddl(0, sql.into(), None);
+            router
+                .propose_cmd_with_failover(0, &cmd, None, Duration::from_secs(20))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        propose("CREATE TABLE ct (id Int64) ENGINE = MergeTree ORDER BY id");
+        propose("INSERT INTO ct VALUES (1), (2), (3)");
+        let delete = "DELETE FROM ct WHERE id = 1";
+        let first = propose(delete);
+        let second = propose(delete);
+        assert_eq!(first.leader_id, second.leader_id);
+
+        // Hand the leadership over, then send the same statement again.
+        let target = nodes.iter().find(|n| n.node_id() != second.leader_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while leader().0 == second.leader_id {
+            assert!(Instant::now() < deadline, "the leadership did not move");
+            let (from, term) = leader();
+            let _ = router.transport.send_timeout_now(
+                target.addr(),
+                0,
+                term,
+                from,
+                target.node_id(),
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let third = propose(delete);
+        assert_ne!(third.leader_id, second.leader_id);
+
+        let report = audit_report(&router);
+        assert!(report.complete(), "{report:?}");
+        assert_eq!((report.audited, report.unaudited.len()), (3, 0), "{report:?}");
+
+        // Take the record of the second delete out of the ledger of the first leader.
+        let ledger = dbs[second.leader_id as usize - 1].audit_logger();
+        let records: Vec<String> =
+            fs::read_to_string(ledger.path()).unwrap().lines().map(str::to_string).collect();
+        let intents: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("mutation.intent") && l.contains(delete))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(intents.len(), 2);
+        let mut without = records.clone();
+        without.remove(intents[1]);
+        fs::write(ledger.path(), without.join("\n") + "\n").unwrap();
+        let report = audit_report(&router);
+        assert_eq!(report.audited, 2, "{report:?}");
+        let named: Vec<(u64, u64)> = report.unaudited.iter().map(|d| (d.term, d.index)).collect();
+        assert_eq!(named, [(second.term, second.index)]);
+
+        // A record that was changed no longer counts either.
+        let mut changed = records.clone();
+        changed[intents[1]] = changed[intents[1]].replace("id = 1", "id = 2");
+        fs::write(ledger.path(), changed.join("\n") + "\n").unwrap();
+        let report = audit_report(&router);
+        assert_eq!(report.unaudited.len(), 1, "{report:?}");
+        assert_eq!(report.unaudited[0].index, second.index);
+        fs::write(ledger.path(), records.join("\n") + "\n").unwrap();
+
+        // While that node is away its records cannot be looked up: nothing is called unaudited.
+        nodes[second.leader_id as usize - 1].stop();
+        let report = audit_report(&router);
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!((report.audited, report.unaudited.len(), report.unchecked), (1, 0, 2));
+        assert!(!report.unanswered.is_empty());
+        for node in &nodes {
+            node.stop();
+        }
+        drop((router, nodes, dbs));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -141098,6 +143501,44 @@ mod routed_replication_tests {
                     let _ = fs::remove_dir_all(&dir);
                 }
             }
+        }
+    }
+
+    /// A replica built from a snapshot never applied the entries before it, so its notes start
+    /// behind the snapshot, for both install forms and after a restart.
+    #[test]
+    fn replica_from_snapshot_reports_first_covered_index() {
+        for streamed in [false, true] {
+            let dir = temp_dir(&format!("audit_report_snapshot_{streamed}"));
+            let (db, group) = open_list_write_follower(&dir);
+            assert_eq!(group.applied_deletes(0, 10).unwrap().from, 1);
+            let spans = vec![list_write_span(0x51, "snapshot_span")];
+            assert!(install_span_snapshot(&group, streamed, 12, 2, spans).unwrap().success);
+            let AppliedDeletes { from, through, notes, .. } = group.applied_deletes(0, 10).unwrap();
+            assert_eq!((from, through, notes), (13, 12, Vec::new()));
+
+            let delete = MultiRaftCmd::DeleteByFilter {
+                fencing_term: 2,
+                trace_id: None,
+                user_id: Some("u1".into()),
+            };
+            let request = AppendEntriesReq {
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 12,
+                prev_log_term: 2,
+                entries: vec![RaftLogEntry { index: 13, term: 2, command: delete.to_bytes() }],
+                leader_commit: 13,
+            };
+            assert!(group.handle_append_entries_deferred(&request).unwrap().0.success);
+            group.apply_committed().unwrap();
+            drop((group, db));
+            let (db, group) = open_list_write_follower(&dir);
+            let AppliedDeletes { from, through, notes, .. } = group.applied_deletes(0, 10).unwrap();
+            assert_eq!((from, through, notes.len()), (13, 13, 1), "streamed={streamed}");
+            assert_eq!((notes[0].index, notes[0].term), (13, 2));
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

@@ -275,7 +275,12 @@ impl PendingIntent {
             "requested",
         );
         let err = match logged {
-            Ok(event) => return Ok(RecordedIntent { labels: self.labels, seq: Some(event.seq) }),
+            Ok(event) => {
+                return Ok(RecordedIntent {
+                    labels: self.labels,
+                    record: Some((event.seq, event.entry_hash)),
+                });
+            }
             Err(err) => err,
         };
         match db.audit_logger().failure_policy() {
@@ -285,7 +290,7 @@ impl PendingIntent {
                         "WARN: replicating writes without their mutation.intent audit record (--audit-on-failure continue): {err}"
                     );
                 }
-                Ok(RecordedIntent { labels: self.labels, seq: None })
+                Ok(RecordedIntent { labels: self.labels, record: None })
             }
             AuditFailurePolicy::Shutdown => {
                 eprintln!(
@@ -311,13 +316,22 @@ impl PendingIntent {
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedIntent {
     labels: AuditLabels,
-    seq: Option<u64>,
+    /// Sequence number and hash of the record in this server's ledger.
+    record: Option<(u64, String)>,
 }
 
 impl RecordedIntent {
     /// Sequence number of the intent in this server's ledger, or `none`.
     pub(crate) fn number(&self) -> String {
-        self.seq.map_or_else(|| "none".into(), |seq| seq.to_string())
+        self.record.as_ref().map_or_else(|| "none".into(), |(seq, _)| seq.to_string())
+    }
+
+    pub(crate) fn record(&self) -> Option<&(u64, String)> {
+        self.record.as_ref()
+    }
+
+    pub(crate) fn actor(&self) -> &str {
+        &self.labels.actor
     }
 
     /// Best-effort record of what became of the mutation. A failure is only reported, because an
