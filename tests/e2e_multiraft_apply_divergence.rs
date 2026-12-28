@@ -10461,10 +10461,6 @@ fn test_multiraft_coordinator_sql_insert_spans_request_branch() {
     }
 }
 
-/// Three real Multi-Raft servers on a shard group at apply level 3: pushing spans without a start
-/// time (missing time, `"end_ns":0`, `"latency_ms":50`, and a follow-up `_version:1,"end_ns":0`
-/// update) through `POST /api/v1/edge/sync` stores identical `start_ns` and `end_ns` on every
-/// replica.
 #[test]
 fn multiraft_coordinator_sql_insert_spans_with_dict_get_routes_to_request_branch() {
     use std::fs;
@@ -10754,6 +10750,10 @@ fn multiraft_coordinator_sql_insert_spans_with_dict_get_routes_to_request_branch
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Three real Multi-Raft servers on a shard group at apply level 3: pushing spans without a start
+/// time (missing time, `"end_ns":0`, `"latency_ms":50`, and a follow-up `_version:1,"end_ns":0`
+/// update) through `POST /api/v1/edge/sync` stores identical `start_ns` and `end_ns` on every
+/// replica.
 #[test]
 fn test_three_server_edge_sync_span_without_time_stores_equal_times() {
     let (dir, nodes, dbs, router) =
