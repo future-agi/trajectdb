@@ -64276,6 +64276,7 @@ fn execute_select_leaf_inner(
         }
         let mut expansion = QueryScratch::new_scan(qctx);
         let mut expanded = Vec::with_capacity(source_rows.len().min(4096));
+        let input_share = array_join_input_share(&source_rows, scan_scratch.charged_bytes());
         for row in source_rows {
             qctx.check()?;
             let mark = eval_thread_charged();
@@ -64287,22 +64288,24 @@ fn execute_select_leaf_inner(
             let elems = owned_array_elements(arr_val);
             let row_bytes = crate::storage::custom_tables::estimate_custom_row_bytes(&row);
             if elems.is_empty() {
+                // The input row moves into the result with LEFT and is dropped without it.
+                scan_scratch.release_partial(input_share(row_bytes));
                 if aj.left {
-                    // The input row moves into the result; transfer its charge with it.
-                    scan_scratch.release_partial(row_bytes);
-                    expansion.reserve(array_join_bytes(row_bytes, &target_col, &JsonValue::Null))?;
+                    let bytes = array_join_bytes(row_bytes, &target_col, &JsonValue::Null);
+                    charge_array_join_row(&mut expansion, bytes)?;
                     let mut r = row;
                     r.insert(target_col.clone(), JsonValue::Null);
                     expanded.push(r);
                 }
             } else {
                 for el in elems {
-                    expansion.reserve(array_join_bytes(row_bytes, &target_col, &el))?;
+                    let bytes = array_join_bytes(row_bytes, &target_col, &el);
+                    charge_array_join_row(&mut expansion, bytes)?;
                     let mut r = row.clone();
                     r.insert(target_col.clone(), el);
                     expanded.push(r);
                 }
-                scan_scratch.release_partial(row_bytes);
+                scan_scratch.release_partial(input_share(row_bytes));
             }
         }
         source_rows = expanded;
@@ -64411,6 +64414,30 @@ fn array_join_bytes(row_bytes: usize, key: &str, value: &JsonValue) -> usize {
         .saturating_add(key.len())
         .saturating_add(48)
         .saturating_add(value_bytes)
+}
+
+/// Charge one row that ARRAY JOIN produces. Earlier releases charge 128 bytes for it until the
+/// statement ends, also while they apply a log entry. An entry keeps that charge, so that
+/// replicas of every build refuse it at the same row.
+fn charge_array_join_row(scratch: &mut QueryScratch<'_>, bytes: usize) -> Result<()> {
+    if scratch.exempt {
+        scratch.ctx.reserve_memory(128)
+    } else {
+        scratch.reserve(bytes)
+    }
+}
+
+/// Part of the scan charge that a row of the given size gives back. The scan can have charged
+/// less than the rows take now, for example without their copies under a table alias.
+fn array_join_input_share(rows: &[RowMap], charged: usize) -> impl Fn(usize) -> usize + use<> {
+    let total = if charged == 0 {
+        0
+    } else {
+        rows.iter()
+            .map(crate::storage::custom_tables::estimate_custom_row_bytes)
+            .fold(0usize, usize::saturating_add)
+    };
+    move |bytes| (bytes as u128 * charged as u128).checked_div(total as u128).unwrap_or(0) as usize
 }
 
 fn json_to_array_elements(v: &JsonValue) -> Vec<JsonValue> {
@@ -64527,6 +64554,7 @@ fn expand_scalar_array_joins(
     }
     let mut expanded = Vec::with_capacity(rows.len().min(4096));
     let mut input_bytes = scratch.as_ref().map_or(0, |s| s.charged_bytes());
+    let input_share = array_join_input_share(&rows, input_bytes);
     for row in rows {
         if let Some(sc) = &scratch {
             sc.check()?;
@@ -64547,7 +64575,7 @@ fn expand_scalar_array_joins(
                 let bytes = slots.iter().zip(&arrays).fold(row_bytes, |bytes, ((slot, _), arr)| {
                     array_join_bytes(bytes, slot, &arr[i])
                 });
-                sc.reserve(bytes)?;
+                charge_array_join_row(sc, bytes)?;
             }
             let mut r = row.clone();
             for ((slot, _), arr) in slots.iter().zip(&arrays) {
@@ -64556,7 +64584,7 @@ fn expand_scalar_array_joins(
             expanded.push(r);
         }
         if let Some(sc) = &mut scratch {
-            let release = row_bytes.min(input_bytes);
+            let release = input_share(row_bytes).min(input_bytes);
             sc.release_partial(release);
             input_bytes -= release;
         }
@@ -65392,10 +65420,19 @@ fn finish_select_with_scratch<'a>(
                         .filter_map(|ob| ob.expr.as_ref().filter(|oe| expr_contains_window(oe)))
                         .collect()
                 };
+                // Temporary charges end with each expression. `copies` of its value stay behind.
+                let mut eval_retained = |expr: &Expr, env: &RowMap, copies: usize| -> Result<JsonValue> {
+                    let value = eval_expr_temp(&replace_agg_subexprs_with_cached(expr, env), env, ctx);
+                    agg_finish_eval_error(ctx)?;
+                    if let Some(sc) = &mut window_output {
+                        sc.reserve(window_heap_bytes(&value).saturating_mul(copies))?;
+                    }
+                    Ok(value)
+                };
                 for ((vals, pa, sa), mut env) in agg_rows.iter_mut().zip(sort_envs) {
                     for &(slot, wexpr, ref cname, is_explicit) in &win_proj_slots {
-                        let rewritten = replace_agg_subexprs_with_cached(wexpr, &env);
-                        let v = eval_expr(&rewritten, &env, ctx);
+                        // The output slot, the projected row and the sort row each hold one.
+                        let v = eval_retained(wexpr, &env, 3)?;
                         if slot < vals.len() {
                             vals[slot] = v.clone();
                         }
@@ -65408,8 +65445,7 @@ fn finish_select_with_scratch<'a>(
                         }
                     }
                     for &oe in &win_ord_exprs {
-                        let rewritten = replace_agg_subexprs_with_cached(oe, &env);
-                        let v = eval_expr(&rewritten, &env, ctx);
+                        let v = eval_retained(oe, &env, 1)?;
                         env.insert(format!("__win_ord_{oe:?}"), v);
                     }
                     *sa = env;
@@ -177315,6 +177351,131 @@ SQL: {stmt}"));
         assert_eq!(qr.rows, vec![vec![JsonValue::Null]]);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Rows with an empty array leave the query at once, so they must not count next to the
+    /// copies made from later rows.
+    #[test]
+    fn sql_output_memory_array_join_drops_rows_without_elements() {
+        let dir = test_temp_dir("array_join_empty");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE sparse_rows (id Int64, n Int64, body String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        // 1.2 MB without elements, then 100 KB that expand to 400 KB.
+        let rows = (0..130).map(|id| {
+            RowMap::from([
+                ("id".into(), JsonValue::Int(id)),
+                ("n".into(), JsonValue::Int(if id < 120 { 0 } else { 4 })),
+                ("body".into(), JsonValue::String("x".repeat(10_000))),
+            ])
+        });
+        db.custom_tables().insert_rows("sparse_rows", rows.collect()).unwrap();
+        let run = |sql: &str, limit: usize| {
+            let qctx = QueryExecutionContext::new(None, limit, None);
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let result = execute_statement_with_ctx(&db, stmt, None, "array_mem", &qctx);
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+            result
+        };
+        let sql = "SELECT count(), sum(length(body)) FROM sparse_rows ARRAY JOIN range(n) AS x";
+        let rows = run(sql, 1_500_000).unwrap().rows;
+        assert_eq!(rows, vec![vec![JsonValue::Int(40), JsonValue::Int(400_000)]]);
+        // With LEFT the rows without elements stay, and so does their charge.
+        let left = sql.replace("ARRAY JOIN", "LEFT ARRAY JOIN");
+        assert!(matches!(run(&left, 1_500_000), Err(DbError::ResourceExhausted(_))));
+        assert_eq!(run(&left, 4_000_000).unwrap().rows[0][0], JsonValue::Int(160));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Rows can be larger than what the scan charged. Each gives back its share, so the charge
+        // covers the rows that are still there and is used up with the last one.
+        let row = |bytes: usize| RowMap::from([("v".into(), JsonValue::String("x".repeat(bytes)))]);
+        let rows = [row(10_000), row(30_000), row(20_000)];
+        let size = crate::storage::custom_tables::estimate_custom_row_bytes;
+        let total: usize = rows.iter().map(size).sum();
+        for charged in [0, total / 2, total] {
+            let share = array_join_input_share(&rows, charged);
+            let given: Vec<usize> = rows.iter().map(|r| share(size(r))).collect();
+            let sum: usize = given.iter().sum();
+            assert!(sum <= charged && charged - sum < rows.len(), "{charged}: {given:?}");
+            assert!(charged == 0 || given[0] < given[2] && given[2] < given[1], "{given:?}");
+        }
+    }
+
+    /// Earlier releases charge 128 bytes for each row that an array expands to and keep them until
+    /// the statement ends. An entry of the log has to reach its limit at the same row everywhere.
+    #[test]
+    fn sql_output_memory_array_join_keeps_the_charge_of_log_entries() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let dir = test_temp_dir("array_join_apply");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE seeds (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("INSERT INTO seeds VALUES (1), (2)").unwrap();
+        const PRODUCED: usize = 2_000;
+        for (sql, count) in [
+            ("SELECT id, x FROM seeds ARRAY JOIN range(1000) AS x", PRODUCED),
+            ("SELECT id, x FROM seeds LEFT ARRAY JOIN range(0) AS x", 2),
+            ("SELECT id, arrayJoin(range(1000)) AS x FROM seeds", PRODUCED),
+        ] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            for level in 1..=3 {
+                let run = |limit: usize| {
+                    let qctx = QueryExecutionContext::new(None, limit, None);
+                    let result = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+                        let _level = ApplyLevelScope::enter(level);
+                        execute_statement_with_ctx(&db, stmt.clone(), None, "", &qctx)
+                    });
+                    (result, qctx.used_bytes.load(AtomicOrdering::Relaxed))
+                };
+                let (result, used) = run(64 << 20);
+                assert_eq!(result.unwrap().rows.len(), count, "level {level}: {sql}");
+                assert!(used >= count * 128, "level {level}: {sql}: {used}");
+                let (result, _) = run(count * 128 - 1);
+                assert!(matches!(result, Err(DbError::ResourceExhausted(_))), "level {level}: {sql}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sql_output_memory_grouped_windows_release_and_report_limits() {
+        let Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT k, HEX(lag(max(v)) OVER (ORDER BY k)) AS h FROM ev GROUP BY k \
+             ORDER BY TOJSONSTRING(lag(max(v)) OVER (ORDER BY k)) DESC",
+        ).unwrap() else { panic!("expected a select") };
+        let text = |k: i64| format!("{k:02}{}", "x".repeat(4094));
+        let rows: Vec<RowMap> = (0..64).map(|k| {
+            RowMap::from([("k".into(), JsonValue::Int(k)), ("v".into(), JsonValue::String(text(k)))])
+        }).collect();
+        let plan = crate::query::planner::QueryPlanner::plan(&stmt, &[]);
+        let run = |limit: usize| {
+            let qctx = QueryExecutionContext::new(None, limit, None);
+            let _scope = ActiveQueryExecCtxGuard::enter(&qctx);
+            let ctx = EvalContext::default();
+            let columns = vec!["k".into(), "v".into()];
+            let result = finish_select(
+                stmt.clone(), columns, rows.clone(), &ctx, &plan, Instant::now(), Some(&qctx),
+            );
+            assert_eq!(eval_thread_charged(), 0, "limit {limit}");
+            assert!(ctx.take_eval_error().is_none());
+            (result, qctx.used_bytes.load(AtomicOrdering::Relaxed))
+        };
+        let (result, used) = run(16 << 20);
+        let rows = result.unwrap().rows;
+        assert_eq!(rows.len(), 64);
+        // DESC puts the quoted texts from the last to the first, and `null` before all of them.
+        assert_eq!(rows[0], [JsonValue::Int(0), JsonValue::Null]);
+        assert_eq!(rows[1][0], JsonValue::Int(63));
+        let hex: String = text(62).bytes().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(rows[1][1], JsonValue::String(hex));
+        assert_eq!(used, 0);
+        // The copies of the window results fit below 1 MiB, the encoded texts do not.
+        for limit in [600 << 10, 1 << 20] {
+            let (result, used) = run(limit);
+            assert!(matches!(result, Err(DbError::ResourceExhausted(_))), "limit {limit}");
+            assert_eq!(used, 0, "limit {limit}");
+        }
     }
 
     #[test]
