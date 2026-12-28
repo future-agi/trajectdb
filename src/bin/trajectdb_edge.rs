@@ -660,6 +660,10 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             0
         }
         "open" => {
+            if !(args.len() == 3 || args.len() == 4) {
+                eprintln!("usage: trajectdb-edge open [--wal] <file.tedge>");
+                return 1;
+            }
             let (use_wal, path_arg) = match (args.get(2).map(String::as_str), args.get(3).map(String::as_str)) {
                 (Some("--wal"), Some(p)) => (true, p),
                 (Some(p), Some("--wal")) => (true, p),
@@ -685,7 +689,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "stats" | "info" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge stats|info <file.tedge>");
                 return 1;
             }
@@ -712,7 +716,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "checkpoint" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge checkpoint <file.tedge>");
                 return 1;
             }
@@ -748,7 +752,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "sync-manifest" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge sync-manifest <file.tedge>");
                 return 1;
             }
@@ -764,7 +768,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "prolly-summary" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 eprintln!("usage: trajectdb-edge prolly-summary <file.tedge>");
                 return 1;
             }
@@ -780,7 +784,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "query" => {
-            if args.len() < 4 {
+            if args.len() != 4 {
                 eprintln!("usage: trajectdb-edge query <file.tedge> \"<SQL>\"");
                 return 1;
             }
@@ -819,6 +823,10 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             for a in &args[2..] {
                 if a == "--wal" {
                     use_wal = true;
+                } else if a.starts_with('-') && a != "-" {
+                    eprintln!("error: unknown option {a}");
+                    eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                    return 1;
                 } else {
                     positional.push(a.as_str());
                 }
@@ -827,8 +835,18 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
                 eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
                 return 1;
             }
+            if positional.len() > 2 {
+                eprintln!("error: ingest-ndjson takes one input file, unexpected argument {}", positional[2]);
+                eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                return 1;
+            }
             let db_path = positional[0];
             let input_path = positional[1];
+            if db_path == "-" {
+                eprintln!("error: database path cannot be '-'");
+                eprintln!("usage: trajectdb-edge ingest-ndjson [--wal] <file.tedge> <input.ndjson | ->");
+                return 1;
+            }
             if input_path == "-" && used_stdin_key {
                 eprintln!(
                     "error: cannot read both encryption key (--encryption-key-stdin) and NDJSON ('-') from stdin; use --encryption-key-file"
@@ -903,7 +921,7 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
             }
         }
         "export-ndjson" | "export" => {
-            if args.len() < 3 {
+            if !(args.len() == 3 || args.len() == 4) {
                 eprintln!("usage: trajectdb-edge export-ndjson|export <file.tedge> [output.ndjson]");
                 return 1;
             }
