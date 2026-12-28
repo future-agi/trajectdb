@@ -12,6 +12,8 @@ The README, installation, quickstart and authentication pages run this way. The 
 
 The [SQL and interface reference tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_doc_runners.rs) run the [SQL reference runner](https://github.com/future-agi/trajectdb/blob/main/scripts/check_sql_reference.py) against the binary on a random port, and the [route table check](https://github.com/future-agi/trajectdb/blob/main/scripts/test_generate_interface_docs.py) against the router source. The [benchmark table test](https://github.com/future-agi/trajectdb/blob/main/tests/bench_table_checks.rs) runs the [unit tests](https://github.com/future-agi/trajectdb/blob/main/scripts/test_check_docs_site.py) for the benchmark table, win count, README and ClickHouse multiplier checks in `check_docs_site.py`, using only the standard library. A second test in the same file runs the [unit tests of the TPC-H parity checker](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/test_check_tpch_parity.py), which substitute a stub for DuckDB. The README follows the documentation style rules except on the lines named in `README_KEPT_LINES`, which keep their wording until their rewrite is reviewed. A count of won queries in the README must link a committed JSON artifact under `benchmarks/` that records win counts or the per-query times to count them from, and on any page a count beside such a link must equal one of the artifact's counts. The multiplier check rejects a bare speed ratio against ClickHouse in documentation prose; state what the ratio measures (a median across queries, one query or a tail) and link its artifact. CI does not call the Studio documentation script, so run it locally after changing the Studio pages. A tag alone does not register a new page.
 
+The `sdk-e2e` CI job runs the [SDK README runner](https://github.com/future-agi/trajectdb/blob/main/sdk/test_readme_examples.py). It runs the marked query examples in the TypeScript and Go README files and the HTTP install check in the Python one against a loopback server. With `--library` it also runs the embedded install checks in the Python README and the [embedded guide](../getting-started/embedded.md#python) with the native library built by the job.
+
 The [documentation workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/docs.yml) installs the pinned site packages, checks navigation, source links and example tags, and builds the site with `mkdocs build --strict`. It does not run examples.
 
 ## Add a test {#add}
@@ -26,6 +28,7 @@ The [documentation workflow](https://github.com/future-agi/trajectdb/blob/main/.
 python3 scripts/check_docs_snippets.py --binary target/debug/trajectdb
 python3 scripts/check_interface_docs.py --binary target/debug/trajectdb
 python3 scripts/check_sql_reference.py --binary target/debug/trajectdb
+python3 sdk/test_readme_examples.py --binary target/debug/trajectdb --library target/debug/libtrajectdb.so
 python3 scripts/test_generate_interface_docs.py
 python3 scripts/test_architecture_docs.py target/debug/trajectdb
 cargo test --test suite_platform -- e2e_docs_ci e2e_doc_runners

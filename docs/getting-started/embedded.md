@@ -87,13 +87,20 @@ Check save and close errors.
 ## Python
 
 In a checkout, use the [source prerequisites](installation.md#build-from-source)
-and a virtual environment. The Python wheel omits the native library. Build
-the library from matching sources and set its absolute path. These examples
-use Cargo's default target directory.
+and a virtual environment. Install the package first. To use it only over HTTP,
+stop here and run the [HTTP install check](../sdk/python.md#check-the-http-install).
 
 <!-- illustrative -->
 ```bash
 python3 -m pip install ./sdk/python
+```
+
+The Python wheel omits the native library. Build the library from matching
+sources and set its absolute path. The commands use Cargo's default target
+directory.
+
+<!-- illustrative -->
+```bash
 cargo build --locked --release --lib
 case "$(uname -s)" in
   Linux) export TRAJECTDB_LIB_PATH="$PWD/target/release/libtrajectdb.so" ;;
@@ -101,16 +108,22 @@ case "$(uname -s)" in
 esac
 ```
 
-<!-- illustrative -->
+Run this install check in the same shell. It writes one span to a database file,
+closes the file and reads the span back.
+
+<!-- test -->
 ```python
 import trajectdb
 
 with trajectdb.open("./python-demo.tdb") as db:
-    print(db.query("SELECT count(*) AS n FROM spans"))
-    db.save()
+    db.ingest_spans([{"trace_id": trajectdb.new_trace_id(), "name": "embedded_install_check"}])
+
+with trajectdb.open("./python-demo.tdb") as db:
+    print(db.query("SELECT name FROM spans")["rows"][0]["name"])
 ```
 
-The context manager closes the handle. If opening raises `OSError`, check
+It prints `embedded_install_check`. The context manager closes the handle and
+saves the bundle. If opening raises `OSError`, check
 the file path, target architecture and runtime dependencies.
 
 ## TypeScript and Node.js

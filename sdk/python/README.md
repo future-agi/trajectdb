@@ -9,19 +9,29 @@ In a virtual environment, install it from the root of a checkout of this reposit
 python3 -m pip install ./sdk/python
 ```
 
-Set `TRAJECTDB_URL` to your server and `TRAJECTDB_API_KEY` to that server's
-read key. Use HTTPS outside an isolated local demo. The SDK sends the key as
-a bearer token.
+The package has two modes. HTTP mode connects to a running server and needs
+nothing else. Embedded mode opens a database file in your process and needs the
+native library. Each mode has its own install check.
+
+## Check the HTTP install
+
+Set `TRAJECTDB_URL` to your server and `TRAJECTDB_API_KEY` to a key for the
+`ingestor` role, because the check writes one span and reads it back. Use HTTPS
+outside an isolated local demo. The SDK sends the key as a bearer token.
 
 <!-- test -->
 ```python
 import os
-from trajectdb import TrajectClient
+from trajectdb import TrajectClient, new_span_id, new_trace_id
 
+trace_id = new_trace_id()
 with TrajectClient(os.environ["TRAJECTDB_URL"], api_key=os.environ["TRAJECTDB_API_KEY"]) as client:
-    result = client.query("SELECT count(*) AS n FROM spans")
-    print(result["rows"][0]["n"])
+    client.ingest_span({"trace_id": trace_id, "span_id": new_span_id(), "name": "http_install_check"})
+    result = client.query(f"SELECT name FROM spans WHERE trace_id = '{trace_id}'")
+    print(result["rows"][0]["name"])
 ```
+
+It prints `http_install_check`. A read key is enough for `query` with SELECT.
 
 | Method | Endpoint | Required access |
 | --- | --- | --- |
@@ -62,8 +72,35 @@ from trajectdb_dlpack import (
 )
 ```
 
-**Embedded mode** requires a native library separate from this package.
-Build it from a matching checkout with `cargo build --locked --release --lib`.
-Set `TRAJECTDB_LIB_PATH` to the absolute path of `libtrajectdb.so` on Linux
-or `libtrajectdb.dylib` on macOS. Use a context manager with `trajectdb.open()`
-to close the database and save a single-file bundle.
+## Check the embedded install
+
+Embedded mode requires a native library that this package does not contain.
+Build it from the root of the checkout you installed the package from, and set
+its absolute path. The commands use Cargo's default target directory.
+
+<!-- illustrative -->
+```bash
+cargo build --locked --release --lib
+case "$(uname -s)" in
+  Linux) export TRAJECTDB_LIB_PATH="$PWD/target/release/libtrajectdb.so" ;;
+  Darwin) export TRAJECTDB_LIB_PATH="$PWD/target/release/libtrajectdb.dylib" ;;
+esac
+```
+
+Then write one span to a database file, close the file and read the span back.
+
+<!-- test -->
+```python
+import trajectdb
+
+with trajectdb.open("./python-demo.tdb") as db:
+    db.ingest_spans([{"trace_id": trajectdb.new_trace_id(), "name": "embedded_install_check"}])
+
+with trajectdb.open("./python-demo.tdb") as db:
+    print(db.query("SELECT name FROM spans")["rows"][0]["name"])
+```
+
+It prints `embedded_install_check`. The context manager closes the database and
+saves the single-file bundle. See
+[embedded mode](https://github.com/future-agi/trajectdb/blob/main/docs/getting-started/embedded.md)
+for storage paths, locking and recovery.
