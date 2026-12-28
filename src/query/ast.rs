@@ -917,6 +917,7 @@ pub enum TableRef {
     },
     RollupView {
         name: String,
+        tenant: Option<String>,
     },
     RolloutForest {
         prompt_group: Option<String>,

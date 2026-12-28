@@ -2170,7 +2170,10 @@ fn build_select_plan_with_cbo(
         TableRef::MaterializedView(n) => format!("table_or_view({})", super::namespace::implicit_alias(n)),
         TableRef::ExternalParquet { uri } => format!("parquet('{uri}')"),
         TableRef::ExternalIceberg { uri } => format!("iceberg('{uri}')"),
-        TableRef::RollupView { name } => format!("rollup('{name}')"),
+        TableRef::RollupView { name, tenant: None } => format!("rollup('{name}')"),
+        TableRef::RollupView { name, tenant: Some(tenant) } => {
+            format!("rollup('{name}', '{tenant}')")
+        }
     };
 
     let uses_bm25_index = !hints.fulltext_queries.is_empty()

@@ -20454,7 +20454,7 @@ fn handle_admin_record_migration(
     let statements_count = if let Some(stmts) = exec_stmts {
         let mut parsed_stmts = Vec::with_capacity(stmts.len());
         for (idx, stmt) in stmts.iter().enumerate() {
-            match crate::query::parser::parse_query(stmt) {
+            match crate::query::parser::parse_migration_query(stmt) {
                 Ok(p) => parsed_stmts.push(p),
                 Err(e) => {
                     return HttpResponse::error_json(
@@ -20533,7 +20533,7 @@ fn handle_admin_record_migration(
                     if down_sql.is_empty() {
                         continue;
                     }
-                    let Ok(parsed_down) = crate::query::parser::parse_query(down_sql) else {
+                    let Ok(parsed_down) = crate::query::parser::parse_migration_query(down_sql) else {
                         // `parse_migration_down` already refused an entry that does not parse.
                         continue;
                     };
@@ -20586,7 +20586,7 @@ fn handle_admin_record_migration(
             for down_sql in down_stmts.iter().flatten().filter(|sql| !sql.is_empty()) {
                 // `parse_migration_down` already parsed every non-empty entry; a failure here
                 // refuses the request rather than skipping the check.
-                let parsed_down = match crate::query::parser::parse_query(down_sql) {
+                let parsed_down = match crate::query::parser::parse_migration_query(down_sql) {
                     Ok(p) => p,
                     Err(e) => {
                         return HttpResponse::error_json(
@@ -20663,7 +20663,7 @@ fn handle_admin_record_migration(
                 if down_sql.is_empty() {
                     continue;
                 }
-                let parsed_down = match crate::query::parser::parse_query(down_sql) {
+                let parsed_down = match crate::query::parser::parse_migration_query(down_sql) {
                     Ok(p) => p,
                     Err(e) => {
                         return HttpResponse::error_json(
@@ -21564,7 +21564,7 @@ pub(crate) fn parse_migration_down(
         };
         let sql = sql.trim();
         if !sql.is_empty()
-            && let Err(e) = crate::query::parser::parse_query(sql)
+            && let Err(e) = crate::query::parser::parse_migration_query(sql)
         {
             return Err(format!(
                 "'down' entry {}/{} parse failed: {e}",
@@ -22562,7 +22562,7 @@ fn handle_admin_rollback_migration(
     // fast without partial execution or deleting the applied migration record.
     let mut parsed_inverses_all = Vec::with_capacity(inverse_sqls.len());
     for (idx, sql) in inverse_sqls.iter().enumerate() {
-        match crate::query::parser::parse_query(sql) {
+        match crate::query::parser::parse_migration_query(sql) {
             Ok(parsed_stmt) => parsed_inverses_all.push(parsed_stmt),
             Err(e) => {
                 let mut resp = BTreeMap::new();

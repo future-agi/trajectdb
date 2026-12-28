@@ -31199,7 +31199,7 @@ fn parse_migration_record_payload_at(
     let mut has_irreversible = false;
     let mut fallback_irreversible = false;
     for (idx, stmt) in stmts.iter().enumerate() {
-        let parsed = crate::query::parser::parse_query(stmt).map_err(|e| {
+        let parsed = crate::query::parser::parse_migration_query(stmt).map_err(|e| {
             HttpResponse::error_json(
                 400,
                 &format!(
@@ -33322,7 +33322,7 @@ fn central_migration_value_check(
     };
     let mut stmts = Vec::with_capacity(sqls.len());
     for sql in &sqls {
-        stmts.push(crate::query::parser::parse_query(sql).ok()?);
+        stmts.push(crate::query::parser::parse_migration_query(sql).ok()?);
     }
     let writes_values = |stmt: &Statement| match crate::query::executor::unwrap_explain_analyze(stmt)
     {
@@ -36921,7 +36921,7 @@ fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
         TableRef::QueryLog => Some("query_log"),
         TableRef::TableStats => Some("table_stats"),
         TableRef::AttributeCatalog => Some("attribute_catalog"),
-        TableRef::MaterializedView(n) | TableRef::RollupView { name: n } => Some(n.as_str()),
+        TableRef::MaterializedView(n) | TableRef::RollupView { name: n, .. } => Some(n.as_str()),
         TableRef::Subquery(_)
         | TableRef::ExternalParquet { .. }
         | TableRef::ExternalIceberg { .. }

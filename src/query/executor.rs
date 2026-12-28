@@ -148550,6 +148550,44 @@ fn execute_v111_admin_statement(
     }
 }
 
+/// Owner tenant of the view that `rollup('<name>'[, '<tenant>'])` reads. `role` is `None` for a
+/// superuser or an embedded caller without a role.
+fn resolve_rollup_source_tenant(
+    db: &TrajectDb,
+    name: &str,
+    tenant: Option<&str>,
+    role: Option<&str>,
+) -> Result<String> {
+    // Refuses a tenant outside the role's own scope.
+    let scope = resolve_merkle_tenant_scope(db, tenant, role)?;
+    let Some(role) = role else {
+        return match scope {
+            Some(owner) => Ok(owner),
+            None => db.resolve_rollup_tenant_for_admin(name),
+        };
+    };
+    if let Some(requested) = tenant {
+        // An admin role whose row policies name no tenant passes the scope check with any tenant.
+        // Its policies still limit what it may read, so it cannot pick a tenant here.
+        if db.role_is_rls_bound(role)?
+            && resolve_merkle_tenant_scope(db, None, Some(role))?.is_none()
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "role '{role}' has row-level security policies that name no tenant, so it cannot read rollup view '{name}' of tenant '{requested}'"
+            )));
+        }
+    } else if scope.is_none()
+        // An admin role without any row policy has no tenant of its own and finds the owner by
+        // name, as over REST. A replicated apply keeps the earlier refusal, so that a committed
+        // entry reads the same view on every build.
+        && !keeps_replicated_rules()
+        && db.role_admin_info(Some(role))?.0
+    {
+        return db.resolve_rollup_tenant_for_admin(name);
+    }
+    Ok(scope.unwrap_or_default())
+}
+
 /// Out-of-line v1.11.0 external lakehouse / rollup FROM loader keeping `execute_select_with_ctes`'s
 /// unoptimized debug stack frame compact during nested CTE/subquery recursion.
 #[inline(never)]
@@ -148627,12 +148665,9 @@ fn load_v111_from_source(
         let rows = res.to_row_maps();
         return Ok(Some((res.columns, rows)));
     }
-    if let TableRef::RollupView { ref name } = stmt.from {
-        let eff_tenant = if active_role.is_some() && !caller_is_superuser {
-            resolve_merkle_tenant_scope(db, None, active_role)?.unwrap_or_default()
-        } else {
-            db.resolve_rollup_tenant_for_admin(name)?
-        };
+    if let TableRef::RollupView { ref name, ref tenant } = stmt.from {
+        let role = active_role.filter(|_| !caller_is_superuser);
+        let eff_tenant = resolve_rollup_source_tenant(db, name, tenant.as_deref(), role)?;
         let res = db.query_rollup_view(name, &eff_tenant, None, None)?;
         let rows: Vec<RowMap> = res
             .rows

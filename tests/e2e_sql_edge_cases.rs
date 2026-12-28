@@ -1116,3 +1116,229 @@ mod analytics_statement_memory {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// `rollup('<name>')` for admin roles and `rollup('<name>', '<tenant>')`.
+mod rollup_owner_tenant {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+    use trajectdb::{DbConfig, DbError, RlsPolicy, RoleDef, Span, SpanId, TraceId, TrajectDb};
+
+    const OLD_PARSE_ERROR: &str = "expected ')' closing rollup('<name>') table function";
+
+    fn create_role(db: &TrajectDb, name: &str, can_admin: bool, policies: &[(&str, &str)]) {
+        db.create_role(RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        for (column, value) in policies {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("{name}_{column}"),
+                table_name: "spans".into(),
+                role_name: name.into(),
+                filter_column: (*column).into(),
+                filter_value: (*value).into(),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+        }
+    }
+
+    /// One span each for `acme` and `globex`, a view `shared` of both tenants, a view `only_acme`,
+    /// and `ops`, an admin role that is not a superuser and has no row policy.
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir =
+            std::env::temp_dir().join(format!("rollup-owner-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for tenant in ["acme", "globex"] {
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "x".into(),
+                model: format!("{tenant}-model"),
+                start_ns: 1_797_019_200_000_000_000,
+                end_ns: 1_797_019_200_001_000_000,
+                attributes: BTreeMap::from([(
+                    "tenant_id".to_string(),
+                    JsonValue::String(tenant.into()),
+                )]),
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        for (view, tenant) in [("shared", "acme"), ("shared", "globex"), ("only_acme", "acme")] {
+            db.query(&format!(
+                "CREATE ROLLUP VIEW {view} TENANT '{tenant}' BUCKET 60s GROUP BY tenant_id, model METRICS COUNT"
+            ))
+            .unwrap();
+        }
+        create_role(&db, "ops", true, &[]);
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `(tenant_id, model, count)` of the one row that `sql` returns.
+    fn row(db: &TrajectDb, sql: &str, role: Option<&str>) -> (String, String, i64) {
+        let res = db
+            .query_as_role(sql, role)
+            .unwrap_or_else(|e| panic!("{sql} as {role:?}: {e}"));
+        assert_eq!(res.rows.len(), 1, "{sql} as {role:?}: {:?}", res.rows);
+        let cell = |name: &str| {
+            let at = res.columns.iter().position(|c| c == name).unwrap();
+            &res.rows[0][at]
+        };
+        (
+            cell("tenant_id").as_str().unwrap().to_string(),
+            cell("model").as_str().unwrap().to_string(),
+            cell("count").as_i64().unwrap(),
+        )
+    }
+
+    fn acme() -> (String, String, i64) {
+        ("acme".into(), "acme-model".into(), 1)
+    }
+
+    fn assert_denied(db: &TrajectDb, sql: &str, role: &str) {
+        let err = db.query_as_role(sql, Some(role)).unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "{sql} as {role}: {err:?}");
+    }
+
+    #[test]
+    fn unscoped_admin_role_reads_a_tenant_rollup_by_name() {
+        with_db(|db| {
+            let sql = "SELECT * FROM rollup('only_acme')";
+            assert_eq!(row(db, sql, None), acme());
+            assert_eq!(row(db, sql, Some("ops")), acme());
+
+            let shared = db
+                .query_as_role("SELECT * FROM rollup('shared')", Some("ops"))
+                .unwrap_err();
+            assert!(
+                matches!(&shared, DbError::InvalidArgument(m) if m.contains("specify tenant explicitly")),
+                "{shared:?}"
+            );
+
+            // Row policies that name no tenant do not make an admin role unscoped.
+            create_role(db, "bound_ops", true, &[("region", "eu"), ("team", "x")]);
+            assert_denied(db, sql, "bound_ops");
+        });
+    }
+
+    #[test]
+    fn rollup_tenant_argument_selects_the_owner() {
+        with_db(|db| {
+            for role in [None, Some("ops")] {
+                assert_eq!(row(db, "SELECT * FROM rollup('shared', 'acme')", role), acme());
+                assert_eq!(
+                    row(db, "SELECT * FROM (SELECT * FROM rollup('shared', 'globex')) t", role),
+                    ("globex".into(), "globex-model".into(), 1)
+                );
+            }
+            let joined = db
+                .query(
+                    "SELECT a.model AS x, b.model AS y FROM rollup('shared', 'acme') a JOIN rollup('shared', 'globex') b ON a.time_bucket_ns = b.time_bucket_ns",
+                )
+                .unwrap();
+            assert_eq!(
+                joined.rows,
+                vec![vec![
+                    JsonValue::String("acme-model".into()),
+                    JsonValue::String("globex-model".into())
+                ]]
+            );
+            let empty = db.query("SELECT * FROM rollup('shared', '')").unwrap_err();
+            assert!(matches!(empty, DbError::InvalidArgument(_)), "{empty:?}");
+        });
+    }
+
+    #[test]
+    fn tenant_role_cannot_name_another_tenant_in_rollup() {
+        with_db(|db| {
+            create_role(db, "acme_reader", false, &[("tenant_id", "acme")]);
+            create_role(db, "acme_admin", true, &[("tenant_id", "acme")]);
+            create_role(db, "bound_ops", true, &[("region", "eu"), ("team", "x")]);
+            create_role(db, "no_policy", false, &[]);
+            for role in ["acme_reader", "acme_admin"] {
+                assert_eq!(row(db, "SELECT * FROM rollup('shared')", Some(role)), acme());
+                assert_eq!(
+                    row(db, "SELECT * FROM rollup('shared', 'acme')", Some(role)),
+                    acme()
+                );
+                assert_denied(db, "SELECT * FROM rollup('shared', 'globex')", role);
+            }
+            for role in ["bound_ops", "no_policy"] {
+                assert_denied(db, "SELECT * FROM rollup('shared', 'acme')", role);
+                assert_denied(db, "SELECT * FROM rollup('only_acme', 'acme')", role);
+            }
+        });
+    }
+
+    #[test]
+    fn replicated_apply_keeps_the_one_argument_rollup() {
+        with_db(|db| {
+            let by_name = "SELECT * FROM rollup('only_acme')";
+            assert_eq!(row(db, by_name, Some("ops")), acme());
+            let refused = db
+                .query_as_role_replicated_apply(by_name, Some("ops"))
+                .unwrap_err();
+            assert!(
+                matches!(&refused, DbError::PermissionDenied(m) if m.contains("tenant ''")),
+                "{refused:?}"
+            );
+
+            db.query("CREATE TABLE t (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, 100)").unwrap();
+            let left = || db.query("SELECT count() FROM t").unwrap().rows[0][0].as_i64();
+            let delete = "DELETE FROM t WHERE n > (SELECT count FROM rollup('shared', 'acme'))";
+            let refused = db.query_as_role_replicated_apply(delete, None).unwrap_err();
+            assert!(
+                matches!(&refused, DbError::QueryParse(m) if m.contains(OLD_PARSE_ERROR)),
+                "{refused:?}"
+            );
+            assert_eq!(left(), Some(1));
+            db.query(delete).unwrap();
+            assert_eq!(left(), Some(0));
+        });
+    }
+
+    /// A migration runs by the rules of replicated apply. A statement that these refuse has to be
+    /// found before the first statement runs, or the migration stays half applied.
+    #[test]
+    fn migration_with_two_argument_rollup_is_refused_as_a_whole() {
+        with_db(|db| {
+            db.query("CREATE TABLE ct (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+            db.query("INSERT INTO ct VALUES (1),(2)").unwrap();
+            let bad = "DELETE FROM ct WHERE id IN (SELECT count FROM rollup('shared', 'acme'))";
+            for body in [
+                format!(r#"{{"version":"n1","name":"a","statements":["DELETE FROM ct WHERE id = 1","{bad}"]}}"#),
+                format!(r#"{{"version":"n2","name":"a","statements":["DELETE FROM ct WHERE id = 1"],"down":["{bad}"]}}"#),
+            ] {
+                let resp = handle_request(
+                    db,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: "/api/v1/admin/migrations/record".into(),
+                        query: String::new(),
+                        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+                        body: body.clone().into_bytes(),
+                    },
+                );
+                let text = String::from_utf8_lossy(&resp.body).into_owned();
+                assert_eq!(resp.status, 400, "{body}: {text}");
+                assert!(text.contains("parse failed"), "{body}: {text}");
+                let ids = db.query("SELECT id FROM ct ORDER BY id").unwrap().rows;
+                assert_eq!(ids, vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]], "{body}");
+            }
+        });
+    }
+}
