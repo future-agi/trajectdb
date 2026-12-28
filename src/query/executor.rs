@@ -369,6 +369,10 @@ pub struct QueryExecutionContext {
     /// queries, standalone migrations, and lower-level entries.
     #[doc(hidden)]
     pub entry_time_ns: Option<u64>,
+    /// Part of `used_bytes` that was reserved through this context, set while one operator owns
+    /// it (`QueryScratchGuard`).
+    #[doc(hidden)]
+    pub operator_bytes: Option<Arc<AtomicUsize>>,
 }
 
 /// Per-query execution statistics, shared by every clone of one [`QueryExecutionContext`] so a
@@ -581,6 +585,7 @@ impl QueryExecutionContext {
             exec_stats: Arc::new(QueryExecStats::default()),
             vector_width_report: None,
             entry_time_ns,
+            operator_bytes: None,
         }
     }
 
@@ -832,6 +837,9 @@ impl QueryExecutionContext {
                     Err(actual) => current = actual,
                 }
             }
+            if let Some(held) = &self.operator_bytes {
+                held.fetch_add(bytes, AtomicOrdering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -839,20 +847,30 @@ impl QueryExecutionContext {
     /// Release working memory when bounded Top-K truncation evicts rows!
     #[inline]
     pub fn release_memory(&self, bytes: usize) {
-        if bytes > 0 {
-            let mut cur = self.used_bytes.load(AtomicOrdering::Relaxed);
+        /// Subtract up to `bytes` and return how much was there to take.
+        fn take(counter: &AtomicUsize, bytes: usize) -> usize {
+            let mut cur = counter.load(AtomicOrdering::Relaxed);
             loop {
-                let next = cur.saturating_sub(bytes);
-                match self.used_bytes.compare_exchange_weak(
+                let taken = cur.min(bytes);
+                match counter.compare_exchange_weak(
                     cur,
-                    next,
+                    cur - taken,
                     AtomicOrdering::Relaxed,
                     AtomicOrdering::Relaxed,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => return taken,
                     Err(actual) => cur = actual,
                 }
             }
+        }
+        if bytes > 0 {
+            // An operator that releases an estimate gives back at most what it still holds,
+            // never the bytes of the query around it.
+            let bytes = match &self.operator_bytes {
+                Some(held) => take(held, bytes),
+                None => bytes,
+            };
+            take(&self.used_bytes, bytes);
         }
     }
 }
@@ -23103,6 +23121,7 @@ fn build_decorr_probe_qctx(qctx: &QueryExecutionContext) -> Option<(QueryExecuti
     probe.max_memory_bytes = cap;
     probe.spill_memory_limit_bytes = probe.spill_memory_limit_bytes.map(|b| if b == 0 { cap } else { b.min(cap) });
     probe.used_bytes = Arc::new(AtomicUsize::new(0));
+    probe.operator_bytes = None;
     let soft_dl = Instant::now() + std::time::Duration::from_secs(MAX_CORR_DECORR_TIME_SECS);
     probe.deadline = Some(match qctx.deadline {
         Some(dl) => dl.min(soft_dl),
@@ -64928,6 +64947,39 @@ impl Drop for QueryScratch<'_> {
     }
 }
 
+/// Owns every byte that one operator reserves, on whichever path or worker thread, and gives
+/// exactly those bytes back when the operator ends, also after an error.
+///
+/// The operator reserves through the context inside, which shares the budget, deadline and
+/// cancellation of the query. Helpers that take a [`QueryExecutionContext`] need no bookkeeping.
+struct QueryScratchGuard(QueryExecutionContext);
+
+impl QueryScratchGuard {
+    fn new(query: &QueryExecutionContext) -> Self {
+        let mut ctx = query.clone();
+        // Replicated apply keeps the earlier charges until the statement ends, so a committed
+        // entry reaches its budget at the same point on replicas of every build.
+        ctx.operator_bytes = (!QueryExecutionContext::scan_budget_exempt()).then(Arc::default);
+        Self(ctx)
+    }
+}
+
+impl std::ops::Deref for QueryScratchGuard {
+    type Target = QueryExecutionContext;
+
+    fn deref(&self) -> &QueryExecutionContext {
+        &self.0
+    }
+}
+
+impl Drop for QueryScratchGuard {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.operator_bytes.take() {
+            self.0.release_memory(held.load(AtomicOrdering::Relaxed));
+        }
+    }
+}
+
 /// Compute ORDER BY from both projection and source, just like finish_select.
 /// Only the output values and ordering keys survive the row callback.
 #[allow(clippy::too_many_arguments)]
@@ -86250,6 +86302,25 @@ fn agg_reserve_retained(qctx: Option<&QueryExecutionContext>, bytes: usize) -> R
         qc.reserve_memory(bytes)?;
     }
     Ok(())
+}
+
+/// Releases what expressions on this thread have charged since the scope began and not given back,
+/// on every way out of an operator.
+struct EvalChargeScope<'a> {
+    ctx: &'a EvalContext,
+    mark: usize,
+}
+
+impl<'a> EvalChargeScope<'a> {
+    fn new(ctx: &'a EvalContext) -> Self {
+        Self { ctx, mark: eval_thread_charged() }
+    }
+}
+
+impl Drop for EvalChargeScope<'_> {
+    fn drop(&mut self) {
+        self.ctx.release_eval_memory(eval_thread_charged().saturating_sub(self.mark));
+    }
 }
 
 /// Evaluate `expr` for one aggregate input row and release any temporary eval-thread memory
@@ -119490,17 +119561,11 @@ fn evaluate_trajectory_patterns_over_spans(
     Ok(())
 }
 
-/// Budget charged for the `MATCHES` / `SIMILAR TO` hit-set copy a `VecPred` makes:
-/// the query context in `extras.qctx`. `None` while a replicated log entry is applied, so one
-/// node's memory budget cannot fail a committed entry on some replicas only.
-fn vec_pred_hit_set_budget(ctx: Option<&EvalContext>) -> Option<&QueryExecutionContext> {
-    if crate::engine::in_replicated_apply()
-        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-    {
-        return None;
-    }
-    ctx.and_then(|c| c.extras.as_deref())
-        .and_then(|e| e.qctx.as_ref())
+/// Charge the copy of a `MATCHES` / `SIMILAR TO` hit set that a `VecPred` makes, like the memory
+/// of any other expression. It is free while a replicated log entry is applied, so one node's
+/// memory budget cannot fail a committed entry on some replicas only.
+fn charge_vec_pred_hit_set(ctx: &EvalContext, hits: usize) -> Option<()> {
+    ctx.reserve_eval_memory(hits.saturating_mul(64)).then_some(())
 }
 
 fn compile_vec_pred(
@@ -119594,26 +119659,12 @@ fn compile_vec_pred_opts(
         }
         Expr::SimilarTo { text, .. } => {
             let src = ctx?.vector_hits.get(text)?;
-            if let Some(qctx) = vec_pred_hit_set_budget(ctx)
-                && let Err(err) = qctx.reserve_memory(src.len().saturating_mul(64))
-            {
-                if let Some(c) = ctx {
-                    c.record_eval_error(err);
-                }
-                return None;
-            }
+            charge_vec_pred_hit_set(ctx?, src.len())?;
             Some(VecPred::CoreSpanKeyIn { set: src.clone() })
         }
         Expr::Matches(q) => {
             let src = ctx?.fulltext_hits.get(q)?;
-            if let Some(qctx) = vec_pred_hit_set_budget(ctx)
-                && let Err(err) = qctx.reserve_memory(src.len().saturating_mul(64))
-            {
-                if let Some(c) = ctx {
-                    c.record_eval_error(err);
-                }
-                return None;
-            }
+            charge_vec_pred_hit_set(ctx?, src.len())?;
             Some(VecPred::CoreSpanKeyIn { set: src.clone() })
         }
         Expr::Between {
@@ -123021,6 +123072,8 @@ fn try_vectorized_span_aggregation(
     };
     use crate::storage::columnar_seg::{ColMask, ProjectedColumns};
     qctx.check()?;
+    // Hit sets inside the predicates and values computed for the output rows.
+    let _expression_memory = EvalChargeScope::new(ctx);
 
     let resolved_gb = resolve_group_by_exprs(stmt);
     let has_agg = !resolved_gb.is_empty()
@@ -124209,6 +124262,10 @@ fn try_vectorized_span_aggregation(
     use self::VecAggAcc as Acc;
     debug_assert!(std::mem::size_of::<Acc>() <= 24);
 
+    // Every path below reserves its rows and groups through this guard: segment buffers, groups,
+    // their keys and the samples inside the accumulators each charge a different amount.
+    let agg_memory = QueryScratchGuard::new(qctx);
+    let qctx: &QueryExecutionContext = &agg_memory;
     let per_slot_struct_bytes = std::mem::size_of::<Vec<Acc>>()
         + leaves
             .len()
@@ -133241,13 +133298,6 @@ fn try_vectorized_span_aggregation(
                 }
             }));
 
-    let mut group_scratch = QueryScratch::new_scan(qctx);
-    if has_any_payload && !group_scratch.exempt && qctx.max_memory_bytes > 0 {
-        // Take ownership of the group reservations made during accumulation.
-        for key in groups.keys() {
-            group_scratch.absorb(per_group_acc_bytes.saturating_add(group_key_bytes(key)));
-        }
-    }
     // One entry per physical row. A field is present only when an aggregate requests it.
     type PayloadFields = [Option<String>; 2];
     let mut payloads = BTreeMap::<PayloadSampleLoc, PayloadFields>::new();
@@ -133564,14 +133614,11 @@ fn try_vectorized_span_aggregation(
         }));
     }
 
-    let map_bytes = groups
+    qctx.reserve_memory(
+        groups
             .len()
-            .saturating_mul(256 + columns.len().saturating_mul(64));
-    if has_any_payload {
-        group_scratch.reserve(map_bytes)?;
-    } else {
-        qctx.reserve_memory(map_bytes)?;
-    }
+            .saturating_mul(256 + columns.len().saturating_mul(64)),
+    )?;
     type DeferredPayloadEntry = (usize, PayloadTextField, PayloadSampleLoc);
     type AggGroupOut<'a> = (RowMap, RowMap, Vec<DeferredPayloadEntry>, QueryScratch<'a>);
     let mut out_maps: Vec<AggGroupOut<'_>> = Vec::with_capacity(groups.len());
