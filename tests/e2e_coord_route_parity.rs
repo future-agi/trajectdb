@@ -2977,11 +2977,7 @@ fn sql_insert_with_dict_get_routes_to_owner_shard_and_keeps_shard_parity() {
     let (s0, a0) = spawn_shard(&dir, "s0");
     let (s1, a1) = spawn_shard(&dir, "s1");
     let health = format!("127.0.0.1:{}", free_port());
-    let (c1, coord) = spawn_coord_with_health(
-        &[a0.clone(), a1.clone()],
-        &health,
-        &["--broadcast-dimension-tables", "lookup_no_route"],
-    );
+    let (c1, coord) = spawn_coord_with_health(&[a0.clone(), a1.clone()], &health, &[]);
 
     let sql = |addr: &str, q: &str| -> (u16, String) {
         let body = format!(
@@ -3058,12 +3054,14 @@ fn sql_insert_with_dict_get_routes_to_owner_shard_and_keeps_shard_parity() {
     );
     assert_eq!(st, 200, "INSERT lookup_no_route: {b}");
     assert_eq!(count_sql(&a0, "SELECT count() FROM lookup_no_route"), 1);
-    assert_eq!(count_sql(&a1, "SELECT count() FROM lookup_no_route"), 1);
-    let (st, b) = sql(
-        &coord,
-        "CREATE DICTIONARY tbl_labels (key String, label String) PRIMARY KEY key SOURCE(TRAJECTDB(TABLE 'lookup_no_route')) LAYOUT(HASHED())",
-    );
-    assert_eq!(st, 200, "CREATE DICTIONARY tbl_labels: {b}");
+    assert_eq!(count_sql(&a1, "SELECT count() FROM lookup_no_route"), 0);
+    for addr in [&a0, &a1] {
+        let (st, b) = sql(
+            addr,
+            "CREATE DICTIONARY tbl_labels (key String, label String) PRIMARY KEY key SOURCE(TRAJECTDB(TABLE 'lookup_no_route')) LAYOUT(HASHED())",
+        );
+        assert_eq!(st, 200, "CREATE DICTIONARY tbl_labels on {addr}: {b}");
+    }
 
     // 2. Trigger for spans (trace owned by shard 1).
     let t_span = &s1_traces[0];

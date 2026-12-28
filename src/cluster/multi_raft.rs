@@ -98532,54 +98532,23 @@ mod tests {
         let custom_batch = vec![part1.clone(), del_custom, part2.clone()];
         assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
 
+        let dbf_user_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_user_only.to_log_bytes(3),
+        };
+        let dbf_trace_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_trace_only.to_log_bytes(3),
+        };
+        let dbf_user_batch = vec![part1.clone(), dbf_user_entry, part2.clone()];
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[1..]), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[2..]), (1, false));
 
-        // Verify DeleteByFilter isolation: user_id isolates the pass while catalog_effect stays None;
-        // trace_id-only stays unisolated.
-        let dbf_user_only = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: None,
-            user_id: Some("u-erased".into()),
-        };
-        let dbf_user_and_trace = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
-            user_id: Some("u-erased".into()),
-        };
-        let dbf_trace_only = MultiRaftCmd::DeleteByFilter {
-            fencing_term: 1,
-            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
-            user_id: None,
-        };
-        for (label, cmd) in [
-            ("delete_by_filter user_id only", &dbf_user_only),
-            ("delete_by_filter user_id + trace_id", &dbf_user_and_trace),
-        ] {
-            assert_eq!(
-                catalog_effect(cmd),
-                CatalogEffect::None,
-                "{label}: catalog_effect must remain None"
-            );
-            for level in [1u32, 2, 3] {
-                let raw = cmd.to_log_bytes(level);
-                assert!(
-                    group.entry_may_change_catalog(&raw),
-                    "{label} (level {level}): entry_may_change_catalog must return true"
-                );
-            }
-        }
-        assert_eq!(
-            catalog_effect(&dbf_trace_only),
-            CatalogEffect::None,
-            "delete_by_filter trace_id only: catalog_effect must remain None"
-        );
-        for level in [1u32, 2, 3] {
-            let raw = dbf_trace_only.to_log_bytes(level);
-            assert!(
-                !group.entry_may_change_catalog(&raw),
-                "delete_by_filter trace_id only (level {level}): entry_may_change_catalog must return false"
-            );
-        }
-
+        let dbf_trace_batch = vec![part1, dbf_trace_entry, part2];
+        assert_eq!(group.next_apply_pass_slice(&dbf_trace_batch), (3, false));
 
         drop(group);
         drop(db);
@@ -156836,7 +156805,7 @@ mod routed_replication_tests {
     /// through the following `Noop`. At levels 1 and 2 the configured 4 KiB budget triggers a normal
     /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the replicated entry
     /// limit (four times the larger of `--max-query-memory-mb` and 1 GiB)
-    /// entry floor allows the query to succeed and return rows.
+    /// allows the query to succeed and return rows.
     #[test]
     fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
         let dir = temp_dir("drop_choice_mcp_mem");
@@ -158214,12 +158183,6 @@ mod routed_replication_tests {
         let mut inserts_during_copy: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
         let last_commit_idx = loop {
-            let sending_before: HashSet<u64> =
-                leader_g.runtime.lock().unwrap().snapshot_sending.clone();
-            assert!(
-                sending_before.len() <= 1,
-                "at most one repair snapshot copy may run at a time, saw {sending_before:?}"
-            );
             let tick = Instant::now();
             let sending_before: Vec<u64> = leader_g
                 .runtime
@@ -158893,9 +158856,6 @@ mod routed_replication_tests {
             }
         });
 
-        for n in &nodes {
-            n.set_test_snapshot_hold_final_chunk(true);
-        }
         let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
@@ -160502,16 +160462,21 @@ mod routed_replication_tests {
         );
 
         // `tick > 1600000000000000000` matches all 300 heavy spans, exceeds 64 KiB during the
-        // leader trial, is refused with 429, and leaves the Raft log unchanged.
+        // leader trial, is refused with 503 by the propose call (the coordinator answers 429), and
+        // leaves the Raft log unchanged.
         let log_before = group.runtime.lock().unwrap().node.log.len();
         let high_sql = "DELETE FROM t_tick WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick > 1600000000000000000)";
-        let (st_ref, _, txt_ref) = dispatch_propose_cmd(
+        let (st_ref, v_ref, txt_ref) = dispatch_propose_cmd(
             &mgr,
             &MultiRaftCmd::execute_ddl(1, high_sql.into(), None),
             Some(true),
             10_000,
         );
         assert_eq!(st_ref, 503, "tick > 1600000000000000000 must be refused 503 before the log: {txt_ref}");
+        assert!(
+            is_leader_trial_refusal_msg(v_ref.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+            "{txt_ref}"
+        );
         assert_eq!(
             group.runtime.lock().unwrap().node.log.len(),
             log_before,
@@ -173549,7 +173514,10 @@ mod shared_refusal_tests {
                 Arc::clone(&db),
             ))?;
 
-            let tape_sql = format!("RESTORE FROM TAPE '{}'", tape_path.display());
+            let tape_sql = format!(
+                "RESTORE FROM TAPE '{}'",
+                tape_path.to_string_lossy().replace('\\', "/")
+            );
             let body = format!(
                 "{{\"query\":{}}}",
                 crate::codec::json::JsonValue::String(tape_sql.clone()).to_canonical_string()

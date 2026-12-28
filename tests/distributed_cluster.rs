@@ -3188,8 +3188,8 @@ fn rebalance_from_stateless_shards_is_refused() {
             "rebalance (prune_source={prune_source}) must be refused with HTTP 400, got {st}: {body}"
         );
         assert!(
-            body.contains("--stateless-s3"),
-            "refusal message must mention --stateless-s3: {body}"
+            body.contains("--stateless-s3") && body.contains("shard 0"),
+            "refusal message must mention --stateless-s3 and source shard 0: {body}"
         );
 
         let (st_stat, body_stat) =

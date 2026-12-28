@@ -40,8 +40,6 @@ Call `client.query<unknown[]>(sql)` for such queries, or give the columns distin
 | `ingestSpan` | POST /api/v1/spans | Write on spans |
 | `ingestSpans` | POST /api/v1/spans/batch | Write on spans |
 
-When `batchExport: true` is enabled, prefer `await client.closeAsync()` before exiting so queued spans flush cleanly before HTTP agents are destroyed.
-
 **Embedded mode** uses the local `trajectdb` CLI. Put it on PATH or set
 `TRAJECTDB_BIN` to its absolute path before calling `openEmbedded`. Call
 `close()` to save a `.tdb` bundle. For browser persistence, use the separate

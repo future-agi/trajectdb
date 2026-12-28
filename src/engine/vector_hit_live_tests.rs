@@ -88,6 +88,10 @@ impl Drop for TempDir {
     }
 }
 
+fn sql_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn post_http(db: &TrajectDb, path: &str, body: &str) -> (u16, String, JsonValue) {
     let mut headers = HashMap::new();
     headers.insert("content-type".into(), "application/json".into());
@@ -358,7 +362,7 @@ fn vector_search_300_taped_spans_bounded_reads_and_single_track_index_scan() {
         let tape = dir.path().join("backups").join("t300.ttape");
         db.query(&format!(
             "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-            tape.display(),
+            sql_path(&tape),
             ts_mid
         ))
         .unwrap();
@@ -651,7 +655,7 @@ fn vector_search_time_limit_stops_before_longer_list_and_reports_rows_unreadable
     let tape = dir.path().join("backups").join("t_limit.ttape");
     db.query(&format!(
         "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-        tape.display(),
+        sql_path(&tape),
         ts_mid
     ))
     .unwrap();
@@ -787,7 +791,7 @@ fn slow_store_record_reads_and_track_index_respect_deadline_and_release_lock() {
             let tape = dir.path().join("backups").join("slow_offload.ttape");
             db.query(&format!(
                 "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-                tape.display(),
+                sql_path(&tape),
                 ts_mid
             ))
             .unwrap();
@@ -1079,7 +1083,7 @@ fn tenant_search_600_dead_spans_finds_live_span_with_zero_live_record_ids_calls(
     let tape = dir.path().join("backups").join("dead_600.ttape");
     db.query(&format!(
         "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-        tape.display(),
+        sql_path(&tape),
         ts_mid
     ))
     .unwrap();
@@ -1159,7 +1163,7 @@ fn tenant_voice_turn_naming_offloaded_other_tenant_span_is_isolated_before_and_a
         let tape = dir.path().join("backups").join("span_q_offload.ttape");
         db.query(&format!(
             "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-            tape.display(),
+            sql_path(&tape),
             ts_mid
         ))
         .unwrap();
@@ -1422,7 +1426,7 @@ fn hybrid_search_skips_voice_turn_when_record_file_deleted_in_fresh_store() {
     );
 }
 
-/// Startup must not fail when one data block of a flushed voice-turn SST is damaged;
+/// Startup must not fail when a block other than the first is damaged and the saved indexes load;
 /// other searches continue to work.
 #[test]
 fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
@@ -1627,5 +1631,162 @@ fn follower_rebalance_prune_aux_clears_multimodal_vector_tenants_across_batches(
     assert!(
         idx.keys().any(|(tid, _)| *tid == t_keep),
         "follower must retain unpurged trace in multimodal_vector_tenants"
+    );
+}
+
+#[test]
+fn vector_and_hybrid_search_follow_write_order_after_partial_hot_merge() {
+    let dir = TempDir::new("vec_hybrid_write_order_merge");
+    let mut cfg = DbConfig::new(dir.path());
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let emb = vec![1.0, 0.0, 0.0, 0.0];
+
+    let make_s = |customer: &str, out_text: &str| {
+        let mut sp = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "span_s".into(),
+            output_text: out_text.into(),
+            start_ns: 1_760_000_001_000_000_000,
+            end_ns: 1_760_000_002_000_000_000,
+            embedding: Some(emb.clone()),
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("p".into()));
+        sp.attributes
+            .insert("customer_id".into(), JsonValue::String(customer.into()));
+        sp.attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        sp
+    };
+
+    // File 1: S with project_id="p", customer_id="a", old text.
+    db.ingest_span(make_s("a", "oldalpha_wo_text")).unwrap();
+    db.flush().unwrap();
+
+    // File 2: another small span.
+    let mut other = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "other_small".into(),
+        output_text: "filler_small_file".into(),
+        start_ns: 1_760_000_003_000_000_000,
+        end_ns: 1_760_000_004_000_000_000,
+        embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+        ..Span::default()
+    };
+    other
+        .attributes
+        .insert("project_id".into(), JsonValue::String("p".into()));
+    other
+        .attributes
+        .insert("customer_id".into(), JsonValue::String("c".into()));
+    db.ingest_span(other).unwrap();
+    db.flush().unwrap();
+
+    // File 3: S again with same _version, customer_id="b", new text.
+    db.ingest_span(make_s("b", "newbeta_wo_text")).unwrap();
+    db.flush().unwrap();
+
+    let (seg1_id, seg2_id, seg3_id) = {
+        let guard = db.inner.read().unwrap();
+        let ids: Vec<u64> = guard
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_eq!(ids.len(), 3, "expected 3 flushed segments, got {ids:?}");
+        (ids[0], ids[1], ids[2])
+    };
+    assert!(seg1_id < seg2_id && seg2_id < seg3_id);
+
+    // Merge files 1 and 2 while leaving file 3 out; merged file is appended so list is [3, merged].
+    let merged_id = {
+        let mut guard = db.inner.write().unwrap();
+        let plan = guard
+            .columnar
+            .plan_hot_merge_with_barriers(true, false, true, |id| id == seg3_id, &[])
+            .unwrap();
+        assert_eq!(plan.report.compacted, 2, "expected merge of files 1 and 2 only");
+        let mut output = plan.build().unwrap();
+        assert!(
+            output
+                .prepare_commit(&guard.columnar, |id| id == seg3_id)
+                .unwrap()
+                .is_some()
+        );
+        let new_id = output.segments[0].zonemap.segment_id;
+        output.commit(&mut guard.columnar).unwrap();
+        new_id
+    };
+
+    let after_ids: Vec<u64> = db
+        .inner
+        .read()
+        .unwrap()
+        .columnar
+        .segments
+        .iter()
+        .map(|s| s.zonemap.segment_id)
+        .collect();
+    assert_eq!(
+        after_ids,
+        vec![seg3_id, merged_id],
+        "segments list must be [3, merged]"
+    );
+
+    // Vector search: tenant "a" must find nothing; tenant "b" must find S.
+    let (st_a, txt_a, j_a) = post_http(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5,"tenant_id":"a"}"#,
+    );
+    assert_eq!(st_a, 200, "{txt_a}");
+    assert!(
+        hit_sids(&j_a).is_empty(),
+        "former tenant 'a' must find nothing after partial merge: {txt_a}"
+    );
+
+    let (st_b, txt_b, j_b) = post_http(
+        &db,
+        "/api/v1/vectors/search",
+        r#"{"vector":[1.0,0.0,0.0,0.0],"k":5,"tenant_id":"b"}"#,
+    );
+    assert_eq!(st_b, 200, "{txt_b}");
+    assert_eq!(
+        hit_sids(&j_b),
+        vec![sid.to_hex()],
+        "new tenant 'b' must find S after partial merge: {txt_b}"
+    );
+
+    // Hybrid search must show the new text (not the older merged copy).
+    let (st_h, txt_h, j_h) = post_http(
+        &db,
+        "/api/v1/search/hybrid",
+        r#"{"query":"newbeta_wo_text","limit":5}"#,
+    );
+    assert_eq!(st_h, 200, "{txt_h}");
+    let arr = j_h.as_array().expect("hybrid JSON array");
+    let hit = arr
+        .iter()
+        .find(|h| h.get("span_id").and_then(|v| v.as_str()) == Some(sid.to_hex().as_str()))
+        .unwrap_or_else(|| panic!("hybrid search missing S: {txt_h}"));
+    let preview = hit
+        .get("preview")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        preview.contains("newbeta_wo_text") && !preview.contains("oldalpha_wo_text"),
+        "hybrid preview must show the new text, got: {preview:?} (full: {txt_h})"
     );
 }

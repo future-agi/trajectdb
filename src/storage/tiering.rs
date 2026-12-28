@@ -2514,6 +2514,9 @@ struct RestorePreflightVisitor<'a> {
     segments_only: bool,
     allow_chunk_merge: bool,
     first_policy_err: Option<DbError>,
+    /// Handles taken before the existence check, so that a query that ends during the tape
+    /// scan cannot delete a retired file this pass has already accepted as present.
+    segment_guards: Vec<crate::storage::columnar_seg::SegmentDropGuard>,
     segment_checks: Vec<(usize, String)>,
     actions: Vec<PlannedRestoreAction>,
     active_compare: Option<LivePrefixCompare>,
@@ -2527,6 +2530,7 @@ impl<'a> RestorePreflightVisitor<'a> {
             segments_only,
             allow_chunk_merge,
             first_policy_err: None,
+            segment_guards: Vec::new(),
             segment_checks: Vec::new(),
             actions: Vec::new(),
             active_compare: None,
@@ -2570,6 +2574,9 @@ impl TapeEntryVisitor for RestorePreflightVisitor<'_> {
             norm_rel = format!("chunks/{}", &norm_rel["chunks/".len()..]);
         }
         if is_segment && !self.segments_only {
+            self.segment_guards.push(
+                crate::storage::columnar_seg::SegmentDropGuard::acquire(&self.base.join(&norm_rel)),
+            );
             self.segment_checks.push((idx, norm_rel.clone()));
         }
         if self.segments_only {
@@ -3972,6 +3979,59 @@ pub(crate) mod tests {
         assert_eq!(seen, vec![("segments/seg_00000001.tseg".to_string(), 256)]);
         assert!(!dst.join("chunks/pack_00000001.pak").exists());
         assert!(!dst.join("segments/seg_00000001.tseg").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_restore_keeps_retired_segment_when_last_reader_drops_in_callback() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_retired_guard_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("retired_guard.ttape");
+        let dst = dir.join("dst");
+        let seg_bytes = vec![9u8; 256];
+        let seg_rel = "segments/seg_00000001.tseg";
+        let seg_path = dst.join(seg_rel);
+        fs::create_dir_all(seg_path.parent().unwrap()).unwrap();
+        fs::write(&seg_path, &seg_bytes).unwrap();
+        write_tape_archive(&tape, &[(seg_rel.into(), seg_bytes.clone())]).unwrap();
+
+        let mut reader = Some(crate::storage::columnar_seg::SegmentDropGuard::acquire(&seg_path));
+        reader.as_ref().unwrap().mark_retired();
+        let mut caller_guard = None;
+
+        let (res, _, _) = restore_tape_archive_checked_with_keyring(
+            &tape,
+            &dst,
+            false,
+            None,
+            |name, _bytes| {
+                assert_eq!(name, seg_rel);
+                // Drop the last reader handle after the scan has accepted the file as present.
+                drop(reader.take());
+                assert!(
+                    seg_path.exists(),
+                    "preflight guard must keep retired segment alive while callback runs"
+                );
+                caller_guard = Some(crate::storage::columnar_seg::SegmentDropGuard::acquire(
+                    &seg_path,
+                ));
+                Ok(())
+            },
+        );
+        res.unwrap();
+        assert!(
+            seg_path.exists(),
+            "retired segment must still be present on disk after restore"
+        );
+        assert_eq!(fs::read(&seg_path).unwrap(), seg_bytes);
+        if let Some(g) = caller_guard.take() {
+            g.clear_retired();
+            drop(g);
+        }
+        assert!(seg_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

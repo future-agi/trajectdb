@@ -1691,7 +1691,6 @@ impl ManifestCatalog {
             {
                 return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
             }
-            self.validate_new_segments_for_commit(&base, add_segments)?;
             let next_epoch = base.epoch + 1;
             let now_ns = now_unix_nanos();
             let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
@@ -1765,6 +1764,7 @@ impl ManifestCatalog {
                     });
                 }
             }
+            self.validate_new_segments_for_commit(&base, add_segments)?;
             for s in base.segments {
                 if !remove_set.contains(s.object_key.as_str()) {
                     inline_candidates.push(s);
@@ -8368,5 +8368,139 @@ mod tests {
             cat_keys.iter().any(|k| k.contains("e0000000000000003_")),
             "epoch-3 CatalogV3 artifacts must remain intact when outcome is unknown: {cat_keys:?}"
         );
+    }
+
+    #[test]
+    fn test_replace_unknown_with_compact_once_retiring_added_segment_never_refuses() {
+        let base_ns = 1_750_000_000_000_000_000u64;
+        let nonce = SpanId::new_random().to_hex();
+        let base_dir = std::env::temp_dir().join(format!("trajectdb_replace_compact_unk_{nonce}"));
+        let seg_dir = base_dir.join("segs");
+        let scratch_dir = base_dir.join("scratch");
+        fs::create_dir_all(&seg_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem) as Arc<dyn ObjectStore>;
+        let prefix = "replace-unknown-compact-once";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let raw_cat = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+
+        let mk_span = |idx: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("sp_{idx}"),
+            start_ns: base_ns + idx * 1_000,
+            end_ns: base_ns + idx * 1_000 + 100,
+            ..Span::default()
+        };
+
+        // Publish seg 1 (lsn 1) and seg 2 (lsn 2) on raw store (epochs 1 and 2).
+        publish_segment_with_lsn_and_replaces(
+            &raw_store,
+            &raw_cat,
+            &seg_dir,
+            1,
+            1,
+            1,
+            None,
+            &[mk_span(1)],
+        );
+        publish_segment_with_lsn_and_replaces(
+            &raw_store,
+            &raw_cat,
+            &seg_dir,
+            2,
+            2,
+            2,
+            None,
+            &[mk_span(2)],
+        );
+        let m2 = raw_cat.load_latest().unwrap().unwrap();
+        let seg1_key = m2.segments[0].object_key.clone();
+
+        // Build and upload replacement segment 3 (same lsn 1, replacing seg 1).
+        let sp_rep = mk_span(3);
+        let built3 = ColumnarSegment::write_with_segment_options(
+            &seg_dir,
+            3,
+            &[sp_rep],
+            crate::storage::columnar_seg::SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 1,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: true,
+                profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: Some(1),
+            },
+        )
+        .unwrap();
+        let raw_bytes = fs::read(&built3.path).unwrap();
+        let _ = fs::remove_file(&built3.path);
+        let seg3_key = raw_cat.segment_key(3);
+        mem.put(&seg3_key, &raw_bytes).unwrap();
+        let seg3_entry = ManifestSegmentEntry {
+            segment_id: 3,
+            filename: "seg_00000003.tseg".into(),
+            object_key: seg3_key,
+            file_size_bytes: raw_bytes.len() as u64,
+            row_count: built3.zonemap.row_count as u64,
+            min_start_ns: built3.zonemap.min_start_ns,
+            max_start_ns: built3.zonemap.max_start_ns,
+            min_lsn: 1,
+            max_lsn: 1,
+        };
+
+        // Round 1 writes v3.json under mode 2 while readback of v3.json fails forever (including
+        // round 2's resolve check). On the first failing read of v3.json, compact_once merges
+        // seg 3 + seg 2 into a new file at v4.json, placing seg 3 into retired_segments.
+        let compacted = Arc::new(AtomicBool::new(false));
+        {
+            let compacted_ref = Arc::clone(&compacted);
+            let raw_store_ref = Arc::clone(&raw_store);
+            let pfx = prefix.to_string();
+            let sc_dir = scratch_dir.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if compacted_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let compactor =
+                    StatelessCompactor::new("w-comp-between", raw_store_ref.clone(), &pfx, &sc_dir, None)
+                        .expect("init compactor");
+                let rep = compactor.compact_once(16, 250_000).expect("compact_once");
+                assert!(rep.committed, "compact_once between rounds must commit");
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(3));
+
+        let res = cat.replace_segments_cas_with_catalog_v3(
+            None,
+            std::slice::from_ref(&seg1_key),
+            std::slice::from_ref(&seg3_entry),
+            &[],
+            3,
+            4,
+            true,
+        );
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(compacted.load(Ordering::Acquire));
+
+        match res {
+            Ok(ReplaceSegmentsCasOutcome::Committed(_)) => {}
+            Err(DbError::Storage(msg)) => {
+                assert!(
+                    msg.contains("outcome is not known") && !msg.contains("refused"),
+                    "expected outcome-not-known error and never refused, got: {msg}"
+                );
+            }
+            other => panic!("expected Committed or outcome-not-known error, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

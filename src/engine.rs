@@ -5005,6 +5005,7 @@ pub struct TrajectDb {
     /// Cached lowest Multi-Raft apply level observed on this database (`u32::MAX` = standalone /
     /// none recorded yet).
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
+    single_server: bool,
     /// Serializes Multi-Raft apply-level transitions and tracks each attached shard's apply level
     /// (`shard_id -> level`) so `raft_apply_level.state` always persists the exact minimum across
     /// all shards sharing this database.
@@ -7666,7 +7667,7 @@ impl TrajectDb {
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let view_replay_eqver = view_replay_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
-        let allow_replay_join_v0_parts = replay_apply_level
+        let allow_replay_join_v0_parts = view_replay_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
         let mut rollup_replay_spans: Vec<(u64, Span)> = Vec::new();
@@ -11205,6 +11206,7 @@ impl TrajectDb {
             rollup_watermark_path,
             raft_apply_level_path,
             raft_apply_level,
+            single_server,
             raft_apply_level_shards: Arc::new(Mutex::new(BTreeMap::new())),
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
@@ -16037,7 +16039,7 @@ impl TrajectDb {
         )
     }
 
-    /// Whether a Multi-Raft shard (`!write_order`) checks active LWW delete marks during span
+    /// Whether a Multi-Raft shard (`in_shard()`) checks active LWW delete marks during span
     /// compaction: true starting at [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's
     /// apply level inside a replicated entry, else the shard's active/persisted apply-level
     /// atomics). Callable both from `TrajectDb` methods and from background compactor threads.
@@ -16057,7 +16059,7 @@ impl TrajectDb {
 
     /// Active LWW tombstone snapshot, key ring, and reconciliation mode for a full hot-segment
     /// merge (when read-time LWW dedup is on and active delete marks exist):
-    /// - Standalone stores without a WAN region (`db.columnar.write_order()` and no attached WAN
+    /// - Standalone stores without a WAN region (`!db.columnar.in_shard()` and no attached WAN
     ///   mesh or persisted `<data>/cluster/wan_outbound` / `wan_checkpoint.twnc` region state;
     ///   see [`Self::lww_tombstone_merge_policy`]) use `DropMatched`, dropping live rows at or
     ///   below their mark and applying marks below a higher live partial version as backfill
@@ -16066,7 +16068,7 @@ impl TrajectDb {
     ///   disk) use `KeepMatchedAndLeaveUnreconciled`, keeping matched live rows (`best_ver <=
     ///   mark`) on disk, leaving read-time LWW dedup enabled, and applying marks below a higher
     ///   live partial version as backfill barriers.
-    /// - Multi-Raft shards (`!db.columnar.write_order()`) check active marks starting at
+    /// - Multi-Raft shards (`db.columnar.in_shard()`) check active marks starting at
     ///   [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's apply level inside a
     ///   replicated entry, else the shard's active/persisted apply level), using
     ///   `KeepAndPreserveDedup` to keep matched rows on disk while leaving read-time LWW dedup
@@ -16106,7 +16108,7 @@ impl TrajectDb {
 
     /// Active LWW tombstone snapshot, key ring, and backfill-barrier policy for a partial span
     /// merge (a merge that leaves files out) on a standalone single server
-    /// (`db.columnar.write_order()`) or a Multi-Raft shard at apply level
+    /// (`!db.columnar.in_shard()`) or a Multi-Raft shard at apply level
     /// [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] or above, callable from foreground merges and the
     /// background `AutoTenantCompactor`.
     ///
@@ -16208,7 +16210,9 @@ impl TrajectDb {
         if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
             level >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS
         } else {
-            !self.shard_apply_level_below(crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS)
+            self.single_server
+                || !self
+                    .shard_apply_level_below(crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS)
         }
     }
 
@@ -56847,12 +56851,6 @@ struct RestoredIvfDelta {
     overflowed: bool,
 }
 
-/// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
-/// local storage carries an explicit embedding matching `ivf.dim()`.
-///
-/// Called on database reopen and remote `.tivf` re-attach so LWW-updated span embeddings remain
-/// searchable via IVF search across restarts until the next IVF build, while deleted/tombstoned
-/// spans and spans without a matching-dimension explicit embedding are never restored.
 type LiveRowRank = (u64, usize, usize);
 
 struct LivingRowsLookup {
@@ -57033,6 +57031,15 @@ fn living_rows_for_ids(
     }
 }
 
+/// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
+/// local storage carries an explicit embedding matching `ivf.dim()`.
+///
+/// Called on database reopen, VACUUM/erasure index rebuilds, and remote `.tivf` re-attach so
+/// LWW-updated and marked-reindexed span embeddings remain searchable via IVF search across
+/// restarts until the next IVF build, while deleted/tombstoned spans and spans without a
+/// matching-dimension explicit embedding are never restored. Sets `overflowed = true` whenever
+/// more live candidates exist than remaining delta capacity (including when no room was left at
+/// entry) so callers switch IVF search to HNSW fallback instead of silently dropping hits.
 #[allow(clippy::too_many_arguments)]
 fn restore_ivf_delta_from_storage(
     candidate_ids: &HashSet<[u8; 24]>,
@@ -61787,6 +61794,8 @@ impl DbInner {
         let use_durable_tombs = self.use_durable_lww_tombstones();
         let mut trace_rows: HashMap<TraceId, TraceReadState> =
             HashMap::with_capacity(unique_traces.len());
+        // Same file order as `load_trace_spans_inner`: a merge appends its output to the list.
+        let segs = self.columnar.in_write_order();
         for tid in unique_traces {
             if span_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 trace_rows.insert(tid, TraceReadState::TimedOut);
@@ -61823,7 +61832,7 @@ impl DbInner {
             let mut failed_elapsed = std::time::Duration::ZERO;
             let mut tenant_half_read: Option<DbError> = None;
 
-            for seg in &self.columnar.segments {
+            for seg in &segs {
                 if want_t.is_none()
                     && failed_elapsed >= std::time::Duration::from_secs(1)
                     && seg.is_remote()
@@ -72843,7 +72852,7 @@ enum RollupFillSource {
     Local {
         segments: Vec<Arc<ColumnarSegment>>,
         mem: Vec<Arc<Span>>,
-        merkle: crate::storage::merkle_dag::MerkleReadHandle,
+        merkle: Box<crate::storage::merkle_dag::MerkleReadHandle>,
         /// Cold segments were detached when the snapshot was pinned (replicated apply
         /// only), so it leaves out the spans held only in them. Read under the same engine
         /// lock as `segments`.
@@ -74762,12 +74771,14 @@ impl TrajectDb {
         if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
             level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE
         } else {
-            self.rollup_engine
-                .shard_apply_level()
-                .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE)
-                && !self.shard_apply_level_below(
-                    crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE,
-                )
+            self.single_server
+                || (self
+                    .rollup_engine
+                    .shard_apply_level()
+                    .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE)
+                    && !self.shard_apply_level_below(
+                        crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE,
+                    ))
         }
     }
 
@@ -74958,7 +74969,7 @@ impl TrajectDb {
         Ok(RollupFillSource::Local {
             segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
-            merkle: db.merkle.read_handle(),
+            merkle: Box::new(db.merkle.read_handle()),
             misses_cold,
             wal_lsn,
             join_v0_parts,
@@ -95348,163 +95359,175 @@ mod tests {
 
     #[test]
     fn late_row_below_delete_stays_hidden_after_mark_checkpoint_crash() {
-        let dir = std::env::temp_dir().join(format!(
-            "trajectdb_mark_ckpt_crash_{}",
-            SpanId::new_random().to_hex()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-
         let tid = "f234567890abcdef1234567890abcdef";
         let sid_v1_first = "f111222233334444";
         let sid_v3_first = "f111222233334445";
         let sid_extra_v4 = "f111222233334446";
         let parse = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
-        let make_cfg = || {
-            let mut cfg = DbConfig::new(&dir);
-            cfg.auto_sketch_embeddings = false;
-            cfg.auto_cost_estimation = false;
-            cfg.async_secondary_indexing = false;
-            cfg.enable_query_cache = false;
-            cfg.span_memtable_flush_rows = 10_000_000;
-            cfg.span_memtable_flush_bytes = usize::MAX;
-            cfg
-        };
-
         let q = |sid: &str| {
             format!(
                 "SELECT name, model, output_text, finish_reason, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
             )
         };
 
-        {
-            let db = TrajectDb::open(make_cfg()).unwrap();
-            for sid in [sid_v1_first, sid_v3_first, sid_extra_v4] {
-                let v1 = parse(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"old_v1","model":"old_model","start_ns":1700000001000000000,"_version":1}}"#
-                ));
-                let v2_del = parse(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
-                ));
-                db.ingest_spans(vec![v1]).unwrap();
-                db.flush().unwrap();
-                // Write delete via ingest_spans_lww + flush so segments hold zero physical v2 rows
-                // and ONLY the durable mark in `lww_tombstones` can hide late v1 rows.
-                db.ingest_spans_lww(vec![v2_del]).unwrap();
-                db.flush().unwrap();
+        for level2_folder in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mark_ckpt_crash_{level2_folder}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            if level2_folder {
+                let shard_l2 = dir.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&shard_l2).unwrap();
+                fs::write(
+                    shard_l2.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                    crate::cluster::apply_level::encode_apply_level_state(2),
+                )
+                .unwrap();
             }
+            let make_cfg = || {
+                let mut cfg = DbConfig::new(&dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
 
-            // Now write unflushed post-delete rows in both orders:
-            // 1. sid_v1_first: late v1 FIRST, then partial v3 AFTER
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","name":"stalealpha","model":"stale_a","start_ns":1700000001000000000,"_version":1}}"#
-            ))])
-            .unwrap();
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","output":"v3_out_a","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
-            ))])
-            .unwrap();
-
-            // 2. sid_v3_first: partial v3 FIRST, then late v1 AFTER
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","output":"v3_out_b","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
-            ))])
-            .unwrap();
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","name":"stalebeta","model":"stale_b","start_ns":1700000001000000000,"_version":1}}"#
-            ))])
-            .unwrap();
-
-            // 3. sid_extra_v4: late v1 + partial v3 before mark checkpoint, then v4 AFTER checkpoint
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","name":"stalegamma","model":"stale_c","start_ns":1700000001000000000,"_version":1}}"#
-            ))])
-            .unwrap();
-            db.ingest_spans(vec![parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","output":"v3_out_c","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
-            ))])
-            .unwrap();
-            // Drop without flush.
-        }
-
-        // Reopen #1: replays WAL, drops late v1 rows via stored v2 marks, clears the marks via
-        // `memtable_durable_events`, then checkpoints `lww_tombstones` WITHOUT committing segments
-        // (exact crash window between mark checkpoint and segment commit).
-        {
-            let reopen1 = TrajectDb::open(make_cfg()).unwrap();
             {
-                let mut guard = reopen1.inner.write().unwrap();
-                assert_eq!(
-                    guard.span_memtable.total_len(),
-                    3,
-                    "reopen #1 memtable must hold only the 3 v3 rows with zero late v1 rows"
-                );
-                guard.lww_tombstones.checkpoint(None, false).unwrap();
-                // With #442 (`LEVEL_PARTIAL_KEEP_DELETE_MARK`), a higher incomplete partial live
-                // row (v3) intentionally preserves the durable delete mark (v2) at reopen so any
-                // late pre-delete partial row stays blocked across checkpoints and restarts.
+                let db = TrajectDb::open(make_cfg()).unwrap();
+                let _lvl2 = level2_folder.then(|| crate::cluster::apply_level::ApplyLevelScope::enter(2));
                 for sid in [sid_v1_first, sid_v3_first, sid_extra_v4] {
-                    let key = parse(&format!(r#"{{"trace_id":"{tid}","span_id":"{sid}"}}"#)).lww_key();
-                    assert_eq!(
-                        guard.lww_tombstones.get(&key, None).unwrap(),
-                        Some(2),
-                        "reopen #1 must retain durable delete mark v2 beneath incomplete partial v3 (#442)"
-                    );
+                    let v1 = parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"old_v1","model":"old_model","start_ns":1700000001000000000,"_version":1}}"#
+                    ));
+                    let v2_del = parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+                    ));
+                    db.ingest_spans(vec![v1]).unwrap();
+                    db.flush().unwrap();
+                    // Write delete via ingest_spans_lww + flush so segments hold zero physical v2 rows
+                    // and ONLY the durable mark in `lww_tombstones` can hide late v1 rows.
+                    db.ingest_spans_lww(vec![v2_del]).unwrap();
+                    db.flush().unwrap();
                 }
-            }
-            // Append v4 for sid_extra_v4 strictly ABOVE tomb_persisted_lsn before crashing without flush.
-            reopen1
-                .ingest_spans(vec![parse(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","finish_reason":"stop","_version":4}}"#
+
+                // Now write unflushed post-delete rows in both orders:
+                // 1. sid_v1_first: late v1 FIRST, then partial v3 AFTER
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","name":"stalealpha","model":"stale_a","start_ns":1700000001000000000,"_version":1}}"#
                 ))])
                 .unwrap();
-            // Drop WITHOUT flushing segments!
-        }
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_v1_first}","output":"v3_out_a","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+                ))])
+                .unwrap();
 
-        // Reopen #2: stored marks are already cleared and tomb_persisted_lsn covers v3,
-        // while WAL still replays late v1 + v3 (+ v4). Late v1 MUST STILL stay hidden on all 3 spans,
-        // and sid_extra_v4 MUST keep both v3 ("v3_out_c") and v4 ("stop")!
-        {
-            let reopen2 = TrajectDb::open(make_cfg()).unwrap();
-            {
-                let guard = reopen2.inner.read().unwrap();
-                assert_eq!(
-                    guard.span_memtable.total_len(),
-                    4,
-                    "reopen #2 memtable must hold only the 4 post-delete rows (v3_a, v3_b, v3_c, v4_c) with zero late v1 rows"
-                );
-                let idx = guard.indexes.read().unwrap();
-                for stale_tok in ["stalealpha", "stalebeta", "stalegamma"] {
-                    let hits = idx.fulltext.search(stale_tok, 10);
-                    assert!(
-                        hits.is_empty(),
-                        "FullTextIndex must not contain pre-delete token '{stale_tok}' after reopen #2: {hits:?}"
-                    );
-                }
+                // 2. sid_v3_first: partial v3 FIRST, then late v1 AFTER
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","output":"v3_out_b","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+                ))])
+                .unwrap();
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_v3_first}","name":"stalebeta","model":"stale_b","start_ns":1700000001000000000,"_version":1}}"#
+                ))])
+                .unwrap();
+
+                // 3. sid_extra_v4: late v1 + partial v3 before mark checkpoint, then v4 AFTER checkpoint
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","name":"stalegamma","model":"stale_c","start_ns":1700000001000000000,"_version":1}}"#
+                ))])
+                .unwrap();
+                db.ingest_spans(vec![parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","output":"v3_out_c","end_ns":1700000005000000000,"status":"OK","_version":3}}"#
+                ))])
+                .unwrap();
+                // Drop without flush.
             }
-            let rows_a = reopen2.query(&q(sid_v1_first)).unwrap().rows;
-            assert_eq!(rows_a.len(), 1);
-            assert_eq!(rows_a[0][0].as_str(), Some(""));
-            assert_eq!(rows_a[0][1].as_str(), Some(""));
-            assert_eq!(rows_a[0][2].as_str(), Some("v3_out_a"));
-            assert_eq!(rows_a[0][4].as_str(), Some("OK"));
 
-            let rows_b = reopen2.query(&q(sid_v3_first)).unwrap().rows;
-            assert_eq!(rows_b.len(), 1);
-            assert_eq!(rows_b[0][0].as_str(), Some(""));
-            assert_eq!(rows_b[0][1].as_str(), Some(""));
-            assert_eq!(rows_b[0][2].as_str(), Some("v3_out_b"));
-            assert_eq!(rows_b[0][4].as_str(), Some("OK"));
+            // Reopen #1: replays WAL, drops late v1 rows via stored v2 marks, at level 2 clears
+            // the marks, from level 3 and on a single server keeps them, then checkpoints
+            // `lww_tombstones` WITHOUT committing segments (crash window between mark checkpoint
+            // and segment commit).
+            {
+                let reopen1 = TrajectDb::open(make_cfg()).unwrap();
+                let _lvl2 = level2_folder.then(|| crate::cluster::apply_level::ApplyLevelScope::enter(2));
+                {
+                    let mut guard = reopen1.inner.write().unwrap();
+                    assert_eq!(
+                        guard.span_memtable.total_len(),
+                        3,
+                        "level2={level2_folder}: reopen #1 memtable must hold only the 3 v3 rows with zero late v1 rows"
+                    );
+                    guard.lww_tombstones.checkpoint(None, false).unwrap();
+                    let expected_mark = if level2_folder { None } else { Some(2) };
+                    for sid in [sid_v1_first, sid_v3_first, sid_extra_v4] {
+                        let key = parse(&format!(r#"{{"trace_id":"{tid}","span_id":"{sid}"}}"#)).lww_key();
+                        assert_eq!(
+                            guard.lww_tombstones.get(&key, None).unwrap(),
+                            expected_mark,
+                            "level2={level2_folder}: reopen #1 mark mismatch for {sid}"
+                        );
+                    }
+                }
+                // Append v4 for sid_extra_v4 strictly ABOVE tomb_persisted_lsn before crashing without flush.
+                reopen1
+                    .ingest_spans(vec![parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid_extra_v4}","finish_reason":"stop","_version":4}}"#
+                    ))])
+                    .unwrap();
+                // Drop WITHOUT flushing segments!
+            }
 
-            let rows_c = reopen2.query(&q(sid_extra_v4)).unwrap().rows;
-            assert_eq!(rows_c.len(), 1);
-            assert_eq!(rows_c[0][0].as_str(), Some(""));
-            assert_eq!(rows_c[0][1].as_str(), Some(""));
-            assert_eq!(rows_c[0][2].as_str(), Some("v3_out_c"));
-            assert_eq!(rows_c[0][3].as_str(), Some("stop"));
-            assert_eq!(rows_c[0][4].as_str(), Some("OK"));
+            // Reopen #2: at level 2 clears the marks, from level 3 and on a single server keeps
+            // them; tomb_persisted_lsn covers v3 while WAL still replays late v1 + v3 (+ v4).
+            // Late v1 MUST STILL stay hidden on all 3 spans, and sid_extra_v4 MUST keep both v3
+            // ("v3_out_c") and v4 ("stop")!
+            {
+                let reopen2 = TrajectDb::open(make_cfg()).unwrap();
+                {
+                    let guard = reopen2.inner.read().unwrap();
+                    assert_eq!(
+                        guard.span_memtable.total_len(),
+                        4,
+                        "level2={level2_folder}: reopen #2 memtable must hold only the 4 post-delete rows (v3_a, v3_b, v3_c, v4_c) with zero late v1 rows"
+                    );
+                    let idx = guard.indexes.read().unwrap();
+                    for stale_tok in ["stalealpha", "stalebeta", "stalegamma"] {
+                        let hits = idx.fulltext.search(stale_tok, 10);
+                        assert!(
+                            hits.is_empty(),
+                            "level2={level2_folder}: FullTextIndex must not contain pre-delete token '{stale_tok}' after reopen #2: {hits:?}"
+                        );
+                    }
+                }
+                let rows_a = reopen2.query(&q(sid_v1_first)).unwrap().rows;
+                assert_eq!(rows_a.len(), 1);
+                assert_eq!(rows_a[0][0].as_str(), Some(""));
+                assert_eq!(rows_a[0][1].as_str(), Some(""));
+                assert_eq!(rows_a[0][2].as_str(), Some("v3_out_a"));
+                assert_eq!(rows_a[0][4].as_str(), Some("OK"));
+
+                let rows_b = reopen2.query(&q(sid_v3_first)).unwrap().rows;
+                assert_eq!(rows_b.len(), 1);
+                assert_eq!(rows_b[0][0].as_str(), Some(""));
+                assert_eq!(rows_b[0][1].as_str(), Some(""));
+                assert_eq!(rows_b[0][2].as_str(), Some("v3_out_b"));
+                assert_eq!(rows_b[0][4].as_str(), Some("OK"));
+
+                let rows_c = reopen2.query(&q(sid_extra_v4)).unwrap().rows;
+                assert_eq!(rows_c.len(), 1);
+                assert_eq!(rows_c[0][0].as_str(), Some(""));
+                assert_eq!(rows_c[0][1].as_str(), Some(""));
+                assert_eq!(rows_c[0][2].as_str(), Some("v3_out_c"));
+                assert_eq!(rows_c[0][3].as_str(), Some("stop"));
+                assert_eq!(rows_c[0][4].as_str(), Some("OK"));
+            }
+
+            let _ = fs::remove_dir_all(&dir);
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
