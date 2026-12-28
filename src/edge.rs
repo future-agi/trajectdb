@@ -25,6 +25,14 @@
 //!    and **Bidirectional BLAKE3 Merkle-Hash Delta Sync** (`Edge <-> Cloud`).
 
 mod sync_page;
+
+#[cfg(test)]
+thread_local! {
+    // Calls of `TrajectEdgeDb::kv_cache_stats` on this thread.
+    pub(crate) static KV_CACHE_STATS_CALLS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 mod pool_map;
 #[cfg(target_arch = "wasm32")]
@@ -3370,6 +3378,8 @@ impl TrajectEdgeDb {
 
     /// Compute exact KV-cache prefix reuse ratio and cache-bust cliffs with zero chunk decompression.
     pub fn kv_cache_stats(&self) -> EdgeKvCacheStats {
+        #[cfg(test)]
+        KV_CACHE_STATS_CALLS.set(KV_CACHE_STATS_CALLS.get() + 1);
         let compression_dedup_ratio = if self.merkle_physical_bytes > 0 {
             self.merkle_logical_bytes as f64 / self.merkle_physical_bytes as f64
         } else {
@@ -4561,6 +4571,11 @@ impl TrajectEdgeDb {
             sensor_logical_bytes: self.sensor_logical_bytes,
             sensor_stored_bytes: self.sensor_stored_bytes,
         }
+    }
+
+    /// Number of stored spans, without the cost of a full [`Self::stats`].
+    pub(crate) fn span_count(&self) -> usize {
+        self.spans.len()
     }
 
     /// Return comprehensive engine statistics including KV-cache and universal deduplication metrics.

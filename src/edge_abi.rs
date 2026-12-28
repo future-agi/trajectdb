@@ -26,7 +26,7 @@ use crate::edge::{
     j_str_arr, j_str_opt, j_str_req, j_strs, j_strict_opt_i64, j_strict_opt_usize, j_u64,
     lock_poisoned, parse_hash32, parse_messages_arr, parse_span_from_json,
     parse_span_meta_from_json, too_large, EdgeDedupStats, EdgeDistanceMetric, EdgeKvCacheStats,
-    EdgeSearchHit, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
+    EdgeSearchHit, EdgeSpan, EdgeStats, EdgeSyncDelta, EdgeSyncManifest, TrajectEdgeDb,
     DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, MAX_EDGE_SNAPSHOT_BYTES,
 };
 use crate::edge_compaction::EDGE_MAX_LEDGER_BYTES;
@@ -1621,14 +1621,19 @@ fn ok_json() -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Ingest a parsed span and build the `{"ok":true,"spans":N}` acknowledgement.
 #[inline(never)]
-fn ingest_span_val(db: &mut TrajectEdgeDb, val: &JsonValue) -> Result<JsonValue> {
-    let span = parse_span_from_json(val)?;
+fn ingest_span_ack(db: &mut TrajectEdgeDb, span: EdgeSpan) -> Result<JsonValue> {
     db.ingest_span(span)?;
     let mut m = BTreeMap::new();
     j_bool(&mut m, "ok", true);
-    j_int(&mut m, "spans", db.stats().spans as i64);
+    j_int(&mut m, "spans", db.span_count() as i64);
     Ok(JsonValue::Object(m))
+}
+
+#[inline(never)]
+fn ingest_span_val(db: &mut TrajectEdgeDb, val: &JsonValue) -> Result<JsonValue> {
+    ingest_span_ack(db, parse_span_from_json(val)?)
 }
 
 pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Result<JsonValue> {
@@ -3172,11 +3177,7 @@ pub mod jni {
             let val = json::parse(&raw)?;
             let span = parse_span_from_json(&val)?;
             let mut db = db_arc.lock().map_err(|_| lock_poisoned())?;
-            db.ingest_span(span)?;
-            let mut m = BTreeMap::new();
-            j_bool(&mut m, "ok", true);
-            j_int(&mut m, "spans", db.stats().spans as i64);
-            let out_str = JsonValue::Object(m).to_canonical_string();
+            let out_str = ingest_span_ack(&mut db, span)?.to_canonical_string();
             // SAFETY: Caller guarantees `env` is a valid live `JNIEnv*` for this JNI call (`new_jstring` checks null pointers).
             unsafe { new_jstring(env, &out_str) }
         })
@@ -3488,6 +3489,7 @@ pub use jni::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edge::KV_CACHE_STATS_CALLS;
     use std::ffi::CStr;
 
     fn call_op(handle: *mut TrajectEdgeHandle, op_json: &str) -> JsonValue {
@@ -3583,6 +3585,46 @@ mod tests {
         // SAFETY: `h` is live and closed once.
         unsafe { traject_edge_close(h) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_ack_does_not_build_kv_cache_stats() {
+        let span = |n: u32| {
+            format!(
+                r#"{{"span_id":"s{n}","trace_id":"t","messages":[{{"role":"system","content":"first {n}"}},{{"role":"user","content":"go"}}]}}"#
+            )
+        };
+        let h = traject_edge_open();
+        for n in 1..=2 {
+            call_op(h, &format!(r#"{{"op":"ingest_span","span":{}}}"#, span(n)));
+        }
+        let calls = KV_CACHE_STATS_CALLS.get();
+        let third = span(3);
+        let (mut out, mut out_len) = (ptr::null_mut(), 0usize);
+        // SAFETY: `h` is live, `third` is readable for its length, and both out slots are writable.
+        let rc = unsafe {
+            traject_edge_ingest_span_json(
+                h,
+                third.as_ptr() as *const c_char,
+                third.len(),
+                &mut out,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `out` holds `out_len` readable bytes from the call above.
+        let reply = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
+        // SAFETY: the buffer came from the call above and is freed once with its length.
+        unsafe { traject_edge_free_bytes(out, out_len) };
+        assert_eq!(reply, br#"{"ok":true,"spans":3}"#);
+        let reply = call_op(h, &format!(r#"{{"op":"ingest_span","span":{}}}"#, span(4)));
+        assert_eq!(reply.to_canonical_string(), r#"{"ok":true,"spans":4}"#);
+        assert_eq!(KV_CACHE_STATS_CALLS.get(), calls);
+        let kv = call_op(h, r#"{"op":"kv_cache_stats"}"#);
+        let cliffs = kv.get("cache_bust_cliffs").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(cliffs.len(), 3);
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
     }
 
     #[test]
