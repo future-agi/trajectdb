@@ -20780,6 +20780,9 @@ fn describe_custom_table_schema(
     tbl: &str,
     fwd_hdrs: &[(String, String)],
 ) -> Option<Vec<(String, String)>> {
+    if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
+        return None;
+    }
     describe_custom_table_schema_checked(state, tbl, fwd_hdrs, None)
         .ok()
         .flatten()
@@ -20787,18 +20790,17 @@ fn describe_custom_table_schema(
 
 type DescribedSchemaCols = Vec<(String, String)>;
 
-/// Variant of [`describe_custom_table_schema`] for read-path type resolution:
-/// falls back to `Ok(None)` on HTTP 400, 403, 404, or an empty `DESCRIBE` answer, and
-/// propagates any other error (such as 500/502/503 or cancellation).
+/// Variant of [`describe_custom_table_schema`] for read-path type resolution
+/// (covers custom tables as well as built-in `spans`, `scores`, and `traces`
+/// with any added columns): falls back to `Ok(None)` on HTTP 400, 403, 404,
+/// or an empty `DESCRIBE` answer, and propagates any other error (such as
+/// 500/502/503 or cancellation).
 fn describe_custom_table_schema_checked(
     state: &CoordinatorState,
     tbl: &str,
     fwd_hdrs: &[(String, String)],
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<Option<DescribedSchemaCols>, (u16, String)> {
-    if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
-        return Ok(None);
-    }
     // Validate every identifier segment strictly (never interpolate untrusted
     // SQL into admin DESCRIBE) and preserve optional database qualifier.
     let parts: Vec<&str> = tbl
@@ -20849,7 +20851,8 @@ fn describe_custom_table_schema_checked(
 }
 
 /// Per-table column types fetched via `DESCRIBE TABLE` for a `SELECT` statement's `FROM` and
-/// `JOIN` tables. Stored on [`DremelPlan`] and reusable without a plan.
+/// `JOIN` tables (custom tables as well as built-in `spans` and `scores` with any added
+/// columns). Stored on [`DremelPlan`] and reusable without a plan.
 #[derive(Clone, Debug)]
 struct DescribedTableTypes {
     table: String,
@@ -20857,8 +20860,9 @@ struct DescribedTableTypes {
     columns: Vec<(String, crate::storage::custom_tables::CustomColType)>,
 }
 
-fn collect_select_custom_table_refs(
+fn collect_select_table_refs_for_describe(
     sel: &crate::query::ast::SelectStmt,
+    include_builtin_spans_scores: bool,
 ) -> Vec<(String, Option<String>)> {
     let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
     let mut push_table = |tref: &crate::query::ast::TableRef,
@@ -20868,15 +20872,41 @@ fn collect_select_custom_table_refs(
             crate::query::ast::TableRef::MaterializedView(n) if n != "__dual__" => {
                 raw.unwrap_or(n.as_str()).to_string()
             }
-            crate::query::ast::TableRef::Spans
-            | crate::query::ast::TableRef::Scores
-            | crate::query::ast::TableRef::Traces
-                if !is_builtin_ns_table_ref(tref, raw) =>
-            {
-                let Some(r) = raw else {
+            crate::query::ast::TableRef::Spans => {
+                if include_builtin_spans_scores {
+                    raw.unwrap_or("spans").to_string()
+                } else if !is_builtin_ns_table_ref(tref, raw) {
+                    let Some(r) = raw else {
+                        return;
+                    };
+                    r.to_string()
+                } else {
                     return;
-                };
-                r.to_string()
+                }
+            }
+            crate::query::ast::TableRef::Scores => {
+                if include_builtin_spans_scores {
+                    raw.unwrap_or("scores").to_string()
+                } else if !is_builtin_ns_table_ref(tref, raw) {
+                    let Some(r) = raw else {
+                        return;
+                    };
+                    r.to_string()
+                } else {
+                    return;
+                }
+            }
+            crate::query::ast::TableRef::Traces => {
+                if include_builtin_spans_scores {
+                    raw.unwrap_or("traces").to_string()
+                } else if !is_builtin_ns_table_ref(tref, raw) {
+                    let Some(r) = raw else {
+                        return;
+                    };
+                    r.to_string()
+                } else {
+                    return;
+                }
             }
             _ => return,
         };
@@ -20893,21 +20923,30 @@ fn collect_select_custom_table_refs(
     table_refs
 }
 
-/// Fetches declared column types per custom table referenced in `sel` via `DESCRIBE TABLE`.
-/// Does not require a split plan; returns an empty vector when no custom tables are referenced
-/// or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
+fn collect_select_custom_table_refs(
+    sel: &crate::query::ast::SelectStmt,
+) -> Vec<(String, Option<String>)> {
+    collect_select_table_refs_for_describe(sel, false)
+}
+
+/// Fetches declared column types per table referenced in `sel` via `DESCRIBE TABLE`
+/// (custom tables as well as built-in `spans`, `scores`, and `traces` with any added columns).
+/// Does not require a split plan; returns an empty vector when no describable tables
+/// are referenced or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
 fn describe_select_custom_table_types(
     state: &CoordinatorState,
     sel: &crate::query::ast::SelectStmt,
     fwd_hdrs: &[(String, String)],
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<Vec<DescribedTableTypes>, (u16, String)> {
-    let table_refs = collect_select_custom_table_refs(sel);
+    let table_refs = collect_select_table_refs_for_describe(sel, true);
     if table_refs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cache: HashMap<String, Option<Vec<(String, crate::storage::custom_tables::CustomColType)>>> =
-        HashMap::new();
+    let mut cache: HashMap<
+        String,
+        Option<Vec<(String, crate::storage::custom_tables::CustomColType)>>,
+    > = HashMap::new();
     let mut out: Vec<DescribedTableTypes> = Vec::new();
     for (tbl, alias) in table_refs {
         let cache_key = tbl.to_ascii_lowercase();
@@ -20918,10 +20957,11 @@ fn describe_select_custom_table_types(
                 .map(|schema_cols| {
                     schema_cols
                         .into_iter()
-                        .filter_map(|(cname, ty_str)| {
-                            crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
-                                .ok()
-                                .map(|cty| (cname, cty))
+                        .map(|(cname, ty_str)| {
+                            let cty =
+                                crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                                    .unwrap_or(crate::storage::custom_tables::CustomColType::Dynamic);
+                            (cname, cty)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -22586,6 +22626,37 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     outer_rollup_reagg: bool,
     probe_busy_budget: Option<&TableRoutingBusyBudget>,
 ) -> std::result::Result<MergedQueryResult, (u16, String)> {
+    execute_scatter_gather_sql_depth_cancellable_full(
+        state,
+        sql_text,
+        extra_req_obj,
+        fwd_hdrs,
+        subquery_depth,
+        allow_mv_state,
+        allow_internal_mv_state_merge,
+        cancelled,
+        defer_vector_width_errors,
+        outer_rollup_reagg,
+        probe_busy_budget,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_scatter_gather_sql_depth_cancellable_full(
+    state: &CoordinatorState,
+    sql_text: &str,
+    extra_req_obj: Option<JsonValue>,
+    fwd_hdrs: &[(String, String)],
+    subquery_depth: usize,
+    allow_mv_state: bool,
+    allow_internal_mv_state_merge: bool,
+    cancelled: Option<&AtomicBool>,
+    defer_vector_width_errors: bool,
+    outer_rollup_reagg: bool,
+    probe_busy_budget: Option<&TableRoutingBusyBudget>,
+    allow_alias_total_marking: bool,
+) -> std::result::Result<MergedQueryResult, (u16, String)> {
     const MAX_DERIVED_SUBQUERY_DEPTH: usize = 8;
     let start = Instant::now();
     let owned_busy_budget;
@@ -23236,21 +23307,22 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     };
     if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
         plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
+        let has_custom_table = !collect_select_custom_table_refs(sel).is_empty();
         let needs_sum_if = dremel_plan_needs_sum_or_zero_types(plan);
         let needs_temporal = dremel_plan_needs_temporal_types(plan, sel);
-        if needs_sum_if || needs_temporal {
+        if (needs_sum_if && has_custom_table) || needs_temporal {
             plan.table_col_types =
                 match describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled) {
                     Ok(types) => types,
                     Err(err) if needs_temporal => return Err(err),
                     Err(_) => Vec::new(),
                 };
-            if needs_sum_if {
-                resolve_dremel_sum_or_zero_int_types_from_tables(plan);
-            }
-            if !plan.table_col_types.is_empty() {
-                populate_dremel_temporal_types_from_tables(plan, sel);
-            }
+        }
+        if needs_sum_if {
+            resolve_dremel_sum_or_zero_int_types_from_tables(plan);
+        }
+        if needs_temporal && !plan.table_col_types.is_empty() {
+            populate_dremel_temporal_types_from_tables(plan, sel);
         }
     }
 
@@ -23425,7 +23497,10 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     // Detect simple associative multi-shard aggregations (`COUNT`/`SUM`/`MIN`/`MAX`/`ANY`/`ANYLAST`)
     // BEFORE fanout so we can (a) strip redundant shard-side `ORDER BY` + `LIMIT` and (b) pre-partition
     // single-key `GROUP BY` rows directly on the parallel shard worker threads (e.g. C7 `end_user_id`!).
-    let simple_agg_col_kinds: Option<Vec<DremelAggKind>> = if dremel_plan.is_none()
+    let (simple_agg_col_kinds, simple_agg_marked_items): (
+        Option<Vec<DremelAggKind>>,
+        Vec<SimpleAggMarkedItem>,
+    ) = if dremel_plan.is_none()
         && shards.len() > 1
         && !colocated_trace_gb_topk
         && hybrid_search_limit.is_none()
@@ -23436,81 +23511,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
     {
-        let has_agg = sel.projections.iter().any(|p| match p {
-            crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
-            _ => false,
-        });
-        let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
-        let agg_output_names = if has_agg && has_group_by {
-            select_agg_output_names(sel)
-        } else {
-            Vec::new()
-        };
-        let mut all_simple_or_non_agg = true;
-        let col_kinds: Vec<DremelAggKind> = sel
-            .projections
-            .iter()
-            .enumerate()
-            .map(|(proj_idx, proj)| match proj {
-                crate::query::ast::SelectItem::Expr {
-                    expr: crate::query::ast::Expr::Function { name, args },
-                    ..
-                } if !args.iter().any(expr_contains_any_agg)
-                    && matches!(
-                        name.as_str(),
-                        "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
-                            | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
-                            | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
-                            | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
-                    ) =>
-                {
-                    match name.as_str() {
-                        "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
-                        "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
-                        "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
-                        "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
-                        "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
-                        _ => DremelAggKind::AnyLastVal,
-                    }
-                }
-                crate::query::ast::SelectItem::Expr { expr, alias } => {
-                    if expr_contains_any_agg(expr) {
-                        all_simple_or_non_agg = false;
-                        DremelAggKind::GroupKey
-                    } else if has_agg
-                        && crate::query::executor::expr_contains_volatile_function(expr)
-                    {
-                        let is_key = has_group_by
-                            && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
-                        let no_col = !expr_reads_any_column(expr);
-                        if (no_col && (!is_key || expr_is_foldable_clock(expr)))
-                            || (has_group_by
-                                && !is_key
-                                && !expr_reads_any_unqualified_name(expr, &agg_output_names))
-                        {
-                            DremelAggKind::AnyVal
-                        } else {
-                            DremelAggKind::GroupKey
-                        }
-                    } else {
-                        DremelAggKind::GroupKey
-                    }
-                }
-                _ => {
-                    all_simple_or_non_agg = false;
-                    DremelAggKind::GroupKey
-                }
-            })
-            .collect();
-        let is_grouped_or_scalar = has_group_by
-            || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
-        if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
-            Some(col_kinds)
-        } else {
-            None
-        }
+        classify_simple_agg_projections(sel, allow_alias_total_marking)
     } else {
-        None
+        (None, Vec::new())
     };
 
     // Fail-closed invariant: NEVER silently concatenate per-shard partial aggregate or GROUP BY
@@ -23659,7 +23662,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     });
     // Shard-thread direct pre-partitioning config for single-key multi-shard Dremel & simple-agg queries
     // (C4, C7, C8): eliminates single-threaded 32K-row copy + hash-partitioning pass completely!
-    let prepart_cfg: Option<ShardPrePartitionCfg> = if shards.len() > 1 {
+    let prepart_cfg: Option<ShardPrePartitionCfg> = if shards.len() > 1
+        && simple_agg_marked_items.is_empty()
+    {
         let active_kinds = dremel_plan
             .as_ref()
             .map(|p| p.map_kinds.as_slice())
@@ -23716,7 +23721,9 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     // non-key map columns are in `{Count, Sum, Min, Max, Hll}` (covers C4, C7, C8 and all SQL rollups!).
     // Keeps raw `rbody: Vec<u8>` untouched on shard worker threads -> ZERO `Vec<DremelCell>`,
     // ZERO `String` clones for 35K+ keys, ZERO `Box<HllSketch>` / `base64` allocs per row!
-    let raw_tdbr_cfg: Option<(usize, usize)> = if shards.len() > 1 {
+    let raw_tdbr_cfg: Option<(usize, usize)> = if shards.len() > 1
+        && simple_agg_marked_items.is_empty()
+    {
         let active_kinds = dremel_plan
             .as_ref()
             .map(|p| p.map_kinds.as_slice())
@@ -23951,7 +23958,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 .is_some()
         }) {
             drop(_read_guard);
-            return execute_scatter_gather_sql_depth_cancellable_with_reagg(
+            return execute_scatter_gather_sql_depth_cancellable_full(
                 state,
                 sql_text,
                 extra_req_obj,
@@ -23963,6 +23970,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 defer_vector_width_errors,
                 outer_rollup_reagg,
                 Some(probe_busy_budget),
+                allow_alias_total_marking,
             );
         }
         if results.iter().any(|(_, _, r)| {
@@ -24135,6 +24143,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     // Two-phase / N-tier Dremel distributed re-aggregation:
     // Fast Path A: Zero-Copy Direct-from-TDBR Streaming Reducer (C4, C7, C8 — ZERO per-row heap allocs!).
     // Fast Path B: Shard-thread pre-partitioned Dremel / simple-agg merge + parallel finalize.
+    let mut post_merge_order_limit_done = false;
     let mut merged_rows: Vec<Vec<JsonValue>> = if let Some(ref plan) = dremel_plan
         && !columns.is_empty()
         && columns.len() == plan.map_kinds.len()
@@ -24294,6 +24303,70 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             {
                 let part_chunks = transpose_shard_prepartitioned_chunks(payloads, pp);
                 reduce_prepartitioned_simple_agg(part_chunks, total_rows_est, pp.gci, col_kinds)
+            } else if !simple_agg_marked_items.is_empty()
+                && let Some(ref sel) = parsed_select
+            {
+                let mut dremel_rows: Vec<Vec<DremelCell>> = Vec::with_capacity(total_rows_est);
+                for p in payloads {
+                    dremel_rows.extend(p.rows.into_dremel_rows());
+                }
+                let mut groups = reduce_simple_agg_with_shard_rows(dremel_rows, col_kinds);
+                if !simple_agg_post_ops_read_marked(
+                    sel,
+                    &columns,
+                    &hidden_order_aliases,
+                    &hidden_limit_by_aliases,
+                    &simple_agg_marked_items,
+                    active_db,
+                    columns.len().saturating_sub(injected_hidden_col_count),
+                ) {
+                    unify_pure_clock_columns_with(&mut groups, sel, |(r, _)| r);
+                    apply_post_merge_order_limit_by_offset_limit(
+                        &mut groups,
+                        |(r, _)| r,
+                        sel,
+                        &columns,
+                        &hidden_order_aliases,
+                        &hidden_limit_by_aliases,
+                        shards.len() > 1,
+                        active_db,
+                        columns.len().saturating_sub(injected_hidden_col_count),
+                    )?;
+                    post_merge_order_limit_done = true;
+                }
+                match resolve_simple_agg_marked_items(
+                    state,
+                    sel,
+                    col_kinds,
+                    &simple_agg_marked_items,
+                    &mut groups,
+                    fwd_hdrs,
+                    sql_dialect,
+                    subquery_depth,
+                    allow_alias_total_marking,
+                    cancelled,
+                )? {
+                    MarkedResolveOutcome::Resolved => {
+                        groups.into_iter().map(|(merged, _)| merged).collect()
+                    }
+                    MarkedResolveOutcome::RerunUnmarked => {
+                        drop(_read_guard);
+                        return execute_scatter_gather_sql_depth_cancellable_full(
+                            state,
+                            sql_text,
+                            extra_req_obj,
+                            fwd_hdrs,
+                            subquery_depth,
+                            allow_mv_state,
+                            allow_internal_mv_state_merge,
+                            cancelled,
+                            defer_vector_width_errors,
+                            outer_rollup_reagg,
+                            Some(probe_busy_budget),
+                            false,
+                        );
+                    }
+                }
             } else {
                 let mut dremel_rows: Vec<Vec<DremelCell>> = Vec::with_capacity(total_rows_est);
                 for p in payloads {
@@ -24394,143 +24467,49 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         rows_acc
     };
 
-    // Copy the first merged row's value across all rows for pure clock projections
-    // (no column reads) so every row shows one clock before DISTINCT and ORDER BY.
-    if (simple_agg_col_kinds.is_some() || dremel_plan.is_some())
-        && let Some(ref sel) = parsed_select
-    {
-        unify_pure_clock_columns(&mut merged_rows, sel);
-    }
+    if !post_merge_order_limit_done {
+        // Copy the first merged row's value across all rows for pure clock projections
+        // (no column reads) so every row shows one clock before DISTINCT and ORDER BY.
+        if (simple_agg_col_kinds.is_some() || dremel_plan.is_some())
+            && let Some(ref sel) = parsed_select
+        {
+            unify_pure_clock_columns(&mut merged_rows, sel);
+        }
 
-    // Cross-shard `SELECT DISTINCT`: union & deduplicate rows across all shards BEFORE global ORDER BY + LIMIT/OFFSET!
-    if shards.len() > 1
-        && let Some(ref sel) = parsed_select
-        && sel.distinct
-        && !merged_rows.is_empty()
-    {
-        let visible_len = columns.len().saturating_sub(hidden_order_aliases.len());
-        let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(merged_rows.len());
-        merged_rows.retain(|row| {
-            let key: Vec<String> = (0..visible_len)
-                .map(|ci| {
-                    row.get(ci)
-                        .map(|v| v.to_canonical_string())
-                        .unwrap_or_else(|| "null".to_string())
-                })
-                .collect();
-            seen.insert(key)
-        });
-    }
+        // Cross-shard `SELECT DISTINCT`: union & deduplicate rows across all shards BEFORE global ORDER BY + LIMIT/OFFSET!
+        if shards.len() > 1
+            && let Some(ref sel) = parsed_select
+            && sel.distinct
+            && !merged_rows.is_empty()
+        {
+            let visible_len = columns.len().saturating_sub(hidden_order_aliases.len());
+            let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(merged_rows.len());
+            merged_rows.retain(|row| {
+                let key: Vec<String> = (0..visible_len)
+                    .map(|ci| {
+                        row.get(ci)
+                            .map(|v| v.to_canonical_string())
+                            .unwrap_or_else(|| "null".to_string())
+                    })
+                    .collect();
+                seen.insert(key)
+            });
+        }
 
-    // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
-    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT.
-    // When a query targets a single shard, the forwarded SQL already carries the user's
-    // `ORDER BY`, so the shard returns rows in their final order and re-sorting here is redundant.
-    if let Some(ref sel) = parsed_select {
-        if shards.len() > 1 && !sel.order_by.is_empty() {
-            let specs = resolve_select_order_by_specs(
+        // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
+        // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT
+        if let Some(ref sel) = parsed_select {
+            apply_post_merge_order_limit_by_offset_limit(
+                &mut merged_rows,
+                |r| r,
                 sel,
                 &columns,
                 &hidden_order_aliases,
+                &hidden_limit_by_aliases,
+                shards.len() > 1,
+                active_db,
                 columns.len().saturating_sub(injected_hidden_col_count),
-            );
-            if !specs.is_empty() {
-                let cmp_rows = |ra: &Vec<JsonValue>, rb: &Vec<JsonValue>| {
-                    for &(idx, desc, nulls_first) in &specs {
-                        let va = ra.get(idx).unwrap_or(&JsonValue::Null);
-                        let vb = rb.get(idx).unwrap_or(&JsonValue::Null);
-                        let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
-                        if ord != std::cmp::Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                };
-                if sel.limit_by.is_none()
-                    && let Some(lim) = sel.limit
-                {
-                    let keep = sel.offset.saturating_add(lim);
-                    if keep == 0 {
-                        merged_rows.clear();
-                    } else if keep < merged_rows.len() {
-                        merged_rows.select_nth_unstable_by(keep - 1, cmp_rows);
-                        merged_rows.truncate(keep);
-                        merged_rows.sort_by(cmp_rows);
-                    } else {
-                        merged_rows.sort_by(cmp_rows);
-                    }
-                } else {
-                    merged_rows.sort_by(cmp_rows);
-                }
-            }
-        }
-        // Enforce global ClickHouse `LIMIT N BY <exprs>` across merged multi-shard rows
-        // (after global `ORDER BY`, before global `OFFSET`/`LIMIT`)!
-        if shards.len() > 1
-            && let Some((lim_n, ref by_exprs)) = sel.limit_by
-        {
-            let projected_width = columns.len().saturating_sub(injected_hidden_col_count);
-            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
-            let by_indices: Vec<Option<usize>> = by_exprs
-                .iter()
-                .enumerate()
-                .map(|(lb_idx, be)| {
-                    lb_matcher.resolve_column_index(
-                        lb_idx,
-                        be,
-                        &columns,
-                        &hidden_limit_by_aliases,
-                        projected_width,
-                    )
-                })
-                .collect();
-            let resolved_by_indices: Vec<usize> =
-                match by_indices.into_iter().collect::<Option<Vec<usize>>>() {
-                    Some(v) => v,
-                    None => {
-                        if !merged_rows.is_empty() || !columns.is_empty() {
-                            return Err((
-                                400,
-                                "distributed scatter-gather cannot evaluate unprojected LIMIT BY expression across shards (fail-closed)"
-                                    .into(),
-                            ));
-                        }
-                        Vec::new()
-                    }
-                };
-            if !merged_rows.is_empty() {
-                let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
-                let mut kept = Vec::with_capacity(merged_rows.len());
-                for row in merged_rows {
-                    let gkey: Vec<String> = resolved_by_indices
-                        .iter()
-                        .map(|&idx| {
-                            row.get(idx)
-                                .map(|v| v.to_canonical_string())
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                    let entry = by_counts.entry(gkey).or_insert(0);
-                    if *entry < lim_n {
-                        *entry += 1;
-                        kept.push(row);
-                    }
-                }
-                merged_rows = kept;
-            }
-        }
-        // With a single target shard the forwarded SQL still carries the user's
-        // `OFFSET`, so the shard already skipped those rows; skipping again here
-        // would drop rows twice. Multi-shard rewrites strip `OFFSET` before fan-out.
-        if sel.offset > 0 && shards.len() > 1 {
-            if sel.offset >= merged_rows.len() {
-                merged_rows.clear();
-            } else {
-                merged_rows.drain(..sel.offset);
-            }
-        }
-        if let Some(lim) = sel.limit {
-            merged_rows.truncate(lim);
+            )?;
         }
     }
 
@@ -36574,6 +36553,25 @@ fn select_agg_output_names(sel: &crate::query::ast::SelectStmt) -> Vec<String> {
         .collect()
 }
 
+fn group_by_entry_matches_projection(
+    ge: &crate::query::ast::Expr,
+    proj_idx: usize,
+    expr: &crate::query::ast::Expr,
+    alias: Option<&str>,
+    proj_ck: Option<&str>,
+) -> bool {
+    use crate::query::ast::Expr;
+    match ge {
+        Expr::Ordinal(ord) if *ord >= 1 => *ord == proj_idx + 1,
+        Expr::Column(name) => {
+            alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                || matches!(expr, Expr::Column(c) if c.eq_ignore_ascii_case(name))
+                || proj_ck.is_some_and(|ck| ck == name.to_ascii_lowercase())
+        }
+        other => canonical_expr_key(other).is_some_and(|ock| proj_ck == Some(ock.as_str())),
+    }
+}
+
 fn is_projection_group_by_key(
     sel: &crate::query::ast::SelectStmt,
     proj_idx: usize,
@@ -36582,20 +36580,1388 @@ fn is_projection_group_by_key(
 ) -> bool {
     use crate::query::ast::Expr;
     let proj_ck = canonical_expr_key(expr);
-    let matches_ge = |ge: &Expr| match ge {
-        Expr::Ordinal(ord) if *ord >= 1 => *ord == proj_idx + 1,
-        Expr::Column(name) => {
-            alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
-                || matches!(expr, Expr::Column(c) if c.eq_ignore_ascii_case(name))
-                || proj_ck.as_deref().is_some_and(|ck| ck == name.to_ascii_lowercase())
-        }
-        other => canonical_expr_key(other).is_some_and(|ock| proj_ck.as_deref() == Some(ock.as_str())),
+    let matches_ge = |ge: &Expr| {
+        group_by_entry_matches_projection(ge, proj_idx, expr, alias, proj_ck.as_deref())
     };
     if !sel.group_by_exprs.is_empty() {
         sel.group_by_exprs.iter().any(matches_ge)
     } else {
         sel.group_by.iter().any(|g| matches_ge(&Expr::Column(g.clone())))
     }
+}
+
+fn all_group_by_entries_match_projection(sel: &crate::query::ast::SelectStmt) -> bool {
+    use crate::query::ast::{Expr, SelectItem};
+    let raw_gb: Vec<Expr> = if !sel.group_by_exprs.is_empty() {
+        sel.group_by_exprs.clone()
+    } else {
+        sel.group_by
+            .iter()
+            .map(|g| Expr::Column(g.clone()))
+            .collect()
+    };
+    if raw_gb.is_empty() {
+        return false;
+    }
+    let proj_cks: Vec<Option<String>> = sel
+        .projections
+        .iter()
+        .map(|p| match p {
+            SelectItem::Expr { expr, .. } => canonical_expr_key(expr),
+            SelectItem::Wildcard => None,
+        })
+        .collect();
+    raw_gb.iter().all(|ge| {
+        sel.projections.iter().enumerate().any(|(pi, p)| match p {
+            SelectItem::Expr { expr, alias } if !expr_contains_any_agg(expr) => {
+                group_by_entry_matches_projection(
+                    ge,
+                    pi,
+                    expr,
+                    alias.as_deref(),
+                    proj_cks[pi].as_deref(),
+                )
+            }
+            _ => false,
+        })
+    })
+}
+
+fn expr_contains_array_join(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::Function { name, args } => {
+            name.eq_ignore_ascii_case("ARRAYJOIN") || args.iter().any(expr_contains_array_join)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_array_join(left) || expr_contains_array_join(right)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => expr_contains_array_join(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_array_join(expr)
+                || expr_contains_array_join(low)
+                || expr_contains_array_join(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_array_join)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_contains_array_join(c) || expr_contains_array_join(v))
+                || else_expr.as_deref().is_some_and(expr_contains_array_join)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_contains_array_join)
+                || partition_by_exprs.iter().any(expr_contains_array_join)
+                || order_by
+                    .iter()
+                    .filter_map(|o| o.expr.as_ref())
+                    .any(expr_contains_array_join)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimpleAggMarkedItem {
+    col_idx: usize,
+    name: String,
+    expr: crate::query::ast::Expr,
+    dep_total_cols: Vec<usize>,
+    col_refs: Vec<String>,
+}
+
+enum MarkedResolveOutcome {
+    Resolved,
+    RerunUnmarked,
+}
+
+fn classify_simple_agg_projections(
+    sel: &crate::query::ast::SelectStmt,
+    allow_alias_total_marking: bool,
+) -> (Option<Vec<DremelAggKind>>, Vec<SimpleAggMarkedItem>) {
+    use crate::query::ast::{Expr, SelectItem};
+
+    #[derive(Clone)]
+    enum EarlierNameSrc {
+        Total(usize),
+        Marked(Vec<usize>),
+        Other,
+    }
+
+    let has_agg = sel.projections.iter().any(|p| match p {
+        SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+        _ => false,
+    });
+    let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
+    let agg_output_names = if has_agg && has_group_by {
+        select_agg_output_names(sel)
+    } else {
+        Vec::new()
+    };
+    let can_mark = allow_alias_total_marking
+        && has_agg
+        && has_group_by
+        && all_group_by_entries_match_projection(sel);
+
+    let mut earlier_names: HashMap<String, EarlierNameSrc> = HashMap::new();
+    let mut marked_items: Vec<SimpleAggMarkedItem> = Vec::new();
+    let mut all_simple_or_non_agg = true;
+    let mut col_kinds: Vec<DremelAggKind> = Vec::with_capacity(sel.projections.len());
+
+    for (proj_idx, proj) in sel.projections.iter().enumerate() {
+        match proj {
+            SelectItem::Expr {
+                expr: expr @ Expr::Function { name, args },
+                alias,
+            } if !args.iter().any(expr_contains_any_agg)
+                && matches!(
+                    name.as_str(),
+                    "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
+                        | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
+                        | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
+                        | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
+                ) =>
+            {
+                let kind = match name.as_str() {
+                    "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
+                    "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
+                    "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
+                    "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
+                    "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
+                    _ => DremelAggKind::AnyLastVal,
+                };
+                col_kinds.push(kind);
+                let out_name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+                let key = out_name.to_ascii_lowercase();
+                if alias.is_some() {
+                    earlier_names.insert(key, EarlierNameSrc::Total(proj_idx));
+                } else {
+                    earlier_names
+                        .entry(key)
+                        .or_insert(EarlierNameSrc::Total(proj_idx));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let out_name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+                let out_low = out_name.to_ascii_lowercase();
+                if expr_contains_any_agg(expr) {
+                    all_simple_or_non_agg = false;
+                    col_kinds.push(DremelAggKind::GroupKey);
+                } else {
+                    let is_key = has_group_by
+                        && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
+                    let mut col_refs = Vec::new();
+                    crate::query::executor::collect_col_refs_deep_expr(expr, &mut col_refs);
+                    let mut dep_totals: Vec<usize> = Vec::new();
+                    if can_mark && !is_key && !expr_contains_array_join(expr) {
+                        for r in &col_refs {
+                            if let Some(src) = earlier_names.get(&r.to_ascii_lowercase()) {
+                                match src {
+                                    EarlierNameSrc::Total(ti) => dep_totals.push(*ti),
+                                    EarlierNameSrc::Marked(tis) => dep_totals.extend_from_slice(tis),
+                                    EarlierNameSrc::Other => {}
+                                }
+                            }
+                        }
+                    }
+                    dep_totals.sort_unstable();
+                    dep_totals.dedup();
+                    if !dep_totals.is_empty() {
+                        col_kinds.push(DremelAggKind::AnyVal);
+                        marked_items.push(SimpleAggMarkedItem {
+                            col_idx: proj_idx,
+                            name: out_name,
+                            expr: expr.clone(),
+                            dep_total_cols: dep_totals.clone(),
+                            col_refs,
+                        });
+                        if alias.is_some() {
+                            earlier_names.insert(out_low, EarlierNameSrc::Marked(dep_totals));
+                        } else {
+                            earlier_names
+                                .entry(out_low)
+                                .or_insert(EarlierNameSrc::Marked(dep_totals));
+                        }
+                    } else if has_agg
+                        && crate::query::executor::expr_contains_volatile_function(expr)
+                    {
+                        let no_col = !expr_reads_any_column(expr);
+                        if (no_col && (!is_key || expr_is_foldable_clock(expr)))
+                            || (has_group_by
+                                && !is_key
+                                && !expr_reads_any_unqualified_name(expr, &agg_output_names))
+                        {
+                            col_kinds.push(DremelAggKind::AnyVal);
+                        } else {
+                            col_kinds.push(DremelAggKind::GroupKey);
+                        }
+                        if alias.is_some() {
+                            earlier_names.insert(out_low, EarlierNameSrc::Other);
+                        } else {
+                            earlier_names.entry(out_low).or_insert(EarlierNameSrc::Other);
+                        }
+                    } else {
+                        col_kinds.push(DremelAggKind::GroupKey);
+                        if alias.is_some() {
+                            earlier_names.insert(out_low, EarlierNameSrc::Other);
+                        } else {
+                            earlier_names.entry(out_low).or_insert(EarlierNameSrc::Other);
+                        }
+                    }
+                }
+            }
+            SelectItem::Wildcard => {
+                all_simple_or_non_agg = false;
+                col_kinds.push(DremelAggKind::GroupKey);
+            }
+        }
+    }
+
+    let is_grouped_or_scalar =
+        has_group_by || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
+    if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
+        (Some(col_kinds), marked_items)
+    } else {
+        (None, Vec::new())
+    }
+}
+
+fn json_val_exact_eq(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Float(x), JsonValue::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
+        (JsonValue::Array(xs), JsonValue::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| json_val_exact_eq(x, y))
+        }
+        (JsonValue::Object(xm), JsonValue::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .zip(ym.iter())
+                    .all(|((xk, xv), (yk, yv))| xk == yk && json_val_exact_eq(xv, yv))
+        }
+        _ => a == b,
+    }
+}
+
+fn expr_has_unsupported_rule_b_node(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::Column(c) => c == "*" || c.ends_with(".*"),
+        Expr::Window { .. }
+        | Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => true,
+        Expr::Function { name, args } => {
+            name.as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"DICT"))
+                || args.iter().any(expr_has_unsupported_rule_b_node)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_unsupported_rule_b_node(left) || expr_has_unsupported_rule_b_node(right)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_has_unsupported_rule_b_node(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_unsupported_rule_b_node(expr)
+                || expr_has_unsupported_rule_b_node(low)
+                || expr_has_unsupported_rule_b_node(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_has_unsupported_rule_b_node)
+                || branches.iter().any(|(c, v)| {
+                    expr_has_unsupported_rule_b_node(c) || expr_has_unsupported_rule_b_node(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_has_unsupported_rule_b_node)
+        }
+        _ => false,
+    }
+}
+
+fn expr_fn_reads_any_name(
+    expr: &crate::query::ast::Expr,
+    names_lower: &HashSet<String>,
+) -> bool {
+    use crate::query::ast::Expr;
+    if names_lower.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Function { args, .. } => {
+            let mut refs = Vec::new();
+            for a in args {
+                crate::query::executor::collect_col_refs_deep_expr(a, &mut refs);
+            }
+            refs.iter()
+                .any(|r| !r.contains('.') && names_lower.contains(&r.to_ascii_lowercase()))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_fn_reads_any_name(left, names_lower) || expr_fn_reads_any_name(right, names_lower)
+        }
+        Expr::UnaryNeg(e)
+        | Expr::Not(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. } => expr_fn_reads_any_name(e, names_lower),
+        Expr::Lambda { params, body } => {
+            let filtered: HashSet<String> = names_lower
+                .iter()
+                .filter(|n| !params.iter().any(|p| p.eq_ignore_ascii_case(n)))
+                .cloned()
+                .collect();
+            expr_fn_reads_any_name(body, &filtered)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_fn_reads_any_name(expr, names_lower)
+                || expr_fn_reads_any_name(low, names_lower)
+                || expr_fn_reads_any_name(high, names_lower)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_fn_reads_any_name(o, names_lower))
+                || branches.iter().any(|(c, v)| {
+                    expr_fn_reads_any_name(c, names_lower) || expr_fn_reads_any_name(v, names_lower)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_fn_reads_any_name(e, names_lower))
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_temporal_for_alias_rule(
+    expr: &crate::query::ast::Expr,
+    temporal_cols_lower: &HashSet<String>,
+    proj_temporal_lower: &HashMap<String, bool>,
+    inside_agg: bool,
+) -> bool {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::Column(c) => {
+            let low = c.to_ascii_lowercase();
+            if !inside_agg && let Some(&is_t) = proj_temporal_lower.get(&low) {
+                return is_t;
+            }
+            temporal_cols_lower.contains(&low)
+        }
+        Expr::Cast { target_type, .. } => {
+            crate::storage::custom_tables::CustomColType::parse_ch_type(target_type)
+                .ok()
+                .is_some_and(|ct| crate::query::executor::custom_col_type_is_temporal(&ct))
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if is_temporal_passthrough_agg(&up) {
+                args.first().is_some_and(|a| {
+                    expr_is_temporal_for_alias_rule(a, temporal_cols_lower, proj_temporal_lower, true)
+                })
+            } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                args.iter().any(|a| {
+                    expr_is_temporal_for_alias_rule(
+                        a,
+                        temporal_cols_lower,
+                        proj_temporal_lower,
+                        inside_agg,
+                    )
+                })
+            } else if up == "IF" && args.len() >= 3 {
+                [&args[1], &args[2]].into_iter().any(|a| {
+                    expr_is_temporal_for_alias_rule(
+                        a,
+                        temporal_cols_lower,
+                        proj_temporal_lower,
+                        inside_agg,
+                    )
+                })
+            } else {
+                false
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(_, v)| {
+                expr_is_temporal_for_alias_rule(
+                    v,
+                    temporal_cols_lower,
+                    proj_temporal_lower,
+                    inside_agg,
+                )
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_is_temporal_for_alias_rule(
+                    e,
+                    temporal_cols_lower,
+                    proj_temporal_lower,
+                    inside_agg,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn build_simple_agg_projected_row(
+    row_vals: &[JsonValue],
+    up_to_col_idx: usize,
+    sel: &crate::query::ast::SelectStmt,
+    col_kinds: &[DremelAggKind],
+    marked_indices: &HashSet<usize>,
+) -> BTreeMap<String, JsonValue> {
+    use crate::query::ast::{Expr, SelectItem};
+    let mut map: BTreeMap<String, JsonValue> = BTreeMap::new();
+    // Enter key column names first (e.g. `model AS m` also enters `model`) so post-projection
+    // expressions referencing the underlying key column resolve identically to single-node runs.
+    for (pi, proj) in sel.projections.iter().enumerate() {
+        if !matches!(col_kinds.get(pi), Some(DremelAggKind::GroupKey)) {
+            continue;
+        }
+        if let SelectItem::Expr {
+            expr: Expr::Column(c),
+            ..
+        } = proj
+            && let Some(val) = row_vals.get(pi)
+        {
+            map.entry(c.clone()).or_insert_with(|| val.clone());
+            if sel.joins.is_empty()
+                && let Some((_, bare)) = c.rsplit_once('.')
+            {
+                map.entry(bare.to_string()).or_insert_with(|| val.clone());
+            }
+        }
+    }
+    // Enter earlier totals, earlier marked items, and earlier keys left-to-right matching
+    // single-node `out` overwrite rules (`alias.is_some()` overwrites; unaliased keeps first).
+    for (pi, proj) in sel.projections.iter().enumerate().take(up_to_col_idx) {
+        let is_eligible = match col_kinds.get(pi) {
+            Some(DremelAggKind::GroupKey) => true,
+            Some(DremelAggKind::AnyVal) => {
+                marked_indices.contains(&pi)
+                    || matches!(proj, SelectItem::Expr { expr, .. } if expr_contains_any_agg(expr))
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !is_eligible {
+            continue;
+        }
+        if let SelectItem::Expr { expr, alias } = proj
+            && let Some(val) = row_vals.get(pi)
+        {
+            let name = alias
+                .clone()
+                .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+            if alias.is_some() {
+                map.insert(name, val.clone());
+            } else {
+                map.entry(name).or_insert_with(|| val.clone());
+            }
+        }
+    }
+    map
+}
+
+fn reduce_simple_agg_with_shard_rows(
+    rows: Vec<Vec<DremelCell>>,
+    col_kinds: &[DremelAggKind],
+) -> Vec<(Vec<JsonValue>, Vec<Vec<JsonValue>>)> {
+    use crate::query::executor::{FastBuildHasher, FastHashMap};
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let gk_indices: Vec<usize> = col_kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, k)| matches!(k, DremelAggKind::GroupKey).then_some(ci))
+        .collect();
+    if gk_indices.is_empty() {
+        let mut single: Option<(Vec<DremelAcc>, Vec<Vec<JsonValue>>)> = None;
+        for row in rows {
+            if let Some((ref mut acc, ref mut shard_rows)) = single {
+                merge_row_into_dremel_acc_cells(acc, &row, col_kinds, None);
+                shard_rows.push(row.into_iter().map(DremelCell::into_json).collect());
+            } else {
+                let first_json: Vec<JsonValue> = row
+                    .iter()
+                    .map(|c| c.as_json().cloned().unwrap_or(JsonValue::Null))
+                    .collect();
+                let seed = seed_dremel_acc_cells(row, col_kinds, false, None);
+                single = Some((seed, vec![first_json]));
+            }
+        }
+        return single
+            .into_iter()
+            .map(|(accs, srows)| (accs.into_iter().map(|a| a.into_json()).collect(), srows))
+            .collect();
+    }
+
+    let est_cap = (rows.len() / 4).clamp(16, 16_384);
+    let mut group_idx_by_key: FastHashMap<Vec<String>, usize> =
+        HashMap::with_capacity_and_hasher(est_cap, FastBuildHasher::new());
+    let mut groups: Vec<(Vec<DremelAcc>, Vec<Vec<JsonValue>>)> = Vec::with_capacity(est_cap);
+    let mut gkey_scratch: Vec<String> = Vec::with_capacity(gk_indices.len());
+    for row in rows {
+        gkey_scratch.clear();
+        for &ci in &gk_indices {
+            let s = row
+                .get(ci)
+                .and_then(DremelCell::as_json)
+                .map(|v| v.to_canonical_string())
+                .unwrap_or_else(|| "null".to_string());
+            gkey_scratch.push(s);
+        }
+        if let Some(&gi) = group_idx_by_key.get(&gkey_scratch) {
+            let (ref mut acc, ref mut shard_rows) = groups[gi];
+            merge_row_into_dremel_acc_cells(acc, &row, col_kinds, None);
+            shard_rows.push(row.into_iter().map(DremelCell::into_json).collect());
+        } else {
+            let key = gkey_scratch.clone();
+            let first_json: Vec<JsonValue> = row
+                .iter()
+                .map(|c| c.as_json().cloned().unwrap_or(JsonValue::Null))
+                .collect();
+            let seed = seed_dremel_acc_cells(row, col_kinds, false, None);
+            let gi = groups.len();
+            groups.push((seed, vec![first_json]));
+            group_idx_by_key.insert(key, gi);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(accs, srows)| (accs.into_iter().map(|a| a.into_json()).collect(), srows))
+        .collect()
+}
+
+struct AliasSchemaInfo {
+    stored_or_aj_lower: HashSet<String>,
+    temporal_cols_lower: HashSet<String>,
+}
+
+fn build_alias_schema_info(
+    tables: &[DescribedTableTypes],
+    sel: &crate::query::ast::SelectStmt,
+    request_db: &str,
+) -> AliasSchemaInfo {
+    let mut stored_or_aj_lower: HashSet<String> = HashSet::new();
+    let mut temporal_cols_lower: HashSet<String> = HashSet::new();
+    let mut table_qualifiers: HashSet<String> = HashSet::new();
+    for tbl_info in tables {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| {
+                p.trim()
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .to_ascii_lowercase()
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        table_qualifiers.insert(tbl_low.clone());
+        table_qualifiers.insert(tbl_bare.to_string());
+        let alias_low = tbl_info.alias.as_deref().map(|a| {
+            a.trim()
+                .trim_matches(|c| c == '`' || c == '"')
+                .to_ascii_lowercase()
+        });
+        if let Some(ref al) = alias_low {
+            table_qualifiers.insert(al.clone());
+        }
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            stored_or_aj_lower.insert(clow.clone());
+            if crate::query::executor::custom_col_type_is_temporal(cty) {
+                temporal_cols_lower.insert(clow.clone());
+                temporal_cols_lower.insert(format!("{tbl_bare}.{clow}"));
+                if tbl_low != tbl_bare {
+                    temporal_cols_lower.insert(format!("{tbl_low}.{clow}"));
+                }
+                if let Some(ref al) = alias_low {
+                    temporal_cols_lower.insert(format!("{al}.{clow}"));
+                }
+            }
+        }
+    }
+    for aj in &sel.array_joins {
+        let target_name = aj.alias.clone().unwrap_or_else(|| match &aj.expr {
+            crate::query::ast::Expr::Column(c) => {
+                c.rsplit('.').next().unwrap_or(c).to_string()
+            }
+            other => crate::query::executor::default_expr_name(other),
+        });
+        stored_or_aj_lower.insert(target_name.to_ascii_lowercase());
+    }
+
+    // Only explicitly qualified default tables ignore the request database.
+    let is_builtin_for_request = |tref: &crate::query::ast::TableRef, raw: Option<&str>| {
+        is_builtin_ns_table_ref(tref, raw)
+            && (request_db.eq_ignore_ascii_case("default") || raw.is_some_and(|r| r.contains('.')))
+    };
+    // DESCRIBE covers all columns written by span_to_row, including added columns.
+    if matches!(sel.from, crate::query::ast::TableRef::Spans)
+        && is_builtin_for_request(&sel.from, sel.from_raw_name.as_deref())
+        && sel.joins.iter().all(|j| {
+            matches!(j.table, crate::query::ast::TableRef::Spans)
+                && is_builtin_for_request(&j.table, j.table_raw_name.as_deref())
+        })
+    {
+        return AliasSchemaInfo {
+            stored_or_aj_lower,
+            temporal_cols_lower,
+        };
+    }
+    // Fixed list of columns written by built-in row builders that DESCRIBE TABLE
+    // may omit (including on shards running older releases).
+    let mut add_builtin_row_builder_cols =
+        |tref: &crate::query::ast::TableRef, raw: Option<&str>| {
+            if !is_builtin_for_request(tref, raw) {
+                return;
+            }
+            let extra: &[&str] = match tref {
+                crate::query::ast::TableRef::Traces => &[
+                    "name",
+                    "session_id",
+                    "model",
+                    "experiment_id",
+                    "generation_id",
+                    "start_ns",
+                    "end_ns",
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "total_tokens",
+                    "max_depth",
+                    "critical_path_ms",
+                    "dataset_item_id",
+                    "pass",
+                ],
+                crate::query::ast::TableRef::Scores => &[
+                    "score_name",
+                    "score",
+                    "label",
+                    "evaluator_version",
+                    "annotator",
+                    "comment",
+                    "created_at",
+                    "version_ns",
+                ],
+                _ => &[],
+            };
+            for &col in extra {
+                stored_or_aj_lower.insert(col.to_string());
+            }
+        };
+    add_builtin_row_builder_cols(&sel.from, sel.from_raw_name.as_deref());
+    for j in &sel.joins {
+        add_builtin_row_builder_cols(&j.table, j.table_raw_name.as_deref());
+    }
+
+    // Other tables can expose stored names missing from DESCRIBE.
+    let mut query_col_refs = Vec::new();
+    for proj in &sel.projections {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj {
+            collect_agg_arg_col_refs(expr, &mut query_col_refs);
+        }
+    }
+    let mut clause_refs = Vec::new();
+    if let Some(ref w) = sel.where_clause {
+        crate::query::executor::collect_col_refs_deep_expr(w, &mut clause_refs);
+    }
+    if sel.group_by_exprs.is_empty() {
+        clause_refs.extend(sel.group_by.iter().cloned());
+    }
+    for ge in &sel.group_by_exprs {
+        match ge {
+            crate::query::ast::Expr::Ordinal(ord) if *ord >= 1 => {
+                if let Some(crate::query::ast::SelectItem::Expr { expr, .. }) =
+                    sel.projections.get(*ord - 1)
+                    && !expr_contains_any_agg(expr)
+                {
+                    crate::query::executor::collect_col_refs_deep_expr(expr, &mut query_col_refs);
+                }
+            }
+            other => crate::query::executor::collect_col_refs_deep_expr(other, &mut clause_refs),
+        }
+    }
+    // WHERE and GROUP BY can read a non-aggregate projection by its alias.
+    for name in clause_refs {
+        if !name.contains('.')
+            && !stored_or_aj_lower.contains(&name.to_ascii_lowercase())
+            && let Some(crate::query::ast::SelectItem::Expr { expr, .. }) =
+                sel.projections.iter().find(|p| {
+                    matches!(
+                        p,
+                        crate::query::ast::SelectItem::Expr {
+                            expr,
+                            alias: Some(al),
+                        } if al.eq_ignore_ascii_case(&name) && !expr_contains_any_agg(expr)
+                    )
+                })
+        {
+            crate::query::executor::collect_col_refs_deep_expr(expr, &mut query_col_refs);
+        } else {
+            query_col_refs.push(name);
+        }
+    }
+    for col in query_col_refs {
+        // A path like attributes.tokens does not imply a stored column named tokens.
+        let bare = if let Some((prefix, bare)) = col.rsplit_once('.') {
+            let prefix = prefix.trim().trim_matches(|c| c == '`' || c == '"');
+            if !table_qualifiers.contains(&prefix.to_ascii_lowercase()) {
+                continue;
+            }
+            bare
+        } else {
+            col.as_str()
+        };
+        let bare = bare.trim().trim_matches(|c| c == '`' || c == '"');
+        if !bare.is_empty() && bare != "*" {
+            stored_or_aj_lower.insert(bare.to_ascii_lowercase());
+        }
+    }
+    AliasSchemaInfo {
+        stored_or_aj_lower,
+        temporal_cols_lower,
+    }
+}
+
+fn collect_agg_arg_col_refs(expr: &crate::query::ast::Expr, out: &mut Vec<String>) {
+    use crate::query::ast::Expr;
+    match expr {
+        Expr::CountDistinct(inner) => {
+            crate::query::executor::collect_col_refs_deep_expr(inner, out);
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let is_agg = crate::query::executor::is_known_agg_function(up.as_str())
+                || crate::query::executor::is_mv_state_function(up.as_str())
+                || crate::query::executor::is_internal_dremel_agg_function(up.as_str())
+                || is_dremel_leaf_agg_name(up.as_str())
+                || matches!(
+                    up.as_str(),
+                    "HLL_SKETCH"
+                        | "DDSKETCH"
+                        | "PERCENTILE"
+                        | "TOPK_COUNTS"
+                        | "EXACT_DISTINCT_SET"
+                        | "WEIGHTED_PAIRS"
+                );
+            if is_agg {
+                for a in args {
+                    crate::query::executor::collect_col_refs_deep_expr(a, out);
+                }
+            } else {
+                for a in args {
+                    collect_agg_arg_col_refs(a, out);
+                }
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_agg_arg_col_refs(left, out);
+            collect_agg_arg_col_refs(right, out);
+        }
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::Lambda { body: x, .. }
+        | Expr::InSubquery { expr: x, .. }
+        | Expr::NotInSubquery { expr: x, .. } => collect_agg_arg_col_refs(x, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_agg_arg_col_refs(expr, out);
+            collect_agg_arg_col_refs(low, out);
+            collect_agg_arg_col_refs(high, out);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_agg_arg_col_refs(op, out);
+            }
+            for (c, v) in branches {
+                collect_agg_arg_col_refs(c, out);
+                collect_agg_arg_col_refs(v, out);
+            }
+            if let Some(el) = else_expr {
+                collect_agg_arg_col_refs(el, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn item_rule_b_schema_checks_pass(
+    item: &SimpleAggMarkedItem,
+    sel: &crate::query::ast::SelectStmt,
+    col_kinds: &[DremelAggKind],
+    marked_indices: &HashSet<usize>,
+    schema: &AliasSchemaInfo,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem};
+
+    // Condition 3: no function call reads an earlier alias that is also a stored column or
+    // ARRAY JOIN name.
+    let mut shadowed_aliases_lower: HashSet<String> = HashSet::new();
+    for (pi, proj) in sel.projections.iter().enumerate().take(item.col_idx) {
+        let SelectItem::Expr { expr, alias } = proj else {
+            continue;
+        };
+        let out_name = alias
+            .clone()
+            .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+        let out_low = out_name.to_ascii_lowercase();
+        let is_total = expr_contains_any_agg(expr);
+        let is_marked = marked_indices.contains(&pi);
+        let is_non_identity_alias = alias.is_some()
+            && !matches!(
+                expr,
+                Expr::Column(c) if c.rsplit('.').next().unwrap_or(c).eq_ignore_ascii_case(&out_name)
+            );
+        if (is_total || is_marked || is_non_identity_alias)
+            && schema.stored_or_aj_lower.contains(&out_low)
+        {
+            shadowed_aliases_lower.insert(out_low);
+        }
+    }
+    if expr_fn_reads_any_name(&item.expr, &shadowed_aliases_lower) {
+        return false;
+    }
+
+    // Condition 4: no Date or DateTime is read, by key, MIN, MAX, ANY, or earlier marked item.
+    let mut proj_temporal_lower: HashMap<String, bool> = HashMap::new();
+    for (pi, proj) in sel.projections.iter().enumerate() {
+        if !matches!(col_kinds.get(pi), Some(DremelAggKind::GroupKey)) {
+            continue;
+        }
+        if let SelectItem::Expr {
+            expr: Expr::Column(c),
+            ..
+        } = proj
+        {
+            let clow = c.to_ascii_lowercase();
+            let is_t = schema.temporal_cols_lower.contains(&clow);
+            proj_temporal_lower.entry(clow).or_insert(is_t);
+            if sel.joins.is_empty()
+                && let Some((_, bare)) = c.rsplit_once('.')
+            {
+                let blow = bare.to_ascii_lowercase();
+                let bare_t = is_t || schema.temporal_cols_lower.contains(&blow);
+                proj_temporal_lower.entry(blow).or_insert(bare_t);
+            }
+        }
+    }
+    for proj in sel.projections.iter().take(item.col_idx) {
+        let SelectItem::Expr { expr, alias } = proj else {
+            continue;
+        };
+        let is_t = expr_is_temporal_for_alias_rule(
+            expr,
+            &schema.temporal_cols_lower,
+            &proj_temporal_lower,
+            false,
+        );
+        let out_low = alias
+            .clone()
+            .unwrap_or_else(|| crate::query::executor::default_expr_name(expr))
+            .to_ascii_lowercase();
+        if alias.is_some() {
+            proj_temporal_lower.insert(out_low, is_t);
+        } else {
+            proj_temporal_lower.entry(out_low).or_insert(is_t);
+        }
+    }
+    for r in &item.col_refs {
+        let rlow = r.to_ascii_lowercase();
+        if proj_temporal_lower
+            .get(&rlow)
+            .copied()
+            .unwrap_or_else(|| schema.temporal_cols_lower.contains(&rlow))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn resolve_select_limit_by_indices(
+    sel: &crate::query::ast::SelectStmt,
+    by_exprs: &[crate::query::ast::Expr],
+    columns: &[String],
+    hidden_limit_by_aliases: &[(usize, String)],
+    active_db: &str,
+    projected_width: usize,
+) -> Vec<Option<usize>> {
+    let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
+    by_exprs
+        .iter()
+        .enumerate()
+        .map(|(lb_idx, be)| {
+            lb_matcher.resolve_column_index(
+                lb_idx,
+                be,
+                columns,
+                hidden_limit_by_aliases,
+                projected_width,
+            )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_agg_post_ops_read_marked(
+    sel: &crate::query::ast::SelectStmt,
+    columns: &[String],
+    hidden_order_aliases: &[(usize, String)],
+    hidden_limit_by_aliases: &[(usize, String)],
+    marked_items: &[SimpleAggMarkedItem],
+    active_db: &str,
+    projected_width: usize,
+) -> bool {
+    if sel.distinct {
+        return true;
+    }
+    let marked_indices: HashSet<usize> = marked_items.iter().map(|m| m.col_idx).collect();
+    if !sel.order_by.is_empty() {
+        let specs = resolve_select_order_by_specs(sel, columns, hidden_order_aliases, projected_width);
+        if specs.iter().any(|&(idx, _, _)| marked_indices.contains(&idx)) {
+            return true;
+        }
+    }
+    if let Some((_, ref by_exprs)) = sel.limit_by {
+        let by_indices = resolve_select_limit_by_indices(
+            sel,
+            by_exprs,
+            columns,
+            hidden_limit_by_aliases,
+            active_db,
+            projected_width,
+        );
+        if by_indices
+            .iter()
+            .any(|opt| opt.is_some_and(|idx| marked_indices.contains(&idx)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_post_merge_order_limit_by_offset_limit<T>(
+    rows: &mut Vec<T>,
+    row_ref: impl Fn(&T) -> &Vec<JsonValue>,
+    sel: &crate::query::ast::SelectStmt,
+    columns: &[String],
+    hidden_order_aliases: &[(usize, String)],
+    hidden_limit_by_aliases: &[(usize, String)],
+    multi_shard: bool,
+    active_db: &str,
+    projected_width: usize,
+) -> std::result::Result<(), (u16, String)> {
+    // When a query targets a single shard, the forwarded SQL already carries the user's
+    // `ORDER BY`, so the shard returns rows in their final order and re-sorting here is redundant.
+    if multi_shard && !sel.order_by.is_empty() {
+        let specs = resolve_select_order_by_specs(sel, columns, hidden_order_aliases, projected_width);
+        if !specs.is_empty() {
+            let cmp_rows = |a: &T, b: &T| {
+                let ra = row_ref(a);
+                let rb = row_ref(b);
+                for &(idx, desc, nulls_first) in &specs {
+                    let va = ra.get(idx).unwrap_or(&JsonValue::Null);
+                    let vb = rb.get(idx).unwrap_or(&JsonValue::Null);
+                    let ord = cell_sort_cmp_with_nulls(va, vb, desc, nulls_first);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            };
+            if sel.limit_by.is_none()
+                && let Some(lim) = sel.limit
+            {
+                let keep = sel.offset.saturating_add(lim);
+                if keep == 0 {
+                    rows.clear();
+                } else if keep < rows.len() {
+                    rows.select_nth_unstable_by(keep - 1, cmp_rows);
+                    rows.truncate(keep);
+                    rows.sort_by(cmp_rows);
+                } else {
+                    rows.sort_by(cmp_rows);
+                }
+            } else {
+                rows.sort_by(cmp_rows);
+            }
+        }
+    }
+    // Enforce global ClickHouse `LIMIT N BY <exprs>` across merged multi-shard rows
+    // (after global `ORDER BY`, before global `OFFSET`/`LIMIT`)!
+    if multi_shard
+        && let Some((lim_n, ref by_exprs)) = sel.limit_by
+    {
+        let by_indices = resolve_select_limit_by_indices(
+            sel,
+            by_exprs,
+            columns,
+            hidden_limit_by_aliases,
+            active_db,
+            projected_width,
+        );
+        let resolved_by_indices: Vec<usize> =
+            match by_indices.into_iter().collect::<Option<Vec<usize>>>() {
+                Some(v) => v,
+                None => {
+                    if !rows.is_empty() || !columns.is_empty() {
+                        return Err((
+                            400,
+                            "distributed scatter-gather cannot evaluate unprojected LIMIT BY expression across shards (fail-closed)"
+                                .into(),
+                        ));
+                    }
+                    Vec::new()
+                }
+            };
+        if !rows.is_empty() {
+            let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
+            let mut kept = Vec::with_capacity(rows.len());
+            for item in std::mem::take(rows) {
+                let gkey: Vec<String> = resolved_by_indices
+                    .iter()
+                    .map(|&idx| {
+                        row_ref(&item)
+                            .get(idx)
+                            .map(|v| v.to_canonical_string())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let entry = by_counts.entry(gkey).or_insert(0);
+                if *entry < lim_n {
+                    *entry += 1;
+                    kept.push(item);
+                }
+            }
+            *rows = kept;
+        }
+    }
+    // With a single target shard the forwarded SQL still carries the user's
+    // `OFFSET`, so the shard already skipped those rows; skipping again here
+    // would drop rows twice. Multi-shard rewrites strip `OFFSET` before fan-out.
+    if sel.offset > 0 && multi_shard {
+        if sel.offset >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(..sel.offset);
+        }
+    }
+    if let Some(lim) = sel.limit {
+        rows.truncate(lim);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_simple_agg_marked_items(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    col_kinds: &[DremelAggKind],
+    marked_items: &[SimpleAggMarkedItem],
+    groups: &mut [(Vec<JsonValue>, Vec<Vec<JsonValue>>)],
+    fwd_hdrs: &[(String, String)],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    subquery_depth: usize,
+    allow_alias_total_marking: bool,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<MarkedResolveOutcome, (u16, String)> {
+    if groups.is_empty() || marked_items.is_empty() {
+        return Ok(MarkedResolveOutcome::Resolved);
+    }
+    let marked_indices: HashSet<usize> = marked_items.iter().map(|m| m.col_idx).collect();
+    let expected_tables = 1 + sel.joins.len();
+    let item_supported_rule_b: Vec<bool> = marked_items
+        .iter()
+        .map(|item| !expr_has_unsupported_rule_b_node(&item.expr))
+        .collect();
+    let mut item_schema_checks_pass: Option<Vec<bool>> = None;
+    let mut rule_b_qctx: Option<crate::query::executor::QueryExecutionContext> = None;
+
+    for (merged_row, shard_rows) in groups.iter_mut() {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "Query was cancelled".into()));
+        }
+        for (mi, item) in marked_items.iter().enumerate() {
+            // Rule a: a shard row where all totals this item reads (directly or through marked
+            // items) equal the merged ones (and all such matching shard rows agree).
+            if !item.dep_total_cols.is_empty() {
+                let mut rule_a_val: Option<&JsonValue> = None;
+                let mut rule_a_conflict = false;
+                for sr in shard_rows.iter() {
+                    let totals_match = item.dep_total_cols.iter().all(|&ti| {
+                        match (sr.get(ti), merged_row.get(ti)) {
+                            (Some(a), Some(b)) => json_val_exact_eq(a, b),
+                            _ => false,
+                        }
+                    });
+                    if totals_match {
+                        let cand = sr.get(item.col_idx).unwrap_or(&JsonValue::Null);
+                        match rule_a_val {
+                            None => rule_a_val = Some(cand),
+                            Some(prev) if json_val_exact_eq(prev, cand) => {}
+                            Some(_) => {
+                                rule_a_conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !rule_a_conflict && let Some(v) = rule_a_val {
+                    if let Some(slot) = merged_row.get_mut(item.col_idx) {
+                        *slot = v.clone();
+                    }
+                    continue;
+                }
+            }
+
+            // Rule b: compute from the merged row using `eval_agg_expr` bounded by
+            // `coordinator_memory_limit_bytes` when all four eligibility conditions hold.
+            let mut rule_b_done = false;
+            if item_supported_rule_b[mi]
+                && item_schema_checks_pass
+                    .as_ref()
+                    .is_none_or(|checks| checks[mi])
+            {
+                let merged_projected = build_simple_agg_projected_row(
+                    merged_row,
+                    item.col_idx,
+                    sel,
+                    col_kinds,
+                    &marked_indices,
+                );
+                let all_cols_present = item
+                    .col_refs
+                    .iter()
+                    .all(|c| merged_projected.contains_key(c));
+                if all_cols_present {
+                    let schema_checks = match item_schema_checks_pass.as_ref() {
+                        Some(checks) => checks,
+                        None => {
+                            let computed = match describe_select_custom_table_types(
+                                state, sel, fwd_hdrs, cancelled,
+                            ) {
+                                Ok(tables) if tables.len() == expected_tables => {
+                                    let schema = build_alias_schema_info(
+                                        &tables,
+                                        sel,
+                                        extract_header_value(fwd_hdrs, "x-clickhouse-database")
+                                            .unwrap_or("default"),
+                                    );
+                                    marked_items
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(idx, it)| {
+                                            item_supported_rule_b[idx]
+                                                && item_rule_b_schema_checks_pass(
+                                                    it,
+                                                    sel,
+                                                    col_kinds,
+                                                    &marked_indices,
+                                                    &schema,
+                                                )
+                                        })
+                                        .collect()
+                                }
+                                Err((499, msg))
+                                    if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) =>
+                                {
+                                    return Err((499, msg));
+                                }
+                                _ => vec![false; marked_items.len()],
+                            };
+                            item_schema_checks_pass.insert(computed)
+                        }
+                    };
+                    if schema_checks[mi] {
+                        let qctx = rule_b_qctx.get_or_insert_with(|| {
+                            let mut q = crate::query::executor::QueryExecutionContext::new(
+                                None,
+                                state.coordinator_memory_limit_bytes,
+                                None,
+                            );
+                            q.clickhouse_dialect =
+                                matches!(sql_dialect, crate::query::lexer::SqlDialect::ClickHouse);
+                            q
+                        });
+                        let mut all_shards_match = !shard_rows.is_empty();
+                        for sr in shard_rows.iter() {
+                            let shard_projected = build_simple_agg_projected_row(
+                                sr,
+                                item.col_idx,
+                                sel,
+                                col_kinds,
+                                &marked_indices,
+                            );
+                            match crate::query::executor::eval_coordinator_alias_expr(
+                                &item.expr,
+                                &shard_projected,
+                                sel,
+                                sql_dialect,
+                                qctx,
+                            ) {
+                                Ok(computed) => {
+                                    let expected =
+                                        sr.get(item.col_idx).unwrap_or(&JsonValue::Null);
+                                    if !json_val_exact_eq(&computed, expected) {
+                                        all_shards_match = false;
+                                        break;
+                                    }
+                                }
+                                Err(crate::DbError::ResourceExhausted(msg)) => {
+                                    return Err((429, msg));
+                                }
+                                Err(crate::DbError::QueryCancelled(msg)) => {
+                                    return Err((499, msg));
+                                }
+                                Err(_) => {
+                                    all_shards_match = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_shards_match {
+                            match crate::query::executor::eval_coordinator_alias_expr(
+                                &item.expr,
+                                &merged_projected,
+                                sel,
+                                sql_dialect,
+                                qctx,
+                            ) {
+                                Ok(val) => {
+                                    let bytes = dremel_json_value_mem_bytes(&val);
+                                    if bytes > 0
+                                        && let Err(crate::DbError::ResourceExhausted(msg)) =
+                                            qctx.reserve_memory(bytes)
+                                    {
+                                        return Err((429, msg));
+                                    }
+                                    if let Some(slot) = merged_row.get_mut(item.col_idx) {
+                                        *slot = val;
+                                    }
+                                    rule_b_done = true;
+                                }
+                                Err(crate::DbError::ResourceExhausted(msg)) => {
+                                    return Err((429, msg));
+                                }
+                                Err(crate::DbError::QueryCancelled(msg)) => {
+                                    return Err((499, msg));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if rule_b_done {
+                continue;
+            }
+
+            // Rule c: all shards sent the same value -> keep it.
+            if let Some(first_sr) = shard_rows.first() {
+                let first_val = first_sr.get(item.col_idx).unwrap_or(&JsonValue::Null);
+                if shard_rows[1..].iter().all(|sr| {
+                    json_val_exact_eq(
+                        sr.get(item.col_idx).unwrap_or(&JsonValue::Null),
+                        first_val,
+                    )
+                }) {
+                    if let Some(slot) = merged_row.get_mut(item.col_idx) {
+                        *slot = first_val.clone();
+                    }
+                    continue;
+                }
+            }
+
+            // Rule d: inside a derived table or UNION (`subquery_depth > 0`), rerun unmarked;
+            // otherwise return HTTP 400 naming the item.
+            if subquery_depth > 0 && allow_alias_total_marking {
+                return Ok(MarkedResolveOutcome::RerunUnmarked);
+            }
+            return Err((
+                400,
+                format!(
+                    "cannot merge column '{}' computed from an aggregate alias across shards",
+                    item.name
+                ),
+            ));
+        }
+    }
+
+    Ok(MarkedResolveOutcome::Resolved)
 }
 
 fn expr_any_unbound_col(
@@ -36710,7 +38076,11 @@ fn expr_is_pure_clock_without_column(e: &crate::query::ast::Expr) -> bool {
         && !expr_contains_non_clock_volatile(e)
 }
 
-fn unify_pure_clock_columns(rows: &mut [Vec<JsonValue>], sel: &crate::query::ast::SelectStmt) {
+fn unify_pure_clock_columns_with<T>(
+    rows: &mut [T],
+    sel: &crate::query::ast::SelectStmt,
+    mut row_mut: impl FnMut(&mut T) -> &mut Vec<JsonValue>,
+) {
     if rows.len() <= 1 {
         return;
     }
@@ -36718,15 +38088,19 @@ fn unify_pure_clock_columns(rows: &mut [Vec<JsonValue>], sel: &crate::query::ast
         if let crate::query::ast::SelectItem::Expr { expr, .. } = proj
             && !expr_contains_any_agg(expr)
             && expr_is_pure_clock_without_column(expr)
-            && let Some(first_val) = rows[0].get(ci).cloned()
+            && let Some(first_val) = row_mut(&mut rows[0]).get(ci).cloned()
         {
             for row in &mut rows[1..] {
-                if let Some(cell) = row.get_mut(ci) {
+                if let Some(cell) = row_mut(row).get_mut(ci) {
                     *cell = first_val.clone();
                 }
             }
         }
     }
+}
+
+fn unify_pure_clock_columns(rows: &mut [Vec<JsonValue>], sel: &crate::query::ast::SelectStmt) {
+    unify_pure_clock_columns_with(rows, sel, |r| r);
 }
 
 fn is_builtin_ns_table_ref(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
@@ -80576,4 +81950,235 @@ tb_writer:KB:project_id=tb
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn simple_agg_alias_of_total_step1_marking_rules() {
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select for `{sql}`, got {other:?}"),
+        };
+
+        // Chained marked items: `n * 2 AS d` and `d + 1 AS e` both get AnyVal and track total `n`.
+        let sel = parse_sel("SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS e FROM spans GROUP BY model");
+        let (kinds, marked) = classify_simple_agg_projections(&sel, true);
+        let kinds = kinds.expect("simple agg kinds");
+        assert!(matches!(kinds[0], DremelAggKind::GroupKey));
+        assert!(matches!(kinds[1], DremelAggKind::Count));
+        assert!(matches!(kinds[2], DremelAggKind::AnyVal));
+        assert!(matches!(kinds[3], DremelAggKind::AnyVal));
+        assert_eq!(marked.len(), 2);
+        assert_eq!(marked[0].col_idx, 2);
+        assert_eq!(marked[0].dep_total_cols, vec![1]);
+        assert_eq!(marked[1].col_idx, 3);
+        assert_eq!(marked[1].dep_total_cols, vec![1]);
+
+        // Unmarked rerun (`allow_alias_total_marking = false`) marks nothing.
+        let (kinds_unmarked, marked_unmarked) = classify_simple_agg_projections(&sel, false);
+        let kinds_unmarked = kinds_unmarked.expect("unmarked kinds");
+        assert!(marked_unmarked.is_empty());
+        assert!(matches!(kinds_unmarked[2], DremelAggKind::GroupKey));
+        assert!(matches!(kinds_unmarked[3], DremelAggKind::GroupKey));
+
+        // GROUP BY entry matching no item -> mark nothing.
+        let sel_unmatched = parse_sel("SELECT count(*) AS n, n * 2 AS d FROM spans GROUP BY model");
+        let (kinds_u, marked_u) = classify_simple_agg_projections(&sel_unmatched, true);
+        let kinds_u = kinds_u.expect("unmatched gb simple agg");
+        assert!(marked_u.is_empty());
+        assert!(matches!(kinds_u[1], DremelAggKind::GroupKey));
+
+        // Never mark a GROUP BY key (by alias, ordinal, or expression).
+        for sql in [
+            "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model, d",
+            "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model, 3",
+            "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model, n * 2",
+        ] {
+            let s = parse_sel(sql);
+            let (ks, ms) = classify_simple_agg_projections(&s, true);
+            let ks = ks.expect("key query kinds");
+            assert!(ms.is_empty(), "GROUP BY key must never be marked for `{sql}`");
+            assert!(matches!(ks[2], DremelAggKind::GroupKey));
+        }
+
+        // Never mark `arrayJoin(...)`.
+        let sel_aj = parse_sel("SELECT model, count(*) AS n, arrayJoin([n, n + 1]) AS a FROM spans GROUP BY model");
+        let (kinds_aj, marked_aj) = classify_simple_agg_projections(&sel_aj, true);
+        let kinds_aj = kinds_aj.expect("arrayJoin kinds");
+        assert!(marked_aj.is_empty());
+        assert!(matches!(kinds_aj[2], DremelAggKind::GroupKey));
+
+        // Never mark without GROUP BY.
+        let sel_nogb = parse_sel("SELECT count(*) AS n, n * 2 AS d FROM spans");
+        let (kinds_nogb, marked_nogb) = classify_simple_agg_projections(&sel_nogb, true);
+        assert!(kinds_nogb.is_none());
+        assert!(marked_nogb.is_empty());
+    }
+
+    #[test]
+    fn simple_agg_alias_of_total_stored_hints_dict_and_defer_rules() {
+        use crate::storage::custom_tables::CustomColType;
+
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected Select for `{sql}`, got {other:?}"),
+        };
+
+        // 1. Built-in Traces and Scores row-builder fixed lists + query-referenced stored columns.
+        let traces_sel = parse_sel(
+            "SELECT user_id, sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM traces GROUP BY user_id",
+        );
+        let (t_kinds, t_marked) = classify_simple_agg_projections(&traces_sel, true);
+        let t_kinds = t_kinds.expect("traces simple agg");
+        let t_marked_idx: HashSet<usize> = t_marked.iter().map(|m| m.col_idx).collect();
+        let minimal_traces_desc = vec![DescribedTableTypes {
+            table: "traces".into(),
+            alias: None,
+            columns: vec![
+                ("trace_id".into(), CustomColType::String),
+                ("user_id".into(), CustomColType::String),
+            ],
+        }];
+        let t_schema = build_alias_schema_info(&minimal_traces_desc, &traces_sel, "default");
+        for col in [
+            "name",
+            "session_id",
+            "model",
+            "experiment_id",
+            "generation_id",
+            "start_ns",
+            "end_ns",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "total_tokens",
+            "max_depth",
+            "critical_path_ms",
+            "dataset_item_id",
+            "pass",
+        ] {
+            assert!(
+                t_schema.stored_or_aj_lower.contains(col),
+                "traces fixed list missing `{col}`"
+            );
+        }
+        assert!(
+            !item_rule_b_schema_checks_pass(&t_marked[0], &traces_sel, &t_kinds, &t_marked_idx, &t_schema),
+            "traces.total_tokens alias shadowed inside if(...) must block rule b"
+        );
+
+        // Scores fixed list blocks rule b even when `score` does not appear inside a total/WHERE/GROUP BY.
+        let scores_sel = parse_sel(
+            "SELECT trace_id, count(*) AS score, if(score > 5, 'hi', 'lo') AS s FROM scores GROUP BY trace_id",
+        );
+        let (sc_kinds, sc_marked) = classify_simple_agg_projections(&scores_sel, true);
+        let sc_kinds = sc_kinds.expect("scores simple agg");
+        let sc_marked_idx: HashSet<usize> = sc_marked.iter().map(|m| m.col_idx).collect();
+        let minimal_scores_desc = vec![DescribedTableTypes {
+            table: "scores".into(),
+            alias: None,
+            columns: vec![("trace_id".into(), CustomColType::String)],
+        }];
+        let sc_schema = build_alias_schema_info(&minimal_scores_desc, &scores_sel, "default");
+        for col in [
+            "score_name",
+            "score",
+            "label",
+            "evaluator_version",
+            "annotator",
+            "comment",
+            "created_at",
+            "version_ns",
+        ] {
+            assert!(
+                sc_schema.stored_or_aj_lower.contains(col),
+                "scores fixed list missing `{col}`"
+            );
+        }
+        assert!(
+            !item_rule_b_schema_checks_pass(&sc_marked[0], &scores_sel, &sc_kinds, &sc_marked_idx, &sc_schema),
+            "scores.score alias shadowed inside if(...) must block rule b"
+        );
+
+        // Undeclared customer-table column read inside a total (qualified + mixed case), WHERE, or GROUP BY.
+        let cust_desc = vec![DescribedTableTypes {
+            table: "flex_tbl".into(),
+            alias: Some("t".into()),
+            columns: vec![("k".into(), CustomColType::String)],
+        }];
+        for sql in [
+            "SELECT k, sum(t.TOK) AS tok, if(tok > 30, 'big', 'small') AS s FROM flex_tbl AS t GROUP BY k",
+            "SELECT k, count(*) AS flag, if(flag > 5, 'big', 'small') AS s FROM flex_tbl AS t WHERE t.Flag > 0 GROUP BY k",
+            "SELECT t.grp, count(*) AS grp, if(grp > 5, 'big', 'small') AS s FROM flex_tbl AS t GROUP BY t.GRP",
+            "SELECT grp, count(*) AS grp, if(grp > 5, 'big', 'small') AS s FROM flex_tbl AS t GROUP BY 1",
+        ] {
+            let sel = parse_sel(sql);
+            let (ks, ms) = classify_simple_agg_projections(&sel, true);
+            let ks = ks.expect("custom simple agg");
+            let midx: HashSet<usize> = ms.iter().map(|m| m.col_idx).collect();
+            let sch = build_alias_schema_info(&cust_desc, &sel, "default");
+            assert!(
+                !item_rule_b_schema_checks_pass(&ms[0], &sel, &ks, &midx, &sch),
+                "undeclared stored column must block rule b for `{sql}`"
+            );
+        }
+
+        // Grouping by a projection alias (`model AS m ... GROUP BY m`) must NOT treat `m` as stored.
+        let alias_gb_sel = parse_sel(
+            "SELECT model AS m, count(*) AS n, if(n > 5, m, 'few') AS s FROM spans GROUP BY m",
+        );
+        let (ag_kinds, ag_marked) = classify_simple_agg_projections(&alias_gb_sel, true);
+        let ag_kinds = ag_kinds.expect("alias gb simple agg");
+        let ag_midx: HashSet<usize> = ag_marked.iter().map(|m| m.col_idx).collect();
+        let spans_desc = vec![DescribedTableTypes {
+            table: "spans".into(),
+            alias: None,
+            columns: vec![("model".into(), CustomColType::String)],
+        }];
+        let ag_schema = build_alias_schema_info(&spans_desc, &alias_gb_sel, "default");
+        assert!(
+            !ag_schema.stored_or_aj_lower.contains("m"),
+            "projection alias `m` in GROUP BY must not be added as a stored column"
+        );
+        assert!(
+            item_rule_b_schema_checks_pass(&ag_marked[0], &alias_gb_sel, &ag_kinds, &ag_midx, &ag_schema),
+            "non-stored GROUP BY alias `m` must still allow rule b"
+        );
+
+        // 2. Dictionaries: any function whose name begins with DICT (any case) is unsupported in rule b.
+        for (sql, expected_unsupported) in [
+            ("SELECT model, count(*) AS n, if(n > 5, dictGet('d', 'v', model), 'few') AS s FROM spans GROUP BY model", true),
+            ("SELECT model, count(*) AS n, if(n > 5, DICTGETSTRING('d', 'v', model), 'few') AS s FROM spans GROUP BY model", true),
+            ("SELECT model, count(*) AS n, if(n > 5, dictHas('d', model), -1) AS h FROM spans GROUP BY model", true),
+            ("SELECT model, count(*) AS n, if(n > 5, DictHas('d', model), -1) AS h FROM spans GROUP BY model", true),
+            ("SELECT model, count(*) AS n, if(n > 5, round(n, 1), 0) AS r FROM spans GROUP BY model", false),
+        ] {
+            let sel = parse_sel(sql);
+            let (_, ms) = classify_simple_agg_projections(&sel, true);
+            assert_eq!(
+                expr_has_unsupported_rule_b_node(&ms[0].expr),
+                expected_unsupported,
+                "dict rule-b support mismatch for `{sql}`"
+            );
+        }
+
+        // 3. Deferred marked-item resolution checks for DISTINCT, ORDER BY, and LIMIT BY.
+        let cols_base: Vec<String> = vec!["model".into(), "t0".into(), "r".into()];
+        for (sql, expect_reads_marked) in [
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model ORDER BY model LIMIT 1", false),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model ORDER BY t0 DESC LIMIT 20", false),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model LIMIT 0", false),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model ORDER BY r LIMIT 1", true),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model ORDER BY 3 LIMIT 1", true),
+            ("SELECT DISTINCT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model ORDER BY model LIMIT 1", true),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model LIMIT 1 BY model", false),
+            ("SELECT model, sum(cost_usd) AS t0, round(t0, 2) AS r FROM spans GROUP BY model LIMIT 1 BY r", true),
+        ] {
+            let sel = parse_sel(sql);
+            let (_, ms) = classify_simple_agg_projections(&sel, true);
+            assert_eq!(
+                simple_agg_post_ops_read_marked(&sel, &cols_base, &[], &[], &ms, "default", cols_base.len()),
+                expect_reads_marked,
+                "post_ops_read_marked mismatch for `{sql}`"
+            );
+        }
+    }
 }
+

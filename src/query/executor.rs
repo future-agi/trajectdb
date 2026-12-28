@@ -35507,7 +35507,7 @@ fn resolve_known_inner_cols(
     Some(out)
 }
 
-fn collect_col_refs_deep_expr(expr: &Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_col_refs_deep_expr(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Column(c) => {
             if c != "*" && !c.ends_with(".*") {
@@ -88250,6 +88250,41 @@ fn eval_agg_expr(
             .map(|r| eval_expr(expr, r, ctx))
             .unwrap_or(JsonValue::Null)),
     }
+}
+
+/// Evaluate a post-projection non-aggregate expression on the coordinator using the
+/// single-node `eval_agg_expr` evaluator bounded by `qctx` (`coordinator_memory_limit_bytes`).
+pub(crate) fn eval_coordinator_alias_expr(
+    expr: &Expr,
+    projected: &BTreeMap<String, JsonValue>,
+    sel: &SelectStmt,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    qctx: &QueryExecutionContext,
+) -> Result<JsonValue> {
+    let mut ctx = EvalContext {
+        comparison_sources: ComparisonSources::for_select(sel),
+        ..Default::default()
+    };
+    let scope_cols: HashSet<String> = projected
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    let extras = ctx.extras.get_or_insert_with(Default::default);
+    extras.clickhouse_dialect =
+        matches!(sql_dialect, crate::query::lexer::SqlDialect::ClickHouse);
+    extras.qctx = Some(qctx.clone());
+    extras.scope_columns = Some(Arc::new(scope_cols));
+    let mark = eval_thread_charged();
+    let res = eval_agg_expr(expr, &[projected], projected, &ctx, Some(qctx));
+    let charged = eval_thread_charged().saturating_sub(mark);
+    if charged > 0 {
+        ctx.release_eval_memory(charged);
+    }
+    let val = res?;
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(val)
 }
 
 /// Control-byte-prefixed sort-environment key for unprojected / rewritten derived `ORDER BY`
