@@ -4157,6 +4157,15 @@ fn overlay_builtin_extension_type_hints(
         return;
     }
     for (idx, col_name) in columns.iter().enumerate() {
+        if let Some((prefix, rest)) = col_name.split_once('.')
+            && (rest.contains('.')
+                || matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "metadata" | "payload"
+                ))
+        {
+            continue;
+        }
         let bare = col_name.rsplit('.').next().unwrap_or(col_name);
         if let Some(ext) = exts.iter().find(|e| e.name.eq_ignore_ascii_case(bare))
             && let Some(slot) = types.get_mut(idx)

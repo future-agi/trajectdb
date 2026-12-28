@@ -1065,6 +1065,9 @@ impl QueryResult {
                     if let Some(ty) = pos_ty {
                         return ty.clone();
                     }
+                    if hints.path_positional.contains(&idx) {
+                        return infer_path_sample_ch_type_from_rows(&self.rows, idx);
+                    }
                     if let Some(elem_hints) = hints.array_zip_positional.get(&idx) {
                         return infer_array_zip_sample_type(&self.rows, idx, elem_hints);
                     }
@@ -1084,6 +1087,9 @@ impl QueryResult {
                     .or_else(|| hints.expr_types.get(&low))
                 {
                     return explicit.clone();
+                }
+                if hints.path_cols.contains(&low) {
+                    return infer_path_sample_ch_type_from_rows(&self.rows, idx);
                 }
                 if let Some(elem_hints) = hints
                     .array_zip_by_name
@@ -1105,11 +1111,15 @@ impl QueryResult {
                     }
                     return clickhouse_column_type_unqualified_fallback(col_name);
                 }
-                if hints.table_hint.as_deref().is_some_and(is_known_builtin_table)
+                if !is_unresolved_dotted_path_name(col_name)
+                    && hints.table_hint.as_deref().is_some_and(is_known_builtin_table)
                     && let Some(builtin_ty) =
                         known_builtin_column_type(hints.table_hint.as_deref(), col_name)
                 {
                     return builtin_ty;
+                }
+                if is_unresolved_dotted_path_name(col_name) {
+                    return infer_path_sample_ch_type_from_rows(&self.rows, idx);
                 }
                 if let Some(sample_ty) = infer_sample_ch_type_from_rows(&self.rows, idx) {
                     return sample_ty;
@@ -1744,6 +1754,36 @@ fn infer_tuple_sample_type(
         fields.push(field_ty);
     }
     format!("Tuple({})", fields.join(", "))
+}
+
+fn infer_path_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> String {
+    let has_null = rows
+        .iter()
+        .any(|r| matches!(r.get(idx), None | Some(JsonValue::Null)));
+    if let Some(sample_ty) = infer_sample_ch_type_from_rows(rows, idx) {
+        if has_null
+            && !sample_ty.starts_with("Nullable(")
+            && !sample_ty.starts_with("Array(")
+            && !sample_ty.starts_with("Map(")
+            && !sample_ty.starts_with("Tuple(")
+            && sample_ty != "JSON"
+            && sample_ty != "Dynamic"
+            && !sample_ty.starts_with("Variant(")
+        {
+            format!("Nullable({sample_ty})")
+        } else {
+            sample_ty
+        }
+    } else {
+        "Nullable(String)".into()
+    }
+}
+
+fn is_unresolved_dotted_path_name(col_name: &str) -> bool {
+    let Some((prefix, _)) = col_name.split_once('.') else {
+        return false;
+    };
+    !is_known_builtin_table(&prefix.to_ascii_lowercase())
 }
 
 fn infer_sample_ch_type_from_rows(rows: &[Vec<JsonValue>], idx: usize) -> Option<String> {
@@ -3453,6 +3493,10 @@ struct SqlColumnTypeHints {
     tuple_by_name: HashMap<String, Vec<Option<String>>>,
     /// Lowercase names of projections produced by non-column expressions.
     computed_cols: HashSet<String>,
+    /// Positional indices whose projection is an unresolved dotted JSON/attribute path.
+    path_positional: HashSet<usize>,
+    /// Lowercase output names whose projection is an unresolved dotted JSON/attribute path.
+    path_cols: HashSet<String>,
     has_wildcard: bool,
     /// First positional index affected by a wildcard whose full column list could not
     /// be resolved in order (for example a physical table without a complete schema,
@@ -3985,6 +4029,7 @@ fn extract_select_column_type_hints(
     // and track per-relation qualified maps so `b.col` never inherits `a.col`'s type when both
     // tables declare a column with the same bare name.
     let mut qual_maps: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut qual_builtin_tables: HashMap<String, String> = HashMap::new();
     let mut register_qual_map = |qual_name: &str, m: &HashMap<String, String>| {
         let qlow = qual_name.to_ascii_lowercase();
         let entry = qual_maps.entry(qlow).or_default();
@@ -3993,8 +4038,15 @@ fn extract_select_column_type_hints(
             entry.entry(k.to_ascii_lowercase()).or_insert_with(|| v.clone());
         }
     };
+    let from_builtin = table_hint
+        .as_deref()
+        .filter(|t| is_known_builtin_table(t))
+        .map(str::to_ascii_lowercase);
     if let Some(ref alias) = sel.from_alias {
         register_qual_map(alias, &source.map);
+        if let Some(ref bt) = from_builtin {
+            qual_builtin_tables.insert(alias.to_ascii_lowercase(), bt.clone());
+        }
     }
     // When a CTE has the same name, `name.col` belongs to the CTE if it is joined below.
     // Otherwise it still finds this table's columns, which are searched first.
@@ -4002,8 +4054,14 @@ fn extract_select_column_type_hints(
         && !visible_ctes.contains_key(&th.to_ascii_lowercase())
     {
         register_qual_map(th, &source.map);
+        if let Some(ref bt) = from_builtin {
+            qual_builtin_tables.insert(th.to_ascii_lowercase(), bt.clone());
+        }
         if let Some((_, bare_th)) = th.rsplit_once('.') {
             register_qual_map(bare_th, &source.map);
+            if let Some(ref bt) = from_builtin {
+                qual_builtin_tables.insert(bare_th.to_ascii_lowercase(), bt.clone());
+            }
         }
     }
     let mut join_map: HashMap<String, String> = HashMap::new();
@@ -4055,14 +4113,24 @@ fn extract_select_column_type_hints(
             } else {
                 let jschema = lookup_table_schema_columns(db, schema_override, &jtbl, depth + 1, walk)
                     .renamed(&j.column_aliases);
+                let j_builtin = is_known_builtin_table(&jtbl).then(|| jtbl.to_ascii_lowercase());
                 if let Some(ref alias) = j.alias {
                     register_qual_map(alias, &jschema.map);
+                    if let Some(ref bt) = j_builtin {
+                        qual_builtin_tables.insert(alias.to_ascii_lowercase(), bt.clone());
+                    }
                 }
                 // Under an alias, the table's own name can only mean a CTE that has the same name.
                 if j.alias.is_none() || !visible_ctes.contains_key(&jlow) {
                     register_qual_map(&jtbl, &jschema.map);
+                    if let Some(ref bt) = j_builtin {
+                        qual_builtin_tables.insert(jtbl.to_ascii_lowercase(), bt.clone());
+                    }
                     if let Some((_, bare_jtbl)) = jtbl.rsplit_once('.') {
                         register_qual_map(bare_jtbl, &jschema.map);
+                        if let Some(ref bt) = j_builtin {
+                            qual_builtin_tables.insert(bare_jtbl.to_ascii_lowercase(), bt.clone());
+                        }
                     }
                 }
                 for (k, v) in jschema.map {
@@ -4070,6 +4138,17 @@ fn extract_select_column_type_hints(
                 }
             }
         }
+    }
+    // A CTE read without an alias answers to its own name, unless a joined relation has that name.
+    if table_hint.is_none()
+        && sel.from_alias.is_none()
+        && let Some(name) = resolve_physical_table_name(sel.from_raw_name.as_deref(), &sel.from)
+        && referenced_cte_hints(sel.from_raw_name.as_deref(), &name, &visible_ctes).is_some()
+    {
+        qual_maps.entry(name.to_ascii_lowercase()).or_insert_with(|| {
+            let lower = |(k, v): (&String, &String)| (k.to_ascii_lowercase(), v.clone());
+            source.map.iter().map(lower).chain(source.map.clone()).collect()
+        });
     }
 
     let source_ordered = &mut source.ordered;
@@ -4205,27 +4284,90 @@ fn extract_select_column_type_hints(
         }
     }
 
-    let source_col_ty = |c: &str| -> Option<String> {
+    let is_dotted_json_or_attr_path = |c: &str| -> bool {
+        if !c.contains('.') {
+            return false;
+        }
+        let c_low = c.to_ascii_lowercase();
+        if source_map.contains_key(c)
+            || source_map.contains_key(&c_low)
+            || join_map.contains_key(c)
+            || join_map.contains_key(&c_low)
+        {
+            return false;
+        }
+        if let Some((head, rest)) = c.split_once('.') {
+            let hlow = head.to_ascii_lowercase();
+            if qual_maps.contains_key(&hlow) || qual_builtin_tables.contains_key(&hlow) {
+                return rest.contains('.')
+                    && !qual_maps
+                        .get(&hlow)
+                        .is_some_and(|m| m.contains_key(rest) || m.contains_key(&rest.to_ascii_lowercase()));
+            }
+        }
         if let Some((qual, bare)) = c.rsplit_once('.') {
             let qlow = qual.to_ascii_lowercase();
-            let low = bare.to_ascii_lowercase();
-            if let Some(rel_map) = qual_maps.get(&qlow) {
-                return rel_map.get(bare).or_else(|| rel_map.get(&low)).cloned();
-            }
-            if is_known_builtin_table(&qlow) {
-                return known_builtin_column_type(Some(&qlow), bare);
+            if !bare.contains('.')
+                && (qual_maps.contains_key(&qlow)
+                    || qual_builtin_tables.contains_key(&qlow)
+                    || is_known_builtin_table(&qlow))
+            {
+                return false;
             }
         }
-        let bare = c.rsplit('.').next().unwrap_or(c);
-        let low = bare.to_ascii_lowercase();
-        if let Some(ty) = source_map.get(bare).or_else(|| source_map.get(&low)) {
+        true
+    };
+
+    let source_col_ty = |c: &str| -> Option<String> {
+        let c_low = c.to_ascii_lowercase();
+        if let Some(ty) = source_map.get(c).or_else(|| source_map.get(&c_low)) {
             return Some(ty.clone());
         }
-        if let Some(ty) = join_map.get(bare).or_else(|| join_map.get(&low)) {
+        if let Some(ty) = join_map.get(c).or_else(|| join_map.get(&c_low)) {
             return Some(ty.clone());
+        }
+        if c.contains('.') {
+            if let Some((head, rest)) = c.split_once('.') {
+                let hlow = head.to_ascii_lowercase();
+                let rlow = rest.to_ascii_lowercase();
+                if let Some(rel_map) = qual_maps.get(&hlow) {
+                    if let Some(ty) = rel_map.get(rest).or_else(|| rel_map.get(&rlow)) {
+                        return Some(ty.clone());
+                    }
+                    if !rest.contains('.')
+                        && let Some(bt) = qual_builtin_tables.get(&hlow)
+                    {
+                        return known_builtin_column_type(Some(bt), rest);
+                    }
+                    if rest.contains('.') {
+                        return None;
+                    }
+                } else if !rest.contains('.')
+                    && let Some(bt) = qual_builtin_tables.get(&hlow)
+                {
+                    return known_builtin_column_type(Some(bt), rest);
+                }
+            }
+            if let Some((qual, bare)) = c.rsplit_once('.') {
+                let qlow = qual.to_ascii_lowercase();
+                let low = bare.to_ascii_lowercase();
+                if let Some(rel_map) = qual_maps.get(&qlow) {
+                    if let Some(ty) = rel_map.get(bare).or_else(|| rel_map.get(&low)) {
+                        return Some(ty.clone());
+                    }
+                    if let Some(bt) = qual_builtin_tables.get(&qlow) {
+                        return known_builtin_column_type(Some(bt), bare);
+                    }
+                    return None;
+                }
+                if is_known_builtin_table(&qlow) {
+                    return known_builtin_column_type(Some(&qlow), bare);
+                }
+            }
+            return None;
         }
         if table_hint.as_deref().is_some_and(is_known_builtin_table) {
-            return known_builtin_column_type(table_hint.as_deref(), bare);
+            return known_builtin_column_type(table_hint.as_deref(), c);
         }
         None
     };
@@ -4371,6 +4513,13 @@ fn extract_select_column_type_hints(
                     out.array_zip_by_name.insert(low, elem_hints);
                 }
                 let pos_idx = out.positional.len();
+                if inferred.is_none()
+                    && (matches!(expr, Expr::JsonExtract { .. })
+                        || matches!(expr, Expr::Column(c) if is_dotted_json_or_attr_path(c)))
+                {
+                    out.path_positional.insert(pos_idx);
+                    out.path_cols.insert(out_name.to_ascii_lowercase());
+                }
                 if matches!(expr, Expr::Literal(Literal::Null)) {
                     out.null_lit_positional.insert(pos_idx);
                 }
