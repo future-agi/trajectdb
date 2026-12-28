@@ -2024,21 +2024,44 @@ fn rls_policy_on_added_default_column_preserves_isolation() {
             JsonValue::Int(0),
             "{stage}: proj_scoped WHERE environment IS NULL must be 0"
         );
+        // Role 1 (`env_scoped`) value aggregations on `environment` also stay unchanged:
+        // only the 2 explicit `prod` spans are visible.
+        let env_grp = db
+            .query_as_role(
+                "SELECT environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
+                Some("env_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            env_grp.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(2)]],
+            "{stage}: env_scoped GROUP BY environment must see only explicit prod spans"
+        );
+        let env_cd = db
+            .query_as_role(
+                "SELECT min(environment), count(DISTINCT environment) FROM spans",
+                Some("env_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            env_cd.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+            "{stage}: env_scoped min + count(DISTINCT) must see only explicit prod"
+        );
+
         let grp_all = db
             .query_as_role(
-                "SELECT environment, count() FROM spans GROUP BY environment",
+                "SELECT environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
                 Some("proj_scoped"),
             )
             .unwrap();
-        let total_all: i64 = grp_all
-            .rows
-            .iter()
-            .map(|r| r[1].as_i64().unwrap())
-            .sum();
         assert_eq!(
-            total_all, 3,
-            "{stage}: proj_scoped GROUP BY environment must count only acme's 3 spans: {:?}",
-            grp_all.rows
+            grp_all.rows,
+            vec![
+                vec![JsonValue::String("dev".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("prod".into()), JsonValue::Int(2)],
+            ],
+            "{stage}: proj_scoped GROUP BY environment must resolve DEFAULT for acme only (no beta, no NULL)"
         );
         let grp_prod = db
             .query_as_role(
@@ -2046,19 +2069,227 @@ fn rls_policy_on_added_default_column_preserves_isolation() {
                 Some("proj_scoped"),
             )
             .unwrap();
-        let total_prod: i64 = grp_prod
-            .rows
-            .iter()
-            .map(|r| r[1].as_i64().unwrap())
-            .sum();
         assert_eq!(
-            total_prod, 2,
-            "{stage}: proj_scoped WHERE environment = 'prod' GROUP BY environment must count only acme's 2 spans: {:?}",
-            grp_prod.rows
+            grp_prod.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped WHERE environment = 'prod' GROUP BY environment must return acme's 2 prod spans"
+        );
+        let proj_mc = db
+            .query_as_role(
+                "SELECT min(environment), count(DISTINCT environment) FROM spans",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_mc.rows,
+            vec![vec![JsonValue::String("dev".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped min + count(DISTINCT) on environment"
         );
     };
 
     check(&db, "memtable", false);
     db.flush().unwrap();
     check(&db, "after flush", true);
+}
+
+#[test]
+fn rls_policy_on_org_id_and_parent_id_added_columns_preserves_isolation() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let dir = Temp::new("added-org-parent-rls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("ALTER TABLE spans ADD COLUMN organization_id String DEFAULT 'org_def'")
+        .unwrap();
+    db.query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT 'par_def'")
+        .unwrap();
+
+    // Role 1: active RLS policy directly on `organization_id = 'org_other'`.
+    db.query("CREATE ROLE org_other_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO org_other_scoped").unwrap();
+    db.query("CREATE POLICY pol_org_other ON spans FOR org_other_scoped USING (organization_id = 'org_other')")
+        .unwrap();
+
+    // Role 2: active RLS policy directly on `parent_id = 'par_other'`.
+    db.query("CREATE ROLE par_other_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO par_other_scoped").unwrap();
+    db.query("CREATE POLICY pol_par_other ON spans FOR par_other_scoped USING (parent_id = 'par_other')")
+        .unwrap();
+
+    // Role 3: active RLS policy matching the column DEFAULT (`organization_id = 'org_def'`).
+    // Because `organization_id` is excluded from `AddedDefaults` for this role, level 3 sees the
+    // exact same rows as level 2 (no role ever sees more).
+    db.query("CREATE ROLE org_def_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO org_def_scoped").unwrap();
+    db.query("CREATE POLICY pol_org_def ON spans FOR org_def_scoped USING (organization_id = 'org_def')")
+        .unwrap();
+
+    // Role 4: active RLS policy matching the column DEFAULT (`parent_id = 'par_def'`).
+    db.query("CREATE ROLE par_def_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO par_def_scoped").unwrap();
+    db.query("CREATE POLICY pol_par_def ON spans FOR par_def_scoped USING (parent_id = 'par_def')")
+        .unwrap();
+
+    // Role 5: active RLS policy on `project_id = 'acme'` (fast-path compatible).
+    db.query("CREATE ROLE proj_scoped").unwrap();
+    db.query("GRANT SELECT ON spans TO proj_scoped").unwrap();
+    db.query("CREATE POLICY pol_proj ON spans FOR proj_scoped USING (project_id = 'acme')")
+        .unwrap();
+
+    let mk = |n: u8, project: &str, org: Option<&str>, par: Option<&str>| {
+        let mut s = span(n, Some(JsonValue::String(project.into())));
+        s.output_text = format!("out-{n}");
+        if let Some(o) = org {
+            s.attributes
+                .insert("organization_id".into(), JsonValue::String(o.into()));
+        }
+        if let Some(p) = par {
+            s.attributes
+                .insert("parent_id".into(), JsonValue::String(p.into()));
+        }
+        s
+    };
+    db.ingest_spans(vec![
+        mk(1, "acme", None, None),
+        mk(2, "acme", Some("org_def"), Some("par_def")),
+        mk(3, "acme", Some("org_other"), Some("par_other")),
+        mk(4, "beta", None, None),
+        mk(5, "beta", Some("org_def"), Some("par_def")),
+    ])
+    .unwrap();
+
+    let check = |db: &TrajectDb, stage: &str| {
+        // Positive control: unscoped superuser sees missing + explicit (4 spans) for both columns.
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE organization_id = 'org_def'", None),
+            JsonValue::Int(4),
+            "{stage}: unscoped organization_id = org_def"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE parent_id = 'par_def'", None),
+            JsonValue::Int(4),
+            "{stage}: unscoped parent_id = par_def"
+        );
+
+        // Roles 1 & 2: scoped to explicit non-default values see ONLY their 1 span, never missing/defaulted spans.
+        assert_eq!(
+            count(db, "SELECT count() FROM spans", Some("org_other_scoped")),
+            JsonValue::Int(1),
+            "{stage}: org_other_scoped count()"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE organization_id = 'org_def'", Some("org_other_scoped")),
+            JsonValue::Int(0),
+            "{stage}: org_other_scoped cannot see defaulted org_def spans"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans", Some("par_other_scoped")),
+            JsonValue::Int(1),
+            "{stage}: par_other_scoped count()"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE parent_id = 'par_def'", Some("par_other_scoped")),
+            JsonValue::Int(0),
+            "{stage}: par_other_scoped cannot see defaulted par_def spans"
+        );
+
+        // Roles 3 & 4: policy-named `organization_id` / `parent_id` stay excluded from
+        // `AddedDefaults`, so every query returns the exact same rows as level 2 (no role sees more).
+        for (role, sql) in [
+            ("org_def_scoped", "SELECT count() FROM spans"),
+            ("org_def_scoped", "SELECT count() FROM spans WHERE organization_id = 'org_def'"),
+            ("org_def_scoped", "SELECT organization_id, count() FROM spans GROUP BY organization_id ORDER BY organization_id ASC"),
+            ("par_def_scoped", "SELECT count() FROM spans"),
+            ("par_def_scoped", "SELECT count() FROM spans WHERE parent_id = 'par_def'"),
+            ("par_def_scoped", "SELECT parent_id, count() FROM spans GROUP BY parent_id ORDER BY parent_id ASC"),
+        ] {
+            let cur = db.query_as_role(sql, Some(role)).unwrap().rows;
+            let lvl2 = {
+                let _lvl = ApplyLevelScope::enter(2);
+                db.query_as_role(sql, Some(role)).unwrap().rows
+            };
+            assert_eq!(
+                cur, lvl2,
+                "{stage}: role {role} must match pre-change level-2 rows for `{sql}`"
+            );
+        }
+
+        // Role 5 (`proj_scoped`): policy names `project_id = 'acme'`; fast-path filtering &
+        // grouping on `organization_id` and `parent_id` resolve DEFAULT for `acme`'s 3 spans only.
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE organization_id = 'org_def'", Some("proj_scoped")),
+            JsonValue::Int(2),
+            "{stage}: proj_scoped organization_id = org_def"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE parent_id = 'par_def'", Some("proj_scoped")),
+            JsonValue::Int(2),
+            "{stage}: proj_scoped parent_id = par_def"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE organization_id IS NULL", Some("proj_scoped")),
+            JsonValue::Int(0),
+            "{stage}: proj_scoped organization_id IS NULL"
+        );
+        assert_eq!(
+            count(db, "SELECT count() FROM spans WHERE parent_id IS NULL", Some("proj_scoped")),
+            JsonValue::Int(0),
+            "{stage}: proj_scoped parent_id IS NULL"
+        );
+        let proj_org_grp = db
+            .query_as_role(
+                "SELECT organization_id, count() FROM spans GROUP BY organization_id ORDER BY organization_id ASC",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_org_grp.rows,
+            vec![
+                vec![JsonValue::String("org_def".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("org_other".into()), JsonValue::Int(1)],
+            ],
+            "{stage}: proj_scoped GROUP BY organization_id"
+        );
+        let proj_par_grp = db
+            .query_as_role(
+                "SELECT parent_id, count() FROM spans GROUP BY parent_id ORDER BY parent_id ASC",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_par_grp.rows,
+            vec![
+                vec![JsonValue::String("par_def".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("par_other".into()), JsonValue::Int(1)],
+            ],
+            "{stage}: proj_scoped GROUP BY parent_id"
+        );
+        let proj_org_mc = db
+            .query_as_role(
+                "SELECT min(organization_id), count(DISTINCT organization_id) FROM spans",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_org_mc.rows,
+            vec![vec![JsonValue::String("org_def".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped min + count(DISTINCT) organization_id"
+        );
+        let proj_par_mc = db
+            .query_as_role(
+                "SELECT min(parent_id), count(DISTINCT parent_id) FROM spans",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_par_mc.rows,
+            vec![vec![JsonValue::String("par_def".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped min + count(DISTINCT) parent_id"
+        );
+    };
+
+    check(&db, "memtable");
+    db.flush().unwrap();
+    check(&db, "after flush");
 }

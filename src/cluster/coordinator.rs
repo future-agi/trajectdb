@@ -58140,6 +58140,15 @@ mod lww_scope_tests {
         // 3b. Older copy's `model` and `input_tokens` stay on all 3 shard-0 replicas AND dual
         //     target shard 1 after a partial omitted-start update via both REST and ClickHouse
         //     JSONEachRow.
+        let wait_named = |sid: SpanId, want: &str| {
+            wait_until(&format!("'{want}' on all 4 servers"), || {
+                s0_dbs.iter().chain(std::iter::once(&s1_db)).all(|db| {
+                    db.get_trace_spans(&tid).is_ok_and(|rows| {
+                        rows.iter().any(|s| s.span_id == sid && s.name == want)
+                    })
+                })
+            });
+        };
         let rest_part_sid = SpanId::new_random();
         let ch_part_sid = SpanId::new_random();
         let seed_rest = format!(
@@ -58156,6 +58165,7 @@ mod lww_scope_tests {
         );
         let ur = route_span_write(st, &mk_rest(&upd_rest), &fwd_hdrs);
         assert_eq!(ur.status, 201, "partial REST update: {}", String::from_utf8_lossy(&ur.body));
+        wait_named(rest_part_sid, "new rest name");
         let _ = assert_all_replicas_and_dual_match("REST partial preserve", rest_part_sid);
 
         let seed_ch = format!(
@@ -58172,22 +58182,13 @@ mod lww_scope_tests {
         );
         let uc = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &upd_ch, &fwd_hdrs);
         assert_eq!(uc.status, 200, "partial CH update: {}", String::from_utf8_lossy(&uc.body));
+        wait_named(ch_part_sid, "new ch name");
         let _ = assert_all_replicas_and_dual_match("CH partial preserve", ch_part_sid);
 
         for (label, sid, want_name) in [
             ("REST partial preserve", rest_part_sid, "new rest name"),
             ("CH partial preserve", ch_part_sid, "new ch name"),
         ] {
-            wait_until(&format!("{label} merged on all 4 servers"), || {
-                s0_dbs
-                    .iter()
-                    .chain(std::iter::once(&s1_db))
-                    .all(|db| {
-                        db.get_trace_spans(&tid).is_ok_and(|rows| {
-                            rows.iter().any(|s| s.span_id == sid && s.name == want_name)
-                        })
-                    })
-            });
             for (srv_idx, db) in s0_dbs.iter().chain(std::iter::once(&s1_db)).enumerate() {
                 let sp = db
                     .get_trace_spans(&tid)

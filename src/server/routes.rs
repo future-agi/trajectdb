@@ -6372,9 +6372,7 @@ fn handle_otlp_traces(
 pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     use crate::error::DbError;
     match &e {
-        DbError::InvalidArgument(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
-        {
+        DbError::InvalidArgument(msg) if crate::error::is_rights_refusal_text(msg) => {
             HttpResponse::error_json(403, &e.to_string())
         }
         DbError::InvalidArgument(_)
@@ -7018,7 +7016,9 @@ fn is_lossy_native_span_field(name_low: &str) -> bool {
 }
 
 /// `true` when a native-named extension column may be skipped on ingest because the core `Span`
-/// field already round-trips its value (no rename, no clear, not a lossy core mapping).
+/// field already round-trips its value (no rename, no clear, not a lossy core mapping, and not an
+/// added `parent_id` column at `LEVEL_SPAN_SELECT_ADDED_COLUMNS`, which reads from the extension
+/// attribute rather than `parent_span_id`).
 fn skip_native_span_extension(
     ext: &crate::engine::BuiltinColumnExtension,
     name_low: &str,
@@ -7027,6 +7027,10 @@ fn skip_native_span_extension(
         && ext.attr_key.eq_ignore_ascii_case(&ext.name)
         && is_native_span_field_or_alias(name_low)
         && !is_lossy_native_span_field(name_low)
+        && !(name_low == "parent_id"
+            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+            ))
 }
 
 fn apply_span_builtin_extensions(db: &TrajectDb, raw_json: &JsonValue, sp: &mut Span) {
@@ -7660,9 +7664,12 @@ fn body_may_name_branch(body: &[u8]) -> bool {
 /// [`otlp_ingest_err_to_http_resp`]:
 /// - `PermissionDenied` becomes `PermissionDenied(err.to_string())` so `/propose` preserves the
 ///   `"Permission denied: ..."` prefix emitted by the handler.
-/// - `InvalidArgument` whose lower-case message contains `"permission denied"` also becomes
-///   `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403 classification
-///   (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - `InvalidArgument` whose message satisfies [`crate::error::is_rights_refusal_text`] also
+///   becomes `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403
+///   classification (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - Any other `InvalidArgument` whose message contains `"permission denied"`
+///   (case-insensitively) becomes `InvalidArgument(err.to_string())`, keeping the entry out of the
+///   Raft log ahead of v1.13.2 followers while preserving single-server 400 status and body parity.
 /// - Any other `InvalidArgument` returns `Ok(pass_through)` so normal handler validation answers
 ///   400.
 /// - `NotFound` and all other errors are returned unchanged.
@@ -7675,8 +7682,13 @@ fn map_precheck_db_err(
             Err(crate::error::DbError::PermissionDenied(err.to_string()))
         }
         crate::error::DbError::InvalidArgument(msg) => {
-            if msg.to_ascii_lowercase().contains("permission denied") {
+            if crate::error::is_rights_refusal_text(msg) {
                 Err(crate::error::DbError::PermissionDenied(err.to_string()))
+            } else if msg.to_ascii_lowercase().contains("permission denied") {
+                // Keep requests whose validation error echoes "permission denied" out of the
+                // replicated log so v1.13.2 followers do not classify them as HTTP 403 without an
+                // error class and stop applying.
+                Err(crate::error::DbError::InvalidArgument(err.to_string()))
             } else {
                 Ok(pass_through)
             }
@@ -7780,6 +7792,9 @@ fn pre_check_branch_spans_ingest(
         Err(e) => return map_precheck_db_err(e, true),
     };
     if !spans.is_empty() {
+        if let Err(e) = db.enforce_geo_residency_for_spans(&spans) {
+            return map_precheck_db_err(e, true);
+        }
         let t = db.resolve_existing_branch_tenant(&br, &scope);
         if let Err(e) = db.branches.check_branch_exists(&br, &t) {
             return map_precheck_db_err(e, true);
@@ -7856,6 +7871,9 @@ fn pre_check_otlp_branch_ingest(
         Err(e) => return map_precheck_db_err(e, true),
     };
     if !spans.is_empty() {
+        if let Err(e) = db.enforce_geo_residency_for_spans(&spans) {
+            return map_precheck_db_err(e, true);
+        }
         let eff_tenant = db.resolve_existing_branch_tenant(&br, &scope);
         if let Err(e) = db.branches.check_branch_exists(&br, &eff_tenant) {
             return map_precheck_db_err(e, true);
@@ -10153,7 +10171,7 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
             (500, "node_local")
         }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(msg) =>
         {
             (403, "permission_denied")
         }
@@ -11588,8 +11606,8 @@ fn clickhouse_write_db_error(
 }
 
 /// `map_db_error_to_clickhouse_http` response for a failed write leg.
-/// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
-///   client error body that echoes caller text.
+/// - A 400 or non-rights 403 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply
+///   never scans a client error body that echoes caller text.
 /// - A 5xx carries a class only for node-local variants and fixed capacity limits
 ///   (`limit_reached`). A 5xx for any other variant (for example a `Json` error) stays unclassed,
 ///   so apply still halts on it.
@@ -11606,7 +11624,7 @@ fn clickhouse_mapped_db_error(
     let classed = if status >= 500 {
         is_node_local_error_class(cls) || cls == "limit_reached"
     } else {
-        status == 400 && cls != "permission_denied"
+        matches!(status, 400 | 403) && cls != "permission_denied"
     };
     if classed {
         resp.with_header("X-TrajectDB-Error-Class", cls)
@@ -11674,6 +11692,9 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
             (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
         }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg) => {
+            if crate::error::is_rights_refusal_text(msg) {
+                return (403, CH_ERR_ACCESS_DENIED);
+            }
             let low = msg.to_ascii_lowercase();
             if low.contains("unknown database")
                 || (low.contains("database") && low.contains("not found"))
@@ -11686,11 +11707,6 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
                 (404, CH_ERR_UNKNOWN_TABLE)
             } else if low.contains("syntax") || low.contains("unexpected token") {
                 (400, CH_ERR_SYNTAX_ERROR)
-            } else if low.contains("denied")
-                || low.contains("forbidden")
-                || low.contains("permission")
-            {
-                (403, CH_ERR_ACCESS_DENIED)
             } else if low.contains("different array size")
                 || low.contains("sizes_of_arrays_dont_match")
             {
@@ -12772,7 +12788,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             )));
         }
         db.check_span_write_rbac(principal.resolved_role.as_deref())?;
-        let span_exts = db.builtin_table_extensions("spans");
+        let mut span_exts = db.builtin_table_extensions("spans");
+        span_exts.retain(|e| {
+            e.is_cleared()
+                || !e.attr_key.eq_ignore_ascii_case(&e.name)
+                || !e.name.eq_ignore_ascii_case("parent_id")
+        });
         let mut spans = Vec::with_capacity(arr.len());
         for item in arr {
             let norm = normalize_edge_sync_span_json(item);
@@ -12814,7 +12835,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         let body_str = std::str::from_utf8(body_bytes)
             .map_err(|e| DbError::InvalidArgument(format!("invalid utf8 body: {e}")))?;
         let mut val = json::parse(body_str)?;
-        let span_exts = db.builtin_table_extensions("spans");
+        let mut span_exts = db.builtin_table_extensions("spans");
+        span_exts.retain(|e| {
+            e.is_cleared()
+                || !e.attr_key.eq_ignore_ascii_case(&e.name)
+                || !e.name.eq_ignore_ascii_case("parent_id")
+        });
         let mut spans = Vec::new();
         if let JsonValue::Array(ref mut arr) = val {
             spans.reserve(arr.len());
@@ -12883,7 +12909,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
     )
     .map_err(DbError::PermissionDenied)?;
 
-    let span_exts = db.builtin_table_extensions("spans");
+    let mut span_exts = db.builtin_table_extensions("spans");
+    span_exts.retain(|e| {
+        e.is_cleared()
+            || !e.attr_key.eq_ignore_ascii_case(&e.name)
+            || !e.name.eq_ignore_ascii_case("parent_id")
+    });
     let mut spans = Vec::new();
     match parsed_insert.format {
         ClickHouseHttpInsertFormat::Native => {
@@ -14177,6 +14208,76 @@ fn clickhouse_http_effective_sql(db: &TrajectDb, req: &HttpRequest) -> Option<St
     }
     let ch_params = extract_clickhouse_query_params(&req.query);
     substitute_clickhouse_params(&effective, &ch_params).ok()
+}
+
+/// Exact role namespace that replicated HTTP apply uses for prepared statements (`PREPARE`,
+/// `EXECUTE`, `DEALLOCATE`), matching `handle_query_impl`, `handle_clickhouse_http`,
+/// `handle_mcp_rpc`, and the migration handlers:
+/// - ClickHouse `POST /` (`""`) always executes through `execute_sql_with_database_*`, which maps
+///   superusers to `None`.
+/// - `POST /api/v1/query` maps superusers to `None` whenever a non-default option selects
+///   `execute_sql_with_database_*` (read-only request or narrowed token, non-main branch,
+///   ClickHouse SQL dialect header, rebalance-exclude header, or explicit non-default database),
+///   and uses `principal.resolved_role.as_deref()` directly on the plain default path.
+/// - `POST /mcp` maps superusers to `None` only when `db.token_narrows_role(principal)` is set,
+///   and uses `principal.resolved_role.as_deref()` directly otherwise.
+/// - Migration and other SQL routes pass `principal.resolved_role.as_deref()` directly.
+pub(crate) fn http_write_prepared_stmt_role<'a>(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &'a AuthenticatedPrincipal,
+) -> Option<&'a str> {
+    let query_role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    let raw_role = principal.resolved_role.as_deref();
+    match req.path.trim_end_matches('/') {
+        "" => query_role,
+        "/api/v1/query" => {
+            let clickhouse_dialect = req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                    && v.trim().eq_ignore_ascii_case("clickhouse")
+            });
+            let scoped_db_some = resolve_clickhouse_http_database(req).is_ok_and(
+                |(active_db, has_explicit_db)| {
+                    has_explicit_db && !active_db.eq_ignore_ascii_case("default")
+                },
+            );
+            let parsed_json_opt = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| json::parse(s).ok());
+            let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
+            let eff_branch_some = branch_opt
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|b| !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH);
+            let exclude_migrated_some = req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-exclude-migrated-to")
+                    && crate::query::executor::RebalanceExcludeFilter::parse_header(v).is_some()
+            });
+            let read_only = request_is_read_only(req) || db.token_narrows_role(principal);
+            if read_only
+                || eff_branch_some
+                || clickhouse_dialect
+                || exclude_migrated_some
+                || scoped_db_some
+            {
+                query_role
+            } else {
+                raw_role
+            }
+        }
+        "/mcp" => {
+            if db.token_narrows_role(principal) {
+                query_role
+            } else {
+                raw_role
+            }
+        }
+        _ => raw_role,
+    }
 }
 
 /// Extract ordered branch operations (`CREATE BRANCH`, `DROP BRANCH`, `MERGE BRANCH`, including
@@ -19744,7 +19845,7 @@ fn autocomplete_column_values_via_sql(
 ) -> crate::error::Result<Vec<String>> {
     let map_perm_err = |e: crate::error::DbError| match e {
         crate::error::DbError::InvalidArgument(msg) | crate::error::DbError::QueryExec(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(&msg) =>
         {
             crate::error::DbError::PermissionDenied(msg)
         }
@@ -23120,7 +23221,7 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     );
     let status = match &e {
         crate::error::DbError::InvalidArgument(msg)
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if crate::error::is_rights_refusal_text(msg) =>
         {
             403
         }
@@ -31141,9 +31242,9 @@ fn parse_threshold_op_str(s: &str) -> crate::error::Result<crate::edge_flight_re
         "<=" | "le" | "lte" => Ok(ThresholdOp::Le),
         "=" | "==" | "eq" => Ok(ThresholdOp::Eq),
         "!=" | "<>" | "ne" | "neq" => Ok(ThresholdOp::Ne),
-        _ => Err(crate::error::DbError::InvalidArgument(
-            "unsupported trigger threshold operator".into(),
-        )),
+        other => Err(crate::error::DbError::InvalidArgument(format!(
+            "unsupported trigger threshold operator '{other}'"
+        ))),
     }
 }
 
@@ -31255,9 +31356,9 @@ fn parse_trigger_condition_json(
             }
             Ok(TriggerCondition::CompoundOr(children))
         }
-        _ => Err(crate::error::DbError::InvalidArgument(
-            "unsupported trigger condition type".into(),
-        )),
+        other => Err(crate::error::DbError::InvalidArgument(format!(
+            "unsupported trigger condition type '{other}'"
+        ))),
     }
 }
 
@@ -40687,6 +40788,321 @@ mod route_fence_http_tests {
         assert!(
             body_admin.contains("read-only"),
             "expected read-only error for admin, got {body_admin}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_native_span_extension_parent_id_apply_level_and_two_store_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::ids::{SpanId, TraceId};
+
+        let open_store = |label: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_skip_parent_id_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+                .unwrap();
+            (dir, db)
+        };
+
+        let (dir_a, db_a) = open_store("a");
+        let (dir_b, db_b) = open_store("b");
+
+        // Direct unit check on `skip_native_span_extension` across apply levels.
+        let ext = db_a
+            .builtin_table_extensions("spans")
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case("parent_id"))
+            .expect("parent_id extension");
+        assert!(
+            !skip_native_span_extension(&ext, "parent_id"),
+            "direct write outside apply scope must store parent_id attribute"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 401, || {
+            let _lvl = ApplyLevelScope::enter(2);
+            assert!(
+                skip_native_span_extension(&ext, "parent_id"),
+                "level 2 must skip parent_id attribute to match v1.13.2"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 402, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+            assert!(
+                !skip_native_span_extension(&ext, "parent_id"),
+                "level 3 must store parent_id attribute"
+            );
+        });
+
+        let trace_hex = TraceId([0x61; 16]).to_hex();
+        let parent_hex = "0000000000000001";
+        let post_json = |db: &TrajectDb, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            let resp = handle_request(
+                db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    headers,
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert!(
+                resp.status == 200 || resp.status == 201,
+                "POST /api/v1/spans failed: {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        };
+        let post_json_each_row = |db: &TrajectDb, line: &str| {
+            let body = format!("INSERT INTO spans FORMAT JSONEachRow\n{line}\n");
+            let resp = handle_request(
+                db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.into_bytes(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "JSONEachRow failed: {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        };
+
+        let root_json = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"{parent_hex}","name":"root","start_ns":1700000000000000000}}]"#
+        );
+        let l2_json_span = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"0000000000000002","parent_id":"{parent_hex}","name":"l2_json","start_ns":1700000001000000000}}]"#
+        );
+        let l2_jer_span = format!(
+            r#"{{"trace_id":"{trace_hex}","span_id":"0000000000000003","parent_id":"{parent_hex}","name":"l2_jer","start_ns":1700000002000000000}}"#
+        );
+        let l3_json_span = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"0000000000000004","parent_id":"{parent_hex}","name":"l3_json","start_ns":1700000003000000000}}]"#
+        );
+        let l3_jer_span = format!(
+            r#"{{"trace_id":"{trace_hex}","span_id":"0000000000000005","parent_id":"{parent_hex}","name":"l3_jer","start_ns":1700000004000000000}}"#
+        );
+
+        for db in [&db_a, &db_b] {
+            post_json(db, &root_json);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 410, || {
+                let _lvl = ApplyLevelScope::enter(2);
+                post_json(db, &l2_json_span);
+                post_json_each_row(db, &l2_jer_span);
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 411, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                post_json(db, &l3_json_span);
+                post_json_each_row(db, &l3_jer_span);
+            });
+        }
+
+        // Verify stored span attributes directly on both stores, before and after flush.
+        for flushed in [false, true] {
+            if flushed {
+                db_a.flush().unwrap();
+                db_b.flush().unwrap();
+            }
+            for (store_name, db) in [("store_a", &db_a), ("store_b", &db_b)] {
+                let spans = db.get_trace_spans(&TraceId([0x61; 16])).unwrap();
+                let by_id = |hex: &str| {
+                    let sid = SpanId::from_hex(hex).unwrap();
+                    spans
+                        .iter()
+                        .find(|s| s.span_id == sid)
+                        .unwrap_or_else(|| panic!("{store_name} flushed={flushed}: missing {hex}"))
+                };
+                for hex in ["0000000000000002", "0000000000000003"] {
+                    let sp = by_id(hex);
+                    assert_eq!(
+                        sp.parent_span_id,
+                        Some(SpanId::from_hex(parent_hex).unwrap()),
+                        "{store_name} flushed={flushed} {hex}: parent_span_id must stay populated at level 2"
+                    );
+                    assert!(
+                        !sp.attributes.contains_key("parent_id"),
+                        "{store_name} flushed={flushed} {hex}: level-2 apply must not store parent_id attribute, got {:?}",
+                        sp.attributes
+                    );
+                }
+                for hex in ["0000000000000004", "0000000000000005"] {
+                    let sp = by_id(hex);
+                    assert_eq!(
+                        sp.parent_span_id,
+                        Some(SpanId::from_hex(parent_hex).unwrap()),
+                        "{store_name} flushed={flushed} {hex}: parent_span_id must stay populated at level 3"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("parent_id"),
+                        Some(&JsonValue::String(parent_hex.into())),
+                        "{store_name} flushed={flushed} {hex}: level-3 apply must store parent_id attribute"
+                    );
+                }
+            }
+            let rows_a = db_a
+                .query("SELECT span_id, parent_id, parent_span_id FROM spans ORDER BY start_time ASC")
+                .unwrap()
+                .rows;
+            let rows_b = db_b
+                .query("SELECT span_id, parent_id, parent_span_id FROM spans ORDER BY start_time ASC")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows_a, rows_b,
+                "two stores must match identically flushed={flushed}"
+            );
+            let join_a = db_a
+                .query("SELECT count() FROM spans c JOIN spans p ON c.parent_id = p.span_id")
+                .unwrap()
+                .rows;
+            let join_b = db_b
+                .query("SELECT count() FROM spans c JOIN spans p ON c.parent_id = p.span_id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                join_a,
+                vec![vec![JsonValue::Int(2)]],
+                "only the two level-3 spans must join on added parent_id flushed={flushed}"
+            );
+            assert_eq!(
+                join_a, join_b,
+                "join count must match across two stores flushed={flushed}"
+            );
+        }
+
+        drop(db_a);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn extract_http_lww_omits_plain_added_parent_id_for_level1_gate() {
+        use crate::model::ids::{SpanId, TraceId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_extract_lww_parent_id_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+            .unwrap();
+
+        let trace_hex = TraceId([0x62; 16]).to_hex();
+        let parent_hex = "0000000000000001";
+        let child_hex = "0000000000000002";
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        let reqs = [
+            (
+                "rest_batch",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/spans/batch".into(),
+                    query: "dedup_span_id=1".into(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"[{{"trace_id":"{trace_hex}","span_id":"{child_hex}","parent_id":"{parent_hex}","name":"c","_version":7,"start_ns":1700000000000000000}}]"#
+                    )
+                    .into_bytes(),
+                },
+            ),
+            (
+                "json_each_row",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        "INSERT INTO spans FORMAT JSONEachRow\n{{\"trace_id\":\"{trace_hex}\",\"span_id\":\"{child_hex}\",\"parent_id\":\"{parent_hex}\",\"name\":\"c\",\"_version\":7,\"start_ns\":1700000000000000000}}\n"
+                    )
+                    .into_bytes(),
+                },
+            ),
+            (
+                "edge_sync_push",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/edge/sync".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_hex}","span_id":"{child_hex}","parent_id":"{parent_hex}","name":"c","_version":7,"start_ns":1700000000000000000}}]}}"#
+                    )
+                    .into_bytes(),
+                },
+            ),
+        ];
+
+        for (label, req) in &reqs {
+            let extracted = extract_http_lww_spans_for_raft_propose(&db, req, &principal)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected extracted spans"));
+            assert_eq!(extracted.spans.len(), 1, "{label}: expected 1 span");
+            let sp = &extracted.spans[0];
+            assert_eq!(
+                sp.parent_span_id,
+                Some(SpanId::from_hex(parent_hex).unwrap()),
+                "{label}: parent_span_id must still be populated"
+            );
+            assert!(
+                !sp.attributes.contains_key("parent_id"),
+                "{label}: level-1 propose extraction must not attach plain parent_id attribute, got {:?}",
+                sp.attributes
+            );
+        }
+
+        // Clearing `parent_id` means `skip_native_span_extension` never skipped it at level 1, so
+        // extraction must still retain it.
+        db.query("ALTER TABLE spans CLEAR COLUMN parent_id").unwrap();
+        let extracted_cleared =
+            extract_http_lww_spans_for_raft_propose(&db, &reqs[0].1, &principal)
+                .unwrap()
+                .expect("cleared parent_id extraction");
+        assert_eq!(
+            extracted_cleared.spans[0].attributes.get("parent_id"),
+            Some(&JsonValue::String(parent_hex.into())),
+            "cleared parent_id extension must still be populated in propose extraction"
         );
 
         drop(db);

@@ -532,7 +532,7 @@ fn propose_http_write(
             Err(db_err) => {
                 let status = match &db_err {
                     DbError::InvalidArgument(msg)
-                        if msg.to_ascii_lowercase().contains("permission denied") =>
+                        if trajectdb::error::is_rights_refusal_text(msg) =>
                     {
                         403
                     }
@@ -720,12 +720,9 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
             );
             if label == "mcap_comp_permission_denied" {
                 assert!(
-                    resp_body.contains(
-                        "MCAP unsupported chunk compression (expected none, lz4 or zstd)"
-                    ),
+                    resp_body.contains("MCAP unsupported chunk compression 'permission denied'"),
                     "unexpected compression error text: {resp_body}"
                 );
-                assert!(!resp_body.to_ascii_lowercase().contains("permission denied"));
             }
             assert_all_healthy(&nodes, label);
             commit_span_write(&nodes, None, &format!("after_{label}_l{level}"));
@@ -763,12 +760,10 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
                 "level {level} video codec 'permission denied' must return 400 (never 403): {resp_body}"
             );
             assert!(
-                resp_body.contains("unsupported video codec (expected h264, h265, or av1)"),
+                resp_body.contains(
+                    "unsupported video codec 'permission denied' (expected h264, h265, or av1)"
+                ),
                 "unexpected video codec error text: {resp_body}"
-            );
-            assert!(
-                !resp_body.to_ascii_lowercase().contains("permission denied"),
-                "video codec error must not echo client text: {resp_body}"
             );
             assert_all_healthy(&nodes, "video_codec_permission_denied");
             commit_span_write(&nodes, None, &format!("after_video_codec_l{level}"));
@@ -800,12 +795,12 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
                 (
                     "trigger_op_permission_denied",
                     perm_denied_trigger_op_body(),
-                    "unsupported trigger threshold operator",
+                    "unsupported trigger threshold operator 'permission denied'",
                 ),
                 (
                     "trigger_cond_permission_denied",
                     perm_denied_trigger_cond_type_body(),
-                    "unsupported trigger condition type",
+                    "unsupported trigger condition type 'permission denied'",
                 ),
             ] {
                 let (st, resp_body, _) = propose_http_write(
@@ -824,10 +819,6 @@ fn three_servers_levels_1_2_3_points_1_to_6_and_restart() {
                 assert!(
                     resp_body.contains(expected_msg),
                     "level {level} {label} unexpected error text: {resp_body}"
-                );
-                assert!(
-                    !resp_body.to_ascii_lowercase().contains("permission denied"),
-                    "level {level} {label} must not echo client text: {resp_body}"
                 );
                 assert_all_healthy(&nodes, label);
                 commit_span_write(&nodes, None, &format!("after_{label}_l{level}"));
@@ -1354,8 +1345,8 @@ fn three_servers_levels_1_2_3_direct_log_injection_points_1_to_4() {
                 }
                 if label.ends_with("_permission_denied") {
                     assert!(
-                        !body_txt.to_ascii_lowercase().contains("permission denied"),
-                        "level {level} node {i} direct log {label} must not echo client text: {body_txt}"
+                        body_txt.to_ascii_lowercase().contains("permission denied"),
+                        "level {level} node {i} direct log {label} should name the invalid value while returning 400: {body_txt}"
                     );
                 }
             }
@@ -2025,9 +2016,8 @@ fn single_server_points_1_to_4_6_and_migration() {
     );
     assert_eq!(r4.status, 400, "{}", String::from_utf8_lossy(&r4.body));
     assert!(
-        !String::from_utf8_lossy(&r4.body)
-            .to_ascii_lowercase()
-            .contains("permission denied")
+        String::from_utf8_lossy(&r4.body)
+            .contains("MCAP unsupported chunk compression 'permission denied'")
     );
 
     // Point 2: Video -> 400
@@ -2060,12 +2050,7 @@ fn single_server_points_1_to_4_6_and_migration() {
     assert_eq!(rvc.status, 400, "{}", String::from_utf8_lossy(&rvc.body));
     assert!(
         String::from_utf8_lossy(&rvc.body)
-            .contains("unsupported video codec (expected h264, h265, or av1)")
-    );
-    assert!(
-        !String::from_utf8_lossy(&rvc.body)
-            .to_ascii_lowercase()
-            .contains("permission denied")
+            .contains("unsupported video codec 'permission denied' (expected h264, h265, or av1)")
     );
 
     let rfo = send(
@@ -2076,12 +2061,8 @@ fn single_server_points_1_to_4_6_and_migration() {
     );
     assert_eq!(rfo.status, 400, "{}", String::from_utf8_lossy(&rfo.body));
     assert!(
-        String::from_utf8_lossy(&rfo.body).contains("unsupported trigger threshold operator")
-    );
-    assert!(
-        !String::from_utf8_lossy(&rfo.body)
-            .to_ascii_lowercase()
-            .contains("permission denied")
+        String::from_utf8_lossy(&rfo.body)
+            .contains("unsupported trigger threshold operator 'permission denied'")
     );
 
     let rfc = send(
@@ -2092,12 +2073,8 @@ fn single_server_points_1_to_4_6_and_migration() {
     );
     assert_eq!(rfc.status, 400, "{}", String::from_utf8_lossy(&rfc.body));
     assert!(
-        String::from_utf8_lossy(&rfc.body).contains("unsupported trigger condition type")
-    );
-    assert!(
-        !String::from_utf8_lossy(&rfc.body)
-            .to_ascii_lowercase()
-            .contains("permission denied")
+        String::from_utf8_lossy(&rfc.body)
+            .contains("unsupported trigger condition type 'permission denied'")
     );
 
     // Point 4: Iceberg schema-id & sort-order order-id overflow -> 400 BadRequestException

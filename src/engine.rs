@@ -6900,6 +6900,15 @@ impl TrajectDb {
                     vectors_loaded = true;
                     v
                 }
+                Ok(Err(DbError::PayloadTooLarge(msg))) if !can_rebuild_vector => {
+                    eprintln!(
+                        "[trajectdb] secondary vector index {} (dim {}) omitted on disk ({msg}); leaving dim {} empty on this server",
+                        thnsw_path.display(),
+                        config.vector_dim,
+                        config.vector_dim,
+                    );
+                    HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                }
                 Ok(Err(err)) => {
                     if active_master_kr.is_some() {
                         if can_rebuild_vector {
@@ -6975,6 +6984,7 @@ impl TrajectDb {
                 active_master_kr,
                 allow_large_legacy_vector,
                 partition_load_policy,
+                !can_rebuild_vector,
             ) {
                 Ok(Ok((parts, dims))) => {
                     vector_partitions = parts;
@@ -9720,7 +9730,9 @@ impl TrajectDb {
                     }
                 }
             }
-            if lww_tombstones.last_mutation_lsn() > idx_watermark_lsn
+            // Deletes replayed from the WAL were taken out one by one just above. Only marks saved
+            // at a position above the saved index are not known by ID here.
+            if tomb_persisted_lsn > idx_watermark_lsn
                 && (!vector.is_empty()
                     || !vector_partitions.is_empty()
                     || fulltext.doc_count() > 0)
@@ -10366,9 +10378,9 @@ impl TrajectDb {
                 ivf_delta::MAX_IVF_DELTA_IDS
             );
         }
-        // Remove only erasures strictly newer than `loaded_delta.watermark_lsn` (plus active
-        // `lww_tombstones`, which already had newer live WAL winners removed) so an older purge
-        // already reflected in `loaded_delta` never wipes a subsequent live span reusing that trace.
+        // Remove only erasures strictly newer than `loaded_delta.watermark_lsn` (plus delete-marked
+        // IDs that HNSW no longer holds as a resent span) so an older purge already reflected in
+        // `loaded_delta` never wipes a subsequent live span reusing that trace.
         let mut open_erased_ids: HashSet<[u8; 24]> = replayed_ivf_excluded_id_lsns
             .iter()
             .filter(|&(_, &lsn)| lsn > loaded_delta.watermark_lsn)
@@ -10381,7 +10393,19 @@ impl TrajectDb {
             .collect();
         if use_durable_lww_at_open {
             lww_tombstones.for_each_active_key(active_kr, |k, _| {
-                open_erased_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                let resent = target_ivf_dim.is_some_and(|dim| {
+                    hnsw_holds_resent_span(
+                        dim,
+                        &vector,
+                        &vector_partitions,
+                        &linked_vector_ids,
+                        k.trace_id,
+                        k.span_id,
+                    )
+                });
+                if !resent {
+                    open_erased_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                }
             })?;
         } else {
             for k in legacy_lww_tombstones.keys() {
@@ -18303,6 +18327,13 @@ impl TrajectDb {
             }
         }
 
+        let wan_feed_mesh = matches!(
+            source,
+            SpanWriteSource::Append | SpanWriteSource::Versioned
+        )
+        .then(|| self.wan_feed_mesh())
+        .flatten();
+
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
         if let Some(s3_eng) = self.stateless_s3() {
             let rollup_guard = self.has_rollup_views.load(Ordering::Acquire)
@@ -18343,6 +18374,15 @@ impl TrajectDb {
                         "tool_result".into(),
                         JsonValue::String(sp.tool_result.clone()),
                     );
+                }
+            }
+            if source == SpanWriteSource::Append
+                && let Some(mesh) = wan_feed_mesh.as_ref()
+            {
+                for sp in &mut prepared_spans {
+                    if should_stamp_unjoined_local_part(sp) {
+                        mesh.restamp_joined_local_span(sp);
+                    }
                 }
             }
             s3_eng.ingest(prepared_spans.clone())?;
@@ -18422,10 +18462,7 @@ impl TrajectDb {
             // WAN outbound stream. The stream state lock itself is taken only after engine locks
             // drop. Only `Append` flushes here; `Versioned` callers hold `dedup_import_lock` and
             // flush once that lock is released.
-            let stage_wan = matches!(
-                source,
-                SpanWriteSource::Append | SpanWriteSource::Versioned
-            ) && self.wan_feed_enabled();
+            let stage_wan = wan_feed_mesh.is_some();
             if stage_wan {
                 if source == SpanWriteSource::Append {
                     for sp in &mut prepared_spans {
@@ -18461,16 +18498,12 @@ impl TrajectDb {
         // same gate as the stateless branch: never queued during replicated or Multi-Raft apply.
         // For caller-supplied appends, clear stale pointers on fields with loaded inline text so
         // outbound WAN unmarking preserves caller text while local storage recomputes the pointers.
-        if source == SpanWriteSource::Append && self.wan_feed_enabled() {
+        if source == SpanWriteSource::Append && wan_feed_mesh.is_some() {
             for sp in &mut prepared_spans {
                 sp.clear_loaded_text_pointers();
             }
         }
-        let (wan_outbound_spans, wan_batch_texts_not_sent) = if matches!(
-            source,
-            SpanWriteSource::Append | SpanWriteSource::Versioned
-        ) && self.wan_feed_enabled()
-        {
+        let (mut wan_outbound_spans, wan_batch_texts_not_sent) = if wan_feed_mesh.is_some() {
             let mut outbound = prepared_spans.clone();
             let not_sent = self.load_pushed_texts(&mut outbound);
             (Some(outbound), not_sent)
@@ -18661,6 +18694,23 @@ impl TrajectDb {
                     }
                 }
                 earlier_in_batch.entry(key).or_default().push(idx);
+            }
+        }
+        // Stamp unjoined local versioned partial spans after the view retry check above so
+        // read-time merges and compaction keep a local-region stamp instead of inheriting an
+        // older peer stamp, while repeats without `_geo_*` still match during the retry check.
+        if source == SpanWriteSource::Append
+            && let Some(mesh) = wan_feed_mesh.as_ref()
+        {
+            for (idx, sp) in prepared_spans.iter_mut().enumerate() {
+                if should_stamp_unjoined_local_part(sp) {
+                    mesh.restamp_joined_local_span(sp);
+                    if let Some(ref mut outbound) = wan_outbound_spans
+                        && let Some(out_sp) = outbound.get_mut(idx)
+                    {
+                        crate::cluster::geo_replication::copy_geo_stamp_attrs(sp, out_sp);
+                    }
+                }
             }
         }
         let mvs_need_payloads = has_spans_mvs
@@ -20676,7 +20726,13 @@ impl TrajectDb {
         let require_existing_trace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
         );
-        self.validate_score_write_scope_with_trace_mode(scores, role, require_existing_trace)
+        let merge_copies = !crate::cluster::apply_level::in_scoped_apply_level();
+        self.validate_score_write_scope_with_trace_mode(
+            scores,
+            role,
+            require_existing_trace,
+            merge_copies,
+        )
     }
 
     pub(crate) fn validate_score_write_scope_with_trace_mode(
@@ -20684,6 +20740,7 @@ impl TrajectDb {
         scores: &mut [EvalScore],
         role: Option<&str>,
         require_existing_trace: bool,
+        merge_copies: bool,
     ) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
@@ -20772,19 +20829,39 @@ impl TrajectDb {
         if !tenant_span_policies.is_empty() && !scores.is_empty() {
             let trace_ids: HashSet<TraceId> = scores.iter().map(|s| s.trace_id).collect();
             let mut spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
-            let (segments_snap, has_pending_cold): (Vec<Arc<ColumnarSegment>>, bool) = {
+            let mut mem_spans: Vec<Span> = Vec::new();
+            let (segments_snap, has_pending_cold, tomb_state) = {
                 let db = self
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                for sp in db.span_memtable.spans_for_traces(&trace_ids) {
-                    spans_by_trace
-                        .entry(sp.trace_id)
-                        .or_default()
-                        .push((*sp).clone());
+                if merge_copies {
+                    for sp in db.span_memtable.spans_for_traces(&trace_ids) {
+                        mem_spans.push((*sp).clone());
+                    }
+                    (
+                        db.columnar.in_write_order_or_id(),
+                        db.columnar.has_pending_cold(),
+                        Some((
+                            db.active_lww_tombstone_snapshot(),
+                            db.config.resolved_key_ring(),
+                        )),
+                    )
+                } else {
+                    for sp in db.span_memtable.spans_for_traces(&trace_ids) {
+                        spans_by_trace
+                            .entry(sp.trace_id)
+                            .or_default()
+                            .push((*sp).clone());
+                    }
+                    (
+                        db.columnar.segments.clone(),
+                        db.columnar.has_pending_cold(),
+                        None,
+                    )
                 }
-                (db.columnar.segments.clone(), db.columnar.has_pending_cold())
             };
+            let mut file_spans: Vec<Span> = Vec::new();
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
             // Remote `stateless_s3` reads depend on each node's remote manifest view, so a miss
             // there is treated as uncertain (halting Storage error rather than a recorded client
@@ -20795,7 +20872,11 @@ impl TrajectDb {
                         .read_trace_spans(tid)
                         .map_err(map_replicated_hydration_error)?;
                     if !found.is_empty() {
-                        spans_by_trace.entry(tid).or_default().extend(found);
+                        if merge_copies {
+                            file_spans.extend(found);
+                        } else {
+                            spans_by_trace.entry(tid).or_default().extend(found);
+                        }
                     }
                 }
                 true
@@ -20815,7 +20896,53 @@ impl TrajectDb {
                             .read_trace_spans(&tid)
                             .map_err(map_replicated_hydration_error)?;
                         if !found.is_empty() {
-                            spans_by_trace.entry(tid).or_default().extend(found);
+                            if merge_copies {
+                                file_spans.extend(found);
+                            } else {
+                                spans_by_trace.entry(tid).or_default().extend(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((tomb_snap, tomb_kr)) = tomb_state {
+                let mut merged: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> =
+                    HashMap::new();
+                let mut rank = 0u128;
+                let mut consider = |sp: Span| {
+                    rank += 1;
+                    let key = sp.lww_key();
+                    let in_ver = span_lww_version(&sp);
+                    let in_del = span_is_deleted(&sp);
+                    match merged.get_mut(&key) {
+                        Some(merger) => {
+                            merger.push(in_ver, in_del, rank, sp);
+                        }
+                        None => {
+                            merged.insert(
+                                key,
+                                crate::model::span::SpanLwwMerger::new(in_ver, in_del, rank, sp),
+                            );
+                        }
+                    }
+                };
+                for sp in file_spans {
+                    consider(sp);
+                }
+                for sp in mem_spans {
+                    consider(sp);
+                }
+                if !merged.is_empty() {
+                    let tombs = tomb_snap
+                        .lookup_many(merged.keys(), tomb_kr.as_ref())
+                        .map_err(map_replicated_hydration_error)?;
+                    for (k, mut merger) in merged {
+                        if let Some(&tv) = tombs.get(&k) {
+                            merger.push(tv, true, u128::MAX, Span::default());
+                        }
+                        let (ver, del, _, sp) = merger.finalize();
+                        if !del && tombs.get(&k).is_none_or(|&tv| ver > tv) {
+                            spans_by_trace.entry(sp.trace_id).or_default().push(sp);
                         }
                     }
                 }
@@ -28725,14 +28852,13 @@ impl TrajectDb {
                     if fs::create_dir_all(&idx_dir).is_ok()
                         && save_secondary_fulltext_index(&idx.fulltext, &tidx_path, kr.as_ref())
                             .is_ok()
-                        && save_secondary_vector_partitions(
+                        && let Ok(parts_saved) = save_secondary_vector_partitions(
                             &idx.vector_partitions,
                             &idx_dir,
                             kr.as_ref(),
                         )
-                        .is_ok()
-                        && save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
-                            .is_ok()
+                        && let Ok(primary_saved) =
+                            save_secondary_vector_index(&idx.vector, &thnsw_path, kr.as_ref())
                     {
                         if idx.sketches_current {
                             let _ = write_sketch_input_stamp(
@@ -28761,7 +28887,9 @@ impl TrajectDb {
                             let _ = fs::remove_file(osp_secondary_exclusions_path(
                                 &db.config.data_dir,
                             ));
-                            idx.dirty = false;
+                            if parts_saved && primary_saved {
+                                idx.dirty = false;
+                            }
                             idx.has_unpersisted_erasure = false;
                         }
                     }
@@ -29584,6 +29712,24 @@ impl TrajectDb {
     /// trace IDs in unpruned segments, writing local `.tdv` masks, rewriting cold matches
     /// and rebuilding secondary indexes if rows were removed. Local ingest waits.
     pub fn purge_trace_spans_batch(&self, trace_ids: &[TraceId]) -> Result<usize> {
+        self.purge_trace_spans_batch_inner(trace_ids, false)
+    }
+
+    /// Like [`Self::purge_trace_spans_batch`], for traces that the full copy being installed
+    /// brings back. The saved vector index stays valid for all other spans, so the next upload
+    /// must not delete it.
+    pub(crate) fn purge_trace_spans_for_snapshot_refill(
+        &self,
+        trace_ids: &[TraceId],
+    ) -> Result<usize> {
+        self.purge_trace_spans_batch_inner(trace_ids, true)
+    }
+
+    fn purge_trace_spans_batch_inner(
+        &self,
+        trace_ids: &[TraceId],
+        snapshot_refill: bool,
+    ) -> Result<usize> {
         self.ensure_writable()?;
         if trace_ids.is_empty() {
             return Ok(0);
@@ -29623,6 +29769,21 @@ impl TrajectDb {
         let mut need_local_ivf_compact = false;
         let mut rebuild_res = Ok(());
         if mem_removed + seg_removed > 0 {
+            // Without durable delete marks (level 1) a start cannot take out a span that the copy
+            // carries only as deleted, so the saved index is not kept there.
+            let keep_saved_index = snapshot_refill
+                && db.use_durable_lww_tombstones()
+                && has_bucket_or_pending_cold(&db)
+                && !db.columnar.has_deferred_gdpr_purges();
+            let prev = db
+                .indexes
+                .read()
+                .ok()
+                .is_some_and(|idx| idx.has_unpersisted_erasure);
+            let _restore_unpersisted = keep_saved_index.then(|| RestoreUnpersistedErasure {
+                indexes: Arc::clone(&db.indexes),
+                prev,
+            });
             match prune_secondary_indexes_for_erasure(
                 &mut db,
                 &HashSet::new(),
@@ -30363,17 +30524,6 @@ impl TrajectDb {
                 Err(e) => (false, Err(e)),
             }
         } else if self.should_preserve_bucket_vectors_on_rebuild(&db, false) {
-            struct RestoreUnpersistedErasure {
-                indexes: Arc<RwLock<SecondaryIndexes>>,
-                prev: bool,
-            }
-            impl Drop for RestoreUnpersistedErasure {
-                fn drop(&mut self) {
-                    if let Ok(mut idx) = self.indexes.write() {
-                        idx.has_unpersisted_erasure = self.prev;
-                    }
-                }
-            }
             let prev_has_unpersisted_erasure = db
                 .indexes
                 .read()
@@ -35454,6 +35604,7 @@ impl TrajectDb {
                 sql_template: sql_template.to_string(),
                 sql_dialect,
                 pg_dialect,
+                stale_after_snapshot: false,
             },
         );
         Ok(())
@@ -35671,6 +35822,23 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = Self::prepared_stmt_key(role, name);
         db.prepared_stmts.remove(&key);
+        Ok(())
+    }
+
+    /// Mark every currently stored in-memory prepared statement as stale after a Multi-Raft
+    /// snapshot install without removing entries from the map.
+    ///
+    /// Keeping entries in place lets replicas below `LEVEL_PREPARED_TEXT_IN_ENTRY` continue
+    /// applying committed entries, while leaders at level 3+ refuse to stamp or execute a
+    /// pre-snapshot entry until a subsequent `PREPARE` (or level-3 stamped `EXECUTE`) refreshes it.
+    pub(crate) fn mark_prepared_statements_stale_after_snapshot(&self) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for entry in db.prepared_stmts.values_mut() {
+            entry.stale_after_snapshot = true;
+        }
         Ok(())
     }
 
@@ -38548,6 +38716,11 @@ impl TrajectDb {
             // their vectors, and the old journal clear below would drop them.
             let raced = capture.take();
             let journal_kr = db.config.resolved_key_ring();
+            let mut marked_ids: HashSet<[u8; 24]> = HashSet::new();
+            db.for_each_active_lww_tombstone_key(journal_kr.as_ref(), |k, _| {
+                marked_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+            })?;
+            db.indexer.sync_barrier();
             if !raced.is_empty() {
                 // Make them durable before the new file becomes visible: a crash between the
                 // rename and the journal rewrite below must still compact them out on reopen.
@@ -38608,7 +38781,7 @@ impl TrajectDb {
             // HNSW partition.
             let carried_delta = std::mem::take(&mut idx.ivf_delta);
             let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
-            let kept_delta = ivf_delta::retain_with_partitions(
+            let mut kept_delta = ivf_delta::retain_with_partitions(
                 carried_delta,
                 Some(built.as_ref()),
                 None,
@@ -38617,6 +38790,40 @@ impl TrajectDb {
                 true,
             );
             ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
+            // A span that was deleted and sent again lives above an active delete mark, and
+            // deletes, VACUUM and starts take every marked ID out of `.tivf`. Track it in the
+            // delta now, while the item and HNSW hold the same vector, so it stays in IVF results
+            // without reading its file, which may lie only in the bucket. An item with another
+            // vector (an old version, or a text sketch in HNSW) is not tracked.
+            let dim = built.dim();
+            let graph = if dim == idx.vector.dim() {
+                Some(&idx.vector)
+            } else {
+                idx.vector_partitions.get(&dim)
+            };
+            let resent: Vec<&IvfVectorItem> = items
+                .iter()
+                .filter(|it| {
+                    marked_ids.contains(&pack_ivf_id(it.trace_id, it.span_id))
+                        && !built.is_deleted(it.trace_id, it.span_id)
+                        && graph
+                            .and_then(|g| g.get_exact_vector_for_span(it.trace_id, it.span_id))
+                            .is_some_and(|v| {
+                                crate::storage::vector::cosine_similarity(v, &it.vector) > 0.999
+                            })
+                })
+                .collect();
+            if kept_delta.len() + resent.len() <= ivf_delta::max_ivf_delta_ids() {
+                for it in resent {
+                    let packed = pack_ivf_id(it.trace_id, it.span_id);
+                    let mut tags = ivf_delta::DeltaTenantHashes::default();
+                    tags.push_str(&it.tenant_id);
+                    kept_delta.insert(packed);
+                    if !tags.is_empty() {
+                        carried_tenants.insert(packed, tags);
+                    }
+                }
+            }
             idx.ivf_delta = kept_delta;
             idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_delta_overflowed = false;
@@ -39079,7 +39286,16 @@ impl TrajectDb {
         let _ = db
             .lww_tombstones
             .for_each_active_key(db_key_ring.as_ref(), |k, _| {
-                tomb_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                if !hnsw_holds_resent_span(
+                    summary.dim,
+                    &idx.vector,
+                    &idx.vector_partitions,
+                    &idx.linked_vector_ids,
+                    k.trace_id,
+                    k.span_id,
+                ) {
+                    tomb_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                }
             });
         ivf_delta::forget_erased(&mut merged_delta, &tomb_ids, &HashSet::new());
         let mut kept_delta = ivf_delta::retain_with_partitions(
@@ -47890,6 +48106,7 @@ impl TrajectDb {
         } else {
             CostCompareMode::Standalone
         };
+        let wan_feed_on = self.wan_feed_enabled();
         // Only skip when the incoming live span matches the current winning stored span and no
         // earlier span in the same batch has already altered that key's state. For any non-skipped
         // equal-version replacement (live or tombstone) over a stored live span whose `cost_usd`
@@ -47928,16 +48145,30 @@ impl TrajectDb {
             });
             let matched_cost = if !in_del
                 && let Some(ex_sp) = ex_eqver_live
-                && spans_logically_equal(
-                    ex_sp,
+            {
+                let mut ex_without_stamp;
+                let ex_cmp = if wan_feed_on
+                    && !crate::cluster::geo_replication::has_any_geo_stamp_attr(&spans[idx])
+                    && crate::cluster::geo_replication::stored_span_stamp(ex_sp).is_some()
+                {
+                    ex_without_stamp = ex_sp.clone();
+                    crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut ex_without_stamp);
+                    &ex_without_stamp
+                } else {
+                    ex_sp
+                };
+                if spans_logically_equal(
+                    ex_cmp,
                     &spans[idx],
                     &merkle_handle,
                     source,
                     self.ingest_flags,
                     cost_mode,
-                )?
-            {
-                Some((ex_sp.cost_usd, ex_sp.cost_provenance))
+                )? {
+                    Some((ex_sp.cost_usd, ex_sp.cost_provenance))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -48624,6 +48855,9 @@ impl TrajectDb {
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
             let mut resurrected_live_keys: Vec<(SpanLwwKey, u64)> = Vec::new();
             let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
+            let wan_feed_mesh = (source == SpanWriteSource::Versioned)
+                .then(|| self.wan_feed_mesh())
+                .flatten();
             let existing_tombstones: HashMap<SpanLwwKey, u64> = {
                 let db = self
                     .inner
@@ -48706,6 +48940,11 @@ impl TrajectDb {
                     {
                         resurrected_live_keys.push((key.clone(), in_ver));
                     }
+                    if let Some(mesh) = wan_feed_mesh.as_ref()
+                        && should_stamp_unjoined_local_part(&sp)
+                    {
+                        mesh.restamp_joined_local_span(&mut sp);
+                    }
                     applied_versions.push((key, in_ver));
                     live_ids.push((sp.trace_id, sp.span_id));
                     spans_to_commit.push(sp);
@@ -48781,12 +49020,11 @@ impl TrajectDb {
                     }
                 }
                 // Winning live versions and tombstones for WAN peers, queued once committed.
-                let wan_feed: Vec<Span> =
-                    if source == SpanWriteSource::Versioned && self.wan_feed_enabled() {
-                        spans_to_commit.clone()
-                    } else {
-                        Vec::new()
-                    };
+                let wan_feed: Vec<Span> = if wan_feed_mesh.is_some() {
+                    spans_to_commit.clone()
+                } else {
+                    Vec::new()
+                };
                 let rollup_guard = self.has_rollup_views.load(Ordering::Acquire)
                     .then(|| self.rollup_ingest_guard()).transpose()?;
                 let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
@@ -52345,8 +52583,10 @@ fn save_secondary_index_files(
         &idx_dir.join("fulltext.tidx"),
         kr.as_ref(),
     )?;
-    save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
-    save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
+    let parts_saved =
+        save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
+    let primary_saved =
+        save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
     save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
     if idx.sketches_current {
         // Best effort: a missing or stale stamp only makes the next open rebuild the index.
@@ -52367,7 +52607,9 @@ fn save_secondary_index_files(
     write_watermark_atomic(&wm_final, &format!("{wm_to_write}\n"))?;
     let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
     idx.persisted_watermark_lsn = wm_to_write;
-    idx.dirty = false;
+    if parts_saved && primary_saved {
+        idx.dirty = false;
+    }
     idx.has_unpersisted_erasure = false;
     Ok(())
 }
@@ -52784,10 +53026,26 @@ fn filter_identical_replay_spans_with_lsn(
                 } else if ver == e.max_ver {
                     e.max_ver_has_tombstone |= del;
                     if !del {
-                        if let Some(prev) = e.max_ver_span.as_ref()
-                            && !spans_logically_equal(
-                                prev,
-                                sp,
+                        if let Some(prev) = e.max_ver_span.as_ref() {
+                            let prev_stripped = (!replicated_cost_mode
+                                && crate::cluster::geo_replication::stored_span_stamp(prev)
+                                    .is_some_and(|st| st.lsn == 0))
+                            .then(|| {
+                                let mut c = prev.clone();
+                                crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                                c
+                            });
+                            let sp_stripped = (!replicated_cost_mode
+                                && crate::cluster::geo_replication::stored_span_stamp(sp)
+                                    .is_some_and(|st| st.lsn == 0))
+                            .then(|| {
+                                let mut c = sp.clone();
+                                crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                                c
+                            });
+                            if !spans_logically_equal(
+                                prev_stripped.as_ref().unwrap_or(prev),
+                                sp_stripped.as_ref().unwrap_or(sp),
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
@@ -52798,8 +53056,9 @@ fn filter_identical_replay_spans_with_lsn(
                                 },
                             )
                             .unwrap_or(false)
-                        {
-                            e.max_ver_all_identical = false;
+                            {
+                                e.max_ver_all_identical = false;
+                            }
                         }
                         e.max_ver_span = Some(sp.clone());
                     }
@@ -52872,9 +53131,25 @@ fn filter_identical_replay_spans_with_lsn(
             let is_identical_pre_wm = pre_wm_eqver_live.is_some_and(|ex| {
                 ex.max_ver_all_identical
                     && ex.max_ver_span.as_ref().is_some_and(|ex_sp| {
+                        let ex_stripped = (!replicated_cost_mode
+                            && crate::cluster::geo_replication::stored_span_stamp(ex_sp)
+                                .is_some_and(|st| st.lsn == 0))
+                        .then(|| {
+                            let mut c = ex_sp.clone();
+                            crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                            c
+                        });
+                        let sp_stripped = (!replicated_cost_mode
+                            && crate::cluster::geo_replication::stored_span_stamp(&sp)
+                                .is_some_and(|st| st.lsn == 0))
+                        .then(|| {
+                            let mut c = sp.clone();
+                            crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                            c
+                        });
                         spans_logically_equal(
-                            ex_sp,
-                            &sp,
+                            ex_stripped.as_ref().unwrap_or(ex_sp),
+                            sp_stripped.as_ref().unwrap_or(&sp),
                             merkle,
                             SpanWriteSource::StoredRow,
                             flags,
@@ -53016,28 +53291,47 @@ fn load_secondary_fulltext_index(
     }
 }
 
+/// Persist a secondary HNSW vector index (or, at apply level 3+, a compact `THN3` oversize marker
+/// when the graph exceeds the single-file persistence limit). Returns `Ok(true)` when the full
+/// graph was written, or `Ok(false)` when an oversize marker was written instead.
 fn save_secondary_vector_index(
     vec_idx: &HnswIndex,
     path: &Path,
     key_ring: Option<&KeyRing>,
-) -> Result<()> {
-    let active_kr = key_ring.filter(|kr| kr.has_master_key());
-    let Some(kr) = active_kr else {
-        return vec_idx.save(path);
-    };
+) -> Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut plain = vec_idx.to_bytes()?;
-    let sealed_res = kr.encrypt(SECONDARY_HNSW_AAD, &plain);
-    crate::crypto::aead::zeroize_bytes(&mut plain);
-    drop(plain);
-    let sealed = sealed_res?;
-    let tmp = path.with_extension("thnsw.enc.tmp");
+    let (mut plain, saved_graph) = if crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_HNSW_OVERSIZE_MARKER,
+    ) {
+        let bytes = vec_idx.to_file_bytes()?;
+        let saved = !HnswIndex::is_oversize_marker(&bytes);
+        (bytes, saved)
+    } else {
+        (vec_idx.to_bytes()?, true)
+    };
+    if !saved_graph {
+        eprintln!(
+            "[trajectdb] secondary vector index {} exceeds single-file persistence limit ({} vectors, dim {}); writing oversize marker",
+            path.display(),
+            vec_idx.len(),
+            vec_idx.dim(),
+        );
+    }
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    let (disk_bytes, tmp) = if let Some(kr) = active_kr {
+        let sealed_res = kr.encrypt(SECONDARY_HNSW_AAD, &plain);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        drop(plain);
+        (sealed_res?, path.with_extension("thnsw.enc.tmp"))
+    } else {
+        (plain, path.with_extension("thnsw.tmp"))
+    };
     let write_res: Result<()> = (|| {
         {
             let mut f = fs::File::create(&tmp)?;
-            std::io::Write::write_all(&mut f, &sealed)?;
+            std::io::Write::write_all(&mut f, &disk_bytes)?;
             f.sync_data()?;
         }
         fs::rename(&tmp, path)?;
@@ -53050,7 +53344,7 @@ fn save_secondary_vector_index(
     if let Some(p) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(p);
     }
-    Ok(())
+    Ok(saved_graph)
 }
 
 /// Load a persisted `.thnsw` vector index, separating transport/authentication failures
@@ -53211,15 +53505,21 @@ fn save_secondary_vector_partitions(
     partitions: &BTreeMap<usize, HnswIndex>,
     idx_dir: &Path,
     key_ring: Option<&KeyRing>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut all_graphs_saved = true;
     for (&dim, part) in partitions {
         if !part.is_empty() {
-            save_secondary_vector_index(part, &idx_dir.join(vector_partition_filename(dim)), key_ring)?;
+            let saved = save_secondary_vector_index(
+                part,
+                &idx_dir.join(vector_partition_filename(dim)),
+                key_ring,
+            )?;
+            all_graphs_saved &= saved;
         }
     }
     prune_stale_vector_partition_files(idx_dir, partitions);
     write_watermark_atomic(&idx_dir.join(VECTOR_PARTITIONS_MARKER_FILE), "1\n")?;
-    Ok(())
+    Ok(all_graphs_saved)
 }
 
 const SKIPPED_EXPLICIT_DIMS_FILE: &str = "skipped_explicit_dims.json";
@@ -53324,6 +53624,7 @@ fn load_secondary_vector_partitions(
     key_ring: Option<&KeyRing>,
     allow_large_legacy: bool,
     policy: VectorPartitionLoadPolicy,
+    skip_oversize_markers: bool,
 ) -> Result<LoadedVectorPartitionsInner> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
@@ -53350,6 +53651,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::Strict => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy)? {
                     Ok(hnsw) => hnsw,
+                    Err(DbError::PayloadTooLarge(msg)) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Err(err) => {
                         first_inner_err = Some((path, err));
                         parts.clear();
@@ -53361,6 +53669,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::SkipDamagedKeepGood => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
                     Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(DbError::PayloadTooLarge(msg))) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Ok(Err(err)) => {
                         eprintln!(
                             "[trajectdb] skipping damaged secondary vector partition {}: {err}",
@@ -53383,6 +53698,13 @@ fn load_secondary_vector_partitions(
             VectorPartitionLoadPolicy::SkipAllErrorsKeepGood => {
                 match load_secondary_vector_index_checked(&path, key_ring, allow_large_legacy) {
                     Ok(Ok(hnsw)) => hnsw,
+                    Ok(Err(DbError::PayloadTooLarge(msg))) if skip_oversize_markers => {
+                        eprintln!(
+                            "[trajectdb] secondary vector partition {} (dim {dim}) omitted on disk ({msg}); leaving dim {dim} empty on this server",
+                            path.display(),
+                        );
+                        continue;
+                    }
                     Ok(Err(err)) | Err(err) => {
                         eprintln!(
                             "[trajectdb] skipping damaged secondary vector partition {}: {err}",
@@ -54188,6 +54510,18 @@ pub(crate) fn span_lww_version(sp: &Span) -> u64 {
 #[inline]
 pub(crate) fn span_is_deleted(sp: &Span) -> bool {
     sp.is_lww_deleted()
+}
+
+/// Returns `true` when a local versioned partial span written without an on-write join
+/// (plain `POST /api/v1/spans` with `_version`, or any versioned partial write on
+/// `--stateless-s3`) can later inherit `_geo_*` attributes from an older peer row during
+/// read-time merge or compaction and should carry a local-region LSN-0 stamp before storage.
+#[inline]
+fn should_stamp_unjoined_local_part(sp: &Span) -> bool {
+    !span_is_deleted(sp)
+        && span_lww_version(sp) > 0
+        && sp.partial_mask().is_some_and(|m| !m.clear_all_attrs)
+        && !crate::cluster::geo_replication::has_any_geo_stamp_attr(sp)
 }
 
 /// `true` when a span carries any LWW version / delete attribute key. Same check direct ingest
@@ -56918,6 +57252,23 @@ fn hnsw_holds_span_for_dim(
     }
 }
 
+/// Return `true` when HNSW holds a vector of width `dim` under a delete-marked ID and no linked
+/// voice turn, media asset or computer action can have put it there. Merged deletes, SQL deletes
+/// and replicated deletes take their ID out of HNSW at once, so such a span was normally sent
+/// again above its mark. A plain delete leaves its old vector in HNSW until the next version or
+/// index rebuild; callers must therefore check hits against living rows.
+fn hnsw_holds_resent_span(
+    dim: usize,
+    vector: &HnswIndex,
+    vector_partitions: &BTreeMap<usize, HnswIndex>,
+    linked_vector_ids: &HashSet<(TraceId, SpanId)>,
+    trace_id: TraceId,
+    span_id: SpanId,
+) -> bool {
+    !linked_vector_ids.contains(&(trace_id, span_id))
+        && hnsw_holds_span_for_dim(dim, vector, vector_partitions, trace_id, span_id)
+}
+
 /// Restore IVF delta entries for LWW-marked span IDs that HNSW still holds (living higher-version
 /// spans above an active delete mark) so IVF search continues to return them after the mark
 /// excludes any older vector from `.tivf`.
@@ -56991,6 +57342,18 @@ fn restore_marked_ivf_delta(
 #[inline]
 pub(super) fn has_bucket_or_pending_cold(db: &DbInner) -> bool {
     db.columnar.has_pending_cold() || db.columnar.segments.iter().any(|s| s.is_cold_remote())
+}
+
+struct RestoreUnpersistedErasure {
+    indexes: Arc<RwLock<SecondaryIndexes>>,
+    prev: bool,
+}
+impl Drop for RestoreUnpersistedErasure {
+    fn drop(&mut self) {
+        if let Ok(mut idx) = self.indexes.write() {
+            idx.has_unpersisted_erasure = self.prev;
+        }
+    }
 }
 
 /// Clean expired retention `ids` from secondary indexes under the engine write lock while
@@ -59393,6 +59756,19 @@ fn rebuild_secondary_indexes_inner_with_options(
         .ok()
         .and_then(|g| g.ivf_vector.clone());
     ivf_excluded_ids.extend(explicit_excluded_ids);
+    // Copied before the delete marks are added: a marked ID that the loaded graphs still hold was
+    // sent again above its mark, and its file may lie only in the bucket, where this rebuild
+    // does not look. Only marked IDs with a linked record are removed; the rebuilt graph puts
+    // that record's vector back.
+    let mut repair_removed_ids: HashSet<(TraceId, SpanId)> = if preserve_bucket_vectors {
+        ivf_excluded_ids
+            .iter()
+            .map(ivf_delta::unpack)
+            .chain(extra_removed_ids.iter().copied())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut marked_lww_ids: HashSet<[u8; 24]> = HashSet::new();
     let tomb_kr = db.config.resolved_key_ring();
     db.for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |k, _| {
@@ -59400,15 +59776,14 @@ fn rebuild_secondary_indexes_inner_with_options(
         ivf_excluded_ids.insert(packed);
         marked_lww_ids.insert(packed);
     })?;
-    let repair_removed_ids: HashSet<(TraceId, SpanId)> = if preserve_bucket_vectors {
-        let mut ids: HashSet<(TraceId, SpanId)> =
-            HashSet::with_capacity(ivf_excluded_ids.len() + extra_removed_ids.len());
-        ids.extend(ivf_excluded_ids.iter().map(ivf_delta::unpack));
-        ids.extend(extra_removed_ids.iter().copied());
-        ids
-    } else {
-        HashSet::new()
-    };
+    if preserve_bucket_vectors && let Ok(idx) = db.indexes.read() {
+        repair_removed_ids.extend(
+            marked_lww_ids
+                .iter()
+                .map(ivf_delta::unpack)
+                .filter(|pair| idx.linked_vector_ids.contains(pair)),
+        );
+    }
     index_multimodal_docs_into_secondary(
         &db.eval_lsm,
         &mut new_ft,
@@ -63340,6 +63715,9 @@ pub struct PreparedStatementEntry {
     pub sql_template: String,
     pub sql_dialect: crate::query::lexer::SqlDialect,
     pub pg_dialect: bool,
+    /// Set across all existing entries when a Multi-Raft snapshot is installed on this replica;
+    /// cleared on every `prepare_statement_*` store. Replicated apply never reads this flag.
+    pub stale_after_snapshot: bool,
 }
 
 thread_local! {
@@ -85412,6 +85790,171 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+
+        // (c) Versioned partial span stored before enabling a second region, v1.12 view records,
+        //     flush, enable second region (stamps repeat with LSN 0), repeat the exact same part,
+        //     then reopen WITHOUT flushing: open-time replay must keep no retraction, unchanged
+        //     quantile p50, and a readable HLL rollup.
+        {
+            use crate::cluster::geo_replication::{
+                stored_span_stamp, GeoResidencyPolicy, GeoResidencyRegistry, RegionId,
+                WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+            };
+
+            let dir_part = std::env::temp_dir().join(format!(
+                "tdb_preupgrade_mv_hll_wan_part_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_part);
+            let tid_p = TraceId::new_random();
+            let ps1 = SpanId::new_random();
+            let ps2 = SpanId::new_random();
+            let ps3 = SpanId::new_random();
+            let parse_part = |sid: SpanId, user: &str, cost: f64| {
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","model":"gpt-4o","user_id":"{user}","cost_usd":{cost},"start_ns":1770000000000000000,"attributes":{{"tenant_id":"acme"}},"_version":7}}"#,
+                    tid_p.to_hex(),
+                    sid.to_hex(),
+                );
+                Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap()
+            };
+            let part1 = parse_part(ps1, "u1", 10.0);
+            let part2 = parse_part(ps2, "u2", 100.0);
+            let part3 = parse_part(ps3, "u3", 200.0);
+            assert!(
+                should_stamp_unjoined_local_part(&part1),
+                "test part must qualify for local-region LSN-0 stamping once WAN is enabled"
+            );
+
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir_part)).unwrap();
+                db.mv_catalog
+                    .create_mv(
+                        MaterializedViewDef::new(
+                            "mv_preupgrade_part",
+                            MvSourceTable::Spans,
+                            None,
+                            vec![MvGroupKey::Column("model".into())],
+                            None,
+                            vec![
+                                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                                MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                                MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                                MvAggregateSpec::new(
+                                    "p50_cost",
+                                    MvAggregateFunc::Quantile(0.5),
+                                    "cost_usd",
+                                ),
+                            ],
+                        ),
+                        false,
+                    )
+                    .unwrap();
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_hll_part".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })
+                .unwrap();
+
+                db.ingest_spans(vec![part1.clone(), part2.clone(), part3.clone()])
+                    .unwrap();
+                assert_eq!(
+                    db.mv_catalog
+                        .downgrade_seen_records_to_pre_upgrade("mv_preupgrade_part")
+                        .unwrap(),
+                    3
+                );
+                db.flush().unwrap();
+                assert_eq!(
+                    db.rollup_engine.downgrade_hll_seen_records_to_pre_upgrade(
+                        "",
+                        "rv_hll_part",
+                        &[part1.clone(), part2, part3],
+                    ),
+                    3
+                );
+                db.rollup_engine
+                    .save_snapshot(&db.rollup_snapshot_path(), None)
+                    .unwrap();
+            }
+
+            {
+                let us = RegionId::new("us-east-1").unwrap();
+                let eu = RegionId::new("eu-west-1").unwrap();
+                let reg = Arc::new(GeoResidencyRegistry::new());
+                reg.upsert_policy(
+                    GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()])
+                        .unwrap(),
+                )
+                .unwrap();
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&dir_part)).unwrap());
+                let mesh = Arc::new(
+                    WanReplicationMesh::start(
+                        "127.0.0.1:0",
+                        Arc::clone(&db),
+                        reg,
+                        WanStreamConfig::new(us.clone()),
+                        WanAuthConfig::default(),
+                    )
+                    .unwrap(),
+                );
+                mesh.add_peer(eu, "127.0.0.1:9", WanAuthConfig::default())
+                    .unwrap();
+                db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+
+                db.ingest_spans(vec![part1.clone()]).unwrap();
+                let stamped = db
+                    .get_trace_spans(&tid_p)
+                    .unwrap()
+                    .into_iter()
+                    .find(|sp| sp.span_id == ps1)
+                    .and_then(|sp| stored_span_stamp(&sp))
+                    .expect("repeat local part under WAN must carry local LSN-0 stamp");
+                assert_eq!(stamped.region_id, us);
+                assert_eq!(stamped.lsn, 0);
+
+                // Detach mesh cycle and drop without flush (crash before checkpoint).
+                db.detach_wan_mesh();
+                drop(mesh);
+                drop(db);
+            }
+
+            let db = TrajectDb::open(DbConfig::new(&dir_part)).unwrap();
+            assert!(
+                !db.mv_catalog.mv_has_retraction("mv_preupgrade_part"),
+                "crash replay of LSN-0 stamped identical part must not set has_retraction"
+            );
+            let mv_rows = db.mv_catalog.query_mv_rows("mv_preupgrade_part").unwrap();
+            assert_eq!(mv_rows.len(), 1);
+            assert_eq!(mv_rows[0].values["cnt"].as_u64(), Some(3));
+            let p50 = mv_rows[0].values["p50_cost"].as_f64().unwrap();
+            assert!(
+                (90.0..=115.0).contains(&p50),
+                "p50 must remain ~100.0 after crash replay of LSN-0 stamped part, got {p50}"
+            );
+            let hll_qr = db
+                .rollup_engine
+                .query_rollup("rv_hll_part", "", None, &[])
+                .expect("crash replay of LSN-0 stamped part must keep HLL rollup readable");
+            assert_eq!(hll_qr.rows.len(), 1);
+            assert_eq!(hll_qr.rows[0].count("count"), Some(3));
+            assert!((hll_qr.rows[0].sum("sum_cost_usd").unwrap() - 310.0).abs() < 1e-9);
+            assert_eq!(hll_qr.rows[0].uniq("uniq_user_id"), Some(3));
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir_part);
+        }
     }
 
     #[test]
@@ -100911,6 +101454,182 @@ mod tests {
                 JsonValue::Int(2)
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_live_retry_indices_for_views_matches_stamped_wan_local_part() {
+        use crate::cluster::geo_replication::{
+            stored_span_stamp, GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig,
+            WanReplicationMesh, WanStreamConfig,
+        };
+        use crate::storage::materialized_views::{
+            MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvSourceTable,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_identical_live_retry_wan_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db),
+                reg,
+                WanStreamConfig::new(us.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh.add_peer(eu, "127.0.0.1:9", WanAuthConfig::default())
+            .unwrap();
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+
+        db.mv_catalog
+            .create_mv(
+                MaterializedViewDef::new(
+                    "mv_wan_part_retry",
+                    MvSourceTable::Spans,
+                    None,
+                    Vec::new(),
+                    None,
+                    vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let sid_client = "00f067aa0ba902b9";
+        let now_ns = now_unix_nanos();
+        let ver = now_ns.saturating_add(60_000_000_000) as i64;
+        let parse_sp = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        let local_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme"}},"_version":{ver}}}"#
+        ));
+
+        // First ingest via plain `ingest_spans` stamps the part with a local-region LSN-0 stamp.
+        db.ingest_spans(vec![local_part.clone()]).unwrap();
+        let stored_stamp = db
+            .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+            .and_then(|sp| stored_span_stamp(&sp))
+            .expect("first local part must be stored with local-region _geo_* stamp");
+        assert_eq!(stored_stamp.region_id, us);
+        assert_eq!(stored_stamp.lsn, 0);
+
+        // `identical_live_retry_indices_for_views` must recognise the repeat in memtable.
+        let skip_mem = db
+            .identical_live_retry_indices_for_views(
+                std::slice::from_ref(&local_part),
+                SpanWriteSource::Append,
+                false,
+            )
+            .unwrap()
+            .skip;
+        assert!(
+            skip_mem.contains_key(&0),
+            "identical repeat of stamped local part must be returned in memtable"
+        );
+
+        // Sending the exact same part a second time must be skipped for views (no retraction or double-count).
+        db.ingest_spans(vec![local_part.clone()]).unwrap();
+        assert!(
+            !db.mv_catalog.mv_has_retraction("mv_wan_part_retry"),
+            "identical repeat of stamped local part must not trigger MV retraction"
+        );
+        let mv_rows = db.mv_catalog.query_mv_rows("mv_wan_part_retry").unwrap();
+        assert_eq!(mv_rows.len(), 1);
+        assert_eq!(
+            mv_rows[0].values["cnt"].as_u64(),
+            Some(1),
+            "identical repeat must not double-count MV"
+        );
+
+        // Flush to a columnar segment and verify the repeat check still matches on disk.
+        db.flush().unwrap();
+        let skip_seg = db
+            .identical_live_retry_indices_for_views(
+                std::slice::from_ref(&local_part),
+                SpanWriteSource::Append,
+                false,
+            )
+            .unwrap()
+            .skip;
+        assert!(
+            skip_seg.contains_key(&0),
+            "identical repeat of stamped local part must be returned after flush"
+        );
+
+        // A genuinely changed payload at the same `_version` must NOT be treated as a repeat.
+        let changed_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"changed","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme"}},"_version":{ver}}}"#
+        ));
+        let skip_changed = db
+            .identical_live_retry_indices_for_views(&[changed_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
+        assert!(
+            skip_changed.is_empty(),
+            "changed payload at equal version must not be skipped"
+        );
+
+        // Client-sent `_geo_*` stamps must be compared verbatim (exact repeat matches; changed LSN does not).
+        let client_ts = now_ns.saturating_sub(25_000_000_000);
+        let client_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"c_out","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":42}},"_version":{ver}}}"#
+        ));
+        let client_part_diff_lsn = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"c_out","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":43}},"_version":{ver}}}"#
+        ));
+        db.ingest_spans(vec![client_part.clone()]).unwrap();
+        let skip_client_same = db
+            .identical_live_retry_indices_for_views(&[client_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
+        assert!(skip_client_same.contains_key(&0));
+        let skip_client_diff = db
+            .identical_live_retry_indices_for_views(
+                &[client_part_diff_lsn],
+                SpanWriteSource::Append,
+                false,
+            )
+            .unwrap()
+            .skip;
+        assert!(
+            skip_client_diff.is_empty(),
+            "client-sent _geo_* attribute difference must not be ignored"
+        );
+
+        // Once WAN feeding is disabled, stored `_geo_*` attributes are no longer ignored.
+        db.detach_wan_mesh();
+        drop(mesh);
+        let skip_nowan = db
+            .identical_live_retry_indices_for_views(&[local_part], SpanWriteSource::Append, false)
+            .unwrap()
+            .skip;
+        assert!(
+            skip_nowan.is_empty(),
+            "without WAN feed enabled, stored _geo_* stamp must not be ignored"
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

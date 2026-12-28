@@ -10406,6 +10406,9 @@ fn score_matches_rls_predicate(
 
 trait RowAccessor {
     fn get_value(&self, field: &str) -> Option<JsonValue>;
+    fn get_value_exact(&self, field: &str) -> Option<JsonValue> {
+        self.get_value(field)
+    }
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.get_value(key)
     }
@@ -10436,10 +10439,16 @@ impl RowAccessor for MvDefRowAccessor<'_> {
     }
 
     fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if !self.inner.is_span_row() && self.keeps_v1132_map_rules() {
+            return self.inner.get_value_exact(field);
+        }
         self.inner.get_value(field)
     }
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        if !self.inner.is_span_row() && self.keeps_v1132_map_rules() {
+            return self.inner.get_value_exact(key);
+        }
         self.inner.get_attribute(key)
     }
 
@@ -10693,6 +10702,12 @@ impl RowAccessor for CustomRowAccessor<'_> {
                 .find(|(k, _)| k.eq_ignore_ascii_case(field))
                 .map(|(_, v)| v.clone())
         })
+    }
+    fn get_value_exact(&self, field: &str) -> Option<JsonValue> {
+        if field == "1" {
+            return Some(JsonValue::Int(1));
+        }
+        self.0.get(field).cloned()
     }
 }
 

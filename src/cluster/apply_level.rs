@@ -916,16 +916,25 @@ pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 /// server keep `v1.13.2` live behaviour (leaving row, bytes, and access entries intact).
 pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 
+/// First level at which secondary HNSW vector index persistence writes a compact `THN3` oversize
+/// marker instead of failing when a width's graph exceeds the 4 GiB unpacked graph limit or
+/// 10,000,000 live vectors (keeping secondary indexes dirty so any entry below level 3 still
+/// returns the `v1.13.2` `Codec` error). Below this level (levels 1 and 2), replicated apply
+/// keeps `v1.13.2` `to_bytes` serialization semantics during rolling upgrades.
+pub const LEVEL_HNSW_OVERSIZE_MARKER: u32 = 3;
+
 /// First level at which span fallback pre-filtering evaluates row policies before caller `WHERE`
 /// conjuncts (and isolates unread-policy or last-write-wins pre-filter evaluations in a probe
 /// context). Below it (including level 1 and level 2 clusters running `v1.13.2`), replicated apply
 /// keeps `v1.13.2` pre-filter evaluation order so rolling upgrades never diverge.
 pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
-/// First level at which `SELECT` filters and segment/plan pushdown hints over `spans` honor
-/// added `spans` columns: non-`NULL`, non-volatile `DEFAULT` values on promoted added `spans`
-/// columns (and `is_deleted`) across vectorized, row-prefilter, join, last-write-wins aggregate,
-/// and `SIMILAR_TO` paths when no active row policy names the column, and plan-hint reduction for
+/// First level at which `SELECT` filters, values, and segment/plan pushdown hints over `spans`
+/// honor added `spans` columns: non-`NULL`, non-volatile `DEFAULT` values on promoted added `spans`
+/// columns (and `is_deleted`), plus added `organization_id` and `parent_id` columns (with or
+/// without a non-volatile `DEFAULT`), across vectorized, light-row, row-prefilter, join,
+/// last-write-wins aggregate, and `SIMILAR_TO` paths when no active row policy names the column,
+/// and plan-hint reduction for
 /// renamed, cleared, and defaulted added columns across standard, join, `EXPLAIN`, hybrid, and
 /// vector top-K planning when no persisted built-in `ALTER TABLE` step already covers the current
 /// log-entry step (inside a replicated log entry, plan hints stay unchanged when the `WHERE`
@@ -1181,6 +1190,13 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which plain `VACUUM` and `SYSTEM COMPACT` inside a Multi-Raft log entry compact
+/// custom tables before the database-wide pass and halt apply with
+/// [`crate::error::DbError::Storage`] on a node-local custom-table failure instead of recording a
+/// client `InvalidArgument` error. Below this level (levels 1 and 2) and outside a cluster log
+/// entry, both statements keep the `v1.13.2` order and error behavior.
+pub const LEVEL_COMPACTION_NODE_FAULT_HALTS: u32 = 3;
+
 /// First level at which Multi-Raft apply matches row-level security policies stored under a
 /// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
 /// when reading the built-in table or a linked table, records replicated row-policy read refusals
@@ -1254,6 +1270,15 @@ pub const LEVEL_PREPARED_NEGATIVE_PARAM: u32 = 3;
 /// (`scoped_apply_level()`).
 pub const LEVEL_ROLE_STATEMENT_RULES: u32 = 3;
 
+/// First level at which Multi-Raft leaders stamp referenced prepared-statement definitions into
+/// the log envelope (`prepared_statements`) for replicated SQL writes (`execute_ddl` and
+/// `apply_local_http_write`), refuse missing or post-snapshot stale prepared statements on the
+/// leader before proposing (except for plain `EXPLAIN`, `EXPLAIN ESTIMATE`, and migration `down`
+/// entries), and replicas install stamped definitions (and remove `null`-marked `down` names)
+/// before running the SQL handler. Below level 3 (levels 1 and 2), no envelope key is written and
+/// replicated apply keeps `v1.13.2` behavior.
+pub const LEVEL_PREPARED_TEXT_IN_ENTRY: u32 = 3;
+
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
 /// same row order regardless of local index state or flush boundaries), joins multi-part spans
@@ -1300,7 +1325,15 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    over those names, matching `= true` for bare text truthiness, answering grouped key
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
-///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+///    non-inline keys in top-N `ORDER BY` and single-node migrations), and resolves dotted span
+///    attribute map names in `JOIN`s involving `spans` (reading `<prefix>.attributes` for span
+///    aliases in `ComparisonSources::span_names` and plain `attributes` when `FROM` is `spans`,
+///    gating `<prefix>.attrs_*` added-column fallback on `allow_added_col_fallback`, scoping
+///    left-side prefilters, evaluating right-only `ON` attribute-map conditions uncut on merged
+///    right rows, preserving written dotted attribute column names with case-sensitive
+///    deduplication on pushed right `spans` projections, and falling back from narrow left
+///    `spans` join scans for non-promoted dotted attribute names while reading promoted keys in
+///    `compact_span_row_for_join_cols`).
 /// 4. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
 ///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
 ///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
@@ -2015,7 +2048,7 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
 /// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
 /// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
-/// dotted attribute extraction, whole-row evaluation / comparison / sorting / aggregation / span
+/// dotted attribute extraction, whole-row / `JOIN` evaluation / comparison / sorting / aggregation / span
 /// `DELETE` / `ALTER TABLE ... DELETE WHERE`, and extension pruning behaviour on this thread or
 /// on a scoped worker executing on its behalf.
 ///
@@ -5011,6 +5044,20 @@ mod tests {
     }
 
     #[test]
+    fn hnsw_oversize_marker_gate_uses_level_3() {
+        assert_eq!(LEVEL_HNSW_OVERSIZE_MARKER, 3);
+        assert!(apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
+        for legacy_lvl in [1u32, LEVEL_HNSW_OVERSIZE_MARKER - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_HNSW_OVERSIZE_MARKER);
+            assert!(apply_semantics_at_least(LEVEL_HNSW_OVERSIZE_MARKER));
+        }
+    }
+
+    #[test]
     fn branch_overlay_strip_cdc_prefix_gate_uses_level_3_and_forwards() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -5258,6 +5305,40 @@ mod tests {
                 crate::engine::replicated_span_entry_time_ns(),
                 Some(ENTRY_TIME)
             );
+        }
+    }
+
+    #[test]
+    fn compaction_node_fault_halts_gate_uses_level_3() {
+        assert_eq!(LEVEL_COMPACTION_NODE_FAULT_HALTS, 3);
+        const { assert!(LEVEL_COMPACTION_NODE_FAULT_HALTS <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+        for legacy_lvl in [1u32, LEVEL_COMPACTION_NODE_FAULT_HALTS - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+                let _level = ApplyLevelScope::enter(legacy_lvl);
+                assert!(!apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _level = ApplyLevelScope::enter(LEVEL_COMPACTION_NODE_FAULT_HALTS);
+            assert!(apply_semantics_at_least(LEVEL_COMPACTION_NODE_FAULT_HALTS));
+        });
+    }
+
+    #[test]
+    fn prepared_text_in_entry_gate_uses_level_3() {
+        assert_eq!(LEVEL_PREPARED_TEXT_IN_ENTRY, 3);
+        const {
+            assert!(LEVEL_PREPARED_TEXT_IN_ENTRY <= APPLY_LEVEL_MAX);
+        }
+        assert!(apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
+        for legacy_lvl in [1u32, LEVEL_PREPARED_TEXT_IN_ENTRY - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_PREPARED_TEXT_IN_ENTRY);
+            assert!(apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
         }
     }
 }

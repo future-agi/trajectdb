@@ -10,7 +10,8 @@ use super::{
     BuiltinColumnExtension, EvalContext, FastHashMap, QueryExecutionContext, RlsPolicy, RowMap,
     VecPred, collect_col_refs_deep_expr, collect_vec_pred_col_mask, compile_vec_pred, eval_bool,
     eval_vec_pred_bitmask, eval_vec_pred_span_for_ctx, row_satisfies_rls, seg_attr_unindexed,
-    span_to_row_with_exts, vec_pred_has_unindexed_attr,
+    raw_attr_map_mask_from_refs, span_to_row_with_exts_with_raw_maps,
+    vec_pred_has_unindexed_attr,
 };
 use crate::codec::json::JsonValue;
 use crate::engine::{sketchable_kind, span_sketch_text};
@@ -806,6 +807,7 @@ pub(super) fn projection_candidates(
     collect_col_refs_deep_expr(full_where, &mut attrs);
     let qualified = attrs.iter().any(|c| c.contains('.'));
     attrs.extend(policies.iter().map(|p| p.filter_column.clone()));
+    let raw_attr_map_mask = raw_attr_map_mask_from_refs(&attrs, extensions);
     for attr in &mut attrs {
         *attr = attr.rsplit('.').next().unwrap_or(attr).to_ascii_lowercase();
     }
@@ -831,7 +833,7 @@ pub(super) fn projection_candidates(
                 }
             }
         }
-        let mut row = span_to_row_with_exts(sp, extensions);
+        let mut row = span_to_row_with_exts_with_raw_maps(sp, extensions, raw_attr_map_mask);
         if !row_satisfies_rls(&row, policies) || !prefilter(&mut row, qualified) {
             qctx.release_memory(bytes);
             continue;

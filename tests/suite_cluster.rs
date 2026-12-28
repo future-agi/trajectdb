@@ -156,3 +156,5 @@ mod e2e_multiraft_export_invalid_filename;
 
 #[path = "e2e_coordinator_clock_merge.rs"]
 mod e2e_coordinator_clock_merge;
+#[path = "e2e_rights_refusal_text_matching.rs"]
+mod e2e_rights_refusal_text_matching;

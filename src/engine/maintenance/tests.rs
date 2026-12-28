@@ -18772,21 +18772,13 @@ fn ivf_delta_restore_overflow_falls_back_to_hnsw_on_reopen_and_vacuum() {
     ];
 
     let make_ivf_items = || -> Vec<IvfVectorItem> {
-        let mut items = Vec::with_capacity(6);
+        let mut items = Vec::with_capacity(3);
         items.push(IvfVectorItem {
             trace_id: anchor.0,
             span_id: anchor.1,
             tenant_id: String::new(),
             vector: anchor.2.to_vec(),
         });
-        for &(tid, sid, emb) in &targets {
-            items.push(IvfVectorItem {
-                trace_id: tid,
-                span_id: sid,
-                tenant_id: String::new(),
-                vector: emb.to_vec(),
-            });
-        }
         for &(tid, sid, emb, _) in &fillers {
             items.push(IvfVectorItem {
                 trace_id: tid,
@@ -18980,4 +18972,2583 @@ fn ivf_delta_restore_overflow_falls_back_to_hnsw_on_reopen_and_vacuum() {
     }
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+
+fn hnsw_oversize_test_cfg(
+    dir: &Path,
+    vector_dim: usize,
+    key_ring: Option<KeyRing>,
+) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.vector_dim = vector_dim;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.key_ring = key_ring;
+    cfg
+}
+
+fn hnsw_oversize_test_spans(
+    base_ns: u64,
+    first_start_ns: u64,
+    first_user: &str,
+) -> (Vec<Span>, Vec<f32>, Vec<f32>) {
+    let mut out = Vec::with_capacity(9);
+    let mut first_v3 = Vec::new();
+    for i in 0..8usize {
+        let angle = (i as f32) * 0.37 + 0.1;
+        let emb = vec![angle.cos(), angle.sin(), 0.25 + (i as f32) * 0.1];
+        if i == 0 {
+            first_v3 = emb.clone();
+        }
+        let start = if i == 0 {
+            first_start_ns
+        } else {
+            base_ns + (i as u64) * 1_000
+        };
+        out.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("hnsw_v3_{i}"),
+            user_id: if i == 0 {
+                first_user.to_string()
+            } else {
+                "bob".to_string()
+            },
+            start_ns: start,
+            end_ns: start + 500,
+            embedding: Some(emb),
+            ..Span::default()
+        });
+    }
+    let v4 = vec![0.4, 0.5, 0.6, 0.7];
+    out.push(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "hnsw_v4_0".to_string(),
+        user_id: "bob".to_string(),
+        start_ns: base_ns + 10_000,
+        end_ns: base_ns + 10_500,
+        embedding: Some(v4.clone()),
+        ..Span::default()
+    });
+    (out, first_v3, v4)
+}
+
+fn assert_all_nine_vectors_found(db: &TrajectDb, spans: &[Span], q3: &[f32], q4: &[f32], label: &str) {
+    let hits3 = db.search_vector_raw(q3, 20).unwrap();
+    let ids3: HashSet<(TraceId, SpanId)> =
+        hits3.iter().map(|h| (h.trace_id, h.span_id)).collect();
+    for sp in &spans[..8] {
+        assert!(
+            ids3.contains(&(sp.trace_id, sp.span_id)),
+            "{label}: missing 3-wide span {} after reopen (got {} hits)",
+            sp.name,
+            hits3.len()
+        );
+    }
+    let hits4 = db.search_vector_raw(q4, 20).unwrap();
+    assert!(
+        hits4
+            .iter()
+            .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+        "{label}: missing 4-wide span after reopen (got {} hits)",
+        hits4.len()
+    );
+}
+
+#[test]
+fn hnsw_oversize_marker_flush_vacuum_backup_verify_and_reopen() {
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    const KEY: [u8; 32] = [0x4B; 32];
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for with_key in [false, true] {
+            let label = format!("dim={vector_dim} key={with_key}");
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!("hnsw-oversize-ops-{vector_dim}-{nonce}"));
+            let backup = dir.with_extension("backup");
+            let kr = || with_key.then(|| KeyRing::new(1, KEY));
+            let (spans, q3, q4) = hnsw_oversize_test_spans(now, now, "alice");
+
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, kr())).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+                db.vacuum().unwrap();
+                db.backup_to(&backup).unwrap();
+                TrajectDb::verify_backup(&backup).unwrap();
+                let scrub = db.verify_integrity().unwrap();
+                assert!(
+                    scrub.corruptions_found.is_empty(),
+                    "{label}: verify_integrity found corruptions: {:?}",
+                    scrub.corruptions_found
+                );
+            }
+
+            let reopened = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, kr())).unwrap();
+            assert_all_nine_vectors_found(&reopened, &spans, &q3, &q4, &label);
+            drop(reopened);
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&backup);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_delete_user_does_not_resurrect_on_reopen() {
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for drop_multimodal_stamp in [false, true] {
+            let label = format!("dim={vector_dim} drop_stamp={drop_multimodal_stamp}");
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!(
+                "hnsw-oversize-deluser-{vector_dim}-{drop_multimodal_stamp}-{nonce}"
+            ));
+            let (spans, alice_v3, v4) = hnsw_oversize_test_spans(now, now, "alice");
+            let alice_tid = spans[0].trace_id;
+            let alice_sid = spans[0].span_id;
+
+            // Step 1: Save full graphs under the normal limit.
+            {
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+
+            if drop_multimodal_stamp {
+                let stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+                assert!(stamp.exists(), "{label}: precondition stamp exists");
+                fs::remove_file(&stamp).unwrap();
+            }
+
+            // Step 2: Reopen, apply limit 200, DELETE USER 'alice', flush(), flush_with_mode(false).
+            {
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+                if drop_multimodal_stamp {
+                    assert!(
+                        !db.inner
+                            .read()
+                            .unwrap()
+                            .indexes
+                            .read()
+                            .unwrap()
+                            .multimodal_synth_ids_current,
+                        "{label}: expected multimodal_synth_ids_current=false after deleting stamp"
+                    );
+                }
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                db.query("DELETE USER 'alice'").unwrap();
+                db.flush().unwrap();
+                db.flush_with_mode(false).unwrap();
+            }
+
+            // Step 3: Reopen and verify Alice's 3-wide vector is gone while surviving 8 remain.
+            let reopened = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+            let hits3 = reopened.search_vector_raw(&alice_v3, 20).unwrap();
+            let ids3: HashSet<(TraceId, SpanId)> =
+                hits3.iter().map(|h| (h.trace_id, h.span_id)).collect();
+            assert!(
+                !ids3.contains(&(alice_tid, alice_sid)),
+                "{label}: erased user's 3-wide vector resurrected after reopen"
+            );
+            for sp in &spans[1..8] {
+                assert!(
+                    ids3.contains(&(sp.trace_id, sp.span_id)),
+                    "{label}: surviving 3-wide span {} missing after reopen",
+                    sp.name
+                );
+            }
+            let hits4 = reopened.search_vector_raw(&v4, 20).unwrap();
+            assert!(
+                hits4
+                    .iter()
+                    .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                "{label}: surviving 4-wide span missing after reopen"
+            );
+            drop(reopened);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_readonly_and_object_store_primary_startup() {
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    const KEY: [u8; 32] = [0x6D; 32];
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for with_key in [false, true] {
+            let label = format!("dim={vector_dim} key={with_key}");
+            let nonce = TraceId::new_random().to_hex();
+            let kr = || with_key.then(|| KeyRing::new(1, KEY));
+            let (spans, q3, q4) = hnsw_oversize_test_spans(now, now, "alice");
+
+            // 1. Read-only reopen after flushing an oversize marker for width 3.
+            let ro_dir = std::env::temp_dir().join(format!("hnsw-oversize-ro-{vector_dim}-{nonce}"));
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&ro_dir, vector_dim, kr())).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+            {
+                let mut ro_cfg = hnsw_oversize_test_cfg(&ro_dir, vector_dim, kr());
+                ro_cfg.read_only = true;
+                let ro_db = TrajectDb::open(ro_cfg).unwrap();
+                let hits4 = ro_db.search_vector_raw(&q4, 10).unwrap();
+                assert!(
+                    hits4
+                        .iter()
+                        .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                    "{label} read_only: expected 4-wide vector to load"
+                );
+                let hits3 = ro_db.search_vector_raw(&q3, 10).unwrap();
+                assert!(
+                    hits3.is_empty(),
+                    "{label} read_only: expected empty results for oversized width 3, got {}",
+                    hits3.len()
+                );
+            }
+            let _ = fs::remove_dir_all(&ro_dir);
+
+            // 2. Object-store-primary reopen after flushing an oversize marker for width 3.
+            let osp_dir =
+                std::env::temp_dir().join(format!("hnsw-oversize-osp-{vector_dim}-{nonce}"));
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let prefix = format!("hnsw-oversize-{vector_dim}-{nonce}");
+            let make_osp_cfg = || {
+                let mut cfg = hnsw_oversize_test_cfg(&osp_dir, vector_dim, kr())
+                    .with_manifest_poll_interval_ms(60_000);
+                cfg.cold_store = Some(Arc::clone(&store));
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = prefix.clone();
+                cfg
+            };
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(make_osp_cfg()).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+            {
+                let osp_db = TrajectDb::open(make_osp_cfg()).unwrap();
+                let hits4 = osp_db.search_vector_raw(&q4, 10).unwrap();
+                assert!(
+                    hits4
+                        .iter()
+                        .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                    "{label} osp: expected 4-wide vector to load"
+                );
+                let hits3 = osp_db.search_vector_raw(&q3, 10).unwrap();
+                assert!(
+                    hits3.is_empty(),
+                    "{label} osp: expected empty results for oversized width 3, got {}",
+                    hits3.len()
+                );
+            }
+            let _ = fs::remove_dir_all(&osp_dir);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_apply_retention_respects_apply_level() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::tiering::RetentionPolicy;
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let expired_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for vector_dim in [128usize, 3usize] {
+        let label = format!("dim={vector_dim}");
+        let nonce = TraceId::new_random().to_hex();
+        let dir =
+            std::env::temp_dir().join(format!("hnsw-oversize-retention-{vector_dim}-{nonce}"));
+        let (spans, _q3, _q4) = hnsw_oversize_test_spans(now, expired_ns, "expired_user");
+        let expired_tid = spans[0].trace_id;
+
+        let _limit = TestHnswGraphLimitGuard::enter(200);
+        let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+        // Flush expired span into its own segment and surviving spans into another so retention
+        // cleanly expires the old span without disturbing the rest.
+        db.ingest_spans(vec![spans[0].clone()]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(spans[1..].to_vec()).unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "hnsw_oversize_ret".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+
+        // After level-3 flush (marker written, dirty stays true), a level-2 retention run must
+        // fail with Codec and keep the expired span, matching v1.13.2.
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            let err = db
+                .apply_retention(None, None, Some(now))
+                .expect_err("level-2 apply_retention must return Codec error on oversized HNSW");
+            assert!(
+                matches!(err, DbError::Codec(_)),
+                "{label}: expected DbError::Codec at level 2, got {err:?}"
+            );
+        }
+        assert_eq!(
+            db.get_trace_spans(&expired_tid).unwrap().len(),
+            1,
+            "{label}: expired span must remain after level-2 Codec failure"
+        );
+
+        // At apply level 3, apply_retention writes the oversize marker and deletes the expired span.
+        {
+            let _scope = ApplyLevelScope::enter(3);
+            db.apply_retention(None, None, Some(now)).unwrap();
+        }
+        assert!(
+            db.get_trace_spans(&expired_tid).unwrap().is_empty(),
+            "{label}: expired span must be deleted at apply level 3"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+// ============================================================================
+// Bucket-backed living spans above active delete marks & snapshot refill tests
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedObjectRead {
+    key: String,
+    range: Option<(u64, u64)>,
+}
+
+struct CountingObjectStore {
+    inner: Arc<crate::storage::object_store::LocalFsObjectStore>,
+    reads: Arc<Mutex<Vec<RecordedObjectRead>>>,
+}
+
+impl CountingObjectStore {
+    fn new(root: &std::path::Path) -> Self {
+        Self {
+            inner: Arc::new(
+                crate::storage::object_store::LocalFsObjectStore::new(root)
+                    .expect("open LocalFsObjectStore"),
+            ),
+            reads: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn clear_reads(&self) {
+        self.reads.lock().unwrap().clear();
+    }
+
+    fn reads_for_key(&self, key: &str) -> Vec<RecordedObjectRead> {
+        self.reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.key == key)
+            .cloned()
+            .collect()
+    }
+
+    fn total_reads_for_key(&self, key: &str) -> usize {
+        self.reads_for_key(key).len()
+    }
+
+    fn record(&self, key: &str, range: Option<(u64, u64)>) {
+        self.reads.lock().unwrap().push(RecordedObjectRead {
+            key: key.to_string(),
+            range,
+        });
+    }
+}
+
+impl crate::storage::object_store::ObjectStore for CountingObjectStore {
+    fn uri_root(&self) -> Result<Option<String>> {
+        self.inner.uri_root()
+    }
+
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.record(key, None);
+        self.inner.get(key)
+    }
+
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+
+    fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        self.record(key, None);
+        self.inner.get_bounded(key, max_bytes)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.record(key, Some((start, end_inclusive)));
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketTierMode {
+    PlainCold,
+    ObjectStorePrimary,
+}
+
+impl BucketTierMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PlainCold => "plain_cold",
+            Self::ObjectStorePrimary => "osp",
+        }
+    }
+}
+
+fn bucket_living_db_cfg(
+    dir: &std::path::Path,
+    store: Arc<dyn crate::storage::object_store::ObjectStore>,
+    tier: BucketTierMode,
+    prefix: &str,
+    vector_dim: usize,
+    auto_sketch: bool,
+) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.vector_dim = vector_dim;
+    cfg.auto_sketch_embeddings = auto_sketch;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    cfg.block_cache_bytes = 0;
+    cfg.manifest_poll_interval_ms = 60_000;
+    cfg.cold_store = Some(store);
+    cfg.object_store_primary = tier == BucketTierMode::ObjectStorePrimary;
+    if tier == BucketTierMode::ObjectStorePrimary {
+        cfg.object_store_prefix = prefix.to_string();
+    }
+    cfg
+}
+
+fn post_span_http_for_bucket_test(db: &TrajectDb, query: &str, body: &str, label: &str) {
+    use crate::server::http::HttpRequest;
+    use crate::server::routes::handle_request;
+
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/spans".into(),
+        query: query.to_string(),
+        headers,
+        body: body.as_bytes().to_vec(),
+    };
+    let resp = handle_request(db, &req);
+    let txt = String::from_utf8_lossy(&resp.body);
+    assert!(
+        (200..300).contains(&resp.status),
+        "{label}: HTTP POST /api/v1/spans?{query} failed: status={} body={txt}",
+        resp.status
+    );
+}
+
+fn move_current_segments_to_bucket(db: &TrajectDb, tier: BucketTierMode, now: u64) {
+    use crate::storage::tiering::RetentionPolicy;
+
+    db.flush().unwrap();
+    if tier == BucketTierMode::PlainCold {
+        let apply_now = now.saturating_add(2 * 3_600 * 1_000_000_000);
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "move_to_cold_bucket".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(apply_now)).unwrap();
+    }
+}
+
+fn assert_span_marked_and_cold_remote(
+    db: &TrajectDb,
+    tid: TraceId,
+    sid: SpanId,
+    expected_seg_id: Option<u64>,
+    label: &str,
+) -> String {
+    let inner = db.inner.read().unwrap();
+    let kr = inner.config.resolved_key_ring();
+    let mut has_mark = false;
+    inner
+        .for_each_active_lww_tombstone_key(kr.as_ref(), |k, _| {
+            if k.trace_id == tid && k.span_id == sid {
+                has_mark = true;
+            }
+        })
+        .unwrap();
+    assert!(has_mark, "{label}: span must have an active delete mark");
+    assert!(
+        !inner
+            .span_memtable
+            .snapshot_all()
+            .iter()
+            .any(|s| s.trace_id == tid && s.span_id == sid),
+        "{label}: span must be flushed out of memtable"
+    );
+    let seg = if let Some(seg_id) = expected_seg_id {
+        inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == seg_id)
+            .unwrap_or_else(|| panic!("{label}: expected segment {seg_id} not found"))
+    } else {
+        inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| s.is_cold_remote())
+            .unwrap_or_else(|| panic!("{label}: expected cold-remote segment not found"))
+    };
+    assert!(
+        seg.is_cold_remote(),
+        "{label}: span's segment {} must be cold_remote",
+        seg.zonemap.segment_id
+    );
+    seg.remote_key
+        .clone()
+        .unwrap_or_else(|| panic!("{label}: cold-remote segment missing remote_key"))
+}
+
+fn assert_ivf_search_result(
+    db: &TrajectDb,
+    query_vec: &[f32],
+    tid: TraceId,
+    sid: SpanId,
+    expect_found: bool,
+    label: &str,
+) {
+    assert!(
+        !db.is_ivf_delta_overflowed().unwrap(),
+        "{label}: ivf_delta must not be overflowed"
+    );
+    let outcome = db
+        .search_vector_index(query_vec, 5, 4, None, true)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label}: require_ivf=true returned None"));
+    assert_eq!(
+        outcome.index,
+        VectorSearchIndex::Ivf,
+        "{label}: search must be answered by IVF, got {:?} (degraded={:?})",
+        outcome.index,
+        outcome.degraded_reason
+    );
+    let found = outcome
+        .hits
+        .iter()
+        .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99);
+    if expect_found {
+        assert!(
+            found,
+            "{label}: IVF must find expected span ({tid:?}/{sid:?}), got hits={:?}",
+            outcome.hits
+        );
+    } else {
+        assert!(
+            !outcome.hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "{label}: IVF must not return span ({tid:?}/{sid:?}), got hits={:?}",
+            outcome.hits
+        );
+    }
+}
+
+fn fmt_vec4(v: &[f32; 4]) -> String {
+    format!("[{},{},{},{}]", v[0], v[1], v[2], v[3])
+}
+
+/// Test 1: Crash after another span is deleted with `_version` keeps bucket-backed resent span S
+/// searchable in HNSW on open and across a subsequent FLUSH + reopen.
+#[test]
+fn bucket_living_span_crash_after_other_delete_keeps_s_in_hnsw() {
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let emb_s = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_x = [0.0_f32, 1.0, 0.0, 0.0];
+
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for tier in [BucketTierMode::PlainCold, BucketTierMode::ObjectStorePrimary] {
+            let label = format!("{mode}_{}", tier.label());
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!("bvl-t1-{label}-{nonce}"));
+            let store_dir = std::env::temp_dir().join(format!("bvl-t1-st-{label}-{nonce}"));
+            let dir_copy = std::env::temp_dir().join(format!("bvl-t1-cp-{label}-{nonce}"));
+            let store_copy = std::env::temp_dir().join(format!("bvl-t1-stcp-{label}-{nonce}"));
+            let prefix = format!("bvl-t1-{label}-{nonce}");
+
+            let open_db = |d: &std::path::Path, s: &std::path::Path| {
+                let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                    Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+                TrajectDb::open(bucket_living_db_cfg(d, st, tier, &prefix, 4, false)).unwrap()
+            };
+
+            let s_tid = TraceId::new_random();
+            let s_sid = SpanId::new_random();
+            let x_tid = TraceId::new_random();
+            let x_sid = SpanId::new_random();
+
+            {
+                let db = open_db(&dir, &store_dir);
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        cold_ns + 500
+                    ),
+                    &format!("{label}/v1"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex()
+                    ),
+                    &format!("{label}/del"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","status":"OK","_version":3,"embedding":{}}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        fmt_vec4(&emb_s)
+                    ),
+                    &format!("{label}/v3"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"cold_anchor","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                        TraceId::new_random().to_hex(),
+                        SpanId::new_random().to_hex(),
+                        cold_ns + 500
+                    ),
+                    &format!("{label}/anchor"),
+                );
+                move_current_segments_to_bucket(&db, tier, now);
+                let s_seg_id = db.inner.read().unwrap().columnar.segments[0].zonemap.segment_id;
+                assert_span_marked_and_cold_remote(&db, s_tid, s_sid, Some(s_seg_id), &label);
+
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"x_live","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        x_tid.to_hex(),
+                        x_sid.to_hex(),
+                        now + 500,
+                        fmt_vec4(&emb_x)
+                    ),
+                    &format!("{label}/x_v1"),
+                );
+                db.flush().unwrap();
+
+                // Delete X with `_version`, then copy without flush.
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                        x_tid.to_hex(),
+                        x_sid.to_hex()
+                    ),
+                    &format!("{label}/x_del"),
+                );
+                copy_dir_without_lock(&dir, &dir_copy);
+                copy_dir_without_lock(&store_dir, &store_copy);
+            }
+
+            {
+                let reopened = open_db(&dir_copy, &store_copy);
+                let hits_s = reopened.search_vector_raw(&emb_s, 5).unwrap();
+                assert!(
+                    hits_s
+                        .iter()
+                        .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                    "{label}: crash open must find S (hits={hits_s:?})"
+                );
+                let hits_x = reopened.search_vector_raw(&emb_x, 5).unwrap();
+                assert!(
+                    !hits_x.iter().any(|h| h.trace_id == x_tid && h.span_id == x_sid),
+                    "{label}: crash open must not find deleted X (hits={hits_x:?})"
+                );
+                reopened.flush().unwrap();
+            }
+
+            {
+                let reopened2 = open_db(&dir_copy, &store_copy);
+                let hits_s = reopened2.search_vector_raw(&emb_s, 5).unwrap();
+                assert!(
+                    hits_s
+                        .iter()
+                        .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                    "{label}: second open after FLUSH must find S (hits={hits_s:?})"
+                );
+                let hits_x = reopened2.search_vector_raw(&emb_x, 5).unwrap();
+                assert!(
+                    !hits_x.iter().any(|h| h.trace_id == x_tid && h.span_id == x_sid),
+                    "{label}: second open after FLUSH must not find deleted X (hits={hits_x:?})"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&store_dir);
+            let _ = fs::remove_dir_all(&dir_copy);
+            let _ = fs::remove_dir_all(&store_copy);
+        }
+    }
+}
+
+/// Test 3: `DELETE FROM spans` with an IVF index built after V3 keeps bucket-backed S searchable
+/// through IVF at once, after a second DELETE, and after reopen, without reading S's bucket file.
+#[test]
+fn bucket_living_span_sql_delete_with_ivf_keeps_s_without_bucket_reads() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let emb_s = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_a = [0.0_f32, 1.0, 0.0, 0.0];
+    let emb_d1 = [0.0_f32, 0.0, 1.0, 0.0];
+    let emb_d2 = [0.0_f32, 0.0, 0.0, 1.0];
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for tier in [BucketTierMode::PlainCold, BucketTierMode::ObjectStorePrimary] {
+            let label = format!("{mode}_{}", tier.label());
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!("bvl-t3-{label}-{nonce}"));
+            let store_dir = std::env::temp_dir().join(format!("bvl-t3-st-{label}-{nonce}"));
+            let prefix = format!("bvl-t3-{label}-{nonce}");
+
+            let s_tid = TraceId::new_random();
+            let s_sid = SpanId::new_random();
+            let a_tid = TraceId::new_random();
+            let a_sid = SpanId::new_random();
+            let d1_tid = TraceId::new_random();
+            let d1_sid = SpanId::new_random();
+            let d2_tid = TraceId::new_random();
+            let d2_sid = SpanId::new_random();
+
+            let store = Arc::new(CountingObjectStore::new(&store_dir));
+            let s_key: String;
+            {
+                let db = TrajectDb::open(bucket_living_db_cfg(
+                    &dir,
+                    store.clone(),
+                    tier,
+                    &prefix,
+                    4,
+                    false,
+                ))
+                .unwrap();
+
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        cold_ns + 500
+                    ),
+                    &format!("{label}/v1"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex()
+                    ),
+                    &format!("{label}/del"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","status":"OK","_version":3,"embedding":{}}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        fmt_vec4(&emb_s)
+                    ),
+                    &format!("{label}/v3"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"anchor","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        a_tid.to_hex(),
+                        a_sid.to_hex(),
+                        cold_ns + 500,
+                        fmt_vec4(&emb_a)
+                    ),
+                    &format!("{label}/anchor"),
+                );
+                move_current_segments_to_bucket(&db, tier, now);
+                let s_seg_id = db.inner.read().unwrap().columnar.segments[0].zonemap.segment_id;
+                s_key = assert_span_marked_and_cold_remote(&db, s_tid, s_sid, Some(s_seg_id), &label);
+
+                post_span_http_for_bucket_test(
+                    &db,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"d1","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        d1_tid.to_hex(),
+                        d1_sid.to_hex(),
+                        now + 500,
+                        fmt_vec4(&emb_d1)
+                    ),
+                    &format!("{label}/d1"),
+                );
+                post_span_http_for_bucket_test(
+                    &db,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"d2","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        d2_tid.to_hex(),
+                        d2_sid.to_hex(),
+                        now + 500,
+                        fmt_vec4(&emb_d2)
+                    ),
+                    &format!("{label}/d2"),
+                );
+                db.flush().unwrap();
+
+                let items = vec![
+                    IvfVectorItem {
+                        trace_id: s_tid,
+                        span_id: s_sid,
+                        tenant_id: String::new(),
+                        vector: emb_s.to_vec(),
+                    },
+                    IvfVectorItem {
+                        trace_id: a_tid,
+                        span_id: a_sid,
+                        tenant_id: String::new(),
+                        vector: emb_a.to_vec(),
+                    },
+                    IvfVectorItem {
+                        trace_id: d1_tid,
+                        span_id: d1_sid,
+                        tenant_id: String::new(),
+                        vector: emb_d1.to_vec(),
+                    },
+                    IvfVectorItem {
+                        trace_id: d2_tid,
+                        span_id: d2_sid,
+                        tenant_id: String::new(),
+                        vector: emb_d2.to_vec(),
+                    },
+                ];
+                db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
+                assert_ivf_search_result(&db, &emb_s, s_tid, s_sid, true, &format!("{label}/pre_del"));
+
+                store.clear_reads();
+                db.query(&format!(
+                    "DELETE FROM spans WHERE trace_id = '{}'",
+                    d1_tid.to_hex()
+                ))
+                .unwrap();
+                assert_eq!(
+                    store.total_reads_for_key(&s_key),
+                    0,
+                    "{label}: first DELETE must not read S's bucket file ({s_key}): {:?}",
+                    store.reads_for_key(&s_key)
+                );
+                assert_ivf_search_result(&db, &emb_s, s_tid, s_sid, true, &format!("{label}/after_del1"));
+                assert_ivf_search_result(&db, &emb_d1, d1_tid, d1_sid, false, &format!("{label}/d1_gone"));
+
+                store.clear_reads();
+                db.query(&format!(
+                    "DELETE FROM spans WHERE trace_id = '{}'",
+                    d2_tid.to_hex()
+                ))
+                .unwrap();
+                assert_eq!(
+                    store.total_reads_for_key(&s_key),
+                    0,
+                    "{label}: second DELETE must not read S's bucket file ({s_key}): {:?}",
+                    store.reads_for_key(&s_key)
+                );
+                assert_ivf_search_result(&db, &emb_s, s_tid, s_sid, true, &format!("{label}/after_del2"));
+                assert_ivf_search_result(&db, &emb_d2, d2_tid, d2_sid, false, &format!("{label}/d2_gone"));
+                db.flush().unwrap();
+            }
+
+            {
+                let reopened = TrajectDb::open(bucket_living_db_cfg(
+                    &dir,
+                    store.clone(),
+                    tier,
+                    &prefix,
+                    4,
+                    false,
+                ))
+                .unwrap();
+                assert_ivf_search_result(&reopened, &emb_s, s_tid, s_sid, true, &format!("{label}/reopen"));
+                assert_ivf_search_result(&reopened, &emb_d1, d1_tid, d1_sid, false, &format!("{label}/reopen_d1"));
+                assert_ivf_search_result(&reopened, &emb_d2, d2_tid, d2_sid, false, &format!("{label}/reopen_d2"));
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&store_dir);
+        }
+    }
+}
+
+/// Test 4: Two clean restarts without VACUUM with an IVF index (built once before V3 and once
+/// after V3, plus remote IVF reattach) keep bucket-backed S searchable through IVF each time
+/// without reading S's bucket file for put-back.
+#[test]
+fn bucket_living_span_restart_with_ivf_keeps_s_without_bucket_reads() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let emb_v1 = [0.0_f32, 0.0, 1.0, 0.0];
+    let emb_s = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_a = [0.0_f32, 1.0, 0.0, 0.0];
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for tier in [BucketTierMode::PlainCold, BucketTierMode::ObjectStorePrimary] {
+            for build_after_v3 in [false, true] {
+                let phase = if build_after_v3 { "after_v3" } else { "before_v3" };
+                let label = format!("{mode}_{}_{phase}", tier.label());
+                let nonce = TraceId::new_random().to_hex();
+                let dir = std::env::temp_dir().join(format!("bvl-t4-{label}-{nonce}"));
+                let store_dir = std::env::temp_dir().join(format!("bvl-t4-st-{label}-{nonce}"));
+                let prefix = format!("bvl-t4-{label}-{nonce}");
+
+                let s_tid = TraceId::new_random();
+                let s_sid = SpanId::new_random();
+                let a_tid = TraceId::new_random();
+                let a_sid = SpanId::new_random();
+
+                let store = Arc::new(CountingObjectStore::new(&store_dir));
+                let s_key: String;
+                let s_file_bytes: u64;
+                {
+                    let db = TrajectDb::open(bucket_living_db_cfg(
+                        &dir,
+                        store.clone(),
+                        tier,
+                        &prefix,
+                        4,
+                        false,
+                    ))
+                    .unwrap();
+
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"anchor","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            a_tid.to_hex(),
+                            a_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_a)
+                        ),
+                        &format!("{label}/anchor"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_v1)
+                        ),
+                        &format!("{label}/v1"),
+                    );
+
+                    if !build_after_v3 {
+                        db.flush().unwrap();
+                        db.build_ivf_vector_index(
+                            &[
+                                IvfVectorItem {
+                                    trace_id: a_tid,
+                                    span_id: a_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_a.to_vec(),
+                                },
+                                IvfVectorItem {
+                                    trace_id: s_tid,
+                                    span_id: s_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_v1.to_vec(),
+                                },
+                            ],
+                            &ivf_cfg,
+                        )
+                        .unwrap();
+                    }
+
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex()
+                        ),
+                        &format!("{label}/del"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","status":"OK","_version":3,"embedding":{}}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex(),
+                            fmt_vec4(&emb_s)
+                        ),
+                        &format!("{label}/v3"),
+                    );
+                    if !build_after_v3 {
+                        post_span_http_for_bucket_test(
+                            &db,
+                            "",
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","name":"cold_pin","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                                TraceId::new_random().to_hex(),
+                                SpanId::new_random().to_hex(),
+                                cold_ns + 500
+                            ),
+                            &format!("{label}/cold_pin"),
+                        );
+                    }
+                    move_current_segments_to_bucket(&db, tier, now);
+                    let s_seg_id = db
+                        .inner
+                        .read()
+                        .unwrap()
+                        .columnar
+                        .segments
+                        .last()
+                        .unwrap()
+                        .zonemap
+                        .segment_id;
+                    s_key = assert_span_marked_and_cold_remote(&db, s_tid, s_sid, Some(s_seg_id), &label);
+                    s_file_bytes = crate::storage::object_store::ObjectStore::head_size(
+                        store.as_ref(),
+                        &s_key,
+                    )
+                    .unwrap()
+                    .expect("cold segment object exists");
+
+                    if build_after_v3 {
+                        db.build_ivf_vector_index(
+                            &[
+                                IvfVectorItem {
+                                    trace_id: a_tid,
+                                    span_id: a_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_a.to_vec(),
+                                },
+                                IvfVectorItem {
+                                    trace_id: s_tid,
+                                    span_id: s_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_s.to_vec(),
+                                },
+                            ],
+                            &ivf_cfg,
+                        )
+                        .unwrap();
+                    }
+
+                    db.flush().unwrap();
+                    assert_ivf_search_result(&db, &emb_s, s_tid, s_sid, true, &format!("{label}/live"));
+                }
+
+                store.clear_reads();
+                let _baseline_seg =
+                    crate::storage::columnar_seg::ColumnarSegment::open_remote_with_keyring(
+                        dir.join("segments").join("baseline_open.tseg"),
+                        s_key.clone(),
+                        s_file_bytes,
+                        store.clone(),
+                        None,
+                    )
+                    .unwrap();
+                let baseline_open_reads = store.reads_for_key(&s_key);
+                assert!(
+                    !baseline_open_reads.is_empty()
+                        && baseline_open_reads.iter().all(|r| r.range.is_some()),
+                    "{label}: baseline remote segment open should issue footer/metadata Range GETs; reads={baseline_open_reads:?}"
+                );
+
+                for restart in 1..=2 {
+                    store.clear_reads();
+                    let db = TrajectDb::open(bucket_living_db_cfg(
+                        &dir,
+                        store.clone(),
+                        tier,
+                        &prefix,
+                        4,
+                        false,
+                    ))
+                    .unwrap();
+                    let s_reads = store.reads_for_key(&s_key);
+                    // Restart must issue only the exact footer/metadata Range GETs of
+                    // `ColumnarSegment::open_remote_with_keyring`, with zero full GETs and
+                    // zero extra Range GETs for span payload data during put-back.
+                    assert_eq!(
+                        s_reads, baseline_open_reads,
+                        "{label}/restart_{restart}: S's bucket file ({s_key}, {s_file_bytes}B) must not be read beyond footer/metadata open"
+                    );
+                    assert_ivf_search_result(
+                        &db,
+                        &emb_s,
+                        s_tid,
+                        s_sid,
+                        true,
+                        &format!("{label}/restart_{restart}"),
+                    );
+                }
+
+                // Also verify remote IVF attach after restart keeps S in ivf_delta without
+                // reading S's bucket segment file (Step 5).
+                if build_after_v3 {
+                    let r_dir = std::env::temp_dir().join(format!("bvl-t4r-{label}-{nonce}"));
+                    let r_store_dir = std::env::temp_dir().join(format!("bvl-t4r-st-{label}-{nonce}"));
+                    let r_prefix = format!("bvl-t4r-{label}-{nonce}");
+                    let r_store = Arc::new(CountingObjectStore::new(&r_store_dir));
+                    let tivf_bytes = fs::read(dir.join("indexes").join("vectors.tivf")).unwrap();
+                    let remote_ivf_key = format!("remote/t4_{label}_{nonce}.tivf");
+                    crate::storage::object_store::ObjectStore::put(
+                        r_store.as_ref(),
+                        &remote_ivf_key,
+                        &tivf_bytes,
+                    )
+                    .unwrap();
+                    let remote_len = tivf_bytes.len() as u64;
+
+                    let rs_key: String;
+                    {
+                        let rdb = TrajectDb::open(bucket_living_db_cfg(
+                            &r_dir,
+                            r_store.clone(),
+                            tier,
+                            &r_prefix,
+                            4,
+                            false,
+                        ))
+                        .unwrap();
+                        post_span_http_for_bucket_test(
+                            &rdb,
+                            "",
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","name":"anchor","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                                a_tid.to_hex(),
+                                a_sid.to_hex(),
+                                cold_ns + 500,
+                                fmt_vec4(&emb_a)
+                            ),
+                            &format!("{label}/r_anchor"),
+                        );
+                        post_span_http_for_bucket_test(
+                            &rdb,
+                            query,
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                                s_tid.to_hex(),
+                                s_sid.to_hex(),
+                                cold_ns + 500,
+                                fmt_vec4(&emb_v1)
+                            ),
+                            &format!("{label}/r_v1"),
+                        );
+                        rdb.flush().unwrap();
+                        rdb.attach_remote_ivf_vector_index(
+                            &remote_ivf_key,
+                            remote_len,
+                            r_store.clone(),
+                        )
+                        .unwrap();
+
+                        post_span_http_for_bucket_test(
+                            &rdb,
+                            query,
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                                s_tid.to_hex(),
+                                s_sid.to_hex()
+                            ),
+                            &format!("{label}/r_del"),
+                        );
+                        post_span_http_for_bucket_test(
+                            &rdb,
+                            query,
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","status":"OK","_version":3,"embedding":{}}}"#,
+                                s_tid.to_hex(),
+                                s_sid.to_hex(),
+                                fmt_vec4(&emb_s)
+                            ),
+                            &format!("{label}/r_v3"),
+                        );
+                        post_span_http_for_bucket_test(
+                            &rdb,
+                            "",
+                            &format!(
+                                r#"{{"trace_id":"{}","span_id":"{}","name":"cold_pin","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                                TraceId::new_random().to_hex(),
+                                SpanId::new_random().to_hex(),
+                                cold_ns + 500
+                            ),
+                            &format!("{label}/r_cold_pin"),
+                        );
+                        move_current_segments_to_bucket(&rdb, tier, now);
+                        let rs_seg_id = rdb
+                            .inner
+                            .read()
+                            .unwrap()
+                            .columnar
+                            .segments
+                            .last()
+                            .unwrap()
+                            .zonemap
+                            .segment_id;
+                        rs_key = assert_span_marked_and_cold_remote(
+                            &rdb,
+                            s_tid,
+                            s_sid,
+                            Some(rs_seg_id),
+                            &format!("{label}/remote"),
+                        );
+                        rdb.flush().unwrap();
+                    }
+                    {
+                        let rdb = TrajectDb::open(bucket_living_db_cfg(
+                            &r_dir,
+                            r_store.clone(),
+                            tier,
+                            &r_prefix,
+                            4,
+                            false,
+                        ))
+                        .unwrap();
+                        r_store.clear_reads();
+                        rdb.attach_remote_ivf_vector_index(
+                            &remote_ivf_key,
+                            remote_len,
+                            r_store.clone(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            r_store.total_reads_for_key(&rs_key),
+                            0,
+                            "{label}/remote_reattach: must not read S's bucket file"
+                        );
+                        assert_ivf_search_result(
+                            &rdb,
+                            &emb_s,
+                            s_tid,
+                            s_sid,
+                            true,
+                            &format!("{label}/remote_reattach"),
+                        );
+                    }
+                    let _ = fs::remove_dir_all(&r_dir);
+                    let _ = fs::remove_dir_all(&r_store_dir);
+                }
+
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&store_dir);
+            }
+        }
+    }
+}
+
+/// Test 6: Span G has an embedding only in V1, then delete v2 and partial V3 without an embedding.
+/// With automatic sketches off and with sketches on (`vector_dim == IVF width`), V1's vector never
+/// finds G live, after DELETE of another span, after restart, after VACUUM, or when an IVF build
+/// receives G's old V1 vector as an item.
+#[test]
+fn bucket_living_span_old_v1_vector_never_returns_when_v3_has_no_embedding() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let emb_v1 = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_near = [0.98_f32, 0.199, 0.0, 0.0];
+    let emb_a = [0.0_f32, 1.0, 0.0, 0.0];
+    let emb_x = [0.0_f32, 0.0, 1.0, 0.0];
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for tier in [BucketTierMode::PlainCold, BucketTierMode::ObjectStorePrimary] {
+            for auto_sketch in [false, true] {
+                let sk_label = if auto_sketch { "sketch_on" } else { "sketch_off" };
+                let label = format!("{mode}_{}_{sk_label}", tier.label());
+                let nonce = TraceId::new_random().to_hex();
+                let dir = std::env::temp_dir().join(format!("bvl-t6-{label}-{nonce}"));
+                let store_dir = std::env::temp_dir().join(format!("bvl-t6-st-{label}-{nonce}"));
+                let prefix = format!("bvl-t6-{label}-{nonce}");
+
+                let open_db = |d: &std::path::Path, s: &std::path::Path| {
+                    let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                        Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+                    TrajectDb::open(bucket_living_db_cfg(d, st, tier, &prefix, 4, auto_sketch))
+                        .unwrap()
+                };
+
+                let g_tid = TraceId::new_random();
+                let g_sid = SpanId::new_random();
+                let a_tid = TraceId::new_random();
+                let a_sid = SpanId::new_random();
+                let n_tid = TraceId::new_random();
+                let n_sid = SpanId::new_random();
+                let x_tid = TraceId::new_random();
+                let x_sid = SpanId::new_random();
+
+                let assert_v1_never_finds_g = |db: &TrajectDb, stage: &str| {
+                    let raw = db.search_vector_raw(&emb_v1, 5).unwrap();
+                    if !auto_sketch {
+                        assert!(
+                            !raw.iter().any(|h| h.trace_id == g_tid && h.span_id == g_sid),
+                            "{label}/{stage}: raw HNSW must not contain G when sketches off (hits={raw:?})"
+                        );
+                    } else {
+                        assert!(
+                            !raw.iter().any(|h| {
+                                h.trace_id == g_tid && h.span_id == g_sid && h.similarity > 0.95
+                            }),
+                            "{label}/{stage}: raw HNSW must not match G with V1 vector (hits={raw:?})"
+                        );
+                        let top1 = db.search_vector_raw(&emb_v1, 1).unwrap();
+                        assert!(
+                            !top1.iter().any(|h| h.trace_id == g_tid && h.span_id == g_sid),
+                            "{label}/{stage}: raw HNSW top-1 for V1 vector must not be G (hits={top1:?})"
+                        );
+                    }
+                    assert_ivf_search_result(
+                        db,
+                        &emb_v1,
+                        g_tid,
+                        g_sid,
+                        false,
+                        &format!("{label}/{stage}"),
+                    );
+                };
+
+                {
+                    let db = open_db(&dir, &store_dir);
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"g_v1","kind":"LLM","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            g_tid.to_hex(),
+                            g_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_v1)
+                        ),
+                        &format!("{label}/g_v1"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"anchor","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            a_tid.to_hex(),
+                            a_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_a)
+                        ),
+                        &format!("{label}/anchor"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"near","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            n_tid.to_hex(),
+                            n_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_near)
+                        ),
+                        &format!("{label}/near"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"victim_x","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            x_tid.to_hex(),
+                            x_sid.to_hex(),
+                            now + 500,
+                            fmt_vec4(&emb_x)
+                        ),
+                        &format!("{label}/x"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                            g_tid.to_hex(),
+                            g_sid.to_hex()
+                        ),
+                        &format!("{label}/g_del"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","kind":"LLM","status":"OK","output":"cobalt quartz nebula velvet","_version":3}}"#,
+                            g_tid.to_hex(),
+                            g_sid.to_hex()
+                        ),
+                        &format!("{label}/g_v3_no_emb"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"cold_pin","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                            TraceId::new_random().to_hex(),
+                            SpanId::new_random().to_hex(),
+                            cold_ns + 500
+                        ),
+                        &format!("{label}/cold_pin"),
+                    );
+                    move_current_segments_to_bucket(&db, tier, now);
+                    let g_seg_id = db
+                        .inner
+                        .read()
+                        .unwrap()
+                        .columnar
+                        .segments
+                        .last()
+                        .unwrap()
+                        .zonemap
+                        .segment_id;
+                    assert_span_marked_and_cold_remote(&db, g_tid, g_sid, Some(g_seg_id), &label);
+
+                    // Build IVF over the live embeddings (G's V3 has no explicit embedding).
+                    db.build_ivf_vector_index(
+                        &[
+                            IvfVectorItem {
+                                trace_id: a_tid,
+                                span_id: a_sid,
+                                tenant_id: String::new(),
+                                vector: emb_a.to_vec(),
+                            },
+                            IvfVectorItem {
+                                trace_id: n_tid,
+                                span_id: n_sid,
+                                tenant_id: String::new(),
+                                vector: emb_near.to_vec(),
+                            },
+                            IvfVectorItem {
+                                trace_id: x_tid,
+                                span_id: x_sid,
+                                tenant_id: String::new(),
+                                vector: emb_x.to_vec(),
+                            },
+                        ],
+                        &ivf_cfg,
+                    )
+                    .unwrap();
+
+                    if auto_sketch {
+                        let inner = db.inner.read().unwrap();
+                        let idx = inner.indexes.read().unwrap();
+                        let sk = idx
+                            .vector
+                            .get_exact_vector_for_span(g_tid, g_sid)
+                            .expect("G must have a sketch in HNSW");
+                        let sim = crate::storage::vector::cosine_similarity(sk, &emb_v1);
+                        assert!(
+                            sim < 0.9,
+                            "{label}: test sketch must be distinct from emb_v1 (sim={sim})"
+                        );
+                    }
+
+                    assert_v1_never_finds_g(&db, "live");
+
+                    db.query(&format!(
+                        "DELETE FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                        x_tid.to_hex(),
+                        x_sid.to_hex()
+                    ))
+                    .unwrap();
+                    assert_v1_never_finds_g(&db, "after_delete_other");
+                    db.flush().unwrap();
+                }
+
+                {
+                    let db = open_db(&dir, &store_dir);
+                    assert_v1_never_finds_g(&db, "after_restart");
+                    db.vacuum().unwrap();
+                    assert_v1_never_finds_g(&db, "after_vacuum");
+
+                    if auto_sketch {
+                        let inner = db.inner.read().unwrap();
+                        let idx = inner.indexes.read().unwrap();
+                        let sk = idx
+                            .vector
+                            .get_exact_vector_for_span(g_tid, g_sid)
+                            .expect("G must have a sketch in HNSW");
+                        let sim = crate::storage::vector::cosine_similarity(sk, &emb_v1);
+                        assert!(
+                            sim < 0.9,
+                            "{label}/before_stale_ivf: test sketch must be distinct from emb_v1 (sim={sim})"
+                        );
+                    }
+
+                    // IVF build explicitly given G's old V1 vector: must NOT enter ivf_delta,
+                    // and after restart V1's vector must not find G.
+                    db.build_ivf_vector_index(
+                        &[
+                            IvfVectorItem {
+                                trace_id: g_tid,
+                                span_id: g_sid,
+                                tenant_id: String::new(),
+                                vector: emb_v1.to_vec(),
+                            },
+                            IvfVectorItem {
+                                trace_id: a_tid,
+                                span_id: a_sid,
+                                tenant_id: String::new(),
+                                vector: emb_a.to_vec(),
+                            },
+                            IvfVectorItem {
+                                trace_id: n_tid,
+                                span_id: n_sid,
+                                tenant_id: String::new(),
+                                vector: emb_near.to_vec(),
+                            },
+                        ],
+                        &ivf_cfg,
+                    )
+                    .unwrap();
+                    let g_in_delta = db
+                        .inner
+                        .read()
+                        .unwrap()
+                        .indexes
+                        .read()
+                        .unwrap()
+                        .ivf_delta
+                        .contains(&pack_ivf_id(g_tid, g_sid));
+                    assert!(
+                        !g_in_delta,
+                        "{label}/stale_item_build: G with old V1 vector must not enter ivf_delta"
+                    );
+                    db.flush().unwrap();
+                }
+
+                {
+                    let db = open_db(&dir, &store_dir);
+                    assert_v1_never_finds_g(&db, "after_stale_item_build_restart");
+                }
+
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&store_dir);
+            }
+        }
+    }
+}
+
+/// Test 9: Secondary-index rebuild triggered by missing `indexes/multimodal_synth_ids.version`
+/// (via `DELETE USER 'nobody'` and in a second run via `VACUUM`) keeps bucket-backed resent S and
+/// ordinary bucket span K searchable in HNSW and IVF (live and after reopen), while `DELETE USER`
+/// of S's owner removes S everywhere; verified both directly and on a WAL follower at level 3.
+#[test]
+fn bucket_living_span_rebuild_and_follower_preserve_s_until_owner_delete() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let emb_s = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_k = [0.0_f32, 1.0, 0.0, 0.0];
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    let assert_s_and_k = |db: &TrajectDb,
+                          s_tid: TraceId,
+                          s_sid: SpanId,
+                          k_tid: TraceId,
+                          k_sid: SpanId,
+                          expect_s: bool,
+                          stage: &str| {
+        let raw_k = db.search_vector_raw(&emb_k, 5).unwrap();
+        assert!(
+            raw_k
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "{stage}: raw HNSW must find K (hits={raw_k:?})"
+        );
+        assert_ivf_search_result(db, &emb_k, k_tid, k_sid, true, &format!("{stage}/ivf_k"));
+
+        let raw_s = db.search_vector_raw(&emb_s, 5).unwrap();
+        if expect_s {
+            assert!(
+                raw_s
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{stage}: raw HNSW must find S (hits={raw_s:?})"
+            );
+        } else {
+            assert!(
+                !raw_s.iter().any(|h| h.trace_id == s_tid && h.span_id == s_sid),
+                "{stage}: raw HNSW must not find erased S (hits={raw_s:?})"
+            );
+        }
+        assert_ivf_search_result(db, &emb_s, s_tid, s_sid, expect_s, &format!("{stage}/ivf_s"));
+    };
+
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for tier in [BucketTierMode::PlainCold, BucketTierMode::ObjectStorePrimary] {
+            // --- Part A: Direct server ---
+            {
+                let label = format!("direct_{mode}_{}", tier.label());
+                let nonce = TraceId::new_random().to_hex();
+                let dir_a = std::env::temp_dir().join(format!("bvl-t9a-{label}-{nonce}"));
+                let store_a = std::env::temp_dir().join(format!("bvl-t9a-st-{label}-{nonce}"));
+                let dir_b = std::env::temp_dir().join(format!("bvl-t9b-{label}-{nonce}"));
+                let store_b = std::env::temp_dir().join(format!("bvl-t9b-st-{label}-{nonce}"));
+                let prefix = format!("bvl-t9-{label}-{nonce}");
+
+                let open_db = |d: &std::path::Path, s: &std::path::Path| {
+                    let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                        Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+                    TrajectDb::open(bucket_living_db_cfg(d, st, tier, &prefix, 4, false)).unwrap()
+                };
+
+                let s_tid = TraceId::new_random();
+                let s_sid = SpanId::new_random();
+                let k_tid = TraceId::new_random();
+                let k_sid = SpanId::new_random();
+
+                {
+                    let db = open_db(&dir_a, &store_a);
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex(),
+                            cold_ns + 500
+                        ),
+                        &format!("{label}/s_v1"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex()
+                        ),
+                        &format!("{label}/s_del"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        query,
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","status":"OK","_version":3,"embedding":{}}}"#,
+                            s_tid.to_hex(),
+                            s_sid.to_hex(),
+                            fmt_vec4(&emb_s)
+                        ),
+                        &format!("{label}/s_v3"),
+                    );
+                    post_span_http_for_bucket_test(
+                        &db,
+                        "",
+                        &format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","user_id":"bob","name":"k","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                            k_tid.to_hex(),
+                            k_sid.to_hex(),
+                            cold_ns + 500,
+                            fmt_vec4(&emb_k)
+                        ),
+                        &format!("{label}/k"),
+                    );
+                    move_current_segments_to_bucket(&db, tier, now);
+                    let s_seg_id = db.inner.read().unwrap().columnar.segments[0].zonemap.segment_id;
+                    assert_span_marked_and_cold_remote(&db, s_tid, s_sid, Some(s_seg_id), &label);
+                    db.build_ivf_vector_index(
+                        &[
+                            IvfVectorItem {
+                                trace_id: s_tid,
+                                span_id: s_sid,
+                                tenant_id: String::new(),
+                                vector: emb_s.to_vec(),
+                            },
+                            IvfVectorItem {
+                                trace_id: k_tid,
+                                span_id: k_sid,
+                                tenant_id: String::new(),
+                                vector: emb_k.to_vec(),
+                            },
+                        ],
+                        &ivf_cfg,
+                    )
+                    .unwrap();
+                    db.flush().unwrap();
+                }
+
+                copy_dir_without_lock(&dir_a, &dir_b);
+                copy_dir_without_lock(&store_a, &store_b);
+
+                // Run A: remove stamp, open, DELETE USER 'nobody'.
+                let stamp_a = dir_a.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+                assert!(stamp_a.exists(), "{label}/run_a: stamp must exist");
+                fs::remove_file(&stamp_a).unwrap();
+                {
+                    let db = open_db(&dir_a, &store_a);
+                    db.delete_user_data("nobody").unwrap();
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_nobody_live"));
+                }
+                {
+                    let db = open_db(&dir_a, &store_a);
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_nobody_reopen"));
+                    db.delete_user_data("alice").unwrap();
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/del_alice_live"));
+                }
+                {
+                    let db = open_db(&dir_a, &store_a);
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/del_alice_reopen"));
+                }
+
+                // Run B: remove stamp, open, VACUUM.
+                let stamp_b = dir_b.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+                assert!(stamp_b.exists(), "{label}/run_b: stamp must exist");
+                fs::remove_file(&stamp_b).unwrap();
+                {
+                    let db = open_db(&dir_b, &store_b);
+                    db.vacuum().unwrap();
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/vacuum_live"));
+                }
+                {
+                    let db = open_db(&dir_b, &store_b);
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/vacuum_reopen"));
+                    db.delete_user_data("alice").unwrap();
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/vac_del_alice_live"));
+                }
+                {
+                    let db = open_db(&dir_b, &store_b);
+                    assert_s_and_k(&db, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/vac_del_alice_reopen"));
+                }
+
+                let _ = fs::remove_dir_all(&dir_a);
+                let _ = fs::remove_dir_all(&store_a);
+                let _ = fs::remove_dir_all(&dir_b);
+                let _ = fs::remove_dir_all(&store_b);
+            }
+
+            // --- Part B: WAL follower at level 3 ---
+            {
+                let label = format!("follower_l3_{mode}_{}", tier.label());
+                let nonce = TraceId::new_random().to_hex();
+                let ldr_dir = std::env::temp_dir().join(format!("bvl-t9f-ldr-{label}-{nonce}"));
+                let flw_a = std::env::temp_dir().join(format!("bvl-t9f-a-{label}-{nonce}"));
+                let st_a = std::env::temp_dir().join(format!("bvl-t9f-sta-{label}-{nonce}"));
+                let flw_b = std::env::temp_dir().join(format!("bvl-t9f-b-{label}-{nonce}"));
+                let st_b = std::env::temp_dir().join(format!("bvl-t9f-stb-{label}-{nonce}"));
+                let prefix = format!("bvl-t9f-{label}-{nonce}");
+
+                let open_follower = |d: &std::path::Path, s: &std::path::Path| {
+                    let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                        Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+                    TrajectDb::open(bucket_living_db_cfg(d, st, tier, &prefix, 4, false)).unwrap()
+                };
+
+                let mut lcfg = DbConfig::new(&ldr_dir);
+                lcfg.vector_dim = 4;
+                lcfg.auto_sketch_embeddings = false;
+                lcfg.async_secondary_indexing = false;
+                let leader = TrajectDb::open(lcfg).unwrap();
+
+                let s_tid = TraceId::new_random();
+                let s_sid = SpanId::new_random();
+                let k_tid = TraceId::new_random();
+                let k_sid = SpanId::new_random();
+                let c_tid = TraceId::new_random();
+                let c_sid = SpanId::new_random();
+                let emb_c = [0.0_f32, 0.0, 1.0, 0.0];
+
+                post_span_http_for_bucket_test(
+                    &leader,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"s_v1","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        cold_ns + 500
+                    ),
+                    &format!("{label}/ldr_s_v1"),
+                );
+                post_span_http_for_bucket_test(
+                    &leader,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex()
+                    ),
+                    &format!("{label}/ldr_s_del"),
+                );
+                post_span_http_for_bucket_test(
+                    &leader,
+                    query,
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","status":"OK","_version":3,"embedding":{}}}"#,
+                        s_tid.to_hex(),
+                        s_sid.to_hex(),
+                        fmt_vec4(&emb_s)
+                    ),
+                    &format!("{label}/ldr_s_v3"),
+                );
+                post_span_http_for_bucket_test(
+                    &leader,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","user_id":"bob","name":"k","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        k_tid.to_hex(),
+                        k_sid.to_hex(),
+                        cold_ns + 500,
+                        fmt_vec4(&emb_k)
+                    ),
+                    &format!("{label}/ldr_k"),
+                );
+                post_span_http_for_bucket_test(
+                    &leader,
+                    "",
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","user_id":"carol","name":"c","start_ns":{cold_ns},"end_ns":{},"_version":1,"embedding":{}}}"#,
+                        c_tid.to_hex(),
+                        c_sid.to_hex(),
+                        cold_ns + 500,
+                        fmt_vec4(&emb_c)
+                    ),
+                    &format!("{label}/ldr_c"),
+                );
+                let batch1 = leader.wal_entries_since(0, 1_000).unwrap();
+                let mut repl_lsn = batch1.last().map(|e| e.lsn).unwrap_or(0);
+
+                {
+                    let follower = open_follower(&flw_a, &st_a);
+                    {
+                        let _scope = ApplyLevelScope::enter(3);
+                        follower.apply_replicated_wal_entries(batch1).unwrap();
+                    }
+                    move_current_segments_to_bucket(&follower, tier, now);
+                    let s_seg_id = follower.inner.read().unwrap().columnar.segments[0]
+                        .zonemap
+                        .segment_id;
+                    assert_span_marked_and_cold_remote(&follower, s_tid, s_sid, Some(s_seg_id), &label);
+                    follower
+                        .build_ivf_vector_index(
+                            &[
+                                IvfVectorItem {
+                                    trace_id: s_tid,
+                                    span_id: s_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_s.to_vec(),
+                                },
+                                IvfVectorItem {
+                                    trace_id: k_tid,
+                                    span_id: k_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_k.to_vec(),
+                                },
+                                IvfVectorItem {
+                                    trace_id: c_tid,
+                                    span_id: c_sid,
+                                    tenant_id: String::new(),
+                                    vector: emb_c.to_vec(),
+                                },
+                            ],
+                            &ivf_cfg,
+                        )
+                        .unwrap();
+                    follower.flush().unwrap();
+                }
+
+                copy_dir_without_lock(&flw_a, &flw_b);
+                copy_dir_without_lock(&st_a, &st_b);
+
+                fs::remove_file(flw_a.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE)).unwrap();
+                leader.delete_user_data("nobody").unwrap();
+                let nobody_wal = leader.wal_entries_since(repl_lsn, 1_000).unwrap();
+                repl_lsn = nobody_wal.last().map(|e| e.lsn).unwrap_or(repl_lsn);
+                {
+                    let follower = open_follower(&flw_a, &st_a);
+                    let _scope = ApplyLevelScope::enter(3);
+                    follower.apply_replicated_wal_entries(nobody_wal).unwrap();
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_nobody_live"));
+                }
+                {
+                    let follower = open_follower(&flw_a, &st_a);
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_nobody_reopen"));
+                    leader.delete_user_data("carol").unwrap();
+                    let carol_wal = leader.wal_entries_since(repl_lsn, 1_000).unwrap();
+                    assert!(!carol_wal.is_empty(), "{label}/del_carol: expected replicated WAL entries for carol");
+                    repl_lsn = carol_wal.last().map(|e| e.lsn).unwrap_or(repl_lsn);
+                    {
+                        let _scope = ApplyLevelScope::enter(3);
+                        follower.apply_replicated_wal_entries(carol_wal).unwrap();
+                    }
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_carol_live"));
+                    assert_ivf_search_result(&follower, &emb_c, c_tid, c_sid, false, &format!("{label}/del_carol_live_c_gone"));
+                }
+                let alice_wal;
+                {
+                    let follower = open_follower(&flw_a, &st_a);
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/del_carol_reopen"));
+                    assert_ivf_search_result(&follower, &emb_c, c_tid, c_sid, false, &format!("{label}/del_carol_reopen_c_gone"));
+                    leader.delete_user_data("alice").unwrap();
+                    alice_wal = leader.wal_entries_since(repl_lsn, 1_000).unwrap();
+                    {
+                        let _scope = ApplyLevelScope::enter(3);
+                        follower.apply_replicated_wal_entries(alice_wal.clone()).unwrap();
+                    }
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/del_alice_live"));
+                    follower.flush().unwrap();
+                }
+                {
+                    let follower = open_follower(&flw_a, &st_a);
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/del_alice_reopen"));
+                }
+
+                fs::remove_file(flw_b.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE)).unwrap();
+                {
+                    let follower = open_follower(&flw_b, &st_b);
+                    {
+                        let _scope = ApplyLevelScope::enter(3);
+                        follower.vacuum().unwrap();
+                    }
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/vacuum_live"));
+                }
+                {
+                    let follower = open_follower(&flw_b, &st_b);
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, true, &format!("{label}/vacuum_reopen"));
+                    {
+                        let _scope = ApplyLevelScope::enter(3);
+                        follower.apply_replicated_wal_entries(alice_wal).unwrap();
+                    }
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/vac_del_alice_live"));
+                    follower.flush().unwrap();
+                }
+                {
+                    let follower = open_follower(&flw_b, &st_b);
+                    assert_s_and_k(&follower, s_tid, s_sid, k_tid, k_sid, false, &format!("{label}/vac_del_alice_reopen"));
+                }
+
+                drop(leader);
+                let _ = fs::remove_dir_all(&ldr_dir);
+                let _ = fs::remove_dir_all(&flw_a);
+                let _ = fs::remove_dir_all(&st_a);
+                let _ = fs::remove_dir_all(&flw_b);
+                let _ = fs::remove_dir_all(&st_b);
+            }
+        }
+    }
+}
+
+/// Test 10: `purge_trace_spans_for_snapshot_refill` preserves the saved vector index across upload
+/// and reopen at levels 2 and 3, preserves pre-existing `has_unpersisted_erasure = true`, and
+/// keeps setting the flag for plain `purge_trace_spans_batch` and level-1 refills.
+#[test]
+fn bucket_index_snapshot_refill_keeps_k_across_upload_and_reopen() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_other = vec![1.0_f32, 0.0, 0.0, 0.0];
+    let v_new = vec![0.0_f32, 0.0, 1.0, 0.0];
+
+    for (label, level) in [("level_2", 2u32), ("level_3", 3u32)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("bvl-t10-{label}-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("bvl-t10-st-{label}-{nonce}"));
+        let dir_copy = std::env::temp_dir().join(format!("bvl-t10-cp-{label}-{nonce}"));
+        let store_copy = std::env::temp_dir().join(format!("bvl-t10-stcp-{label}-{nonce}"));
+        let prefix = format!("bvl-t10-{label}-{nonce}");
+
+        let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+            let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+            TrajectDb::open(bucket_living_db_cfg(
+                d,
+                st,
+                BucketTierMode::ObjectStorePrimary,
+                &prefix,
+                4,
+                false,
+            ))
+            .unwrap()
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let other_tid = TraceId::new_random();
+        let other_sid = SpanId::new_random();
+        let third_tid = TraceId::new_random();
+        let third_sid = SpanId::new_random();
+        let fourth_tid = TraceId::new_random();
+        let fourth_sid = SpanId::new_random();
+
+        {
+            let db = open_osp(&dir, &store_dir);
+            db.set_multi_raft_apply_level(level).unwrap();
+            db.note_raft_apply_level(0, level).unwrap();
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    user_id: "bob".into(),
+                    name: "k".into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(v_k.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: other_tid,
+                    span_id: other_sid,
+                    user_id: "alice".into(),
+                    name: "other".into(),
+                    start_ns: now + 100,
+                    end_ns: now + 600,
+                    embedding: Some(v_other.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: third_tid,
+                    span_id: third_sid,
+                    user_id: "alice".into(),
+                    name: "third".into(),
+                    start_ns: now + 150,
+                    end_ns: now + 650,
+                    embedding: Some(v_other.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: fourth_tid,
+                    span_id: fourth_sid,
+                    user_id: "alice".into(),
+                    name: "fourth".into(),
+                    start_ns: now + 180,
+                    end_ns: now + 680,
+                    embedding: Some(v_other.clone()),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            assert!(
+                !db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: clean flush must clear has_unpersisted_erasure"
+            );
+
+            {
+                let _scope = ApplyLevelScope::enter(level);
+                db.purge_trace_spans_for_snapshot_refill(&[other_tid])
+                    .unwrap();
+            }
+
+            let hits_k = db.search_vector_raw(&v_k, 5).unwrap();
+            assert!(
+                hits_k
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}: live after snapshot refill must find K (hits={hits_k:?})"
+            );
+            let hits_other = db.search_vector_raw(&v_other, 5).unwrap();
+            assert!(
+                hits_other.iter().all(|h| h.trace_id != other_tid),
+                "{label}: purged trace must be gone from HNSW (hits={hits_other:?})"
+            );
+            assert!(
+                !db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: snapshot refill must keep has_unpersisted_erasure=false"
+            );
+
+            db.ingest_spans(vec![Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "carol".into(),
+                name: "post_refill".into(),
+                start_ns: now + 200,
+                end_ns: now + 700,
+                embedding: Some(v_new.clone()),
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush_with_mode(false).unwrap();
+            assert!(
+                dir.join("indexes").join("vectors.thnsw").exists(),
+                "{label}: flush_with_mode(false) must not delete saved vectors.thnsw"
+            );
+            let hits_after_upload = db.search_vector_raw(&v_k, 5).unwrap();
+            assert!(
+                hits_after_upload
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}: K must remain searchable after ingest + flush_with_mode(false)"
+            );
+
+            copy_dir_without_lock(&dir, &dir_copy);
+            copy_dir_without_lock(&store_dir, &store_copy);
+
+            db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .write()
+                .unwrap()
+                .has_unpersisted_erasure = true;
+            {
+                let _scope = ApplyLevelScope::enter(level);
+                db.purge_trace_spans_for_snapshot_refill(&[third_tid])
+                    .unwrap();
+            }
+            assert!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: pre-existing has_unpersisted_erasure=true must remain true"
+            );
+
+            db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .write()
+                .unwrap()
+                .has_unpersisted_erasure = false;
+            {
+                let _scope = ApplyLevelScope::enter(level);
+                db.purge_trace_spans_batch(&[fourth_tid]).unwrap();
+            }
+            assert!(
+                db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: plain purge_trace_spans_batch must set has_unpersisted_erasure=true"
+            );
+        }
+
+        {
+            let reopened = open_osp(&dir_copy, &store_copy);
+            let hits_reopen = reopened.search_vector_raw(&v_k, 5).unwrap();
+            assert!(
+                hits_reopen
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}: K must still be found after opening copy (hits={hits_reopen:?})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_copy);
+        let _ = fs::remove_dir_all(&store_copy);
+    }
+
+    // Level 1 shard: refill must set has_unpersisted_erasure=true as before.
+    {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("bvl-t10-l1-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("bvl-t10-l1-st-{nonce}"));
+        let prefix = format!("bvl-t10-l1-{nonce}");
+        let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+            Arc::new(crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap());
+        let db = TrajectDb::open(bucket_living_db_cfg(
+            &dir,
+            st,
+            BucketTierMode::ObjectStorePrimary,
+            &prefix,
+            4,
+            false,
+        ))
+        .unwrap();
+        db.set_multi_raft_apply_level(1).unwrap();
+        db.note_raft_apply_level(0, 1).unwrap();
+        let k_tid = TraceId::new_random();
+        let other_tid = TraceId::new_random();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: k_tid,
+                span_id: SpanId::new_random(),
+                name: "k".into(),
+                start_ns: now,
+                end_ns: now + 500,
+                embedding: Some(v_k.clone()),
+                ..Span::default()
+            },
+            Span {
+                trace_id: other_tid,
+                span_id: SpanId::new_random(),
+                name: "other".into(),
+                start_ns: now + 100,
+                end_ns: now + 600,
+                embedding: Some(v_other.clone()),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .has_unpersisted_erasure
+        );
+        {
+            let _scope = ApplyLevelScope::enter(1);
+            db.purge_trace_spans_for_snapshot_refill(&[other_tid])
+                .unwrap();
+        }
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .has_unpersisted_erasure,
+            "level_1: refill on a level-1 shard must set has_unpersisted_erasure=true"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+/// Test 11: Real snapshot refill with a deleted neighbour at levels 2 and 3 on
+/// `--object-store-primary`: trace T holds old S and living S2 locally, while the snapshot carries
+/// new S and S2 only as deleted. After install, upload (`flush_with_mode(false)`), and opening a
+/// copy, S2 is never found by `search_vector_raw`, K is found, and the behavior of S's old vector
+/// is observed.
+#[test]
+fn bucket_index_snapshot_refill_with_deleted_neighbour_hides_s2_and_keeps_k() {
+    let now = crate::model::ids::now_unix_nanos();
+    let emb_k = [0.0_f32, 1.0, 0.0, 0.0];
+    let emb_s_old = [1.0_f32, 0.0, 0.0, 0.0];
+    let emb_s_new = [0.0_f32, 0.0, 0.0, 1.0];
+    let emb_s2 = [0.0_f32, 0.0, 1.0, 0.0];
+    let emb_extra = [0.5_f32, 0.5, 0.5, 0.5];
+
+    for apply_level in [2u32, 3u32] {
+        let label = format!("level_{apply_level}");
+        let nonce = TraceId::new_random().to_hex();
+        let root = std::env::temp_dir().join(format!("bvl-t11-{label}-{nonce}"));
+        let leader_db_dir = root.join("leader_db");
+        let leader_raft_dir = root.join("leader_raft");
+        let follower_db_dir = root.join("follower_db");
+        let follower_raft_dir = root.join("follower_raft");
+        let follower_store_dir = root.join("follower_store");
+        let follower_copy_dir = root.join("follower_copy");
+        let follower_store_copy = root.join("follower_store_copy");
+        let prefix = format!("bvl-t11-{label}-{nonce}");
+
+        let open_follower_osp = |d: &std::path::Path, s: &std::path::Path| {
+            let st: Arc<dyn crate::storage::object_store::ObjectStore> =
+                Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap());
+            Arc::new(
+                TrajectDb::open(bucket_living_db_cfg(
+                    d,
+                    st,
+                    BucketTierMode::ObjectStorePrimary,
+                    &prefix,
+                    4,
+                    false,
+                ))
+                .unwrap(),
+            )
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let t_tid = TraceId::new_random();
+        let s_sid = SpanId::new_random();
+        let s2_sid = SpanId::new_random();
+
+        let k_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","user_id":"bob","name":"k","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+            k_tid.to_hex(),
+            k_sid.to_hex(),
+            now + 500,
+            fmt_vec4(&emb_k)
+        );
+        let s_old_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"s_old","output":"old","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+            t_tid.to_hex(),
+            s_sid.to_hex(),
+            now + 500,
+            fmt_vec4(&emb_s_old)
+        );
+        let s_new_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"s_new","output":"new","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+            t_tid.to_hex(),
+            s_sid.to_hex(),
+            now + 500,
+            fmt_vec4(&emb_s_new)
+        );
+        let s2_live_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","user_id":"alice","name":"s2_live","start_ns":{now},"end_ns":{},"_version":1,"embedding":{}}}"#,
+            t_tid.to_hex(),
+            s2_sid.to_hex(),
+            now + 500,
+            fmt_vec4(&emb_s2)
+        );
+        let s2_del_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"start_ns":{now},"end_ns":{},"_version":2}}"#,
+            t_tid.to_hex(),
+            s2_sid.to_hex(),
+            now + 500
+        );
+
+        let mut lcfg = DbConfig::new(&leader_db_dir);
+        lcfg.vector_dim = 4;
+        lcfg.auto_sketch_embeddings = false;
+        lcfg.async_secondary_indexing = false;
+        let leader_db = Arc::new(TrajectDb::open(lcfg).unwrap());
+
+        {
+            let follower_db = open_follower_osp(&follower_db_dir, &follower_store_dir);
+            post_span_http_for_bucket_test(&follower_db, "", &k_body, &format!("{label}/flw_k"));
+            post_span_http_for_bucket_test(&follower_db, "", &s_old_body, &format!("{label}/flw_s_old"));
+            post_span_http_for_bucket_test(&follower_db, "", &s2_live_body, &format!("{label}/flw_s2"));
+            follower_db.flush().unwrap();
+            assert!(
+                follower_db
+                    .inner
+                    .read()
+                    .unwrap()
+                    .columnar
+                    .segments
+                    .iter()
+                    .all(|s| s.is_cold_remote()),
+                "{label}: follower initial segments must lie only in the bucket"
+            );
+
+            crate::cluster::multi_raft::run_snapshot_install_between_dbs_for_test(
+                &leader_raft_dir,
+                leader_db.clone(),
+                &follower_raft_dir,
+                follower_db.clone(),
+                apply_level,
+                &[k_body.clone(), s_new_body.clone(), s2_del_body.clone()],
+            )
+            .unwrap();
+
+            assert!(
+                !follower_db
+                    .inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: refill must keep has_unpersisted_erasure=false"
+            );
+
+            let check_live = |stage: &str| {
+                let hits_s2 = follower_db.search_vector_raw(&emb_s2, 5).unwrap();
+                assert!(
+                    !hits_s2.iter().any(|h| h.trace_id == t_tid && h.span_id == s2_sid),
+                    "{label}/{stage}: deleted neighbour S2 must not be found (hits={hits_s2:?})"
+                );
+                let hits_k = follower_db.search_vector_raw(&emb_k, 5).unwrap();
+                assert!(
+                    hits_k
+                        .iter()
+                        .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                    "{label}/{stage}: bucket span K must be found (hits={hits_k:?})"
+                );
+                let hits_s_old = follower_db.search_vector_raw(&emb_s_old, 5).unwrap();
+                let old_s_matched = hits_s_old
+                    .iter()
+                    .any(|h| h.trace_id == t_tid && h.span_id == s_sid && h.similarity > 0.99);
+                eprintln!(
+                    "[test11 {label}/{stage}] old_S_matched={old_s_matched} hits_s_old={hits_s_old:?}"
+                );
+                assert!(
+                    !old_s_matched,
+                    "{label}/{stage}: live HNSW must replace old S vector (hits={hits_s_old:?})"
+                );
+            };
+            check_live("after_install");
+
+            follower_db
+                .ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "carol".into(),
+                    name: "post_install".into(),
+                    start_ns: now + 200,
+                    end_ns: now + 700,
+                    embedding: Some(emb_extra.to_vec()),
+                    ..Span::default()
+                }])
+                .unwrap();
+            follower_db.flush_with_mode(false).unwrap();
+            assert!(
+                follower_db_dir.join("indexes").join("vectors.thnsw").exists(),
+                "{label}: flush_with_mode(false) must preserve saved vectors.thnsw"
+            );
+            check_live("after_upload");
+
+            copy_dir_without_lock(&follower_db_dir, &follower_copy_dir);
+            copy_dir_without_lock(&follower_store_dir, &follower_store_copy);
+        }
+
+        {
+            let reopened = open_follower_osp(&follower_copy_dir, &follower_store_copy);
+            let hits_s2 = reopened.search_vector_raw(&emb_s2, 5).unwrap();
+            assert!(
+                !hits_s2.iter().any(|h| h.trace_id == t_tid && h.span_id == s2_sid),
+                "{label}/reopen: deleted neighbour S2 must not be found (hits={hits_s2:?})"
+            );
+            let hits_k = reopened.search_vector_raw(&emb_k, 5).unwrap();
+            assert!(
+                hits_k
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}/reopen: bucket span K must be found (hits={hits_k:?})"
+            );
+            let hits_s_old = reopened.search_vector_raw(&emb_s_old, 5).unwrap();
+            let old_s_matched = hits_s_old
+                .iter()
+                .any(|h| h.trace_id == t_tid && h.span_id == s_sid && h.similarity > 0.99);
+            eprintln!(
+                "[test11 {label}/reopen] old_S_matched={old_s_matched} hits_s_old={hits_s_old:?}"
+            );
+        }
+
+        drop(leader_db);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

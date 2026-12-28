@@ -50,7 +50,7 @@ use super::{
     expr_references_any_col_in, expr_references_raw_id_cols, extract_dotted_attr_col,
     is_hidden_span_attr, is_vec_non_null_core_col, merge_attr_type_str,
     resolve_group_by_exprs, seg_may_have_lww_attrs_fast, seg_may_have_raw_id_attrs_fast,
-    span_is_lww_deleted, span_lww_version, span_to_row_with_exts,
+    span_is_lww_deleted, span_lww_version, span_to_row_with_exts_with_raw_maps,
 };
 
 const MEMTABLE_RANK: u32 = 0x3FFF_FFFF;
@@ -2268,7 +2268,7 @@ pub(super) fn try_lww_fast_agg(
                 continue;
             }
             let keep = stmt.where_clause.as_ref().is_none_or(|w| {
-                eval_bool(w, &span_to_row_with_exts(sp, span_extensions), ctx)
+                eval_bool(w, &span_to_row_with_exts_with_raw_maps(sp, span_extensions, ctx.span_raw_attr_map_mask), ctx)
             });
             if let Some(err) = ctx.take_eval_error() {
                 return Err(err);
