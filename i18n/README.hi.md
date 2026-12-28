@@ -99,7 +99,7 @@ docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:5432:5432 -p 127.0.0.1:9000:
 TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 ```
 
-**SDKs और प्लेटफ़ॉर्म:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.14.0` · [Windows, Cargo, Helm और ऑफ़लाइन रिलीज़](../docs/getting-started/installation.md) · [रिलीज़ आर्टिफ़ैक्ट्स](../docs/getting-started/access.md)
+**SDKs और प्लेटफ़ॉर्म:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.14.1` · [Windows, Cargo, Helm और ऑफ़लाइन रिलीज़](../docs/getting-started/installation.md) · [रिलीज़ आर्टिफ़ैक्ट्स](../docs/getting-started/access.md)
 
 ---
 
