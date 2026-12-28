@@ -12173,8 +12173,7 @@ impl ShardRaftGroup {
         }
         // Activated replicated-entry features survive restarts, whatever the peers' liveness.
         let active_features = load_active_features(&persist_dir.join("features.state"))?;
-        let pending_install_target =
-            load_install_pending(&persist_dir.join(INSTALL_PENDING_STATE_FILE));
+        let install_marker = persist_dir.join(INSTALL_PENDING_STATE_FILE);
         let ownership_pending_through = ownership::recover(
             &persist_dir,
             cfg.shard_id,
@@ -12182,13 +12181,28 @@ impl ShardRaftGroup {
             persisted_applied,
         )?;
         // An unfinished install may already have replaced the log that held these entries.
-        if ownership_pending_through > max_known && pending_install_target.is_none() {
+        if ownership_pending_through > max_known && load_install_pending(&install_marker).is_none() {
             return Err(DbError::Corruption(
                 "ownership recovery requires unavailable committed log entries".into(),
             ));
         }
         let ownership_unpublished =
             ownership::journal_effects(&persist_dir, cfg.shard_id, load_key_ring.as_ref())?;
+        // Runs before every loader of these files, also before a move to encrypted files.
+        ownership::SidecarRepair {
+            dir: &persist_dir,
+            shard: cfg.shard_id,
+            node_id: cfg.node_id,
+            read: load_key_ring.as_ref(),
+            seal: active_kr.filter(|_| !skip_tde_for_preserve_downgrade),
+            node: &raft_node,
+            applied: persisted_applied,
+            shared: effective_shared_db,
+            db: &cfg.db,
+        }
+        .run()?;
+        // Read after the repair, which can ask for a snapshot install.
+        let pending_install_target = load_install_pending(&install_marker);
         Self::sync_mv_canonical_non_finite_mode(&cfg.db, &active_features, active_apply_level);
 
         // Seed applied_terms for any persisted entries <= persisted_applied
@@ -38993,6 +39007,7 @@ fn migrate_plaintext_shard_files_to_kms(
     {
         persist_owned_keys(&keys_path, shard_id, &mixed_keys, Some(kr))?;
     }
+    ownership::seal_copies(persist_dir, shard_id, kr)?;
     let del_subq_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
     if del_subq_path.exists() {
         let mut raw = fs::read(&del_subq_path).map_err(|e| {

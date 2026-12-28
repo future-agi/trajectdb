@@ -1,6 +1,9 @@
 //! Local ownership committed with the applied watermark. All writers hold apply_lock.
 use super::*;
 
+mod repair;
+pub(super) use repair::{SidecarRepair, seal_copies};
+
 const PENDING: &str = "ownership_pending.state";
 const TRACES: &str = "owned_traces.state";
 const TOMBS: &str = "tombstone_traces.state";
@@ -376,7 +379,21 @@ fn corrupt() -> DbError {
 }
 
 pub(super) fn recover(dir: &Path, shard: u32, kr: Option<&KeyRing>, applied: u64) -> Result<u64> {
-    let Some(mut undo) = Undo::load(dir, shard, kr)? else {
+    let installing = dir.join(INSTALL_PENDING_STATE_FILE).try_exists()?;
+    let loaded = match Undo::load(dir, shard, kr) {
+        // The install repairs the shard without a plaintext journal, so damage must not stop it.
+        Err(DbError::Corruption(_)) if installing && kr.is_none_or(|key| !key.has_master_key()) => {
+            let raw = fs::read(dir.join(PENDING))?;
+            if is_aead_envelope(&raw) {
+                return Err(corrupt());
+            }
+            repair::set_aside(dir, shard, PENDING, &raw, None)?;
+            clear(dir)?;
+            None
+        }
+        loaded => loaded?,
+    };
+    let Some(mut undo) = loaded else {
         return Ok(0);
     };
     if applied >= undo.through {
@@ -385,7 +402,6 @@ pub(super) fn recover(dir: &Path, shard: u32, kr: Option<&KeyRing>, applied: u64
     }
     // An unfinished snapshot install rewrites the sidecars itself. It still needs the effects in
     // this journal, because rows of those entries can be stored here.
-    let installing = dir.join(INSTALL_PENDING_STATE_FILE).try_exists()?;
     if !installing && applied < undo.index {
         for (name, file) in std::mem::take(&mut undo.files) {
             let path = dir.join(name);
@@ -601,29 +617,38 @@ mod tests {
     use super::*;
     use crate::engine::DbConfig;
 
-    /// One replica of shard 0 in a group of two voters.
-    struct Replica {
+    /// One replica of shard 0 in a group of two voters, or the only voter.
+    pub(super) struct Replica {
         dir: PathBuf,
         id: u64,
-        key: Option<KeyRing>,
-        shared: bool,
+        pub(super) key: Option<KeyRing>,
+        pub(super) shared: bool,
+        pub(super) alone: bool,
     }
 
     impl Replica {
-        fn new(root: &Path, id: u64) -> Self {
+        pub(super) fn new(root: &Path, id: u64) -> Self {
             Self {
                 dir: root.join(format!("node_{id}")),
                 id,
                 key: None,
                 shared: false,
+                alone: false,
             }
         }
 
-        fn open(&self) -> Result<Arc<ShardRaftGroup>> {
+        pub(super) fn open(&self) -> Result<Arc<ShardRaftGroup>> {
+            ShardRaftGroup::open(self.config()?)
+        }
+
+        pub(super) fn config(&self) -> Result<ShardRaftConfig> {
             let mut db = DbConfig::new(self.dir.join("db"));
             db.key_ring = self.key.clone();
             db.async_secondary_indexing = false;
-            let peers = HashMap::from([(3 - self.id, "127.0.0.1:19991".to_string())]);
+            let mut peers = HashMap::from([(3 - self.id, "127.0.0.1:19991".to_string())]);
+            if self.alone {
+                peers.clear();
+            }
             let mut cfg = ShardRaftConfig::new(
                 0,
                 self.id,
@@ -635,21 +660,23 @@ mod tests {
             .with_shared_db(self.shared);
             cfg.key_ring = self.key.clone();
             cfg.snapshot_threshold = 0;
-            ShardRaftGroup::open(cfg)
+            Ok(cfg)
         }
     }
 
     /// Make node 1 the leader and apply the first entry of its term.
-    fn lead(group: &ShardRaftGroup) -> Result<u64> {
+    pub(super) fn lead(group: &ShardRaftGroup) -> Result<u64> {
         let term = {
             let mut rt = group.runtime.lock().unwrap();
             rt.node.start_election()?;
             let term = rt.node.current_term;
-            let vote = RequestVoteResp {
-                term,
-                vote_granted: true,
-            };
-            assert!(rt.node.handle_vote_response(2, &vote)?);
+            if rt.node.role != RaftRole::Leader {
+                let vote = RequestVoteResp {
+                    term,
+                    vote_granted: true,
+                };
+                assert!(rt.node.handle_vote_response(2, &vote)?);
+            }
             rt.on_became_leader()?;
             rt.node.commit_index = rt.node.last_log_index();
             term
@@ -659,14 +686,14 @@ mod tests {
     }
 
     /// Commit an entry on the leader without applying it.
-    fn commit(group: &ShardRaftGroup, cmd: &MultiRaftCmd) -> Result<u64> {
+    pub(super) fn commit(group: &ShardRaftGroup, cmd: &MultiRaftCmd) -> Result<u64> {
         let mut rt = group.runtime.lock().unwrap();
         let index = rt.node.propose(cmd.to_log_bytes(1))?;
         rt.node.commit_index = index;
         Ok(index)
     }
 
-    fn span(trace_id: TraceId) -> Span {
+    pub(super) fn span(trace_id: TraceId) -> Span {
         Span {
             trace_id,
             span_id: SpanId::new_random(),
@@ -677,7 +704,7 @@ mod tests {
     }
 
     /// Send the leader's whole log and commit index to the follower without applying it there.
-    fn deliver(leader: &ShardRaftGroup, follower: &ShardRaftGroup) -> Result<()> {
+    pub(super) fn deliver(leader: &ShardRaftGroup, follower: &ShardRaftGroup) -> Result<()> {
         let rt = leader.runtime.lock().unwrap();
         let req = AppendEntriesReq {
             term: rt.node.current_term,
@@ -693,7 +720,11 @@ mod tests {
     }
 
     /// Install the state of the leader on the follower, as a chunk stream or as one payload.
-    fn install(leader: &ShardRaftGroup, follower: &ShardRaftGroup, stream: bool) -> Result<u64> {
+    pub(super) fn install(
+        leader: &ShardRaftGroup,
+        follower: &ShardRaftGroup,
+        stream: bool,
+    ) -> Result<u64> {
         let at = leader.force_compact_snapshot()?;
         if stream {
             let (manifest, term, chunks) = read_real_snapshot_chunks(leader)?;
