@@ -302,7 +302,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 A restart brings back only what this server missed since its last confirmed log position. It does not repair a lost or damaged file.
 
 - Keep the server stopped, with its data directory and prefix. Never start it on an empty directory or an older copy: it would forget votes, and confirmed rows of the shard can be lost.
-- Lost bucket object: [put the same object back](#missing-manifest-segment) under the same key, soon. The leader shortens its log after at most 4,096 entries or 128 MiB. Then this server gets a snapshot, which lacks spans from `/api/v1/edge/sync`, branches, the Iceberg catalog and media bytes.
+- Lost bucket object: [put the same object back](#missing-manifest-segment) under the same key, soon. The leader shortens its log after at most 4,096 entries or 128 MiB. Then this server gets a snapshot, which lacks spans from `/api/v1/edge/sync`, branches, the Iceberg catalog, media bytes and the retention policy (see [retention policy on Multi-Raft servers](upgrades.md#multi-raft-retention-policy)).
 - No copy of the object, or a damaged local file without `--object-store-primary`: this release cannot refill the server. Two of three servers go on, but one more failure stops writes. Plan a [new group](#reseed-after-permanent-majority-loss).
 - Until then the shard stays at its apply level, and a reader that lists a prefix with a missing object does not start again.
 

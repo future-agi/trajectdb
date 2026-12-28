@@ -1292,8 +1292,8 @@ fn route_classes_store_each_item_once_and_refuse_unmergeable_reads() {
 
 /// Routing classes through a Multi-Raft group of two replicas: an edge push is stored once on
 /// each replica (not once per shard copy), an MCAP upload is applied on every replica under the
-/// trace ID the coordinator chose, and a read sent as POST on a one-group coordinator is
-/// forwarded instead of refused.
+/// trace ID the coordinator chose and with the same span IDs, and a read sent as POST on a
+/// one-group coordinator is forwarded instead of refused.
 #[test]
 fn route_classes_on_multiraft_store_each_item_once_per_replica() {
     let dir = make_temp_dir("route_classes_mr");
@@ -1325,6 +1325,8 @@ fn route_classes_on_multiraft_store_each_item_once_per_replica() {
                     "--multi-raft-election-timeout-ms",
                     "180",
                 ])
+                // The test waits for apply level 3, which this setting holds back.
+                .env_remove("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1370,6 +1372,23 @@ fn route_classes_on_multiraft_store_each_item_once_per_replica() {
     }
     assert_eq!(st, 200, "Multi-Raft edge push: {resp}");
     assert_eq!(json_field_u64(&resp, "ingested_spans"), Some(n), "{resp}");
+
+    // Replicas derive equal span IDs for MCAP frames from apply level 3 on, so wait until both
+    // report it: an entry logged earlier keeps random IDs.
+    for raft_addr in [&raft0, &raft1] {
+        let level_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (st, status) = http_request(raft_addr, "GET", "/raft/group/0/status", "");
+            if st == 200 && json_field_u64(&status, "apply_level") == Some(3) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < level_deadline,
+                "replica {raft_addr} did not report apply_level 3 in time: HTTP {st} {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     // MCAP upload through the group's log.
     let (st, _, rep) = http_raw(
@@ -1418,6 +1437,15 @@ fn route_classes_on_multiraft_store_each_item_once_per_replica() {
     }
     assert_eq!(mcap_counts[0], mcap_counts[1], "both replicas must apply the same episode");
     assert!(mcap_counts[0] > 0, "the episode must have spans");
+    let span_ids = |addr: &str| {
+        let ids_body = r#"{"query":"SELECT span_id FROM spans WHERE name LIKE 'mcap_frame_%' ORDER BY step_index"}"#;
+        let (st, resp) = http_request(addr, "POST", "/api/v1/query", ids_body);
+        assert_eq!(st, 200, "MCAP span IDs on {addr}: {resp}");
+        query_rows(&resp)
+    };
+    let ids = span_ids(&http0);
+    assert_eq!(ids.len() as u64, mcap_counts[0], "{ids:?}");
+    assert_eq!(ids, span_ids(&http1), "both replicas must store the same span ID for each frame");
 
     // One group: its answer is the cluster answer, so the analysis is forwarded to it.
     let (st, resp) = http_request(&coord, "POST", "/api/v1/merkle/scan-pii", "{}");
@@ -4646,6 +4674,8 @@ fn coordinator_partial_span_update_preserves_omitted_fields_all_paths() {
             ChildGuard(
                 Command::new(bin)
                     .args(&args)
+                    // The test needs apply level 2, which this setting holds back.
+                    .env_remove("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
@@ -4886,6 +4916,8 @@ fn coordinator_partial_span_update_preserves_omitted_fields_all_paths() {
                         "--multi-raft-election-timeout-ms",
                         "180",
                     ])
+                    // The test needs apply level 2, which this setting holds back.
+                    .env_remove("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()

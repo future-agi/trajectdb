@@ -731,6 +731,18 @@ pub const LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT: u32 = 3;
 /// restores read-time LWW dedup when active delete marks exist. Below this level (levels 1 and 2),
 /// Multi-Raft compaction preserves `v1.13.2` behaviour.
 pub const LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP: u32 = 3;
+
+/// First level at which Multi-Raft apply derives the span ID of each MCAP frame from the trace ID,
+/// the uploaded MCAP bytes, the frame index, the tenant and the master topic, so every replica (and
+/// a second run of the same entry) stores the same span IDs when the entry carries the trace ID
+/// that the coordinator sends (coordinators from `v1.13.0` on). The span of a frame whose publish
+/// time is zero takes the log time of the message, so its time also comes from the file and not from
+/// the entry. Without a usable log time either, it takes the leader timestamp of the entry
+/// ([`LEVEL_SPAN_ENTRY_TIME`]). Below this level (levels 1 and 2), and for direct writes outside a
+/// Multi-Raft entry, the span IDs stay random and a zero publish time becomes the time of the write,
+/// as in `v1.13.2`.
+pub const LEVEL_MCAP_DERIVED_SPAN_IDS: u32 = 3;
+
 /// First level at which Multi-Raft apply checks tenant ownership against every live matching voice
 /// session for a `session_id` rather than only the first live match in LSM key order
 /// (`trace_hex:session_id`). Below it (levels 1 and 2), replicated apply keeps `v1.13.2`
@@ -2831,6 +2843,13 @@ pub(crate) fn scoped_apply_level() -> Option<u32> {
 /// statements and standalone migrations) and inside entries below level 3.
 pub(crate) fn role_statement_rules_active() -> bool {
     scoped_apply_level().is_some_and(|l| l >= LEVEL_ROLE_STATEMENT_RULES)
+}
+
+/// `true` only while applying a Multi-Raft log entry stamped at or above
+/// [`LEVEL_MCAP_DERIVED_SPAN_IDS`]. Returns `false` outside any Multi-Raft entry (direct uploads on
+/// a single server) and inside entries below level 3.
+pub(crate) fn mcap_derived_span_ids_active() -> bool {
+    scoped_apply_level().is_some_and(|l| l >= LEVEL_MCAP_DERIVED_SPAN_IDS)
 }
 
 /// `true` while this thread is inside an explicit [`ApplyLevelScope`] or a Multi-Raft apply entry.
@@ -5026,6 +5045,31 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
             assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
         }
+    }
+
+    #[test]
+    fn mcap_derived_span_ids_gate_uses_level_3() {
+        assert_eq!(LEVEL_MCAP_DERIVED_SPAN_IDS, 3);
+        const { assert!(LEVEL_MCAP_DERIVED_SPAN_IDS <= APPLY_LEVEL_MAX); }
+        // A direct upload and a standalone replicated apply keep random span IDs.
+        assert!(!mcap_derived_span_ids_active());
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!mcap_derived_span_ids_active());
+        }
+        // An entry without a level counts as level 1.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+            assert!(!mcap_derived_span_ids_active());
+        });
+        for legacy_lvl in [1u32, LEVEL_MCAP_DERIVED_SPAN_IDS - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!mcap_derived_span_ids_active());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_MCAP_DERIVED_SPAN_IDS);
+            assert!(mcap_derived_span_ids_active());
+        }
+        assert!(!mcap_derived_span_ids_active());
     }
 
     #[test]

@@ -4190,6 +4190,14 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         ));
     }
 
+    // Writes applied from a Multi-Raft log entry are never queued for WAN peers, and a batch from
+    // another region is stored outside the log, on the replica that received it.
+    if multi_raft_enabled && wan_bind.is_some() {
+        eprintln!(
+            "[trajectdb] warning: WAN replication does not work on Multi-Raft shards: this server queues no new spans, updates or erasures for other regions, and what it receives from another region is stored on this replica only; do not combine --wan-bind with --multi-raft-* options, and run DELETE USER, PURGE TRACE and DELETE FROM spans in each region"
+        );
+    }
+
     let wal_fsync_every: u64 =
         match parsed.val_or_env("--wal-fsync-every", "TRAJECTDB_WAL_FSYNC_EVERY") {
             Some(raw) => raw.trim().parse::<u64>().map_err(|_| {

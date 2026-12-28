@@ -1697,7 +1697,7 @@ class DocsHardeningTests(unittest.TestCase):
         self.assertIn(f"/{version}/scripts/install.sh", doc)
 
     def test_multi_agent_benchmark_doc_discloses_exact_chart_basis(self) -> None:
-        doc = (REPO_ROOT / "docs" / "benchmarks" / "multi-agent-scale-vs-clickhouse.md").read_text(encoding="utf-8")
+        doc = (REPO_ROOT / "docs" / "benchmarks" / "methodology.md").read_text(encoding="utf-8")
         self.assertNotIn("unarchived", doc)
         self.assertIn("benchmarks/raw/agy/README.md", doc)
         self.assertIn("single first runs after a restart", doc)

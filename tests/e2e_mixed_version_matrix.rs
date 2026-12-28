@@ -138,11 +138,12 @@
 //!   previous coordinator (the candidate coordinator prefers shard leaders for reads via
 //!   `leader_first_read_endpoints`, and `check_final` always checks through the upgraded
 //!   coordinator with zero lagging replicas).
-//! - Candidate builds advertise `apply_level_max = 2` and adopt apply level 2 automatically once
-//!   every voting replica of a shard runs the candidate and reports level 2 in the current term.
+//! - Candidate builds adopt their highest apply level (`APPLY_LEVEL_MAX`) automatically once every
+//!   voting replica of a shard runs the candidate and reports that level in the current term.
 //!   Before all replicas of a shard have simultaneously run the candidate, the matrix verifies that
-//!   no replica reports `apply_level > 1`; after the final step, once every replica runs the
-//!   candidate, it verifies that every shard adopts `apply_level = 2`. In-process tests additionally
+//!   no replica reports an `apply_level` above the highest level the previous build advertises;
+//!   after the final step, once every replica runs the candidate, it verifies that every shard
+//!   adopts `apply_level = APPLY_LEVEL_MAX`. In-process tests additionally
 //!   cover `ShardRaftConfig::apply_level_max_override`, `preserve_downgrade`, snapshot level
 //!   refusals, and clean apply halts on a simulated level-1 replica (`tests/e2e_apply_level_2_adoption.rs`
 //!   and the `apply_level_*` tests in `src/cluster/multi_raft.rs`).
@@ -1383,6 +1384,10 @@ struct Cluster {
     /// Per shard, whether every replica of the shard has ever been up on the candidate at the
     /// same time (the earliest point at which voter-gated adoption may advance `apply_level`).
     all_upgraded_seen: Vec<bool>,
+    /// Highest apply level the previous build advertises, read while every replica still runs it.
+    /// A shard of previous-build replicas reaches this level on its own, so no replica may report
+    /// a higher one before every replica of its shard has run the candidate.
+    previous_level_max: u64,
     coord_addr: String,
     coord: Option<Child>,
     /// `true` while the coordinator runs a previous build different from the candidate.
@@ -1417,6 +1422,7 @@ impl Cluster {
             builds: vec![Build::Previous; n],
             rollback_lag: vec![false; n],
             all_upgraded_seen: vec![previous == candidate; shards],
+            previous_level_max: 1,
             coord_addr: loopback_addr(),
             coord: None,
             coord_is_previous: Arc::new(AtomicBool::new(previous != candidate)),
@@ -1847,7 +1853,7 @@ impl Cluster {
             if !self.all_upgraded_seen[shard] {
                 let active = st.get("apply_level").and_then(JsonValue::as_u64).unwrap_or(0);
                 assert!(
-                    active <= 1,
+                    active <= self.previous_level_max,
                     "{label}: replica {r} ({build}) of shard {shard} adopted apply_level={active} \
                      before every voter ran the candidate: {}",
                     compact_status(&st)
@@ -2365,6 +2371,11 @@ fn run_plan(previous: &Path, candidate: &Path, seed: u64, shards: usize) {
     for shard in 0..shards {
         cluster.wait_for_leader(shard, &label);
     }
+    cluster.previous_level_max = (0..shards * REPLICAS)
+        .filter_map(|r| cluster.status(r))
+        .map(|st| advertised_apply_level(&st))
+        .max()
+        .unwrap_or(1);
     cluster.create_schema(&label);
     let workload = Workload::start(
         cluster.coord_addr.clone(),

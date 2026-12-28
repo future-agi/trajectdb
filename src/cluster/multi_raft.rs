@@ -78544,6 +78544,713 @@ mod tests {
         Ok(())
     }
 
+    /// Two replicas of one shard for the MCAP span ID tests, opened at one apply level. The first
+    /// one applies each entry as the server that proposed it, the second one as a follower.
+    struct McapReplicas {
+        dir: PathBuf,
+        level: u32,
+        next_index: u64,
+        nodes: Vec<(Arc<TrajectDb>, Arc<ShardRaftGroup>)>,
+    }
+
+    impl McapReplicas {
+        fn open(label: &str, level: u32) -> Result<Self> {
+            let mut replicas = Self {
+                dir: temp_dir(label),
+                level,
+                next_index: 1,
+                nodes: Vec::new(),
+            };
+            replicas.open_nodes()?;
+            Ok(replicas)
+        }
+
+        fn open_nodes(&mut self) -> Result<()> {
+            use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+            for node_id in 1..=2u64 {
+                let node_dir = self.dir.join(format!("node_{node_id}"));
+                let shard_dir = node_dir.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&shard_dir)?;
+                let level_state = shard_dir.join(APPLY_LEVEL_STATE_FILE);
+                if !level_state.exists() {
+                    fs::write(&level_state, encode_apply_level_state(self.level))?;
+                }
+                let mut cfg = DbConfig::new(&node_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    node_id,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    &node_dir,
+                    Arc::clone(&db),
+                );
+                rcfg.apply_level_max_override = Some(self.level);
+                rcfg.snapshot_threshold = 0;
+                let group = ShardRaftGroup::open(rcfg)?;
+                assert_eq!(group.apply_level(), self.level);
+                self.nodes.push((db, group));
+            }
+            Ok(())
+        }
+
+        /// Close both replicas and open them again on the same directories.
+        fn reopen(&mut self) -> Result<()> {
+            self.nodes.clear();
+            self.open_nodes()
+        }
+
+        fn flush(&self) -> Result<()> {
+            self.nodes.iter().try_for_each(|(db, _)| db.flush())
+        }
+
+        /// Apply `cmd` as the next log entry on both replicas.
+        fn apply(&mut self, cmd: &MultiRaftCmd) -> Result<RaftLogEntry> {
+            self.apply_command(cmd.to_log_bytes(self.level))
+        }
+
+        /// [`Self::apply`] with `leader_time_ns` as the leader timestamp of the entry.
+        fn apply_at(&mut self, cmd: &MultiRaftCmd, leader_time_ns: u64) -> Result<RaftLogEntry> {
+            let flags = LogEnvelopeFlags {
+                stamped_compaction: matches!(cmd, MultiRaftCmd::ApplyLocalHttpWrite { path, .. }
+                    if path == "/api/v1/admin/retention"),
+                ..LogEnvelopeFlags::default()
+            };
+            let bytes = cmd.to_log_bytes_issued(self.level, None, flags);
+            let mut envelope = crate::codec::json::parse(std::str::from_utf8(&bytes).unwrap())?;
+            let JsonValue::Object(fields) = &mut envelope else {
+                panic!("the log envelope is a JSON object: {envelope:?}");
+            };
+            let stamped =
+                fields.insert("purge_floor_ns".into(), JsonValue::Int(leader_time_ns as i64));
+            assert!(stamped.is_some(), "the entry carries a leader timestamp");
+            self.apply_command(envelope.to_canonical_string().into_bytes())
+        }
+
+        fn apply_command(&mut self, command: Vec<u8>) -> Result<RaftLogEntry> {
+            let entry = RaftLogEntry { index: self.next_index, term: 1, command };
+            self.next_index += 1;
+            for node in 0..self.nodes.len() {
+                self.run(node, &entry)?;
+            }
+            Ok(entry)
+        }
+
+        /// Run `entry` on one replica and require that it succeeds there.
+        fn run(&self, node: usize, entry: &RaftLogEntry) -> Result<()> {
+            let out = self.nodes[node].1.apply_single_entry(entry, node == 0)?;
+            assert!(
+                out.apply_error.is_none(),
+                "replica {node}, entry {}: {:?}",
+                entry.index,
+                out.apply_error
+            );
+            if let Some((status, body)) = &out.http_response {
+                assert!(
+                    (200..300).contains(status),
+                    "replica {node}, entry {}: HTTP {status}: {}",
+                    entry.index,
+                    String::from_utf8_lossy(body)
+                );
+            }
+            Ok(())
+        }
+
+        fn count(&self, node: usize, sql: &str) -> Result<i64> {
+            let rows = self.nodes[node].0.query(sql)?.rows;
+            Ok(rows[0][0].as_i64().unwrap_or_else(|| panic!("{sql}: {rows:?}")))
+        }
+
+        /// `(step_index, span_id)` of each visible frame span of one replica, in order. The trace
+        /// read and the SQL count must agree.
+        fn frames(&self, node: usize, trace_id: &TraceId) -> Result<Vec<(u32, String)>> {
+            let mut frames: Vec<(u32, String)> = self.nodes[node]
+                .0
+                .get_trace_spans(trace_id)?
+                .iter()
+                .map(|sp| (sp.step_index, sp.span_id.to_hex()))
+                .collect();
+            frames.sort();
+            let counted =
+                self.count(node, "SELECT count() FROM spans WHERE name LIKE 'mcap_frame_%'")?;
+            assert_eq!(counted, frames.len() as i64, "replica {node}: {frames:?}");
+            Ok(frames)
+        }
+
+        /// `(step_index, start_ns, end_ns)` of each visible frame span of one replica, in order.
+        fn frame_times(&self, node: usize) -> Result<Vec<(u64, u64, u64)>> {
+            let sql = "SELECT step_index, start_ns, end_ns FROM spans \
+                       WHERE name LIKE 'mcap_frame_%' ORDER BY step_index, start_ns";
+            let rows = self.nodes[node].0.query(sql)?.rows;
+            let field = |row: &[JsonValue], i: usize| {
+                row[i].as_u64().unwrap_or_else(|| panic!("column {i}: {row:?}"))
+            };
+            Ok(rows.iter().map(|row| (field(row, 0), field(row, 1), field(row, 2))).collect())
+        }
+
+        /// The frames of both replicas, which must be the same and have distinct span IDs.
+        fn equal_frames(&self, trace_id: &TraceId) -> Result<Vec<(u32, String)>> {
+            let frames = self.frames(0, trace_id)?;
+            assert_eq!(frames, self.frames(1, trace_id)?, "both replicas store the same span IDs");
+            let distinct: HashSet<&String> = frames.iter().map(|(_, id)| id).collect();
+            assert_eq!(distinct.len(), frames.len(), "{frames:?}");
+            Ok(frames)
+        }
+    }
+
+    impl Drop for McapReplicas {
+        fn drop(&mut self) {
+            self.nodes.clear();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// An MCAP file with one message per payload on each topic, 10 ms apart.
+    fn mcap_test_file(topics: &[(&str, &[&str])]) -> Result<Vec<u8>> {
+        mcap_test_file_with_times(topics, |seq| {
+            let ts = 1_760_000_000_000_000_000 + seq * 10_000_000;
+            (ts, ts)
+        })
+    }
+
+    /// [`mcap_test_file`] with the log time and the publish time that `times` returns for the
+    /// message with the given number on its topic.
+    fn mcap_test_file_with_times(
+        topics: &[(&str, &[&str])],
+        times: impl Fn(u64) -> (u64, u64),
+    ) -> Result<Vec<u8>> {
+        use crate::ingest::mcap::{McapHeader, McapMessage, McapWriteOptions, McapWriter};
+        let mut writer = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+        let schema = writer.add_schema("telemetry_json", "jsonschema", b"{}")?;
+        for (topic, payloads) in topics {
+            let channel_id = writer.add_channel(schema, topic, "json", BTreeMap::new())?;
+            for (seq, payload) in payloads.iter().enumerate() {
+                let (log_time, publish_time) = times(seq as u64);
+                writer.write_message(&McapMessage {
+                    channel_id,
+                    sequence: seq as u32,
+                    log_time,
+                    publish_time,
+                    data: payload.as_bytes().to_vec(),
+                })?;
+            }
+        }
+        writer.finish()
+    }
+
+    fn mcap_test_post(path: &str, query: &str, content_type: &str, body: &[u8]) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::from([("content-type".into(), content_type.into())]),
+            auth_token: None,
+            principal: Some(volatile_ext_admin_principal()),
+        }
+    }
+
+    /// An upload with the MCAP file as the request body, as the coordinator sends it to a shard.
+    fn make_mcap_post(query: &str, bytes: &[u8]) -> MultiRaftCmd {
+        mcap_test_post("/api/v1/robotics/mcap", query, "application/x-mcap", bytes)
+    }
+
+    fn make_mcap_sql_post(sql: &str) -> MultiRaftCmd {
+        let body = format!(r#"{{"sql":"{sql}"}}"#);
+        mcap_test_post("/api/v1/query", "", "application/json", body.as_bytes())
+    }
+
+    const MCAP_THREE_FRAMES: &[&str] = &[r#"{"seq":0}"#, r#"{"seq":1}"#, r#"{"seq":2}"#];
+
+    /// From apply level 3 on, every replica stores the same span ID for each frame of an MCAP
+    /// upload. At level 2 each replica draws its own random IDs, as in `v1.13.2`.
+    #[test]
+    fn mcap_upload_stores_equal_span_ids_on_every_replica_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        for level in [2u32, LEVEL_MCAP_DERIVED_SPAN_IDS] {
+            let trace_id = TraceId::new_random();
+            let mut replicas = McapReplicas::open("mcap_ids_two_replicas", level)?;
+            let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+            replicas.apply(&make_mcap_post(&query, &file))?;
+            let a = replicas.frames(0, &trace_id)?;
+            let b = replicas.frames(1, &trace_id)?;
+            assert_eq!((a.len(), b.len()), (3, 3), "level {level}");
+            if level >= LEVEL_MCAP_DERIVED_SPAN_IDS {
+                assert_eq!(a, b, "level {level}");
+            } else {
+                assert_ne!(a, b, "level {level}");
+            }
+        }
+        Ok(())
+    }
+
+    /// At level 3 a second run of the same entry (a replica that stopped before it saved its
+    /// position) and the same upload in a later entry (a client that sends it again with its
+    /// `Idempotency-Key`) store each frame once, with unchanged span IDs, and count it once in a
+    /// rollup view and in a materialized view. At level 2 every run adds its own spans.
+    #[test]
+    fn mcap_upload_applied_again_stores_each_frame_once_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        for level in [2u32, LEVEL_MCAP_DERIVED_SPAN_IDS] {
+            for (new_entry, between) in [
+                (false, "nothing"),
+                (false, "a flush"),
+                (false, "a restart"),
+                (true, "nothing"),
+                (true, "a flush"),
+                (true, "a restart"),
+            ] {
+                let case = format!("level {level}, new entry {new_entry}, {between} between the runs");
+                let trace_id = TraceId::new_random();
+                let mut replicas = McapReplicas::open("mcap_ids_applied_again", level)?;
+                for sql in [
+                    "CREATE ROLLUP VIEW r_mcap BUCKET 60s GROUP BY model METRICS COUNT",
+                    "CREATE MATERIALIZED VIEW m_mcap TO m_mcap_t AS SELECT model, countState() AS c FROM spans GROUP BY model",
+                ] {
+                    replicas.apply(&make_mcap_sql_post(sql))?;
+                }
+                for (db, _) in &replicas.nodes {
+                    db.wait_for_rollup_backfill("", "r_mcap");
+                }
+                let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+                let upload = make_mcap_post(&query, &file);
+                let entry = replicas.apply(&upload)?;
+                let first_run = replicas.frames(0, &trace_id)?;
+                assert_eq!(first_run.len(), 3, "{case}");
+                match between {
+                    "a flush" => replicas.flush()?,
+                    // Nothing was flushed: the stores come back from their WAL.
+                    "a restart" => replicas.reopen()?,
+                    _ => {}
+                }
+                if new_entry {
+                    replicas.apply(&upload)?;
+                } else {
+                    // Only the follower runs the same entry again.
+                    replicas.run(1, &entry)?;
+                }
+
+                for node in 0..2 {
+                    let frames = replicas.frames(node, &trace_id)?;
+                    assert_eq!(
+                        replicas.count(node, "SELECT count() FROM sensor_frames")?,
+                        3,
+                        "{case}, replica {node}"
+                    );
+                    if level < LEVEL_MCAP_DERIVED_SPAN_IDS {
+                        let runs = if new_entry || node == 1 { 2 } else { 1 };
+                        assert_eq!(frames.len(), 3 * runs, "{case}, replica {node}");
+                        continue;
+                    }
+                    assert_eq!(frames, first_run, "{case}, replica {node}");
+                    for sql in [
+                        "SELECT sum(count) FROM rollup('r_mcap')",
+                        "SELECT countMerge(c) FROM m_mcap_t",
+                    ] {
+                        assert_eq!(replicas.count(node, sql)?, 3, "{case}, replica {node}: {sql}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At level 3 the span of a frame without a publish time takes the log time of its message. The
+    /// same upload in later entries, more than a minute and more than an hour after the first one,
+    /// leaves the times, the rollup buckets and the counts per minute of a materialized view
+    /// unchanged on every replica, also after a flush and a restart.
+    #[test]
+    fn mcap_frame_without_publish_time_keeps_its_time_in_later_entries_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        const SEC: u64 = 1_000_000_000;
+        const LOGGED: u64 = 1_760_000_000 * SEC;
+        const FIRST_ENTRY: u64 = 1_790_000_000 * SEC;
+        // The log and publish time of each message, and the time of each frame in frame order.
+        type Case = (&'static str, fn(u64) -> (u64, u64), [u64; 3]);
+        let cases: [Case; 2] = [
+            (
+                "log times in three minutes",
+                |seq| (LOGGED + seq * 60 * SEC, 0),
+                [LOGGED, LOGGED + 60 * SEC, LOGGED + 120 * SEC],
+            ),
+            // The frames follow the publish time, so the second message becomes the first frame.
+            (
+                "one message without a publish time",
+                |seq| {
+                    let logged = LOGGED + seq * 60 * SEC;
+                    (logged, if seq == 1 { 0 } else { logged + SEC })
+                },
+                [LOGGED + 60 * SEC, LOGGED + SEC, LOGGED + 121 * SEC],
+            ),
+        ];
+        for (case, times, expected) in cases {
+            let file = mcap_test_file_with_times(&[("/imu", MCAP_THREE_FRAMES)], times)?;
+            for between in ["nothing", "a flush", "a restart"] {
+                let case = format!("{case}, {between} between the entries");
+                let trace_id = TraceId::new_random();
+                let mut replicas =
+                    McapReplicas::open("mcap_zero_publish_time", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+                for sql in [
+                    "CREATE ROLLUP VIEW r_mcap BUCKET 60s GROUP BY model METRICS COUNT",
+                    "CREATE MATERIALIZED VIEW m_mcap TO m_mcap_t AS SELECT toStartOfMinute(start_time) AS minute, countState() AS c FROM spans GROUP BY minute",
+                ] {
+                    replicas.apply(&make_mcap_sql_post(sql))?;
+                }
+                for (db, _) in &replicas.nodes {
+                    db.wait_for_rollup_backfill("", "r_mcap");
+                }
+                // Each frame time, and the rows of both views, of one replica.
+                type Stored = (Vec<(u64, u64, u64)>, Vec<Vec<JsonValue>>, Vec<Vec<JsonValue>>);
+                let stored = |replicas: &McapReplicas, node: usize| -> Result<Stored> {
+                    let db = &replicas.nodes[node].0;
+                    let mut buckets = db.query("SELECT * FROM rollup('r_mcap')")?.rows;
+                    buckets.sort_by_key(|row| format!("{row:?}"));
+                    let minutes = db.query(
+                        "SELECT minute, countMerge(c) FROM m_mcap_t GROUP BY minute ORDER BY minute",
+                    )?;
+                    Ok((replicas.frame_times(node)?, buckets, minutes.rows))
+                };
+
+                let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+                let upload = make_mcap_post(&query, &file);
+                replicas.apply_at(&upload, FIRST_ENTRY)?;
+                let ids = replicas.equal_frames(&trace_id)?;
+                let first = stored(&replicas, 0)?;
+                assert_eq!(first, stored(&replicas, 1)?, "{case}: both replicas");
+                for later in [90 * SEC, 4000 * SEC] {
+                    match between {
+                        "a flush" => replicas.flush()?,
+                        "a restart" => replicas.reopen()?,
+                        _ => {}
+                    }
+                    replicas.apply_at(&upload, FIRST_ENTRY + later)?;
+                    for node in 0..2 {
+                        assert_eq!(stored(&replicas, node)?, first, "{case}, replica {node}");
+                    }
+                }
+                replicas.flush()?;
+                replicas.reopen()?;
+                for node in 0..2 {
+                    assert_eq!(stored(&replicas, node)?, first, "{case}, reopened replica {node}");
+                }
+                assert_eq!(replicas.equal_frames(&trace_id)?, ids, "{case}");
+
+                let (frames, buckets, minutes) = first;
+                let wanted: Vec<(u64, u64, u64)> =
+                    (0..).zip(expected).map(|(step, ns)| (step, ns, ns)).collect();
+                assert_eq!(frames, wanted, "{case}");
+                let distinct: HashSet<u64> = expected.iter().map(|ns| ns / (60 * SEC)).collect();
+                assert_eq!(buckets.len(), distinct.len(), "{case}: {buckets:?}");
+                assert_eq!(minutes.len(), distinct.len(), "{case}: {minutes:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// At level 3 the span of a frame with neither a publish time nor a usable log time takes the
+    /// leader timestamp of its entry on every replica, so `APPLY RETENTION` with the default policy
+    /// right after the upload keeps it, as in `v1.13.2`. The same upload in a later entry moves it to
+    /// the time of that entry and stores it once. A frame with a log time keeps that time, and
+    /// retention counts its age from it.
+    #[test]
+    fn mcap_frame_with_neither_time_survives_retention_after_the_upload_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        const SEC: u64 = 1_000_000_000;
+        const DAY: u64 = 86_400 * SEC;
+        const UPLOAD: u64 = 1_790_000_000 * SEC;
+        const AGAIN: u64 = UPLOAD + 90 * SEC;
+        // The log time of every message, the time of its frame after each upload, and the frames
+        // that retention keeps.
+        for (case, log_time, first, second, kept) in [
+            ("neither time", 0, UPLOAD, AGAIN, 3usize),
+            ("log time out of range", u64::MAX, UPLOAD, AGAIN, 3),
+            ("log time of last week", UPLOAD - 7 * DAY, UPLOAD - 7 * DAY, UPLOAD - 7 * DAY, 3),
+            ("log time 400 days ago", UPLOAD - 400 * DAY, UPLOAD - 400 * DAY, UPLOAD - 400 * DAY, 0),
+        ] {
+            let topics: [(&str, &[&str]); 1] = [("/imu", MCAP_THREE_FRAMES)];
+            let file = mcap_test_file_with_times(&topics, |_| (log_time, 0))?;
+            let trace_id = TraceId::new_random();
+            let mut replicas =
+                McapReplicas::open("mcap_neither_time", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+            let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+            let upload = make_mcap_post(&query, &file);
+            let retention = mcap_test_post("/api/v1/admin/retention", "", "application/json", b"");
+            let at = |ns: u64| -> Vec<(u64, u64, u64)> { (0..3).map(|step| (step, ns, ns)).collect() };
+
+            replicas.apply_at(&upload, UPLOAD)?;
+            let ids = replicas.equal_frames(&trace_id)?;
+            assert_eq!(ids.len(), 3, "{case}");
+            for node in 0..2 {
+                assert_eq!(replicas.frame_times(node)?, at(first), "{case}, replica {node}");
+            }
+            replicas.apply_at(&upload, AGAIN)?;
+            assert_eq!(replicas.equal_frames(&trace_id)?, ids, "{case}: sent again");
+            for node in 0..2 {
+                let times = replicas.frame_times(node)?;
+                assert_eq!(times, at(second), "{case}: sent again, replica {node}");
+            }
+
+            replicas.apply_at(&retention, AGAIN + SEC)?;
+            for reopened in [false, true] {
+                if reopened {
+                    replicas.reopen()?;
+                }
+                let wanted = if kept == 3 { at(second) } else { Vec::new() };
+                for node in 0..2 {
+                    assert_eq!(
+                        replicas.frame_times(node)?,
+                        wanted,
+                        "{case}: after retention, reopened {reopened}, replica {node}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At level 2 the span of a frame without a publish time gets the clock of each server, as in
+    /// `v1.13.2`.
+    #[test]
+    fn mcap_frame_without_publish_time_keeps_the_server_clock_at_level_2() -> Result<()> {
+        let file = mcap_test_file_with_times(&[("/imu", MCAP_THREE_FRAMES)], |seq| {
+            (1_760_000_000_000_000_000 + seq, 0)
+        })?;
+        let trace_id = TraceId::new_random();
+        let mut replicas = McapReplicas::open("mcap_zero_publish_time_level_2", 2)?;
+        let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+        let before_ns = now_unix_nanos();
+        replicas.apply_at(&make_mcap_post(&query, &file), 1_790_000_000_000_000_000)?;
+        let after_ns = now_unix_nanos();
+        for node in 0..2 {
+            let frames = replicas.frame_times(node)?;
+            assert_eq!(frames.len(), 3, "replica {node}: {frames:?}");
+            for (_, start_ns, end_ns) in frames {
+                assert!((before_ns..=after_ns).contains(&start_ns), "replica {node}: {start_ns}");
+                assert_eq!(end_ns, start_ns, "replica {node}");
+            }
+        }
+        Ok(())
+    }
+
+    /// At level 3 a `DELETE` by span ID removes the same frame on every replica. The same upload in
+    /// a later entry makes the frame visible again with the same span ID, also after a flush and a
+    /// restart.
+    #[test]
+    fn mcap_frame_deleted_by_span_id_is_visible_again_after_a_new_upload() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        for flush_before_delete in [false, true] {
+            let trace_id = TraceId::new_random();
+            let mut replicas =
+                McapReplicas::open("mcap_ids_delete_by_id", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+            let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+            let upload = make_mcap_post(&query, &file);
+            replicas.apply(&upload)?;
+            let all = replicas.equal_frames(&trace_id)?;
+            assert_eq!(all.len(), 3);
+            if flush_before_delete {
+                replicas.flush()?;
+            }
+
+            let deleted = all[1].clone();
+            let delete = format!("DELETE FROM spans WHERE span_id = '{}'", deleted.1);
+            replicas.apply(&make_mcap_sql_post(&delete))?;
+            let kept: Vec<(u32, String)> =
+                all.iter().filter(|frame| **frame != deleted).cloned().collect();
+            assert_eq!(
+                replicas.equal_frames(&trace_id)?,
+                kept,
+                "flush before the delete: {flush_before_delete}"
+            );
+
+            replicas.apply(&upload)?;
+            assert_eq!(
+                replicas.equal_frames(&trace_id)?,
+                all,
+                "flush before the delete: {flush_before_delete}"
+            );
+            replicas.flush()?;
+            replicas.reopen()?;
+            assert_eq!(
+                replicas.equal_frames(&trace_id)?,
+                all,
+                "after a restart, flush before the delete: {flush_before_delete}"
+            );
+        }
+        Ok(())
+    }
+
+    /// At level 3 a frame deleted by a span row with `is_deleted` (same tenant, trace ID and span ID)
+    /// stays hidden after the same upload is sent again: the delete mark wins at equal version.
+    #[test]
+    fn mcap_frame_with_a_delete_mark_stays_hidden_after_a_new_upload() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        let trace_id = TraceId::new_random();
+        let mut replicas = McapReplicas::open("mcap_ids_delete_mark", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+        let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+        let upload = make_mcap_post(&query, &file);
+        replicas.apply(&upload)?;
+        let all = replicas.equal_frames(&trace_id)?;
+        let marked = all[1].clone();
+        let mark = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","is_deleted":true,"attributes":{{"tenant_id":"t1","project_id":"t1"}}}}]"#,
+            trace_id.to_hex(),
+            marked.1
+        );
+        replicas.apply(&mcap_test_post("/api/v1/spans", "", "application/json", mark.as_bytes()))?;
+        let kept: Vec<(u32, String)> = all.into_iter().filter(|frame| *frame != marked).collect();
+        assert_eq!(replicas.equal_frames(&trace_id)?, kept);
+        replicas.apply(&upload)?;
+        assert_eq!(replicas.equal_frames(&trace_id)?, kept);
+        Ok(())
+    }
+
+    /// At level 3 two tenants that upload the same file under one trace ID keep separate frame
+    /// spans with their own span IDs. A role whose row policy permits one of the tenants can score
+    /// a frame of that tenant by its span ID on every replica.
+    #[test]
+    fn mcap_frames_of_two_tenants_keep_their_own_span_ids_and_scores() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        use crate::model::eval::ScoreSource;
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        let trace_id = TraceId::new_random();
+        let mut replicas = McapReplicas::open("mcap_ids_two_tenants", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+        for (db, _) in &replicas.nodes {
+            for sql in [
+                "CREATE ROLE t1_writer WRITE",
+                "GRANT ALL ON spans TO t1_writer",
+                "GRANT ALL ON scores TO t1_writer",
+                "CREATE POLICY p_t1 ON spans FOR t1_writer USING (tenant_id = 't1')",
+            ] {
+                db.query(sql)?;
+            }
+        }
+        let upload = |tenant: &str| {
+            let query = format!("tenant_id={tenant}&trace_id={}", trace_id.to_hex());
+            make_mcap_post(&query, &file)
+        };
+        replicas.apply(&upload("t1"))?;
+        let t1_frames = replicas.equal_frames(&trace_id)?;
+        assert_eq!(t1_frames.len(), 3);
+        replicas.apply(&upload("t2"))?;
+        let frames = replicas.equal_frames(&trace_id)?;
+        assert_eq!(frames.len(), 6);
+        assert!(t1_frames.iter().all(|frame| frames.contains(frame)), "{t1_frames:?} {frames:?}");
+
+        let score = EvalScore {
+            score_id: "frame_score".into(),
+            trace_id,
+            span_id: Some(SpanId::from_hex(&t1_frames[1].1)?),
+            name: "quality".into(),
+            value_num: Some(0.75),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_760_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let role = Some("t1_writer".to_string());
+        replicas.apply(&MultiRaftCmd::from_scores_scoped(1, &[score], role, None))?;
+        for node in 0..2 {
+            let sql = format!(
+                "SELECT count() FROM scores WHERE score_id = 'frame_score' AND span_id = '{}'",
+                t1_frames[1].1
+            );
+            assert_eq!(replicas.count(node, &sql)?, 1, "replica {node}");
+        }
+        Ok(())
+    }
+
+    /// At level 3 two different files under one trace ID keep both sets of frame spans. Their
+    /// sensor frames still share the frame index as key, so the second file replaces those.
+    #[test]
+    fn mcap_files_with_one_trace_id_keep_separate_frame_spans() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let trace_id = TraceId::new_random();
+        let query = format!("tenant_id=t1&trace_id={}", trace_id.to_hex());
+        let mut replicas = McapReplicas::open("mcap_ids_two_files", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+        let first = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        let second_frames = [r#"{"seq":10}"#, r#"{"seq":11}"#, r#"{"seq":12}"#];
+        let second = mcap_test_file(&[("/imu", &second_frames[..])])?;
+        replicas.apply(&make_mcap_post(&query, &first))?;
+        replicas.apply(&make_mcap_post(&query, &second))?;
+        assert_eq!(replicas.equal_frames(&trace_id)?.len(), 6);
+        for (db, _) in &replicas.nodes {
+            let stored: Vec<String> = db
+                .query("SELECT attributes['seq'] FROM sensor_frames ORDER BY step_index")?
+                .rows
+                .iter()
+                .map(|row| match row[0].as_str() {
+                    Some(text) => text.to_string(),
+                    None => row[0].to_canonical_string(),
+                })
+                .collect();
+            assert_eq!(stored, ["10", "11", "12"]);
+        }
+        Ok(())
+    }
+
+    /// At level 3 the same file sent again under the same trace ID with another master channel adds
+    /// the frames of that channel instead of replacing the first ones.
+    #[test]
+    fn mcap_file_with_another_master_channel_adds_its_own_frame_spans() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let trace_id = TraceId::new_random();
+        let mut replicas =
+            McapReplicas::open("mcap_ids_master_channel", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+        let file = mcap_test_file(&[("/a", MCAP_THREE_FRAMES), ("/b", &MCAP_THREE_FRAMES[..2])])?;
+        for (channel, visible) in [("/a", 3), ("/b", 5)] {
+            let query =
+                format!("tenant_id=t1&trace_id={}&master_channel={channel}", trace_id.to_hex());
+            replicas.apply(&make_mcap_post(&query, &file))?;
+            assert_eq!(replicas.equal_frames(&trace_id)?.len(), visible, "{channel}");
+        }
+        Ok(())
+    }
+
+    /// The span IDs come from the decoded file, so an upload as raw bytes and one as base64 in JSON
+    /// give the same IDs.
+    #[test]
+    fn mcap_raw_and_json_uploads_give_equal_span_ids() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_MCAP_DERIVED_SPAN_IDS;
+        let trace_id = TraceId::new_random();
+        let file = mcap_test_file(&[("/imu", MCAP_THREE_FRAMES)])?;
+        let raw = make_mcap_post(&format!("tenant_id=t1&trace_id={}", trace_id.to_hex()), &file);
+        let json_body = format!(
+            r#"{{"tenant_id":"t1","mcap_base64":"{}"}}"#,
+            crate::codec::base64::base64_encode(&file)
+        );
+        let json = mcap_test_post(
+            "/api/v1/robotics/mcap",
+            &format!("trace_id={}", trace_id.to_hex()),
+            "application/json",
+            json_body.as_bytes(),
+        );
+        // The two replicas serve as two separate stores here: each one gets one form.
+        let replicas = McapReplicas::open("mcap_ids_raw_and_json", LEVEL_MCAP_DERIVED_SPAN_IDS)?;
+        for (node, cmd) in [raw, json].iter().enumerate() {
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes(LEVEL_MCAP_DERIVED_SPAN_IDS),
+            };
+            replicas.run(node, &entry)?;
+        }
+        assert_eq!(replicas.equal_frames(&trace_id)?.len(), 3);
+        Ok(())
+    }
+
     /// Coordinator SQL and Multi-Raft migrations are logged as `ApplyLocalHttpWrite` entries. A
     /// stamped one is refused at apply on a follower like a stamped `ExecuteDdl`: the replica
     /// records the HTTP 400 answer, records no apply error, does not halt and writes nothing. The

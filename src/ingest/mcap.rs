@@ -1751,6 +1751,9 @@ pub struct SyncedSensorFrame {
     pub frame_index: u32,
     pub master_topic: String,
     pub master_timestamp_ns: u64,
+    /// `log_time` of the master message, which the alignment does not read when
+    /// [`AsofSyncConfig::use_publish_time`] is set.
+    pub master_log_time_ns: u64,
     pub master_sequence: u32,
     /// Zero-copy shared master payload reference.
     pub master_payload: Arc<[u8]>,
@@ -2030,6 +2033,7 @@ pub fn sync_multi_sensor_episode(
             frame_index: frames.len() as u32,
             master_topic: config.master_topic.clone(),
             master_timestamp_ns: m_ts,
+            master_log_time_ns: m_msg.log_time,
             master_sequence: m_msg.sequence,
             master_payload: get_shared_payload(m_idx, &mut shared_payloads),
             sensors,
