@@ -74041,9 +74041,10 @@ impl TrajectDb {
         };
 
         let bundle = sign_compliance_evidence_bundle(post_report, posture, &pq_sk)?;
+        let (actor, role) = audit::event_caller(("system", "superuser"));
         let _ = self.audit_logger.log_event(
-            "system",
-            "superuser",
+            actor,
+            role,
             "*",
             "compliance.verify",
             format!("bundle_id={}", bundle.bundle_id),
@@ -77209,17 +77210,22 @@ impl TrajectDb {
             .geo_residency
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        // The record keeps the refused tenant, not the tenant scope of the caller.
+        let audit_deny = |tenant: &str| {
+            let (actor, role) = audit::event_caller(("ingest", "writer"));
+            let _ = self.audit_logger.log_event(
+                actor,
+                role,
+                tenant,
+                "geo.residency.write",
+                format!("region={local_region}"),
+                "deny",
+            );
+        };
         if tenants.is_empty() {
-            return reg.authorize_write("", local_region).inspect_err(|_| {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    "",
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
-            });
+            return reg
+                .authorize_write("", local_region)
+                .inspect_err(|_| audit_deny(""));
         }
         let mut checked_ok: HashSet<String> = HashSet::new();
         for raw in tenants {
@@ -77229,14 +77235,7 @@ impl TrajectDb {
                 continue;
             }
             if let Err(e) = reg.authorize_write(&canon, local_region) {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    &canon,
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
+                audit_deny(&canon);
                 return Err(e);
             }
             // Defensively enforce exact-case policy if a legacy TGEO01 file stored mixed case.
@@ -77245,14 +77244,7 @@ impl TrajectDb {
                 && reg.get_policy(trimmed)?.is_some()
                 && let Err(e) = reg.authorize_write(trimmed, local_region)
             {
-                let _ = self.audit_logger.log_event(
-                    "ingest",
-                    "writer",
-                    trimmed,
-                    "geo.residency.write",
-                    format!("region={local_region}"),
-                    "deny",
-                );
+                audit_deny(trimmed);
                 return Err(e);
             }
         }

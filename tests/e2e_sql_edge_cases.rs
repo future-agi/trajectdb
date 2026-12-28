@@ -581,3 +581,227 @@ fn show_create_table_prints_column_expressions_that_parse_back() {
         }
     });
 }
+
+/// Key, compliance and residency audit records name the caller that the `sql.query` record names.
+mod security_audit_callers {
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::security::{OidcConfig, sign_jwt_hs256};
+    use trajectdb::server::http::{HttpRequest, HttpResponse};
+    use trajectdb::server::routes::handle_request;
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+    use trajectdb::{DbConfig, KeyRing, Span, SpanId, TraceId, TrajectDb};
+
+    const OIDC_SECRET: &str = "tdb-oidc-hs256-secret-32-bytes!";
+    const INGEST_KEY: &str = "k-ingestor-w7";
+
+    fn with_db(configure: impl FnOnce(&mut DbConfig), test: impl FnOnce(&TrajectDb)) {
+        let dir =
+            std::env::temp_dir().join(format!("audit-callers-{}", SpanId::new_random().to_hex()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["k-boot-w7".into()];
+        configure(&mut cfg);
+        let db = TrajectDb::open(cfg).unwrap();
+        test(&db);
+        assert!(db.audit_logger().verify_chain().unwrap().valid);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn post(db: &TrajectDb, bearer: &str, path: &str, body: &str) -> HttpResponse {
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), format!("Bearer {bearer}"));
+        headers.insert("content-type".into(), "application/json".into());
+        handle_request(
+            db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            },
+        )
+    }
+
+    fn sql(db: &TrajectDb, bearer: &str, sql: &str) {
+        let resp = post(db, bearer, "/api/v1/query", &format!(r#"{{"query":"{sql}"}}"#));
+        assert_eq!(resp.status, 200, "{sql}: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    /// `(actor, role, tenant, outcome)` of every record whose action is exactly `action`.
+    fn records(db: &TrajectDb, action: &str) -> Vec<(String, String, String, String)> {
+        db.audit_logger()
+            .query_logs(10_000, Some(action))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.action == action)
+            .map(|e| (e.actor, e.role, e.tenant, e.outcome))
+            .collect()
+    }
+
+    fn rec(actor: &str, role: &str, tenant: &str, outcome: &str) -> (String, String, String, String) {
+        (actor.into(), role.into(), tenant.into(), outcome.into())
+    }
+
+    fn oidc_admin_token(db: &TrajectDb, subject: &str) -> String {
+        let mut oidc = OidcConfig::new("https://idp.tdb.example", "trajectdb-api");
+        oidc.hs256_secret = Some(OIDC_SECRET.into());
+        oidc.admin_roles = vec!["platform_admin".into()];
+        db.configure_oidc(oidc).unwrap();
+        let exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let mut claims: BTreeMap<String, JsonValue> = BTreeMap::new();
+        claims.insert("iss".into(), JsonValue::String("https://idp.tdb.example".into()));
+        claims.insert("aud".into(), JsonValue::String("trajectdb-api".into()));
+        claims.insert("sub".into(), JsonValue::String(subject.into()));
+        claims.insert("role".into(), JsonValue::String("platform_admin".into()));
+        claims.insert("exp".into(), JsonValue::Int(exp as i64));
+        sign_jwt_hs256(None, &claims, OIDC_SECRET.as_bytes())
+    }
+
+    /// A node in `us-east-1`, a tenant pinned to `eu-west-1` and a writer role with an API key.
+    fn with_residency_db(test: impl FnOnce(&TrajectDb)) {
+        with_db(
+            |cfg| cfg.region_id = Some("us-east-1".into()),
+            |db| {
+                for stmt in [
+                    "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' MODE STRICT",
+                    &format!("CREATE ROLE ingestor WRITE API_KEY '{INGEST_KEY}'"),
+                    "GRANT WRITE ON * TO ingestor",
+                    "CREATE TABLE notes (tenant_id String, body String) ENGINE = MergeTree ORDER BY tenant_id",
+                ] {
+                    db.query(stmt).unwrap_or_else(|e| panic!("{stmt}: {e}"));
+                }
+                test(db);
+            },
+        );
+    }
+
+    const REFUSED_INSERT: &str = "INSERT INTO notes (tenant_id, body) VALUES ('eu_bank', 'x')";
+
+    #[test]
+    fn key_and_compliance_records_name_the_oidc_admin() {
+        with_db(
+            |cfg| cfg.key_ring = Some(KeyRing::new(1, [0x17; 32])),
+            |db| {
+                let token = oidc_admin_token(db, "alice@corp");
+                for stmt in [
+                    "CREATE ENCRYPTION KEY 'k1'",
+                    "ROTATE ENCRYPTION KEY 'k1'",
+                    "SHRED ENCRYPTION KEY 'k1'",
+                    "VERIFY COMPLIANCE",
+                ] {
+                    sql(db, &token, stmt);
+                }
+                for (action, outcome) in [
+                    ("kms.create_key", "success"),
+                    ("kms.rotate_key", "success"),
+                    ("kms.shred_key", "success"),
+                    ("compliance.verify", "allow"),
+                ] {
+                    assert_eq!(
+                        records(db, action),
+                        vec![rec("alice@corp", "admin", "*", outcome)],
+                        "{action}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn compliance_report_outside_any_request_names_system() {
+        with_db(
+            |_| {},
+            |db| {
+                db.verify_compliance().unwrap();
+                assert_eq!(
+                    records(db, "compliance.verify"),
+                    vec![rec("system", "superuser", "*", "allow")]
+                );
+                // Neither has an embedded statement without a role a caller to name.
+                let nobody = rec("system", "superuser", "*", "allow");
+                db.query("VERIFY COMPLIANCE").unwrap();
+                assert_eq!(records(db, "compliance.verify"), vec![nobody.clone(), nobody]);
+                // The SQL statement names its caller, as its `sql.query` record does.
+                db.query("CREATE ROLE auditor SUPERUSER").unwrap();
+                db.query_as_role("VERIFY COMPLIANCE", Some("auditor")).unwrap();
+                assert_eq!(
+                    records(db, "compliance.verify")[2..],
+                    [rec("auditor", "auditor", "*", "allow")]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn residency_denial_names_the_caller_and_keeps_the_refused_tenant() {
+        with_residency_db(|db| {
+            let body = r#"{"trace_id":"00000000000000000000000000000001","name":"x","attributes":{"tenant_id":"eu_bank"}}"#;
+            let resp = post(db, INGEST_KEY, "/api/v1/spans", body);
+            assert_eq!(resp.status, 403, "{}", String::from_utf8_lossy(&resp.body));
+            let denied = rec("ingestor", "ingestor", "eu_bank", "deny");
+            let over_http = records(db, "geo.residency.write");
+            assert!(!over_http.is_empty());
+            assert!(over_http.iter().all(|r| *r == denied), "{over_http:?}");
+
+            // Embedded SQL and PGwire carry no request labels: the statement's role is the caller.
+            db.query_as_role(REFUSED_INSERT, Some("ingestor")).unwrap_err();
+            let with_sql = records(db, "geo.residency.write");
+            assert!(with_sql.len() > over_http.len());
+            assert!(with_sql.iter().all(|r| *r == denied), "{with_sql:?}");
+
+            // A write that no caller started keeps the generic writer.
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "x".into(),
+                attributes: BTreeMap::from([(
+                    "tenant_id".to_string(),
+                    JsonValue::String("eu_bank".into()),
+                )]),
+                ..Span::default()
+            })
+            .unwrap_err();
+            let direct = records(db, "geo.residency.write");
+            assert!(direct.len() > with_sql.len());
+            assert!(
+                direct[with_sql.len()..]
+                    .iter()
+                    .all(|r| *r == rec("ingest", "writer", "eu_bank", "deny")),
+                "{direct:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn residency_denial_in_a_replicated_apply_keeps_the_generic_writer() {
+        with_residency_db(|db| {
+            db.query_as_role(REFUSED_INSERT, Some("ingestor")).unwrap_err();
+            let outside = records(db, "geo.residency.write");
+            assert_eq!(outside.last(), Some(&rec("ingestor", "ingestor", "eu_bank", "deny")));
+
+            // Neither the statement's role nor the labels of a replayed request reach the record.
+            db.query_as_role_replicated_apply(REFUSED_INSERT, Some("ingestor"))
+                .unwrap_err();
+            with_ct_int_expr_legacy_for_test(true, || {
+                let resp = post(
+                    db,
+                    INGEST_KEY,
+                    "/api/v1/query",
+                    &format!(r#"{{"query":"{REFUSED_INSERT}"}}"#),
+                );
+                assert_eq!(resp.status, 403, "{}", String::from_utf8_lossy(&resp.body));
+            });
+            let applied = records(db, "geo.residency.write")[outside.len()..].to_vec();
+            assert!(applied.len() >= 2, "{applied:?}");
+            assert!(
+                applied
+                    .iter()
+                    .all(|r| *r == rec("ingest", "writer", "eu_bank", "deny")),
+                "{applied:?}"
+            );
+        });
+    }
+}

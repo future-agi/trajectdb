@@ -15702,10 +15702,11 @@ fn execute_statement_inner_body(
             let res = db.create_named_encryption_key_with_kdf(&clean, key_bytes, suite, kdf);
             crate::crypto::aead::zeroize_bytes(&mut key_bytes);
             let kid = res?;
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.create_key",
                 format!(
@@ -15742,10 +15743,11 @@ fn execute_statement_inner_body(
             let res = db.rotate_named_encryption_key_with_kdf(&clean, key_bytes, kdf);
             crate::crypto::aead::zeroize_bytes(&mut key_bytes);
             let kid = res?;
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.rotate_key",
                 format!(
@@ -15777,10 +15779,11 @@ fn execute_statement_inner_body(
                     "encryption key '{clean}' not found"
                 )));
             }
-            let actor = active_role.unwrap_or("system");
+            let role = active_role.unwrap_or("system");
+            let (actor, actor_role) = crate::engine::audit::event_caller((role, role));
             let _ = db.audit_logger().log_event(
                 actor,
-                actor,
+                actor_role,
                 "*",
                 "kms.shred_key",
                 format!("key={clean},removed={removed}"),
