@@ -69859,7 +69859,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 }
                 let a = format_cell(&av);
                 let b = format_cell(&bv);
-                if name == "POSITIONCASEINSENSITIVEUTF8" {
+                if name != "CONTAINS" && !keeps_replicated_rules() {
+                    let found = find_case_insensitive(&a, &b);
+                    let at = if name == "POSITIONCASEINSENSITIVEUTF8" {
+                        found.map(|(_, chars)| chars)
+                    } else {
+                        found.map(|(bytes, _)| bytes)
+                    };
+                    JsonValue::Int(at.map_or(0, |p| p as i64 + 1))
+                } else if name == "POSITIONCASEINSENSITIVEUTF8" {
                     let al = a.to_lowercase();
                     let bl = b.to_lowercase();
                     JsonValue::Int(
@@ -74081,6 +74089,30 @@ fn eval_map_filter(args: &[Expr], row: &RowMap, ctx: &EvalContext) -> JsonValue 
 pub(crate) fn keeps_replicated_rules() -> bool {
     crate::storage::custom_tables::ct_int_expr_legacy()
         || crate::cluster::apply_level::forwarded_apply_level().is_some()
+}
+
+/// 0-based `(byte, character)` offset in `hay` of the first match of `needle`, ignoring case.
+///
+/// Lowercasing can change the length of a character (`İ` becomes two characters in three bytes),
+/// so an offset in the lowercased text is not an offset in `hay`. Lowercase the whole text for the
+/// search, as `ILIKE` and the scan filters do, then walk `hay` to the character the match starts
+/// in.
+fn find_case_insensitive(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let at = hay.to_lowercase().find(&needle.to_lowercase())?;
+    // Lowercasing keeps the length of ASCII text, so up to the first other character the offsets
+    // are the same.
+    if hay.as_bytes().get(..at).is_some_and(<[u8]>::is_ascii) {
+        return Some((at, at));
+    }
+    let ascii = hay.bytes().take_while(u8::is_ascii).count();
+    let mut lowered = ascii;
+    for (chars, (byte, c)) in hay[ascii..].char_indices().enumerate() {
+        lowered += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if at < lowered {
+            return Some((ascii + byte, ascii + chars));
+        }
+    }
+    None
 }
 
 /// The function name as ClickHouse writes it, for messages.

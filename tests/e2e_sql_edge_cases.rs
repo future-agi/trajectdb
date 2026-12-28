@@ -91,3 +91,29 @@ fn lambda_functions_refuse_arrays_of_different_lengths() {
         );
     });
 }
+
+#[test]
+fn case_insensitive_position_counts_in_the_original_text() {
+    with_db(|db| {
+        // `İ` is one character in two bytes; its lowercase form is two characters in three bytes.
+        let sql = "SELECT positionCaseInsensitiveUTF8('İzmir hata','HATA'), positionCaseInsensitive('İzmir hata','HATA'), positionUTF8('İzmir hata','hata'), position('İzmir hata','hata')";
+        assert_eq!(rows(db, sql), vec![vec![Int(7), Int(8), Int(7), Int(8)]]);
+        assert_eq!(replicated(db, sql).rows, vec![vec![Int(8), Int(9), Int(7), Int(8)]]);
+        // A match on the character itself, a final sigma, an empty needle and no match.
+        assert_eq!(
+            rows(
+                db,
+                "SELECT positionCaseInsensitiveUTF8('aİb','i'), positionCaseInsensitiveUTF8('ΟΔΟΣ x','Σ X'), positionCaseInsensitiveUTF8('abc',''), positionCaseInsensitive('',''), positionCaseInsensitive('abc','z'), positionCaseInsensitive('xxABC','abc')"
+            ),
+            vec![vec![Int(2), Int(0), Int(1), Int(1), Int(0), Int(3)]]
+        );
+        // ASCII text before and after the first other character.
+        assert_eq!(
+            rows(
+                db,
+                "SELECT positionCaseInsensitive('abc İ xyz','XYZ'), positionCaseInsensitiveUTF8('abc İ xyz','XYZ'), positionCaseInsensitive('abc İ xyz','BC'), positionCaseInsensitiveUTF8('é É','É')"
+            ),
+            vec![vec![Int(8), Int(7), Int(2), Int(1)]]
+        );
+    });
+}
