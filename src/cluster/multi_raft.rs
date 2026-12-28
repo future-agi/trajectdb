@@ -52950,6 +52950,68 @@ mod tests {
         Ok(())
     }
 
+    /// A repair that cannot be written, as on a full disk, stops the install and leaves the value
+    /// unreadable, so the next install repairs it. A value that is only staged would hide the
+    /// damaged record from that install and later be written without replacing it.
+    #[test]
+    fn snapshot_install_repeats_a_repair_that_was_not_written() -> Result<()> {
+        let tid = "dff92f3577b34da6a3ce929d0e0e5c01";
+        let row = span_from_json_text(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"a9f067aa0ba90301","name":"long","output":"{}","input_messages":[{{"role":"user","content":"{}"}}],"start_ns":1760000000000000000,"_version":1}}"#,
+            "o".repeat(5_000),
+            "q".repeat(5_000),
+        ))?;
+        for streamed in [true, false] {
+            for index_on_disk in [false, true] {
+                let label = format!("streamed={streamed} index_on_disk={index_on_disk}");
+                let dir = temp_dir(&format!("snapshot_repair_retry_{streamed}_{index_on_disk}"));
+                let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                    let rows = db.get_trace_spans_hydrated_by_str(tid)?;
+                    assert_eq!(rows.len(), 1, "{label} {stage}");
+                    assert_eq!(rows[0].output_text, row.output_text, "{label} {stage}");
+                    assert_eq!(rows[0].input_messages, row.input_messages, "{label} {stage}");
+                    Ok(())
+                };
+                {
+                    let (db, follower) = open_test_follower_at_level(&dir, 2)?;
+                    db.ingest_spans(vec![row.clone()])?;
+                    db.flush()?;
+                    if index_on_disk {
+                        db.inner.write().unwrap().merkle.spill_ram_index_to_disk()?;
+                    }
+                    damage_stored_payloads(&dir.join("db"))?;
+                    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+                    let (manifest, chunks) = snapshot_pieces(5, 2, vec![vec![row.clone()]]);
+                    let install = || {
+                        if streamed {
+                            install_real_chunks_onto(&follower, &manifest, 3, &chunks)
+                        } else {
+                            install_single_payload_onto(&follower, &manifest, 3, &chunks, 2)
+                        }
+                    };
+                    crate::storage::merkle_dag::test_fail_block_writes(1);
+                    let failed = install();
+                    let left = crate::storage::merkle_dag::test_fail_block_writes(0);
+                    assert!(failed.is_err() && left == 0, "{label}: the repair must fail");
+                    assert!(db.is_multi_raft_apply_halted(), "{label}");
+                    assert!(
+                        db.get_trace_spans_hydrated_by_str(tid).is_err(),
+                        "{label}: the damage must stay visible"
+                    );
+                    install()?;
+                    assert_eq!(follower.status()?.snapshot_index, 5, "{label}");
+                    assert!(!db.is_multi_raft_apply_halted(), "{label}");
+                    db.flush()?;
+                    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+                    check(&db, "live")?;
+                }
+                check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
     /// A trace that has to go, because the snapshot lacks it or one of its spans, goes also when
     /// the list of parts of a long attribute there cannot be read. The install would otherwise stop
     /// at the same value on every retry, and so would the next start, which replays the purge.

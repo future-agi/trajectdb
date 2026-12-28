@@ -2924,6 +2924,72 @@ mod tests {
         }
     }
 
+    /// The next open reads the location in the disk index. When that cannot be changed, reads still
+    /// find the damaged record, so the next attempt repairs the value for good. Covers values
+    /// written in a block and on their own.
+    #[test]
+    fn a_repair_that_cannot_change_the_index_is_done_again() {
+        for profile in [CompressionProfile::Balanced, CompressionProfile::Fast] {
+            let root = std::env::temp_dir().join(format!("replace_index_{}", SpanId::new_random()));
+            let dir = root.join("chunks");
+            let open = || MerkleDagStore::open(&dir).unwrap().with_profile(profile);
+            let blob = b"stored answer ".repeat(300);
+            let hash = {
+                let mut store = open();
+                let hash = store.intern_blob(&blob).unwrap();
+                store.spill_ram_index_to_disk().unwrap();
+                hash
+            };
+            let pack = pack_path(&dir, 1);
+            let mut bytes = fs::read(&pack).unwrap();
+            for byte in bytes.iter_mut().skip(44) {
+                *byte ^= 0xFF;
+            }
+            fs::write(&pack, &bytes).unwrap();
+
+            let mut store = open();
+            // This read also caches the index entry, so it is found while its directory is away.
+            assert!(store.read_blob(hash).is_err(), "{profile:?}");
+            let (index, away) = (dir.join("merkle_idx").join("chunks"), root.join("away"));
+            fs::rename(&index, &away).unwrap();
+            let failed = store.replacing_unreadable(|store| store.intern_blob(&blob));
+            fs::rename(&away, &index).unwrap();
+            assert!(failed.is_err(), "{profile:?}");
+            assert!(store.read_blob(hash).is_err(), "{profile:?}: the damage must stay visible");
+
+            store.replacing_unreadable(|store| store.intern_blob(&blob)).unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.read_blob(hash).unwrap(), blob, "{profile:?}");
+            drop(store);
+            assert_eq!(open().read_blob(hash).unwrap(), blob, "{profile:?}: reopen");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// Messages that cannot be stored must not leave their batch open: the values of every later
+    /// batch would stay in memory until the next sync.
+    #[test]
+    fn messages_that_cannot_be_stored_close_their_batch() {
+        let root = std::env::temp_dir().join(format!("batch_depth_{}", SpanId::new_random()));
+        let mut store = MerkleDagStore::open(root.join("chunks")).unwrap();
+        let messages = [ChatMessage::new("user", "question")];
+        store.intern_messages(&messages).unwrap();
+        store.spill_ram_index_to_disk().unwrap();
+        for entry in fs::read_dir(root.join("chunks").join("merkle_idx").join("chunks")).unwrap() {
+            let path = entry.unwrap().path();
+            let damaged: Vec<u8> = fs::read(&path).unwrap().iter().map(|byte| byte ^ 0xFF).collect();
+            fs::write(&path, damaged).unwrap();
+        }
+        assert!(store.intern_messages(&messages).is_err());
+        assert_eq!(store.solid_batch_depth, 0);
+        store.begin_solid_batch();
+        assert!(store.intern_messages(&messages).is_err());
+        assert_eq!(store.solid_batch_depth, 1, "the batch of the caller stays open");
+        store.end_solid_batch().unwrap();
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn publication_catches_up_appends_and_dedup_hits_after_snapshot() {
         let root = std::env::temp_dir().join(format!("repack_tail_{}", SpanId::new_random()));

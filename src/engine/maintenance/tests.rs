@@ -21635,3 +21635,35 @@ fn an_unreadable_row_is_kept_while_the_value_index_is_damaged() {
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// A row that is kept because its messages cannot be stored again does not affect the next one:
+/// the values of that row are written while they still replace the damaged record.
+#[test]
+fn a_row_after_a_kept_one_gets_its_values_back() {
+    let dir = std::env::temp_dir().join(format!("replace_after_{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let message = crate::model::span::ChatMessage::new("user", "q".repeat(5_000));
+    let kept = Span { input_messages: vec![message], ..span(1, 1, "kept") };
+    db.ingest_spans(vec![kept.clone()]).unwrap();
+    db.flush().unwrap();
+    db.inner.write().unwrap().merkle.spill_ram_index_to_disk().unwrap();
+    let repaired = Span { output_text: "r".repeat(5_000), ..span(2, 1, "repaired") };
+    db.ingest_spans(vec![repaired.clone()]).unwrap();
+    db.flush().unwrap();
+    let chunks = dir.join("chunks");
+    damage_files(&chunks, 44, |path| path.extension().is_some_and(|e| e == "pak"));
+    damage_files(&chunks.join("merkle_idx").join("chunks"), 0, |_| true);
+    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+    let read = || db.get_trace_spans_hydrated_by_str(&repaired.trace_id.to_hex());
+    assert!(read().is_err());
+
+    let outcome = db.snapshot_rows_to_refill(&[&kept, &repaired], 1).unwrap();
+    let kept_traces: Vec<TraceId> = outcome.kept.iter().map(|(_, tid)| *tid).collect();
+    let refill: Vec<TraceId> = outcome.refill.iter().map(|(_, tid, _)| *tid).collect();
+    assert_eq!((kept_traces, refill), (vec![kept.trace_id], vec![repaired.trace_id]));
+    assert_eq!(read().unwrap()[0].output_text, repaired.output_text);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
