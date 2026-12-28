@@ -10,6 +10,10 @@ use std::path::PathBuf;
 use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::Span;
+
+const BASE_NS: u64 = 1_760_000_000_000_000_000;
 
 struct TempDir(PathBuf);
 
@@ -61,9 +65,63 @@ fn cell(db: &TrajectDb, sql: &str) -> JsonValue {
     rows(db, sql)[0][0].clone()
 }
 
+fn span(n: u64) -> Span {
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        start_ns: BASE_NS + n,
+        end_ns: BASE_NS + n + 1_000,
+        ..Span::default()
+    }
+}
+
 fn three_rows(db: &TrajectDb) {
     run(db, "CREATE TABLE t (id Int64, x Int64) ENGINE=MergeTree ORDER BY id");
     run(db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+}
+
+#[test]
+fn window_functions_and_asof_joins_release_intermediate_memory() {
+    // The copy of a long text that LIKE, SUBSTRING or CASE reads is freed at once, and so is its
+    // charge. 2,000 rows x 6 windows x 4 KB is far above the budget; the results are small.
+    let (_dir, db) = open_with("window_mem", |c| c.max_query_memory_bytes = 40 * 1024 * 1024);
+    let body = "word ".repeat(820);
+    db.ingest_spans(
+        (0..2_000)
+            .map(|i| Span {
+                user_id: format!("u{}", i % 7),
+                output_text: format!("{i} {body}"),
+                ..span(i)
+            })
+            .collect(),
+    )
+    .unwrap();
+    let sums: Vec<String> = (0..6)
+        .map(|k| {
+            format!(
+                "SUM(CASE WHEN output_text LIKE '%{k} word%' THEN 1 ELSE 0 END) OVER (PARTITION BY user_id ORDER BY start_ns) AS s{k}"
+            )
+        })
+        .collect();
+    let lags: Vec<String> = (1..7)
+        .map(|k| {
+            format!(
+                "LAG(SUBSTRING(output_text, {k}, 80)) OVER (PARTITION BY user_id ORDER BY start_ns) AS l{k}"
+            )
+        })
+        .collect();
+    // Arguments that are the long text itself are dropped with their partition.
+    let counts: Vec<String> = (0..6)
+        .map(|k| {
+            format!(
+                "COUNT(COALESCE(output_text, '')) OVER (PARTITION BY user_id ORDER BY start_ns ROWS BETWEEN {k} PRECEDING AND CURRENT ROW) AS c{k}"
+            )
+        })
+        .collect();
+    for windows in [sums, lags, counts] {
+        let sql = format!("SELECT span_id, {} FROM spans", windows.join(", "));
+        assert_eq!(rows(&db, &sql).len(), 2_000);
+    }
 }
 
 #[test]

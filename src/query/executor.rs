@@ -146063,9 +146063,9 @@ fn execute_join(
                 };
                 let rv = if asof_right_merged {
                     let merged = merge_into_left(RowMap::new(), rrow);
-                    eval_expr(&r_asof_expr, &merged, ctx)
+                    eval_expr_keeping_result(&r_asof_expr, &merged, ctx)
                 } else {
-                    eval_expr(&r_asof_stripped, rrow, asof_right_ctx)
+                    eval_expr_keeping_result(&r_asof_stripped, rrow, asof_right_ctx)
                 };
                 if matches!(rv, JsonValue::Null) {
                     continue;
@@ -146117,7 +146117,12 @@ fn execute_join(
                     mem.check()?;
                 }
                 let mut matched_row: Option<RowMap> = None;
+                let lv_mark = eval_thread_charged();
                 let lv = eval_expr(&l_asof_expr, &lrow, ctx);
+                let _release_lv = EvalMemReleaseGuard::new(
+                    ctx,
+                    eval_thread_charged().saturating_sub(lv_mark),
+                );
                 if !matches!(lv, JsonValue::Null)
                     && let Some(pk) = make_eq_key(&lrow, &l_eq_cols)
                     && let Some(bucket) = buckets.get(&pk)
@@ -146125,11 +146130,13 @@ fn execute_join(
                 {
                     let try_candidate = |ri: usize| -> Option<RowMap> {
                         let cand = merge_rows(&lrow, &right_rows[ri]);
-                        if other_residuals.is_empty()
-                            || other_residuals
-                                .iter()
-                                .all(|e| json_truthy(&eval_expr(e, &cand, ctx)))
-                        {
+                        let residual_holds = |e: &Expr| {
+                            let mark = eval_thread_charged();
+                            let hit = json_truthy(&eval_expr(e, &cand, ctx));
+                            ctx.release_eval_memory(eval_thread_charged().saturating_sub(mark));
+                            hit
+                        };
+                        if other_residuals.iter().all(residual_holds) {
                             Some(cand)
                         } else {
                             None
@@ -148752,6 +148759,19 @@ fn eval_merkle_pair_fn(a: &str, b: &str, ctx: &EvalContext, mode: u8) -> JsonVal
     }
 }
 
+/// Evaluate `expr` and give back the memory charged for its intermediate values, such as the copy
+/// of a long text column that `SUBSTRING` or `LIKE` reads. What stays charged is at most the
+/// size of the returned value; a caller that drops the value gives that back as well.
+fn eval_expr_keeping_result(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
+    let mark = eval_thread_charged();
+    let v = eval_expr(expr, row, ctx);
+    let charged = eval_thread_charged().saturating_sub(mark);
+    if charged > 0 {
+        ctx.release_eval_memory(charged.saturating_sub(json_value_mem_bytes(&v)));
+    }
+    v
+}
+
 fn eval_win_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
     if expr_contains_agg(expr) {
         let key = format!("__wagg_{expr:?}");
@@ -148859,6 +148879,7 @@ fn compute_window_columns(
             if (idx & 1023) == 0 {
                 check_ctx()?;
             }
+            let row_mark = eval_thread_charged();
             let pkey: Vec<TypedGroupKey> = if !partition_by_exprs.is_empty() {
                 partition_by_exprs
                     .iter()
@@ -148870,6 +148891,8 @@ fn compute_window_columns(
                     .map(|c| to_group_key(&lookup_group_col(r, c, ctx)))
                     .collect()
             };
+            // `index_mem` holds the charge of a key that stays.
+            ctx.release_eval_memory(eval_thread_charged().saturating_sub(row_mark));
             if let Some(sc) = &mut index_mem
                 && !partitions.contains_key(&pkey)
             {
@@ -148887,6 +148910,7 @@ fn compute_window_columns(
             if n == 0 {
                 continue;
             }
+            let part_mark = eval_thread_charged();
             let mut frame_mem = qctx.map(QueryScratch::new_scan);
             if let Some(sc) = &mut frame_mem {
                 let mut row_bytes = 2 * std::mem::size_of::<usize>(); // peer bounds
@@ -149736,6 +149760,9 @@ fn compute_window_columns(
                 };
                 computed.push((row_idx, out_v));
             }
+            // Keys and arguments are dropped with their partition. `output` holds the charge of the
+            // results.
+            ctx.release_eval_memory(eval_thread_charged().saturating_sub(part_mark));
         }
         for (ci, (idx, val)) in computed.into_iter().enumerate() {
             if (ci & 1023) == 0 {
