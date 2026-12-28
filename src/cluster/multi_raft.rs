@@ -137812,7 +137812,7 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn write_test_parquet_i64(path: &Path, col_name: &str, values: &[i64]) {
+    pub(super) fn write_test_parquet_i64(path: &Path, col_name: &str, values: &[i64]) {
         use arrow_array::{Int64Array, RecordBatch};
         use arrow_schema::{DataType, Field, Schema};
         use parquet::arrow::ArrowWriter;
