@@ -1187,6 +1187,45 @@ fn views_on_core_names_and_plain_added_columns_are_still_used() {
     }
 }
 
+/// A view keeps an attribute by its flat key. A query also finds `user.name` inside the object
+/// `user`, so for a name with a dot only the spans have the whole answer.
+#[test]
+fn direct_query_on_a_dotted_attribute_reads_the_spans() {
+    let db = ViewsAndPlain::new("dotted");
+    db.view("v_name", "attributes['user.name'] AS n, count() AS c FROM spans GROUP BY attributes['user.name']");
+    db.view("v_region", "attributes['region'] AS r, count() AS c FROM spans GROUP BY attributes['region']");
+    db.view("v_cost", "model, count() AS c, sum(attributes['gen_ai.usage.cost']) AS s FROM spans GROUP BY model");
+    let mut flat = user_span(1, "u1");
+    flat.attributes.insert("user.name".into(), str_val("ann"));
+    flat.attributes.insert("region".into(), str_val("eu"));
+    flat.attributes.insert("gen_ai.usage.cost".into(), JsonValue::Float(99.0));
+    let mut nested = user_span(2, "u2");
+    let user = BTreeMap::from([("name".to_string(), str_val("bob"))]);
+    nested.attributes.insert("user".into(), JsonValue::Object(user));
+    nested.attributes.insert("region".into(), str_val("us"));
+    db.ingest(&[flat, nested]);
+
+    let read = "attributes['user.name']";
+    assert_eq!(
+        db.reads_spans(&format!("SELECT {read}, count() FROM spans GROUP BY {read}")),
+        [
+            [str_val("ann"), JsonValue::Int(1)],
+            [str_val("bob"), JsonValue::Int(1)]
+        ]
+    );
+    assert_eq!(
+        db.reads_spans(&format!("SELECT count() FROM spans WHERE {read} = 'bob'")),
+        [[JsonValue::Int(1)]]
+    );
+    // Each span costs 1. The attribute whose name ends in `.cost` is another number.
+    assert_eq!(
+        db.reads_spans("SELECT sum(cost_usd) FROM spans"),
+        [[JsonValue::Float(2.0)]]
+    );
+    let by_region = "SELECT attributes['region'], count() FROM spans GROUP BY attributes['region']";
+    assert_eq!(db.same_rows(by_region).1.as_deref(), Some("v_region"));
+}
+
 #[test]
 fn view_parent_span_id_stays_null_for_a_root_span() {
     let db = ViewsAndPlain::new("parent");
