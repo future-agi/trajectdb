@@ -3840,6 +3840,15 @@ impl MerkleReadHandle {
         guard.edges_for_trace(trace_id, tenant_id)
     }
 
+    /// Tenant the compaction history of `trace_id` was recorded for, if it has any.
+    pub(crate) fn compaction_trace_owner(&self, trace_id: &str) -> Result<Option<String>> {
+        let guard = self
+            .compaction_edges
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard.trace_owner_tenant.get(trace_id).map(|t| t.to_string()))
+    }
+
     /// Return all persisted compaction edges, optionally scoped to `tenant_filter`.
     pub fn all_compaction_edges(&self, tenant_filter: Option<&str>) -> Result<Vec<CompactionEdge>> {
         let guard = self

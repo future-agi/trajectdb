@@ -705,6 +705,55 @@ fn array_flatten_flattens_every_level_and_keeps_tuples() {
     assert_eq!(cell(&db, literal), arr(vec![ints(&[1]), ints(&[2, 3])]));
 }
 
+#[test]
+fn trace_reads_find_the_tenant_when_none_is_named() {
+    let (_dir, db) = open("trace_tenant");
+    let chat = |tenant: &str, tid: &str| -> Span {
+        let doc = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{}","start_ns":{BASE_NS},"end_ns":{},"attributes":{{"tenant_id":"{tenant}"}},"input_messages":[{{"role":"user","content":"hello {tenant}"}}]}}"#,
+            SpanId::new_random().to_hex(),
+            BASE_NS + 5
+        );
+        Span::from_json(&json::parse(&doc).unwrap()).unwrap()
+    };
+    let (own, shared) = ("4bf92f3577b34da6a3ce929d0e0e4736", "4bf92f3577b34da6a3ce929d0e0e4737");
+    db.ingest_spans(vec![chat("acme", own), chat("acme", shared), chat("globex", shared)]).unwrap();
+    let explicit = rows(&db, &format!("REHYDRATE TRAJECTORY '{own}' TENANT 'acme'"));
+    assert!(!explicit.is_empty());
+    assert_eq!(rows(&db, &format!("REHYDRATE TRAJECTORY '{own}'")), explicit);
+    assert_eq!(
+        rows(&db, &format!("ANALYZE COMPACTION '{own}'"))[0][1],
+        text("acme"),
+        "ANALYZE COMPACTION names the owner"
+    );
+    // Compaction history recorded for the default tenant stays readable without a TENANT clause
+    // after spans of another tenant arrive under the same trace ID.
+    let (seed, kept) = ("4bf92f3577b34da6a3ce929d0e0e4738", "4bf92f3577b34da6a3ce929d0e0e4739");
+    db.ingest_spans(vec![chat("default", seed)]).unwrap();
+    let head = db.get_trace_spans(&TraceId::from_hex(seed).unwrap()).unwrap()[0]
+        .context_dag_head
+        .unwrap()
+        .0;
+    db.record_compaction_trace_head(kept, "default", head).unwrap();
+    db.ingest_spans(vec![chat("acme", kept)]).unwrap();
+    let recorded = rows(&db, &format!("REHYDRATE TRAJECTORY '{kept}' TENANT 'default'"));
+    assert!(!recorded.is_empty());
+    assert_eq!(rows(&db, &format!("REHYDRATE TRAJECTORY '{kept}'")), recorded);
+    let e = err(&db, &format!("REHYDRATE TRAJECTORY '{shared}'"));
+    assert!(e.contains("acme, globex") && e.contains("TENANT"), "{e}");
+    for path in ["/api/v1/compaction/rehydrate", "/api/v1/compaction/analyze"] {
+        let resp = post(&db, path, "", &format!(r#"{{"trace_id":"{own}"}}"#), &[]);
+        assert_eq!(resp.status, 200, "{path}: {}", body(&resp));
+    }
+
+    // A role with a row policy that names no tenant must not reach another tenant's trace.
+    run(&db, "CREATE ROLE agent_reader");
+    run(&db, "GRANT SELECT ON spans TO agent_reader");
+    run(&db, "CREATE POLICY p ON spans FOR agent_reader USING (agent_name = 'planner')");
+    let sql = format!("REHYDRATE TRAJECTORY '{own}'");
+    assert!(db.query_as_role(&sql, Some("agent_reader")).is_err());
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,

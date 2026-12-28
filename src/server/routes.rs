@@ -29382,6 +29382,25 @@ fn handle_compaction_record(
     HttpResponse::json(201, JsonValue::Object(out).to_canonical_string())
 }
 
+/// Tenant for a compaction request on one trace. A caller that names no tenant and is bound to
+/// none reads the trace under the tenant that owns it, as in SQL.
+fn resolve_trace_read_tenant(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    requested_tenant: Option<&str>,
+    trace_id: &str,
+) -> crate::error::Result<String> {
+    if let Some(t) = resolve_v190_tenant_filter(db, principal, requested_tenant)? {
+        return Ok(t);
+    }
+    let (role, token_policies) = principal_read_rls_args(principal);
+    if token_policies.is_empty() {
+        db.trace_tenant_for_unscoped_caller(trace_id, role)
+    } else {
+        Ok(crate::storage::branching::DEFAULT_TENANT_ID.to_string())
+    }
+}
+
 fn exec_compaction_rehydrate_json(
     db: &TrajectDb,
     val: &JsonValue,
@@ -29389,7 +29408,6 @@ fn exec_compaction_rehydrate_json(
 ) -> crate::error::Result<JsonValue> {
     let trace_id = json_req_str(val, &["trace_id"], "trace_id")?;
     let req_tenant = json_opt_tenant(val)?;
-    let merkle_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
     let mode = parse_rehydrate_mode_json(val)?;
     let branch = val
         .get("branch")
@@ -29399,6 +29417,7 @@ fn exec_compaction_rehydrate_json(
         .filter(|s| !s.is_empty());
     let rep = match branch {
         Some(br) if br != crate::storage::branching::MAIN_BRANCH => {
+            let merkle_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
             let branch_scope =
                 resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())?;
             let branch_tenant = db.resolve_existing_branch_tenant(br, &branch_scope);
@@ -29413,7 +29432,10 @@ fn exec_compaction_rehydrate_json(
                 &extra_rls,
             )?
         }
-        _ => db.rehydrate_trajectory(trace_id, &merkle_tenant, mode)?,
+        _ => {
+            let tenant = resolve_trace_read_tenant(db, principal, req_tenant.as_deref(), trace_id)?;
+            db.rehydrate_trajectory(trace_id, &tenant, mode)?
+        }
     };
     Ok(rep.to_json())
 }
@@ -29445,7 +29467,7 @@ fn exec_compaction_analyze_json(
 ) -> crate::error::Result<JsonValue> {
     let trace_id = json_req_str(val, &["trace_id"], "trace_id")?;
     let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    let eff_tenant = resolve_trace_read_tenant(db, principal, req_tenant.as_deref(), trace_id)?;
     let analysis = db.analyze_compaction(trace_id, &eff_tenant)?;
     Ok(analysis.to_json())
 }

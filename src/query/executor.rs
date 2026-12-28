@@ -22210,8 +22210,10 @@ fn execute_statement_inner_body(
             mode,
             tenant,
         } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+            let eff_tenant = match resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)? {
+                Some(t) => t,
+                None => db.trace_tenant_for_unscoped_caller(&trace_id, active_role)?,
+            };
             let rehydrated = db.rehydrate_trajectory(&trace_id, &eff_tenant, mode)?;
             let rows: Vec<Vec<JsonValue>> = rehydrated
                 .turns
@@ -22261,8 +22263,10 @@ fn execute_statement_inner_body(
             })
         }
         Statement::AnalyzeCompaction { trace_id, tenant } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
-                .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string());
+            let eff_tenant = match resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)? {
+                Some(t) => t,
+                None => db.trace_tenant_for_unscoped_caller(&trace_id, active_role)?,
+            };
             let analysis = db.analyze_compaction(&trace_id, &eff_tenant)?;
             let row = vec![
                 JsonValue::String(analysis.trace_id.clone()),

@@ -68670,6 +68670,53 @@ impl TrajectDb {
         Ok(spans)
     }
 
+    /// Tenant to read `trace_id` under for a caller that named no tenant and is bound to none:
+    /// the one its compaction history was recorded for, else the one that owns the trace's spans,
+    /// else the default tenant. Fails when the spans belong to several tenants, because no single
+    /// tenant may read them all.
+    ///
+    /// A role with row policies on `spans` keeps the default tenant. Its policies are not checked
+    /// against the content of the trace, so it must not reach the trace of another tenant here.
+    pub(crate) fn trace_tenant_for_unscoped_caller(
+        &self,
+        trace_id: &str,
+        active_role: Option<&str>,
+    ) -> Result<String> {
+        let default_tenant = || crate::storage::branching::DEFAULT_TENANT_ID.to_string();
+        let (policies, merkle) = self.resolve_span_rbac_and_rls(active_role)?;
+        // An admin role that is not a superuser is exempt from the policies above, not here.
+        let role_has_policy = match active_role {
+            Some(role) => {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                !guard.get_role_effective(role)?.is_some_and(|r| r.is_superuser)
+                    && !guard.policies_for_role_effective(role)?.is_empty()
+            }
+            None => false,
+        };
+        if !policies.is_empty() || role_has_policy {
+            return Ok(default_tenant());
+        }
+        if let Some(owner) = merkle.compaction_trace_owner(trace_id)? {
+            return Ok(owner);
+        }
+        let owners: std::collections::BTreeSet<String> = self
+            .get_trace_spans_by_str(trace_id)?
+            .iter()
+            .map(|sp| span_tenant_id(sp).into_owned())
+            .collect();
+        if owners.len() > 1 {
+            let list: Vec<String> = owners.into_iter().collect();
+            return Err(DbError::InvalidArgument(format!(
+                "trace '{trace_id}' has spans of several tenants ({}); a TENANT clause reads a trace whose spans all belong to that tenant",
+                list.join(", ")
+            )));
+        }
+        Ok(owners.into_iter().next().unwrap_or_else(default_tenant))
+    }
+
     fn record_dag_chain_owners(
         &self,
         merkle: &crate::storage::merkle_dag::MerkleReadHandle,
