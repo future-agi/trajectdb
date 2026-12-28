@@ -962,3 +962,21 @@ fn explain_of_semi_and_anti_joins_with_a_small_probe_side() {
         assert!(!plan.as_str().unwrap().is_empty(), "{kind}");
     }
 }
+
+#[test]
+fn hybrid_search_shows_the_ingested_ids() {
+    let (_dir, db) = open("hybrid_ids");
+    let doc = format!(
+        r#"{{"trace_id":"order-7781","span_id":"step-1","start_ns":{BASE_NS},"end_ns":{},"output_text":"rate limit"}}"#,
+        BASE_NS + 5
+    );
+    db.ingest_spans(vec![Span::from_json(&json::parse(&doc).unwrap()).unwrap(), Span {
+        output_text: "rate limit reached".into(),
+        ..span(9)
+    }])
+    .unwrap();
+    let hits = rows(&db, "HYBRID SEARCH 'rate limit' LIMIT 5");
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|r| r[0] == text("order-7781") && r[1] == text("step-1")), "{hits:?}");
+    assert!(hits.iter().any(|r| r[0].as_str().unwrap().len() == 32), "{hits:?}");
+}

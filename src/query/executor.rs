@@ -22067,8 +22067,8 @@ fn execute_statement_inner_body(
                 .iter()
                 .map(|h| {
                     vec![
-                        JsonValue::String(h.trace_id.to_hex()),
-                        JsonValue::String(h.span_id.to_hex()),
+                        JsonValue::String(h.display_trace_id()),
+                        JsonValue::String(h.display_span_id()),
                         JsonValue::Float(h.rrf_score),
                         h.bm25_rank.map(|r| JsonValue::Int(r as i64)).unwrap_or(JsonValue::Null),
                         h.vector_rank.map(|r| JsonValue::Int(r as i64)).unwrap_or(JsonValue::Null),
