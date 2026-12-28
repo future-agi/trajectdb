@@ -58,3 +58,6 @@ mod edge_writer_lock;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "edge_snapshot_temps_regression.rs"]
 mod edge_snapshot_temps_regression;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "edge_cli_regression.rs"]
+mod edge_cli_regression;

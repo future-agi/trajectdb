@@ -720,6 +720,25 @@ fn run_cli(args: &[String], enc_key: Option<&[u8; 32]>, used_stdin_key: bool) ->
                 eprintln!("usage: trajectdb-edge checkpoint <file.tedge>");
                 return 1;
             }
+            // A persistent open creates a missing database, so a mistyped path would look like
+            // a successful checkpoint.
+            let snapshot = Path::new(&args[2]);
+            match snapshot.try_exists().and_then(|found| {
+                Ok(found || TrajectEdgeDb::wal_path_for(snapshot).try_exists()?)
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "error opening '{}': no such database (neither the .tedge file nor its .wal exists)",
+                        args[2]
+                    );
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("error opening '{}': {e}", args[2]);
+                    return 1;
+                }
+            }
             let open_res = match enc_key {
                 Some(k) => TrajectEdgeDb::open_persistent_encrypted(&args[2], *k),
                 None => TrajectEdgeDb::open_persistent(&args[2]),
