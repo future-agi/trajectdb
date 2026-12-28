@@ -22946,6 +22946,9 @@ impl ShardRaftGroup {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
                     crate::query::parser::parse_query(sql)?
                 };
+                if let crate::query::ast::Statement::PrepareStmt { name, sql_template } = &stmt {
+                    self.db.check_prepared_capacity(caller_role.as_deref(), name, sql_template)?;
+                }
                 file_dict_create = matches!(
                     stmt,
                     crate::query::ast::Statement::CreateDictionary {
@@ -184955,6 +184958,27 @@ mod shared_refusal_tests {
                 "expected InvalidArgument, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn prepared_registry_stamped_templates_use_the_same_capacity() {
+        let dir = sr_temp_dir("prepared_capacity");
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+        for i in 0..512 {
+            db.prepare_statement(&format!("p{i}"), "SELECT 1").unwrap();
+        }
+        let stamped = BTreeMap::from([("next".to_owned(), Some(StampedPreparedStatement {
+            sql_template: "SELECT 2".to_owned(),
+            sql_dialect: crate::query::lexer::SqlDialect::Standard,
+            pg_dialect: false,
+        }))]);
+        assert!(matches!(apply_stamped_prepared_statements(&db, None, &stamped), Err(DbError::ResourceExhausted(_))));
+        assert!(db.get_prepared_statement(None, "next").unwrap().is_none());
+        db.deallocate_prepared("p0").unwrap();
+        apply_stamped_prepared_statements(&db, None, &stamped).unwrap();
+        assert_eq!(db.get_prepared_statement(None, "next").unwrap().as_deref(), Some("SELECT 2"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

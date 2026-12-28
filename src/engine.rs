@@ -1994,6 +1994,8 @@ struct PendingStatelessPurge {
     purge_lsn: u64,
 }
 
+mod prepared;
+
 pub(crate) struct DbInner {
     pub config: DbConfig,
     pub wal: WriteAheadLog,
@@ -2062,7 +2064,7 @@ pub(crate) struct DbInner {
     /// Buffered replicated transactional `UserTableDelta` operations keyed by `tx_id`
     /// until their matching `CommitTx` (or `RollbackTx`) arrives.
     pub pending_replicated_user_txs: HashMap<u64, Vec<(u64, UserTableWalRecord)>>,
-    pub prepared_stmts: HashMap<String, PreparedStatementEntry>,
+    prepared_stmts: prepared::Registry,
     pub table_stats: HashMap<String, Vec<ColumnStat>>,
     pub event_bus: EventBus,
     pub last_replicated_lsn: u64,
@@ -10842,7 +10844,7 @@ impl TrajectDb {
                 expired_tx_order: VecDeque::new(),
                 next_tx_id: initial_next_tx_id,
                 pending_replicated_user_txs: HashMap::new(),
-                prepared_stmts: HashMap::new(),
+                prepared_stmts: prepared::Registry::default(),
                 table_stats: HashMap::new(),
             event_bus: EventBus::with_persistence(2048, cdc_hwm, bus_hwm_path),
             last_replicated_lsn,
@@ -35849,13 +35851,6 @@ impl TrajectDb {
 
     // ---- Role-Isolated Prepared Statements (prevents cross-tenant statement poisoning!) ----
 
-    fn prepared_stmt_key(role: Option<&str>, name: &str) -> String {
-        let ns = role
-            .map(|r| r.to_ascii_lowercase())
-            .unwrap_or_else(|| "__admin__".to_string());
-        format!("{ns}\0{}", name.to_ascii_lowercase())
-    }
-
     pub fn prepare_statement(&self, name: &str, sql_template: &str) -> Result<()> {
         self.prepare_statement_as_role(name, sql_template, None)
     }
@@ -35887,17 +35882,8 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.insert(
-            key,
-            PreparedStatementEntry {
-                sql_template: sql_template.to_string(),
-                sql_dialect,
-                pg_dialect,
-                stale_after_snapshot: false,
-            },
-        );
-        Ok(())
+        let key = self.prepared_stmt_key(role, name);
+        db.prepared_stmts.store(key, sql_template, sql_dialect, pg_dialect)
     }
 
     pub(crate) fn get_prepared_statement(
@@ -35919,8 +35905,8 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        Ok(db.prepared_stmts.get(&key).cloned())
+        let key = self.prepared_stmt_key(role, name);
+        Ok(db.prepared_stmts.entries.get(&key).cloned())
     }
 
     pub(crate) fn get_prepared_statement_with_dialect(
@@ -35932,9 +35918,9 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
+        let key = self.prepared_stmt_key(role, name);
         Ok(db
-            .prepared_stmts
+            .prepared_stmts.entries
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
     }
@@ -36038,8 +36024,8 @@ impl TrajectDb {
 
     pub(crate) fn prepared_stmt_sql(&self, name: &str, role: Option<&str>) -> Option<String> {
         let db = self.inner.read().ok()?;
-        let key = Self::prepared_stmt_key(role, name);
-        db.prepared_stmts.get(&key).map(|e| e.sql_template.clone())
+        let key = self.prepared_stmt_key(role, name);
+        db.prepared_stmts.entries.get(&key).map(|e| e.sql_template.clone())
     }
 
     pub(crate) fn execute_prepared_in_database(
@@ -36071,8 +36057,8 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let key = Self::prepared_stmt_key(role, name);
-            db.prepared_stmts
+            let key = self.prepared_stmt_key(role, name);
+            db.prepared_stmts.entries
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| DbError::NotFound(format!("prepared statement '{name}' not found")))?
@@ -36110,7 +36096,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
+        let key = self.prepared_stmt_key(role, name);
         db.prepared_stmts.remove(&key);
         Ok(())
     }
@@ -36126,7 +36112,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        for entry in db.prepared_stmts.values_mut() {
+        for entry in db.prepared_stmts.entries.values_mut() {
             entry.stale_after_snapshot = true;
         }
         Ok(())
@@ -67471,7 +67457,7 @@ impl TrajectDb {
         &self,
         stmt: &crate::query::ast::Statement,
         role: Option<&str>,
-        sim_prepared: &mut HashMap<String, Option<String>>,
+        sim_prepared: &mut HashMap<prepared::PreparedKey, Option<String>>,
         out: &mut Vec<crate::storage::branching::BranchPreviewOp>,
         depth: usize,
     ) -> Result<()> {
@@ -67538,11 +67524,11 @@ impl TrajectDb {
                 }
             }
             Statement::PrepareStmt { name, sql_template } => {
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 sim_prepared.insert(key, Some(sql_template.clone()));
             }
             Statement::DeallocatePrepared { name } => {
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 sim_prepared.insert(key, None);
             }
             Statement::ExecutePrepared { name, params } => {
@@ -67552,14 +67538,14 @@ impl TrajectDb {
                         Self::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH
                     )));
                 }
-                let key = Self::prepared_stmt_key(role, name);
+                let key = self.prepared_stmt_key(role, name);
                 let template_opt = match sim_prepared.get(&key) {
                     Some(opt) => opt.clone(),
                     None => self
                         .inner
                         .read()
                         .ok()
-                        .and_then(|g| g.prepared_stmts.get(&key).map(|e| e.sql_template.clone())),
+                        .and_then(|g| g.prepared_stmts.entries.get(&key).map(|e| e.sql_template.clone())),
                 };
                 if let Some(template) = template_opt
                     && let Ok(bound_sql) = bind_prepared_params(&template, params)

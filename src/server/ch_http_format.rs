@@ -1305,7 +1305,7 @@ pub(crate) fn resolve_effective_readonly(
 }
 
 const MAX_CH_HTTP_SESSIONS: usize = 4096;
-const CH_HTTP_SESSION_TTL: Duration = Duration::from_secs(600);
+pub(crate) const CH_HTTP_SESSION_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy)]
 struct ClickHouseHttpSessionEntry {

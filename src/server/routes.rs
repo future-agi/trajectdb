@@ -9569,6 +9569,12 @@ fn handle_query_impl(
     allow_internal_dremel: bool,
     force_read_only: bool,
 ) -> HttpResponse {
+    let _prepared_session = if !crate::engine::in_replicated_apply() && !db.is_multi_raft_replica_guard() {
+        crate::server::ch_http_format::resolve_clickhouse_session_key(req, &principal.actor)
+            .map(|id| db.http_prepared_session(&id))
+    } else {
+        None
+    };
     let ro_now = force_read_only || request_is_read_only(req) || db.is_read_only();
     if let Some(resp) =
         try_apply_raft_materialized_builtin_insert(db, req, principal, ro_now, false)
@@ -9692,6 +9698,12 @@ fn handle_query_get(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    let _prepared_session = if !crate::engine::in_replicated_apply() && !db.is_multi_raft_replica_guard() {
+        crate::server::ch_http_format::resolve_clickhouse_session_key(req, &principal.actor)
+            .map(|id| db.http_prepared_session(&id))
+    } else {
+        None
+    };
     let raw_sql = parse_query_param(&req.query, "query")
         .or_else(|| parse_query_param(&req.query, "sql"))
         .unwrap_or_default();
@@ -14551,8 +14563,7 @@ fn extract_branch_ops_from_http(
         principal.resolved_role.as_deref()
     };
     let raw_role = principal.resolved_role.as_deref();
-    let mut sim_prepared: std::collections::HashMap<String, Option<String>> =
-        std::collections::HashMap::new();
+    let mut sim_prepared = std::collections::HashMap::new();
     match req.path.trim_end_matches('/') {
         "/api/v1/branches/merge" => {
             if let Ok(val) = parse_http_json_object_or_empty(req)
@@ -15461,6 +15472,12 @@ fn handle_clickhouse_http(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    let _prepared_session = if !crate::engine::in_replicated_apply() && !db.is_multi_raft_replica_guard() {
+        crate::server::ch_http_format::resolve_clickhouse_session_key(req, &principal.actor)
+            .map(|id| db.http_prepared_session(&id))
+    } else {
+        None
+    };
     use crate::server::ch_http_format::{
         apply_inline_settings_readonly, check_clickhouse_readonly_sql,
         parse_clickhouse_set_statement, parse_request_clickhouse_readonly,

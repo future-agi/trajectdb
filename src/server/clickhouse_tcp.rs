@@ -460,6 +460,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _prepared_session = self.db.prepared_session(session_id);
         self.db.query_in_clickhouse_database_with_mode(
             sql,
             principal.resolved_role.as_deref(),
@@ -502,6 +503,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
             ));
         }
         let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        let _prepared_session = self.db.prepared_session(session_id);
         self.db.query_in_clickhouse_database_cancellable_with_mode(
             sql,
             principal.resolved_role.as_deref(),
@@ -576,6 +578,7 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
     }
 
     fn on_session_close(&self, session_id: &str) {
+        self.db.close_prepared_session(session_id);
         if self.db.in_transaction_in(session_id) {
             let _ = self.db.rollback_tx_in(session_id);
         }
