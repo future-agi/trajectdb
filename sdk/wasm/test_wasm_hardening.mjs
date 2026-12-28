@@ -2058,10 +2058,22 @@ export async function runWasmHardeningTests(rt) {
         "missing snap_fp": encode(JSON.stringify({ ...goodFields, snap_fp: undefined })),
         "missing wal_fp": encode(JSON.stringify({ ...goodFields, wal_fp: undefined })),
         "wrong wal_staged type": encode(JSON.stringify({ ...goodFields, wal_staged: "yes" })),
+        "a staged WAL recorded as empty": encode(JSON.stringify({ ...goodFields, wal_fp: "empty" })),
+        "a staged WAL with a malformed fingerprint": encode(JSON.stringify({ ...goodFields, wal_fp: "bogus" })),
+        "no staged WAL but a fingerprint": encode(JSON.stringify({ ...goodFields, wal_staged: false })),
+        "no staged WAL and a malformed fingerprint": encode(
+          JSON.stringify({ ...goodFields, wal_staged: false, wal_fp: "bogus" })
+        ),
+        "malformed snap_fp": encode(JSON.stringify({ ...goodFields, snap_fp: "bogus" })),
       };
-      for (const [kind, markerBytes] of Object.entries(badMarkers)) {
+      // The old WAL may still hold rows or may be empty. Neither may lead to a guess.
+      const badStates = Object.entries(badMarkers).flatMap(([kind, markerBytes]) => [
+        [kind, markerBytes, staleWal],
+        [`${kind}, empty WAL`, markerBytes, new Uint8Array(0)],
+      ]);
+      for (const [kind, markerBytes, walBytes] of badStates) {
         // State right after the k2 snapshot was promoted: old k1 WAL, staged k2 WAL, damaged marker.
-        rotationBad.files.set(`${fnD}.wal`, staleWal.slice());
+        rotationBad.files.set(`${fnD}.wal`, walBytes.slice());
         rotationBad.files.set(`${fnD}.wal.stage`, stagedWal.slice());
         rotationBad.files.set(`${fnD}.rot.commit`, markerBytes.slice());
         const before = new Map([...rotationBad.files].map(([name, bytes]) => [name, bytes.slice()]));
@@ -2076,6 +2088,7 @@ export async function runWasmHardeningTests(rt) {
       }
 
       // The intact marker still rolls the same files forward.
+      rotationBad.files.set(`${fnD}.wal`, staleWal.slice());
       rotationBad.files.set(`${fnD}.rot.commit`, goodMarker.slice());
       const dDRecovered = await rt.openFromOpfsWithWal(fnD, { encryptionKeyHex: k2 });
       assert.deepEqual(spanIds(dDRecovered), ["d1", "d2", "d3"]);

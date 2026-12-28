@@ -458,9 +458,13 @@ async function moveOpfsFile(root, fh, name) {
   return false;
 }
 
+/** Shape of a `fingerprintBytes()` result for a file that is not empty. */
+const ROTATION_FINGERPRINT = /^[1-9][0-9]*:[0-9a-f]{1,8}:[0-9a-f]{1,8}$/;
+
 /**
  * Decode a `<name>.rot.commit` marker. Returns null unless every field that decides between
- * roll-forward and roll-back is present and well formed.
+ * roll-forward and roll-back is present, well formed and consistent with the others: a staged WAL
+ * has a fingerprint, and a rotation without one records "empty".
  */
 function parseRotationMarker(bytes) {
   if (bytes === null) {
@@ -477,7 +481,9 @@ function parseRotationMarker(bytes) {
     typeof marker === "object" &&
     typeof marker.snap_fp === "string" &&
     typeof marker.wal_staged === "boolean" &&
-    typeof marker.wal_fp === "string";
+    typeof marker.wal_fp === "string" &&
+    ROTATION_FINGERPRINT.test(marker.snap_fp) &&
+    (marker.wal_staged ? ROTATION_FINGERPRINT.test(marker.wal_fp) : marker.wal_fp === "empty");
   return valid ? marker : null;
 }
 
@@ -519,7 +525,7 @@ async function settleOpfsRotation(root, normName, { snapBytes = undefined, onWal
     // staged WAL nor `<name>.wal` can be discarded. Leave every file as it is.
     throw new OpfsSnapshotCorruptError(
       normName,
-      `OPFS rotation marker '${markerName}' is unreadable (${markerBytes.length} bytes); refusing to use '${normName}' because its snapshot and WAL may belong to different keys. No file was changed. Restore these files from a backup, or discard the database: save an open handle under another name, close it, and call deleteFromOpfs('${normName}').`
+      `OPFS rotation marker '${markerName}' is unreadable or inconsistent (${markerBytes.length} bytes); refusing to use '${normName}' because its snapshot and WAL may belong to different keys. No file was changed. Restore these files from a backup, or discard the database: save an open handle under another name, close it, and call deleteFromOpfs('${normName}').`
     );
   }
   const snapshot = snapBytes !== undefined ? snapBytes : await readOpfsFileBytesIfExists(root, normName);
