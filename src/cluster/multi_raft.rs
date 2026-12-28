@@ -170321,7 +170321,7 @@ mod shared_refusal_tests {
         let li = cluster.leader_idx();
         let root = cluster.dir.join("lake_root");
         let path = root.join("source.parquet");
-        write_test_parquet_i64(&path, "id", &[1, 1, 3]);
+        routed_replication_tests::write_test_parquet_i64(&path, "id", &[1, 1, 3]);
         let uri = crate::storage::iceberg::local_file_uri(&path);
         for i in 0..3 {
             use crate::storage::external_lake::ExternalAccessPolicy;
