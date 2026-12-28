@@ -336,6 +336,70 @@ int main() {
             "C ABI rejects f32 overflow");
     require(!sensor.exec_json(R"({"op":"search_vectors","vector":[1e39]})"), "C ABI rejects query overflow");
 
+    // 7. Format-level-2 passphrase snapshot & persistent open with generated salt
+    {
+        namespace fs = std::filesystem;
+        const fs::path pass_dir = fs::temp_directory_path() / "tdb_cpp_passphrase_open_test";
+        std::error_code ec;
+        fs::remove_all(pass_dir, ec);
+        fs::create_directories(pass_dir);
+        const std::string p1 = (pass_dir / "rekeyed.tedge").string();
+        const std::string p2 = (pass_dir / "fresh_pass.tedge").string();
+        try {
+            {
+                auto db = EdgeDb::open_persistent(p1).value();
+                require(db.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s1","name":"before_rekey"})").has_value(),
+                        "ingest before rekey");
+                require(db.set_format_level(2).has_value(), "set format level 2");
+                require(db.set_encryption_passphrase_generated_salt("correct-passphrase-1").has_value(),
+                        "set generated-salt passphrase");
+                require(db.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s2","name":"after_rekey_wal"})").has_value(),
+                        "ingest after rekey into WAL");
+                require(db.flush_wal().has_value(), "flush WAL");
+                auto snap = db.save_snapshot().value();
+                auto snap_ok = EdgeDb::open_snapshot_with_passphrase(snap, "correct-passphrase-1");
+                require(snap_ok.has_value(), "open_snapshot_with_passphrase must succeed");
+                require(!EdgeDb::open_snapshot_with_passphrase(snap, "wrong-passphrase").has_value(),
+                        "open_snapshot_with_passphrase must fail with wrong passphrase");
+            }
+            require(!EdgeDb::open_persistent(p1).has_value(), "keyless open must refuse encrypted file");
+            require(!EdgeDb::open_persistent_passphrase(p1, "wrong-passphrase").has_value(),
+                    "wrong passphrase must fail persistent open");
+            {
+                auto reopened = EdgeDb::open_persistent_passphrase(p1, "correct-passphrase-1").value();
+                require(reopened.is_encrypted().value(), "reopened passphrase DB must be encrypted");
+                require(reopened.format_level().value() == 2, "reopened DB must retain format level 2");
+                auto q = reopened.query_sql("SELECT name FROM spans").value();
+                require(q.find("before_rekey") != std::string::npos, "must retain pre-rekey row");
+                require(q.find("after_rekey_wal") != std::string::npos, "must replay post-rekey WAL row");
+                require(reopened.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s3","name":"after_reopen_ckpt"})").has_value(),
+                        "ingest after reopen");
+                require(reopened.checkpoint().has_value(), "checkpoint must preserve KDF block");
+            }
+            {
+                auto reopened2 = EdgeDb::open_persistent_passphrase(p1, "correct-passphrase-1").value();
+                auto q = reopened2.query_sql("SELECT name FROM spans").value();
+                require(q.find("after_reopen_ckpt") != std::string::npos,
+                        "passphrase reopen after checkpoint must succeed and preserve KDF block");
+            }
+            {
+                auto fresh = EdgeDb::open_persistent_passphrase(p2, "fresh-pass-2").value();
+                require(fresh.ingest_span_json(R"({"trace_id":"22222222222222222222222222222222","span_id":"f1","name":"fresh_row"})").has_value(),
+                        "fresh passphrase persistent ingest");
+                require(fresh.flush_wal().has_value(), "fresh passphrase flush");
+            }
+            {
+                auto fresh_reopen = EdgeDb::open_persistent_passphrase(p2, "fresh-pass-2").value();
+                auto q = fresh_reopen.query_sql("SELECT name FROM spans").value();
+                require(q.find("fresh_row") != std::string::npos, "fresh passphrase persistent reopen must recover row");
+            }
+        } catch (...) {
+            fs::remove_all(pass_dir, ec);
+            throw;
+        }
+        fs::remove_all(pass_dir, ec);
+    }
+
     std::cout << "ALL_CPP20_EDGE_E2E_PASSED version=" << ver
               << " tdfr_bytes=" << clip.tdfr_bytes.size() << "\n";
     return 0;

@@ -41,6 +41,13 @@ data class EncryptionConfig(
         r = 31 * r + (salt?.contentHashCode() ?: 0)
         return r
     }
+
+    override fun toString(): String =
+        "EncryptionConfig(" +
+            "keyBytes=${if (keyBytes != null) "[REDACTED]" else "null"}, " +
+            "keyHex=${if (keyHex != null) "[REDACTED]" else "null"}, " +
+            "passphrase=${if (passphrase != null) "[REDACTED]" else "null"}, " +
+            "salt=${if (salt != null) "[REDACTED]" else "null"})"
 }
 
 /** Compact `< 1 KiB` content-defined BLAKE3 Prolly-Tree root summary. */
@@ -153,6 +160,9 @@ class TrajectEdge private constructor(
     private val handleRef = AtomicLong(initialHandle)
 
     companion object {
+        /** Default upload drain budget matching the native 128 MiB flight-recorder clip queue limit. */
+        const val DEFAULT_FLIGHT_UPLOAD_MAX_BYTES: Long = 128L * 1024L * 1024L
+
         init {
             System.loadLibrary("trajectdb")
         }
@@ -309,6 +319,13 @@ class TrajectEdge private constructor(
     fun setEncryptionKeyHex(keyHex: String) {
         val bytes = keyHex.toByteArray(Charsets.UTF_8)
         try {
+            if (bytes.size != 64 || !bytes.all { b ->
+                    val c = b.toInt() and 0xFF
+                    (c in '0'.code..'9'.code) || (c in 'a'.code..'f'.code) || (c in 'A'.code..'F'.code)
+                }
+            ) {
+                throw TrajectEdgeException("keyHex must be exactly 64 hex characters")
+            }
             setEncryptionKey(bytes)
         } finally {
             bytes.fill(0)
@@ -658,13 +675,50 @@ class TrajectEdge private constructor(
 
     fun flushFlightClips(): String = execJson("""{"op":"flight_flush_clips"}""")
 
-    fun pollUploadClips(maxBytes: Long = 1_048_576L): List<FlightClip> {
-        val raw = nativeFlightRecorderPollUpload(requireHandle(), maxBytes)
+    /**
+     * Drain a priority-ordered batch of sealed `TDFR` v1 clips within [maxBytes].
+     * Defaults to [DEFAULT_FLIGHT_UPLOAD_MAX_BYTES] (128 MiB, matching the native queue limit).
+     * When a smaller positive [maxBytes] selects no clip even though clips are queued, doubles the
+     * allowance up to [DEFAULT_FLIGHT_UPLOAD_MAX_BYTES] until the highest-priority oversized clip fits.
+     */
+    fun pollUploadClips(maxBytes: Long = DEFAULT_FLIGHT_UPLOAD_MAX_BYTES): List<FlightClip> {
+        val h = requireHandle()
+        val raw = nativeFlightRecorderPollUpload(h, maxBytes)
             ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
-        return parseFlightClips(raw)
+        val clips = parseFlightClips(raw)
+        if (clips.isNotEmpty() || maxBytes <= 0L || maxBytes >= DEFAULT_FLIGHT_UPLOAD_MAX_BYTES) {
+            return clips
+        }
+        val queued = extractJsonLong(flightStats(), "upload_queue_clips") ?: 0L
+        if (queued <= 0L) {
+            return clips
+        }
+        var budget = maxBytes
+        while (budget < DEFAULT_FLIGHT_UPLOAD_MAX_BYTES) {
+            budget = if (budget > DEFAULT_FLIGHT_UPLOAD_MAX_BYTES / 2L) {
+                DEFAULT_FLIGHT_UPLOAD_MAX_BYTES
+            } else {
+                budget * 2L
+            }
+            val escalatedRaw = nativeFlightRecorderPollUpload(h, budget)
+                ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
+            val escalated = parseFlightClips(escalatedRaw)
+            if (escalated.isNotEmpty()) {
+                for (i in 1 until escalated.size) {
+                    runCatching { nackUploadClip(escalated[i].clipId) }
+                }
+                return listOf(escalated[0])
+            }
+        }
+        return emptyList()
     }
 
-    fun pollUploadClip(maxBytes: Long = 1_048_576L): FlightClip? {
+    /**
+     * Drain the highest-priority sealed `TDFR` v1 clip, or `null` when the upload queue is empty.
+     * Defaults to [DEFAULT_FLIGHT_UPLOAD_MAX_BYTES] (128 MiB) and escalates smaller positive budgets
+     * so oversized clips are never stranded.
+     */
+    fun pollUploadClip(maxBytes: Long = DEFAULT_FLIGHT_UPLOAD_MAX_BYTES): FlightClip? {
         val clips = pollUploadClips(maxBytes)
         if (clips.isEmpty()) return null
         for (i in 1 until clips.size) {

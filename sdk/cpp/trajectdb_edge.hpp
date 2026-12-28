@@ -29,6 +29,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <locale>
 #include <map>
 #include <memory>
@@ -688,6 +690,88 @@ public:
             return EdgeError{ErrorCode::EncryptionFailed, detail::last_error_or("encrypted snapshot open failed")};
         }
         return EdgeDb(h);
+    }
+
+    [[nodiscard]] static Result<EdgeDb> open_snapshot_with_passphrase(
+        std::span<const std::byte> bytes,
+        std::string_view passphrase
+    ) {
+        if (bytes.empty()) {
+            return EdgeError{ErrorCode::InvalidArgument, "snapshot bytes must not be empty"};
+        }
+        if (passphrase.empty()) {
+            return EdgeError{ErrorCode::InvalidArgument, "passphrase must not be empty"};
+        }
+        TrajectEdgeHandle* h = traject_edge_from_snapshot_with_passphrase(
+            reinterpret_cast<const uint8_t*>(bytes.data()),
+            bytes.size(),
+            passphrase.data(),
+            passphrase.size()
+        );
+        if (h == nullptr) {
+            return EdgeError{
+                ErrorCode::EncryptionFailed,
+                detail::last_error_or("passphrase snapshot open failed")
+            };
+        }
+        return EdgeDb(h);
+    }
+
+    [[nodiscard]] static Result<EdgeDb> open_persistent_passphrase(
+        std::string_view path,
+        std::string_view passphrase,
+        bool wal_sync = false,
+        size_t checkpoint_threshold_bytes = 0
+    ) {
+        if (path.empty()) {
+            return EdgeError{ErrorCode::InvalidArgument, "persistent path must not be empty"};
+        }
+        if (passphrase.empty()) {
+            return EdgeError{ErrorCode::InvalidArgument, "passphrase must not be empty"};
+        }
+        std::string path_str(path);
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path_str, ec) && !ec;
+        std::string open_req = std::string("{\"op\":\"open_persistent\",\"path\":") +
+                               detail::json_escape(path) +
+                               ",\"sync\":" + (wal_sync ? "true" : "false");
+        if (checkpoint_threshold_bytes > 0) {
+            open_req += ",\"checkpoint_threshold_bytes\":" + std::to_string(checkpoint_threshold_bytes);
+        }
+        open_req += "}";
+
+        if (exists) {
+            std::ifstream in(path_str, std::ios::binary | std::ios::ate);
+            if (!in) {
+                return EdgeError{ErrorCode::IoFailed, "failed to open snapshot file for passphrase unlock"};
+            }
+            const auto sz = in.tellg();
+            if (sz <= 0) {
+                return EdgeError{ErrorCode::OpenFailed, "snapshot file is empty"};
+            }
+            std::vector<std::byte> buf(static_cast<size_t>(sz));
+            in.seekg(0, std::ios::beg);
+            if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) {
+                return EdgeError{ErrorCode::IoFailed, "failed to read snapshot file"};
+            }
+            auto db_res = open_snapshot_with_passphrase(buf, passphrase);
+            if (!db_res) return db_res;
+            auto persist_res = db_res.value().exec_json(open_req);
+            if (!persist_res) return persist_res.error();
+            return db_res;
+        }
+
+        auto db_res = open();
+        if (!db_res) return db_res;
+        auto lvl_res = db_res.value().set_format_level(2);
+        if (!lvl_res) return lvl_res.error();
+        auto pass_res = db_res.value().set_encryption_passphrase_generated_salt(passphrase);
+        if (!pass_res) return pass_res.error();
+        auto save_res = db_res.value().save_file(path);
+        if (!save_res) return save_res.error();
+        auto persist_res = db_res.value().exec_json(open_req);
+        if (!persist_res) return persist_res.error();
+        return db_res;
     }
 
     [[nodiscard]] static Result<EdgeDb> open_persistent(

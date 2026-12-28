@@ -301,6 +301,37 @@ public final class TrajectEdge: @unchecked Sendable {
         self.handle = h
     }
 
+    /// Restore a database from a format-level-2 passphrase-sealed `.tedge` snapshot (`TEDE` v1
+    /// with a `TKDF` block) using only the passphrase. The salt and iteration count are read and
+    /// validated from the snapshot's KDF block.
+    public init(snapshotData: Data, passphrase: String) throws {
+        guard !snapshotData.isEmpty else {
+            throw TrajectEdgeError.openFailed("snapshotData is empty")
+        }
+        var passUtf8 = Array(passphrase.utf8)
+        defer { Self.zeroize(&passUtf8) }
+        guard !passUtf8.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
+        }
+        let ptr: OpaquePointer? = snapshotData.withUnsafeBytes { snapBuf in
+            guard let snapBase = snapBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
+            return passUtf8.withUnsafeBufferPointer { passBuf in
+                guard let passBase = passBuf.baseAddress else { return nil }
+                return passBase.withMemoryRebound(to: CChar.self, capacity: passUtf8.count) { cPass in
+                    traject_edge_from_snapshot_with_passphrase(
+                        snapBase, snapshotData.count, cPass, passUtf8.count
+                    )
+                }
+            }
+        }
+        guard let h = ptr else {
+            throw TrajectEdgeError.encryptionFailed(Self.lastError())
+        }
+        self.handle = h
+    }
+
     /// Open (or create) a crash-safe persistent plaintext `.tedge` + `.tedge.wal` database at `path`.
     public static func openPersistent(
         path: String,
@@ -367,6 +398,40 @@ public final class TrajectEdge: @unchecked Sendable {
             walSync: walSync,
             checkpointThresholdBytes: checkpointThresholdBytes
         )
+    }
+
+    /// Open (or create) a format-level-2 passphrase-encrypted persistent `.tedge` + `.tedge.wal`
+    /// database at `path` using only `passphrase`.
+    /// When `path` already exists, derives the key from the file's `TKDF` KDF block via
+    /// `traject_edge_from_snapshot_with_passphrase` and replays its sibling `.tedge.wal` while
+    /// preserving format level 2 and KDF metadata across future checkpoints.
+    /// When `path` does not exist yet, initializes a format-level-2 database with a CSPRNG salt.
+    public static func openEncrypted(
+        path: String,
+        passphrase: String,
+        walSync: Bool = false,
+        checkpointThresholdBytes: Int = 0
+    ) throws -> TrajectEdge {
+        guard !path.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("path must not be empty")
+        }
+        guard !passphrase.isEmpty else {
+            throw TrajectEdgeError.invalidArgument("passphrase must not be empty")
+        }
+        let thresh: Int? = checkpointThresholdBytes > 0 ? checkpointThresholdBytes : nil
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            let snapData = try Data(contentsOf: URL(fileURLWithPath: path))
+            let db = try TrajectEdge(snapshotData: snapData, passphrase: passphrase)
+            _ = try db.openPersistent(path, sync: walSync, checkpointThresholdBytes: thresh)
+            return db
+        }
+        let db = try TrajectEdge()
+        try db.setFormatLevel(2)
+        try db.setEncryptionPassphraseGeneratedSalt(passphrase)
+        _ = try db.saveFile(path)
+        _ = try db.openPersistent(path, sync: walSync, checkpointThresholdBytes: thresh)
+        return db
     }
 
     private static func openEncryptedHexBytes(
@@ -1584,10 +1649,10 @@ public final class TrajectEdge: @unchecked Sendable {
         return (res["flushed_clips"] as? Int) ?? 0
     }
 
-    /// Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (P0 before P1..P255)
-    /// via `tdb_edge_flight_drain_clips_json`.
-    public func pollUploadClips(maxBytes: Int = 1_048_576) throws -> [FlightClip] {
-        let budget = max(0, maxBytes)
+    /// Default upload drain budget matching the native 128 MiB flight-recorder clip queue limit.
+    public static let defaultFlightUploadMaxBytes: Int = 128 * 1024 * 1024
+
+    private func drainFlightClipsOnce(budget: Int) throws -> [FlightClip] {
         let outStr = try callTdbOutBuf { h, outPtr, outLen in
             tdb_edge_flight_drain_clips_json(h, budget, outPtr, outLen)
         }
@@ -1613,10 +1678,44 @@ public final class TrajectEdge: @unchecked Sendable {
         return out
     }
 
+    /// Drain a byte-budgeted priority batch of sealed `TDFR` v1 clip bundles (P0 before P1..P255)
+    /// via `tdb_edge_flight_drain_clips_json`.
+    /// Defaults to `defaultFlightUploadMaxBytes` (128 MiB, matching the native queue limit).
+    /// When a smaller positive `maxBytes` selects no clip while clips are queued, doubles the
+    /// allowance up to `defaultFlightUploadMaxBytes` until the highest-priority oversized clip fits.
+    public func pollUploadClips(maxBytes: Int = TrajectEdge.defaultFlightUploadMaxBytes) throws -> [FlightClip] {
+        let budget = max(0, maxBytes)
+        let clips = try drainFlightClipsOnce(budget: budget)
+        if !clips.isEmpty || budget == 0 || budget >= Self.defaultFlightUploadMaxBytes {
+            return clips
+        }
+        let stats = try flightStats()
+        let queued = (stats["upload_queue_clips"] as? Int) ?? 0
+        if queued <= 0 {
+            return clips
+        }
+        var current = budget
+        while current < Self.defaultFlightUploadMaxBytes {
+            current = current > Self.defaultFlightUploadMaxBytes / 2
+                ? Self.defaultFlightUploadMaxBytes
+                : current * 2
+            let escalated = try drainFlightClipsOnce(budget: current)
+            if let first = escalated.first {
+                for extra in escalated.dropFirst() {
+                    _ = try? nackUploadClip(extra.clipId)
+                }
+                return [first]
+            }
+        }
+        return []
+    }
+
     /// Poll the highest-priority sealed `TDFR` v1 clip fitting within `maxBytes`, if any.
+    /// Defaults to `defaultFlightUploadMaxBytes` (128 MiB) and escalates smaller positive budgets
+    /// so oversized clips are never stranded.
     /// If multiple clips fit, only returns the first and re-enqueues any extras via `nackUploadClip`
     /// so no clips are ever stranded.
-    public func pollUploadClip(maxBytes: Int = 1_048_576) throws -> FlightClip? {
+    public func pollUploadClip(maxBytes: Int = TrajectEdge.defaultFlightUploadMaxBytes) throws -> FlightClip? {
         let clips = try pollUploadClips(maxBytes: maxBytes)
         guard let first = clips.first else { return nil }
         for extra in clips.dropFirst() {
