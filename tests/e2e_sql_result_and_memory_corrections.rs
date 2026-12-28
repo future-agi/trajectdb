@@ -999,3 +999,50 @@ fn insert_into_scores_refuses_an_unknown_source() {
     );
     assert_eq!(cell(&db, "SELECT source FROM scores WHERE name = 'q'"), text("LLM_JUDGE"));
 }
+
+#[test]
+fn system_tables_list_granted_shared_tables() {
+    let (_dir, db) = open("catalog");
+    for t in ["events", "secret", "guarded"] {
+        run(&db, &format!("CREATE TABLE {t} (id Int64, tenant String) ENGINE=MergeTree ORDER BY id"));
+        run(&db, &format!("INSERT INTO {t} VALUES (1, 'x'), (2, 'y')"));
+    }
+    db.flush().unwrap();
+    run(&db, "CREATE ROLE analyst");
+    run(&db, "GRANT SELECT ON events TO analyst");
+    run(&db, "GRANT SELECT ON guarded TO analyst");
+    let as_analyst = |sql: &str| db.query_as_role(sql, Some("analyst")).unwrap().rows;
+    let listed = "SELECT name, total_rows FROM system.tables WHERE name IN ('events','secret','guarded') ORDER BY name";
+    let with_rows = |n: i64| {
+        vec![
+            vec![text("events"), JsonValue::Int(n)],
+            vec![text("guarded"), JsonValue::Int(n)],
+        ]
+    };
+    assert_eq!(as_analyst(listed), with_rows(2));
+    let admin_parts = rows(&db, "SELECT DISTINCT table FROM system.parts WHERE table = 'events'");
+    assert_eq!(as_analyst("SELECT DISTINCT table FROM system.parts WHERE table = 'events'"), admin_parts);
+    // A row policy hides rows of shared tables, and so their number.
+    run(&db, "CREATE POLICY g ON guarded FOR analyst USING (tenant = 'x')");
+    assert_eq!(as_analyst(listed), with_rows(0));
+    assert_eq!(
+        as_analyst("SELECT DISTINCT table FROM system.columns WHERE table IN ('events','secret','guarded') ORDER BY table"),
+        vec![vec![text("events")], vec![text("guarded")]]
+    );
+    assert!(as_analyst("SELECT table FROM system.parts").is_empty());
+    // The rows of a view are restricted by the policies on its source.
+    run(&db, "CREATE MATERIALIZED VIEW per_tenant ENGINE=AggregatingMergeTree ORDER BY tenant AS SELECT tenant, count() AS n FROM guarded GROUP BY tenant");
+    run(&db, "GRANT SELECT ON per_tenant TO analyst");
+    run(&db, "CREATE MATERIALIZED VIEW snapshot AS SELECT id FROM events");
+    let view = |name: &str| as_analyst(&format!("SELECT total_rows FROM system.tables WHERE name = '{name}'"));
+    assert_eq!(view("per_tenant"), vec![vec![JsonValue::Int(0)]]);
+    assert!(view("snapshot").is_empty());
+    run(&db, "GRANT SELECT ON snapshot TO analyst");
+    assert_eq!(view("snapshot"), vec![vec![JsonValue::Int(0)]]);
+    {
+        let _entry = ApplyLevelScope::enter(3);
+        assert!(as_analyst("SELECT name FROM system.tables WHERE name = 'events'").is_empty());
+    }
+    let shown = as_analyst("SHOW TABLES");
+    assert!(shown.iter().any(|r| r[0] == text("events")) && !shown.iter().any(|r| r[0] == text("secret")));
+}

@@ -152733,6 +152733,93 @@ fn listed_view_rows(
     (JsonValue::Null, note)
 }
 
+/// Which custom tables and materialized views a caller sees in the `system.*` tables. The rule is
+/// the one of `SHOW TABLES` and `pg_catalog`: an object without an owner is visible to every role
+/// that is granted it, an owned object to its owner.
+struct CatalogVisibility<'a> {
+    caller: &'a CallerIdentity,
+    allowed_tables: HashSet<String>,
+    /// The role is bound by a row policy. Policies on `spans` also restrict custom tables that
+    /// have the column, and those on a table restrict the views over it.
+    has_row_policy: bool,
+}
+
+impl<'a> CatalogVisibility<'a> {
+    fn new(db: &TrajectDb, caller: &'a CallerIdentity) -> Result<Self> {
+        let mut allowed_tables = HashSet::new();
+        let mut has_row_policy = false;
+        if !caller.is_admin
+            && let Some(role) = caller.role_name.as_deref()
+        {
+            if let Some((_, allowed)) = db.role_table_scope(role)? {
+                allowed_tables = allowed;
+            }
+            let guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            has_row_policy = !guard.policies_for_role_effective(role)?.is_empty();
+        }
+        Ok(Self {
+            caller,
+            allowed_tables,
+            has_row_policy,
+        })
+    }
+
+    fn is_shared(owner_role: Option<&str>, tenant_scope: Option<&str>) -> bool {
+        let blank = |s: Option<&str>| s.is_none_or(|v| v.trim().is_empty());
+        blank(owner_role) && blank(tenant_scope)
+    }
+
+    fn sees(&self, name: &str, owner_role: Option<&str>, tenant_scope: Option<&str>) -> bool {
+        if self.caller.is_admin {
+            return true;
+        }
+        // A replicated statement that reads the catalog keeps the narrower list.
+        if !log_entry_keeps_earlier_sql()
+            && self.caller.role_name.is_some()
+            && Self::is_shared(owner_role, tenant_scope) {
+            return self.allowed_tables.contains("*")
+                || self.allowed_tables.contains(&name.to_ascii_lowercase());
+        }
+        crate::storage::custom_tables::check_owner_access(
+            owner_role,
+            tenant_scope,
+            self.caller.role_name.as_deref(),
+            self.caller.is_admin,
+            self.caller.tenant_scope.as_deref(),
+        )
+        .is_ok()
+    }
+
+    fn sees_table(&self, ct: &CustomTableSchema) -> bool {
+        self.sees(&ct.name, ct.owner_role.as_deref(), ct.tenant_scope.as_deref())
+    }
+
+    /// Whether row counts and sizes may be shown for an object the caller sees. A shared one can
+    /// hold rows of other tenants, so a role with a row policy must not learn how many.
+    fn sees_size(&self, owner_role: Option<&str>, tenant_scope: Option<&str>) -> bool {
+        self.caller.is_admin
+            || !self.has_row_policy
+            || !Self::is_shared(owner_role, tenant_scope)
+    }
+
+    fn sees_table_size(&self, ct: &CustomTableSchema) -> bool {
+        self.sees_size(ct.owner_role.as_deref(), ct.tenant_scope.as_deref())
+    }
+
+    /// A snapshot view without an owner needs a grant on its own name, as in `SHOW TABLES`.
+    fn sees_snapshot_view(&self, name: &str, owner_role: Option<&str>) -> bool {
+        self.caller.is_admin
+            || owner_role.map(str::to_ascii_lowercase)
+                == self.caller.role_name.as_deref().map(str::to_ascii_lowercase)
+            || (owner_role.is_none()
+                && !log_entry_keeps_earlier_sql()
+                && self.allowed_tables.contains(&name.to_ascii_lowercase()))
+    }
+}
+
 /// Materialize all 11 ClickHouse-compatible `system.*` virtual introspection tables cleanly
 /// outside `db.inner` read locks.
 fn materialize_system_table(
@@ -152797,20 +152884,16 @@ fn materialize_system_table(
                 r.insert("comment".into(), JsonValue::String(String::new()));
                 rows.push(r);
             }
+            let visibility = CatalogVisibility::new(db, caller)?;
             for ct in db.custom_tables().list_tables()? {
-                if !caller.is_admin
-                    && ct
-                        .check_owner_access(
-                            caller.role_name.as_deref(),
-                            caller.is_admin,
-                            caller.tenant_scope.as_deref(),
-                        )
-                        .is_err()
-                {
+                if !visibility.sees_table(&ct) {
                     continue;
                 }
                 seen.insert(ct.name.to_ascii_lowercase());
-                let stats = db.custom_tables().table_disk_stats(&ct.name).ok();
+                let stats = visibility
+                    .sees_table_size(&ct)
+                    .then(|| db.custom_tables().table_disk_stats(&ct.name).ok())
+                    .flatten();
                 let total_r = stats
                     .as_ref()
                     .map(|s| s.disk_rows.saturating_add(s.memtable_rows as u64))
@@ -152837,21 +152920,18 @@ fn materialize_system_table(
                 rows.push(r);
             }
             for mv in db.mv_catalog().list_mvs()? {
-                if !caller.is_admin
-                    && mv
-                        .check_owner_access(
-                            caller.role_name.as_deref(),
-                            caller.is_admin,
-                            caller.tenant_scope.as_deref(),
-                        )
-                        .is_err()
-                {
+                let (owner, tenant) = (mv.owner_role.as_deref(), mv.tenant_scope.as_deref());
+                if !visibility.sees(&mv.name, owner, tenant) {
                     continue;
                 }
                 if seen.insert(mv.name.to_ascii_lowercase()) {
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &mv.name, caller)
                         .unwrap_or_default();
-                    let (row_cnt, row_note) = listed_view_rows(db, &mv.name, caller);
+                    let (row_cnt, row_note) = if visibility.sees_size(owner, tenant) {
+                        listed_view_rows(db, &mv.name, caller)
+                    } else {
+                        (JsonValue::Int(0), None)
+                    };
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
                     r.insert("name".into(), JsonValue::String(mv.name.clone()));
@@ -152878,12 +152958,16 @@ fn materialize_system_table(
                     rows.push(r);
                 }
             }
-            let caller_low = caller.role_name.as_deref().map(|r| r.to_ascii_lowercase());
             for (legacy, row_count) in db.list_materialized_view_headers()? {
-                if !caller.is_admin && legacy.owner_role != caller_low {
+                if !visibility.sees_snapshot_view(&legacy.name, legacy.owner_role.as_deref()) {
                     continue;
                 }
                 if seen.insert(legacy.name.to_ascii_lowercase()) {
+                    let view_rows = if visibility.sees_size(legacy.owner_role.as_deref(), None) {
+                        row_count
+                    } else {
+                        0
+                    };
                     let is_live_view = legacy.query_sql.starts_with(LIVE_VIEW_PREFIX);
                     let ddl = build_show_create_ddl(db, ShowCreateKind::View, &legacy.name, caller)
                         .unwrap_or_default();
@@ -152894,7 +152978,7 @@ fn materialize_system_table(
                         "engine".into(),
                         JsonValue::String(if is_live_view { "View" } else { "MaterializedView" }.into()),
                     );
-                    r.insert("total_rows".into(), JsonValue::Int(row_count as i64));
+                    r.insert("total_rows".into(), JsonValue::Int(view_rows as i64));
                     r.insert("total_bytes".into(), JsonValue::Int(0));
                     r.insert("sorting_key".into(), JsonValue::String(String::new()));
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
@@ -153001,14 +153085,9 @@ fn materialize_system_table(
                     }
                 }
             }
+            let visibility = CatalogVisibility::new(db, caller)?;
             for ct in db.custom_tables().list_tables()? {
-                if !caller.is_admin
-                    && ct.check_owner_access(
-                        caller.role_name.as_deref(),
-                        caller.is_admin,
-                        caller.tenant_scope.as_deref(),
-                    ).is_err()
-                {
+                if !visibility.sees_table(&ct) {
                     continue;
                 }
                 for (idx, c) in ct.columns.iter().enumerate() {
@@ -153063,15 +153142,9 @@ fn materialize_system_table(
             if caller.is_admin {
                 all_parts.extend(db.custom_tables().list_parts(None));
             } else {
+                let visibility = CatalogVisibility::new(db, caller)?;
                 for ct in db.custom_tables().list_tables()? {
-                    if ct
-                        .check_owner_access(
-                            caller.role_name.as_deref(),
-                            caller.is_admin,
-                            caller.tenant_scope.as_deref(),
-                        )
-                        .is_ok()
-                    {
+                    if visibility.sees_table(&ct) && visibility.sees_table_size(&ct) {
                         all_parts.extend(db.custom_tables().list_parts(Some(&ct.name)));
                     }
                 }
@@ -153370,16 +153443,9 @@ fn materialize_system_table(
                 rows.push(r);
             };
             add_rep("default", "spans", "NativeColumnar");
+            let visibility = CatalogVisibility::new(db, caller)?;
             for ct in db.custom_tables().list_tables()? {
-                if !caller.is_admin
-                    && ct
-                        .check_owner_access(
-                            caller.role_name.as_deref(),
-                            caller.is_admin,
-                            caller.tenant_scope.as_deref(),
-                        )
-                        .is_err()
-                {
+                if !visibility.sees_table(&ct) {
                     continue;
                 }
                 add_rep(&ct.database, &ct.name, ct.engine.engine_name());
@@ -153452,14 +153518,9 @@ fn materialize_system_table(
                     }
                 }
                 if let Ok(cts) = db.custom_tables().list_tables() {
+                    let visibility = CatalogVisibility::new(db, caller)?;
                     for ct in cts {
-                        if ct
-                            .check_owner_access(
-                                caller.role_name.as_deref(),
-                                caller.is_admin,
-                                caller.tenant_scope.as_deref(),
-                            )
-                            .is_ok()
+                        if visibility.sees_table(&ct)
                             && !ct.database.trim().is_empty()
                         {
                             db_names.insert(ct.database);

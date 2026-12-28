@@ -7080,8 +7080,8 @@ fn split_dict_non_admin_hyphenated_distinct_null_header_and_db_scope() {
         );
         assert!(body.contains("dim-users"), "400 must name dim-users: {body}");
 
-        // Non-admin over virtual-meaning `end_users` (hidden from non-admin in system.tables)
-        // -> 200 with "could not be compared across the shards" warning (NOT false "is empty").
+        // Non-admin over virtual-meaning `end_users`: the grant shows the admin-created table in
+        // system.tables, so its rows are compared and the split is refused like `accounts`.
         let (st, body) = post_as(
             &coord,
             &writer,
@@ -7089,21 +7089,10 @@ fn split_dict_non_admin_hyphenated_distinct_null_header_and_db_scope() {
              SOURCE(CLICKHOUSE(TABLE 'end_users')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)",
         );
         assert_eq!(
-            st, 200,
-            "non-admin over virtual-meaning end_users must accept as not-known with warning: {body}"
+            st, 400,
+            "non-admin over split virtual-meaning end_users must return 400: {body}"
         );
-        let doc = json::parse(&body).expect("parse json");
-        let warnings = doc
-            .get("warnings")
-            .and_then(|v| v.as_array())
-            .expect("expected warnings array for non-admin virtual table");
-        assert!(
-            warnings.iter().filter_map(|v| v.as_str()).any(|w| {
-                w.contains("dictionary 'writer_eu'")
-                    && w.contains("the rows of end_users could not be compared across the shards:")
-            }),
-            "expected not-known warning for non-admin end_users: {warnings:?}"
-        );
+        assert!(body.contains("end_users"), "400 must name end_users: {body}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

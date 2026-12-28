@@ -27,7 +27,7 @@ The process list and query log describe the node answering the query. **Do not u
 | [`system.one`](#databases-functions-clusters-and-the-single-row-table) | One row with `dummy = 0` | Scalar expressions |
 
 !!! info "RBAC Access Control"
-    `system.tables`, `system.columns`, `system.parts`, `system.dictionaries` and `system.replicas` respect tenant/RBAC scoping so non-admin roles only see objects they are authorized to access (span parts and span totals are shown to admins only). With authentication enabled, `system.processes`, `system.query_log`, `system.mutations` and `system.replicas` require administrative access. The other system tables, including `system.migrations`, are outside that admin-only check. Table permissions, owner checks and policies can still affect results.
+    `system.tables`, `system.columns`, `system.parts`, `system.dictionaries` and `system.replicas` respect tenant/RBAC scoping so non-admin roles only see objects they are authorized to access (span parts and span totals are shown to admins only). A custom table or materialized view without an owner is listed for every role that is granted it, as in `SHOW TABLES`. For a non-admin role with a row policy, its row count and size are shown as `0` and its parts are left out. With authentication enabled, `system.processes`, `system.query_log`, `system.mutations` and `system.replicas` require administrative access. The other system tables, including `system.migrations`, are outside that admin-only check. Table permissions, owner checks and policies can still affect results.
 
 ## Column index
 
