@@ -1046,3 +1046,29 @@ fn system_tables_list_granted_shared_tables() {
     let shown = as_analyst("SHOW TABLES");
     assert!(shown.iter().any(|r| r[0] == text("events")) && !shown.iter().any(|r| r[0] == text("secret")));
 }
+
+#[test]
+fn nan_attributes_do_not_match_large_bounds() {
+    let (_dir, db) = open("nan_attr");
+    let with = |n: u64, x: f64| {
+        let mut sp = span(n);
+        sp.attributes.insert("x".into(), JsonValue::Float(x));
+        sp
+    };
+    db.ingest_spans(vec![with(1, f64::NAN), with(2, 1.8e18)]).unwrap();
+    let count = |op: &str, bound: &str| {
+        cell(&db, &format!("SELECT count() FROM spans WHERE attributes['x'] {op} {bound}")).as_i64().unwrap()
+    };
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.flush().unwrap();
+        }
+        for bound in ["5", "1766400000000000000", "1766400000000000000.0"] {
+            for (op, want) in [(">", 1), (">=", 1), ("<", 0), ("<=", 0), ("=", 0), ("!=", 2)] {
+                assert_eq!(count(op, bound), want, "{stage}: x {op} {bound}");
+            }
+        }
+    }
+    let _entry = ApplyLevelScope::enter(3);
+    assert_eq!(count(">", "1766400000000000000"), 2);
+}

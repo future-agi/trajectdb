@@ -125286,6 +125286,13 @@ fn attr_probe_matches(
         (JsonValue::Float(f), AttrProbe::SmallInt(target)) => {
             return attr_num_matches(*f, op, target as f64);
         }
+        // `cmp_json_total` is a sort order that puts `NaN` above every number. In a comparison
+        // `NaN` is unordered, as for the smaller bounds below.
+        (JsonValue::Float(f), AttrProbe::WideInt(_) | AttrProbe::WideFloat(_))
+            if f.is_nan() && !log_entry_keeps_earlier_sql() =>
+        {
+            return matches!(op, SimdCmpOp::Neq);
+        }
         (JsonValue::Float(_), AttrProbe::WideInt(target)) => {
             cmp_json_total(value, &JsonValue::Int(target))
         }
