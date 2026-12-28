@@ -1309,7 +1309,15 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    over those names, matching `= true` for bare text truthiness, answering grouped key
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
-///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+///    non-inline keys in top-N `ORDER BY` and single-node migrations), and resolves dotted span
+///    attribute map names in `JOIN`s involving `spans` (reading `<prefix>.attributes` for span
+///    aliases in `ComparisonSources::span_names` and plain `attributes` when `FROM` is `spans`,
+///    gating `<prefix>.attrs_*` added-column fallback on `allow_added_col_fallback`, scoping
+///    left-side prefilters, evaluating right-only `ON` attribute-map conditions uncut on merged
+///    right rows, preserving written dotted attribute column names with case-sensitive
+///    deduplication on pushed right `spans` projections, and falling back from narrow left
+///    `spans` join scans for non-promoted dotted attribute names while reading promoted keys in
+///    `compact_span_row_for_join_cols`).
 /// 5. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
 ///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
 ///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
@@ -2024,7 +2032,7 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
 /// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
 /// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
-/// dotted attribute extraction, whole-row evaluation / comparison / sorting / aggregation / span
+/// dotted attribute extraction, whole-row / `JOIN` evaluation / comparison / sorting / aggregation / span
 /// `DELETE` / `ALTER TABLE ... DELETE WHERE`, and extension pruning behaviour on this thread or
 /// on a scoped worker executing on its behalf.
 ///
