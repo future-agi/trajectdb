@@ -7010,14 +7010,15 @@ impl TrajectEdgeDb {
 
     /// Export uncommitted micro-WAL bytes (`TEDW\x01` + `TDWF`/`TEWE` frames) for browser
     /// OPFS/IndexedDB incremental persistence or remote replication.
-    pub fn export_wal_bytes(&self) -> Vec<u8> {
+    ///
+    /// An empty result means that there are no frames. If the WAL file of a persistent handle
+    /// cannot be read, the read error is returned instead.
+    pub fn export_wal_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref nw) = self.native_wal
-            && let Ok(bytes) = read_file_bounded(&nw.wal.path, WAL_LIMIT)
-        {
-            return bytes;
+        if let Some(ref nw) = self.native_wal {
+            return read_file_bounded(&nw.wal.path, WAL_LIMIT);
         }
-        self.wal_buf.clone()
+        Ok(self.wal_buf.clone())
     }
 
     /// Replay a micro-WAL byte stream (`TEDW\x01` with `TDWF` or encrypted `TEWE` v1 frames).
@@ -13989,7 +13990,7 @@ mod tests {
         src.add_memory_edge("m2", "relates_to", "m1").unwrap();
         src.ingest_sensor_frame("ep-1", 3000, "imu", vec![0.1, 0.2, 9.81, 0.0]).unwrap();
 
-        let wal_bytes = src.export_wal_bytes();
+        let wal_bytes = src.export_wal_bytes().unwrap();
         assert!(wal_bytes.starts_with(&EDGE_WAL_MAGIC));
         assert_eq!(wal_bytes[4], EDGE_WAL_VERSION);
         let ws = src.wal_stats();
@@ -14046,7 +14047,7 @@ mod tests {
         assert!(ck.snapshot_bytes > 14);
         assert_eq!(ck.wal_frames_cleared, 13);
         assert_eq!(ck.total_checkpoints, 1);
-        assert!(src.export_wal_bytes().is_empty());
+        assert!(src.export_wal_bytes().unwrap().is_empty());
         assert_eq!(src.wal_stats().frames_since_checkpoint, 0);
     }
 
@@ -14690,7 +14691,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_session1 = s1.export_wal_bytes();
+        let wal_session1 = s1.export_wal_bytes().unwrap();
 
         // Session 2: open fresh, replay session 1 WAL, enable WAL, write step3, export combined WAL
         let mut s2 = TrajectEdgeDb::new();
@@ -14705,7 +14706,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_combined = s2.export_wal_bytes();
+        let wal_combined = s2.export_wal_bytes().unwrap();
         // Single TEDW\x01 header at start and ALL 3 frames preserved!
         assert!(wal_combined.starts_with(&EDGE_WAL_MAGIC));
         assert_eq!(wal_combined[4], EDGE_WAL_VERSION);
@@ -14874,7 +14875,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let mut wal_with_bad_verified_frame = src.export_wal_bytes();
+        let mut wal_with_bad_verified_frame = src.export_wal_bytes().unwrap();
 
         let bad_payload = b"corrupt-inner-op-payload";
         let mut hdr = [0u8; EDGE_WAL_FRAME_HEADER_BYTES];
@@ -16291,7 +16292,7 @@ mod tests {
             })
             .unwrap();
         }
-        let wal_101_150 = db.export_wal_bytes();
+        let wal_101_150 = db.export_wal_bytes().unwrap();
         assert_eq!(&wal_101_150[0..4], &EDGE_WAL_MAGIC);
         assert_eq!(wal_101_150[4], EDGE_WAL_VERSION_PAIRED);
         assert_eq!(&wal_101_150[5..9], &EDGE_WAL_PAIR_MAGIC);
@@ -16334,7 +16335,7 @@ mod tests {
             })
             .unwrap();
         }
-        let x_wal = x.export_wal_bytes();
+        let x_wal = x.export_wal_bytes().unwrap();
 
         let mut y = TrajectEdgeDb::new();
         y.set_edge_format_level(EDGE_FORMAT_LEVEL_WAL_PAIRING).unwrap();
@@ -16376,7 +16377,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let x_low_wal = x_fresh.export_wal_bytes();
+        let x_low_wal = x_fresh.export_wal_bytes().unwrap();
         let mut y_probe2 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
         let low_err = y_probe2.apply_wal_bytes(&x_low_wal).unwrap_err();
         assert_eq!(low_err.error_code(), "ERR_CORRUPTION", "{low_err:?}");
@@ -16390,7 +16391,7 @@ mod tests {
         let _ = single_src.put_blob(b"frame-1").unwrap();
         let _ = single_src.put_blob(b"frame-2").unwrap();
         let _ = single_src.put_blob(b"frame-3").unwrap();
-        let full_wal = single_src.export_wal_bytes();
+        let full_wal = single_src.export_wal_bytes().unwrap();
         assert_eq!(full_wal[4], EDGE_WAL_VERSION);
         // Extract raw TDWF frames after TEDW\x01
         let mut off = 5;
@@ -16434,7 +16435,7 @@ mod tests {
         for i in 1..=6u64 {
             let _ = legacy_high.put_blob(format!("hi-{i}").as_bytes()).unwrap();
         }
-        let legacy_high_wal = legacy_high.export_wal_bytes();
+        let legacy_high_wal = legacy_high.export_wal_bytes().unwrap();
         let mut y_probe4 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
         let leg_high_err = y_probe4.apply_wal_bytes(&legacy_high_wal).unwrap_err();
         assert_eq!(leg_high_err.error_code(), "ERR_CORRUPTION", "{leg_high_err:?}");
@@ -16460,7 +16461,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal = db.export_wal_bytes();
+        let wal = db.export_wal_bytes().unwrap();
         assert_eq!(&wal[0..4], &EDGE_WAL_MAGIC);
         assert_eq!(wal[4], EDGE_WAL_VERSION);
         assert_ne!(wal.get(5..9), Some(EDGE_WAL_PAIR_MAGIC.as_slice()));
@@ -16475,7 +16476,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_ab = db.export_wal_bytes();
+        let wal_ab = db.export_wal_bytes().unwrap();
         let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
         let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
         assert_eq!(rep.frames_replayed, 1);
@@ -16525,7 +16526,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let wal_ab = db.export_wal_bytes();
+        let wal_ab = db.export_wal_bytes().unwrap();
         let mut replayed = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
         let rep = replayed.apply_wal_bytes(&wal_ab).unwrap();
         assert_eq!(rep.frames_replayed, 1);
@@ -16553,7 +16554,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let cfg_wal = cfg.export_wal_bytes();
+        let cfg_wal = cfg.export_wal_bytes().unwrap();
         let mut cfg_reopen = TrajectEdgeDb::from_bytes(&snap_2ckpt).unwrap();
         let crep = cfg_reopen.apply_wal_bytes(&cfg_wal).unwrap();
         assert_eq!(crep.frames_replayed, 1);
@@ -16813,7 +16814,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_b = reopened.export_wal_bytes();
+        let wal_b = reopened.export_wal_bytes().unwrap();
         assert_eq!(wal_b[4], EDGE_WAL_VERSION_PAIRED);
 
         let mut reopened2 = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
@@ -16833,7 +16834,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_bc = reopened2.export_wal_bytes();
+        let wal_bc = reopened2.export_wal_bytes().unwrap();
         let mut reopened3 = TrajectEdgeDb::from_bytes(&snap_mid2).unwrap();
         let rep3 = reopened3.apply_wal_bytes(&wal_bc).unwrap();
         assert_eq!(rep3.frames_replayed, 1);
@@ -16852,7 +16853,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v1 = legacy.export_wal_bytes();
+        let wal_v1 = legacy.export_wal_bytes().unwrap();
         assert_eq!(wal_v1[4], EDGE_WAL_VERSION);
 
         // 2a. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs (no checkpoint, old TEDW\x01 WAL on disk) -> reopen!
@@ -16876,7 +16877,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v2_a = reopen_a.export_wal_bytes();
+        let wal_v2_a = reopen_a.export_wal_bytes().unwrap();
         assert_eq!(wal_v2_a[4], EDGE_WAL_VERSION_PAIRED);
         let mut reopen_a2 = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
         assert_eq!(reopen_a2.apply_wal_bytes(&wal_v2_a).unwrap().frames_replayed, 1);
@@ -16892,7 +16893,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let wal_v2_b = upg_a.export_wal_bytes();
+        let wal_v2_b = upg_a.export_wal_bytes().unwrap();
         assert_eq!(wal_v2_b[4], EDGE_WAL_VERSION_PAIRED);
         let mut reopen_b = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
         assert_eq!(reopen_b.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 1);
@@ -17180,7 +17181,7 @@ mod tests {
         })
         .unwrap();
         let l1_mid_snap = l1.to_bytes().unwrap();
-        let l1_wal = l1.export_wal_bytes();
+        let l1_wal = l1.export_wal_bytes().unwrap();
         v112_parse_plaintext_snapshot(&l1_mid_snap)
             .expect("v1.12.0 reader must accept mid-WAL level-1 snapshot");
         assert_eq!(
@@ -17221,7 +17222,7 @@ mod tests {
             "v1.12.0 reader must fail closed on mid-WAL level-2 snapshot: {mid_err}"
         );
 
-        let l2_wal = l2.export_wal_bytes();
+        let l2_wal = l2.export_wal_bytes().unwrap();
         let wal_err = v112_parse_wal(&l2_wal).unwrap_err();
         assert_eq!(wal_err.error_code(), "ERR_CORRUPTION", "{wal_err:?}");
         assert!(

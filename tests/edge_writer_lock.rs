@@ -147,11 +147,11 @@ fn clone_cannot_append_checkpoint_or_save_over_the_owner() {
     let path = dir.0.join("demo.tedge");
     let mut owner = TrajectEdgeDb::open_persistent(&path).expect("open");
     record(&mut owner, "first");
-    let before = owner.export_wal_bytes();
+    let before = owner.export_wal_bytes().unwrap();
     let mut copy = owner.clone();
     record(&mut copy, "copy");
     copy.checkpoint().expect("in-memory checkpoint");
-    assert_eq!(owner.export_wal_bytes(), before);
+    assert_eq!(owner.export_wal_bytes().unwrap(), before);
     assert!(!copy.wal_stats().persistent_file);
     assert!(copy.save_file(&path).is_err());
     drop(owner);

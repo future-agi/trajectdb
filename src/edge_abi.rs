@@ -1994,7 +1994,7 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
         }
         "wal_stats" => Ok(db.wal_stats().to_json()),
         "export_wal_bytes" => {
-            let wal = db.export_wal_bytes();
+            let wal = db.export_wal_bytes()?;
             let mut m = BTreeMap::new();
             j_int(&mut m, "bytes", wal.len() as i64);
             j_str(&mut m, "data_b64", &base64_encode(&wal));
@@ -3510,6 +3510,79 @@ mod tests {
         // SAFETY: `ptr` was returned by `traject_edge_exec_json` and is freed once.
         unsafe { traject_edge_free_str(ptr) };
         json::parse(&out).unwrap()
+    }
+
+    fn call_op_err(handle: *mut TrajectEdgeHandle, op_json: &str) -> String {
+        // SAFETY: Test passes a live `handle` and valid UTF-8 `op_json` slice.
+        let ptr = unsafe {
+            traject_edge_exec_json(handle, op_json.as_ptr() as *const c_char, op_json.len())
+        };
+        assert!(ptr.is_null(), "op must fail: {op_json}");
+        last_error_text()
+    }
+
+    fn last_error_text() -> String {
+        let e = traject_edge_last_error();
+        assert!(!e.is_null(), "a failed call must set the last error");
+        // SAFETY: `e` is a non-null NUL-terminated thread-local C string.
+        unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_persistent_with_one_message(label: &str) -> (std::path::PathBuf, *mut TrajectEdgeHandle) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("edge_abi_{label}_{}_{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = JsonValue::String(dir.join("db.tedge").to_str().unwrap().into());
+        let h = traject_edge_open();
+        call_op(
+            h,
+            &format!(r#"{{"op":"open_persistent","path":{}}}"#, path.to_canonical_string()),
+        );
+        call_op(
+            h,
+            r#"{"op":"ingest_messages","trace_id":"t","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        (dir, h)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_wal_bytes_reports_a_failed_read() {
+        let (dir, h) = open_persistent_with_one_message("wal_read_error");
+        let stats = call_op(h, r#"{"op":"wal_stats"}"#);
+        let logged = stats.get("bytes_since_checkpoint").and_then(JsonValue::as_i64).unwrap();
+        assert!(logged > 0);
+        std::fs::remove_file(dir.join("db.tedge.wal")).unwrap();
+        let err = call_op_err(h, r#"{"op":"export_wal_bytes"}"#);
+        assert!(err.starts_with("I/O error"), "{err}");
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_wal_bytes_after_checkpoint_is_ok_and_empty() {
+        let (dir, h) = open_persistent_with_one_message("wal_empty");
+        let first = call_op(h, r#"{"op":"export_wal_bytes"}"#);
+        let logged = first
+            .get("wal_stats")
+            .and_then(|s| s.get("bytes_since_checkpoint"))
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        assert!(logged > 0);
+        assert_eq!(first.get("bytes").and_then(JsonValue::as_i64), Some(logged));
+        call_op(h, r#"{"op":"checkpoint"}"#);
+        let second = call_op(h, r#"{"op":"export_wal_bytes"}"#);
+        assert_eq!(second.get("bytes").and_then(JsonValue::as_i64), Some(0));
+        // SAFETY: `h` is live and closed once.
+        unsafe { traject_edge_close(h) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
