@@ -29,7 +29,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <limits>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -91,9 +90,50 @@ struct RecorderConfig {
     size_t max_store_bytes = 256 * 1024 * 1024;
     size_t upload_budget_bytes = 2 * 1024 * 1024;
     std::string initial_policy_json;
+    bool allow_plaintext = false;
+    std::chrono::milliseconds upload_ack_timeout{30'000};
 };
 
 namespace detail_ros2 {
+
+// Use the node clock for uninitialised or out-of-domain sensor stamps. A
+// device clock jump must not advance the ring beyond the node's flush clock.
+inline int64_t sensor_time_ms(int64_t stamp, int64_t now) {
+    constexpr int64_t tolerance = 1'000;
+    return stamp > 0 && stamp >= now - tolerance && stamp <= now + tolerance ? stamp : now;
+}
+
+// ROS strings may contain arbitrary bytes. Keep valid UTF-8, including
+// supplementary characters, and replace malformed bytes before JSON encoding.
+inline std::string reason_text(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size();) {
+        const auto lead = static_cast<unsigned char>(input[i]);
+        size_t width = 0;
+        if (lead < 0x80) width = 1;
+        else if (lead >= 0xC2 && lead <= 0xDF) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4) width = 4;
+        bool valid = width != 0 && input.size() - i >= width;
+        for (size_t j = 1; valid && j < width; ++j) {
+            const auto b = static_cast<unsigned char>(input[i + j]);
+            valid = (b & 0xC0) == 0x80;
+            if (j == 1 && ((lead == 0xE0 && b < 0xA0) || (lead == 0xED && b >= 0xA0) ||
+                           (lead == 0xF0 && b < 0x90) || (lead == 0xF4 && b >= 0x90))) {
+                valid = false;
+            }
+        }
+        if (valid) {
+            out.append(input.substr(i, width));
+            i += width;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
 
 struct ZeroizeStringGuard {
     std::string value;
@@ -178,10 +218,17 @@ public:
             return EdgeError{ErrorCode::InvalidArgument, "upload_budget_bytes must be > 0"};
         }
 
+        if (cfg.upload_ack_timeout.count() <= 0) {
+            return EdgeError{ErrorCode::InvalidArgument, "upload_ack_timeout_ms must be > 0"};
+        }
         auto key_res = detail_ros2::resolve_encryption_key_hex(cfg);
         if (!key_res) return key_res.error();
         detail_ros2::ZeroizeStringGuard key_guard{std::move(key_res.value())};
 
+        if (key_guard.value.empty() && (!cfg.allow_plaintext || !cfg.encryption_key_hex.empty())) {
+            return EdgeError{ErrorCode::InvalidArgument,
+                             "a recorder key is required unless allow_plaintext is explicitly enabled"};
+        }
         Result<EdgeDb> db_res = key_guard.value.empty()
             ? EdgeDb::open_persistent(cfg.db_path, cfg.wal_sync, cfg.wal_checkpoint_threshold_bytes)
             : EdgeDb::open_persistent_encrypted(
@@ -200,8 +247,12 @@ public:
         EdgeDb db = std::move(db_res.value());
         auto budget = db.enable_wal(true, cfg.wal_sync, std::nullopt, cfg.max_store_bytes);
         if (!budget) return budget.error();
-        auto fc = db.flight_configure(cfg.max_ring_bytes, cfg.max_ring_duration_ms);
-        if (!fc) return fc.error();
+        auto stored = db.flight_stats();
+        if (!stored) return stored.error();
+        if (!detail::extract_json_i64(stored.value(), "active_policy_version")) {
+            auto fc = db.flight_configure(cfg.max_ring_bytes, cfg.max_ring_duration_ms);
+            if (!fc) return fc.error();
+        }
 
         if (!cfg.initial_policy_json.empty()) {
             auto pol = db.flight_deploy_policy_json(cfg.initial_policy_json);
@@ -379,17 +430,18 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!std::isfinite(steering_torque_nm)) return detail::non_finite("steering_torque_nm");
         if (!std::isfinite(brake_decel_mps2)) return detail::non_finite("brake_decel_mps2");
+        const auto text = detail_ros2::reason_text(reason);
         const std::string span_json =
             "{\"span_id\":\"disengage_" + std::to_string(timestamp_ms) +
             "\",\"trace_id\":" + detail::json_escape(cfg_.episode_id) +
             ",\"name\":\"safety.disengagement\",\"kind\":\"event\",\"status\":\"error\","
-            "\"error_message\":" + detail::json_escape(reason) +
+            "\"error_message\":" + detail::json_escape(text) +
             ",\"timestamp_ms\":" + std::to_string(std::max<int64_t>(0, timestamp_ms)) + "}";
         auto sp_res = db_.ingest_span_json(span_json);
         auto recorded = db_.flight_ingest_frame_text(
             timestamp_ms,
             "can_bus",
-            reason,
+            text,
             {
                 {"steering_torque_nm", steering_torque_nm},
                 {"brake_decel_mps2", brake_decel_mps2},
@@ -415,20 +467,66 @@ public:
         return db_.flush_wal();
     }
 
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] Result<size_t> requeue_expired(Clock::time_point now) {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t count = 0;
+        for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+            if (now - it->second < cfg_.upload_ack_timeout) {
+                ++it;
+                continue;
+            }
+            auto returned = db_.flight_nack_clip(it->first);
+            if (!returned) return returned.error();
+            if (returned.value()) ++count;
+            it = in_flight_.erase(it);
+        }
+        return count;
+    }
+
     [[nodiscard]] Result<std::vector<FlightClip>> drain_encrypted_clips(size_t max_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
-        return db_.flight_drain_clips(max_bytes);
+        auto clips = db_.flight_drain_clips(max_bytes);
+        if (!clips || max_bytes == 0) return clips;
+        if (clips.value().empty()) {
+            auto state = db_.flight_stats();
+            if (!state) return state.error();
+            const auto queued = detail::extract_json_i64(state.value(), "upload_queue_bytes").value_or(0);
+            // When nothing fits, each remaining clip is larger than the
+            // previous budget. Doubling can therefore select at most one.
+            constexpr size_t max_clip_bytes = 128 * 1024 * 1024;
+            while (clips.value().empty() && max_bytes < max_clip_bytes &&
+                   queued > static_cast<int64_t>(max_bytes)) {
+                max_bytes = std::min(max_clip_bytes, max_bytes * 2);
+                clips = db_.flight_drain_clips(max_bytes);
+                if (!clips) return clips.error();
+            }
+        }
+        const auto now = Clock::now();
+        for (const auto& clip : clips.value()) in_flight_[clip.clip_id] = now;
+        return clips;
     }
 
     [[nodiscard]] Result<bool> ack_clip(std::string_view clip_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        return db_.flight_ack_clip(clip_id);
+        auto it = in_flight_.find(clip_id);
+        if (it == in_flight_.end()) return false;
+        auto result = db_.flight_ack_clip(clip_id);
+        if (result) in_flight_.erase(it);
+        return result;
     }
 
     [[nodiscard]] Result<bool> nack_clip(std::string_view clip_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        return db_.flight_nack_clip(clip_id);
+        auto it = in_flight_.find(clip_id);
+        if (it == in_flight_.end()) return false;
+        auto result = db_.flight_nack_clip(clip_id);
+        if (result) in_flight_.erase(it);
+        return result;
     }
+
+    [[nodiscard]] Result<bool> is_encrypted() const { return db_.is_encrypted(); }
 
     /// Drain clips and ACK each clip ONLY when `upload_fn(clip)` confirms delivery (`true`);
     /// automatically NACKs and re-enqueues on `false` or exception to allow a retry.
@@ -484,6 +582,7 @@ private:
     RecorderConfig cfg_;
     EdgeDb db_;
     std::map<uint8_t, std::string> last_camera_hash_;
+    std::map<std::string, Clock::time_point, std::less<>> in_flight_;
     std::mutex mu_;
 };
 
@@ -503,6 +602,10 @@ public:
         cfg.encryption_key_file = declare_parameter<std::string>("encryption_key_file", "");
         cfg.encryption_key_env =
             declare_parameter<std::string>("encryption_key_env", "TRAJECTDB_ENCRYPTION_KEY_HEX");
+        cfg.allow_plaintext = declare_parameter<bool>("allow_plaintext", false);
+        allow_plaintext_ = cfg.allow_plaintext;
+        cfg.upload_ack_timeout = std::chrono::milliseconds(
+            declare_parameter<int64_t>("upload_ack_timeout_ms", 30'000));
         cfg.episode_id = declare_parameter<std::string>("episode_id", "ros2_live");
         cfg.fleet_id = declare_parameter<std::string>("fleet_id", "fleet-ros2");
         cfg.robot_id = declare_parameter<std::string>("robot_id", "robot-001");
@@ -548,6 +651,15 @@ public:
             throw std::runtime_error("TrajectDbRecorderCore init failed: " + core_res.error().message);
         }
         core_ = std::move(core_res.value());
+        auto encrypted = core_->is_encrypted();
+        if (!encrypted) throw std::runtime_error(encrypted.error().message);
+        if (encrypted.value()) {
+            RCLCPP_INFO(get_logger(), "Recorder encryption enabled");
+        } else if (allow_plaintext_) {
+            RCLCPP_WARN(get_logger(), "Recorder operating in plaintext mode");
+        } else {
+            throw std::runtime_error("Recorder encryption is required");
+        }
 
         const auto imu_topic = declare_parameter<std::string>("imu_topic", "/imu/data");
         const auto odom_topic = declare_parameter<std::string>("odom_topic", "/odom");
@@ -675,12 +787,33 @@ public:
     }
 
 private:
-    static int64_t stamp_to_ms(const builtin_interfaces::msg::Time& stamp) {
-        return static_cast<int64_t>(stamp.sec) * 1000LL +
-               static_cast<int64_t>(stamp.nanosec) / 1'000'000LL;
+    int64_t stamp_to_ms(const builtin_interfaces::msg::Time& stamp) {
+        const auto supplied = static_cast<int64_t>(stamp.sec) * 1000LL +
+                              static_cast<int64_t>(stamp.nanosec) / 1'000'000LL;
+        const auto timestamp = detail_ros2::sensor_time_ms(supplied, now().nanoseconds() / 1'000'000);
+        if (timestamp != supplied) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                 "Using receipt time for a sensor stamp outside the node clock range");
+        }
+        return timestamp;
     }
 
     void drain_and_publish_clips() {
+        auto expired = core_->requeue_expired(TrajectDbRecorderCore::Clock::now());
+        if (!expired) {
+            RCLCPP_WARN(get_logger(), "Clip retry error: %s", expired.error().message.c_str());
+        } else if (expired.value()) {
+            RCLCPP_WARN(get_logger(), "Requeued %zu clips awaiting confirmation", expired.value());
+        }
+        auto stats = core_->flight_stats();
+        if (stats) {
+            const auto dropped = detail::extract_json_i64(stats.value(), "clips_dropped_low_priority").value_or(0);
+            if (dropped > last_dropped_) {
+                RCLCPP_WARN(get_logger(), "Recorder dropped %lld clips since the previous check",
+                            static_cast<long long>(dropped - last_dropped_));
+            }
+            last_dropped_ = dropped;
+        }
         // Never drain or acknowledge clips when zero upload subscribers are connected!
         if (!clip_pub_ || clip_pub_->get_subscription_count() == 0) {
             return;
@@ -691,6 +824,15 @@ private:
             return;
         }
         for (const auto& clip : clips_res.value()) {
+            if (!clip.encrypted && !allow_plaintext_) {
+                RCLCPP_ERROR(get_logger(), "Refusing plaintext clip in encrypted mode");
+                (void)core_->nack_clip(clip.clip_id);
+                continue;
+            }
+            if (clip.tdfr_bytes.size() > upload_budget_bytes_) {
+                RCLCPP_WARN(get_logger(), "Publishing a single %zu-byte clip over the %zu-byte budget",
+                            clip.tdfr_bytes.size(), upload_budget_bytes_);
+            }
             std_msgs::msg::UInt8MultiArray msg;
             msg.data.resize(clip.tdfr_bytes.size());
             for (size_t i = 0; i < clip.tdfr_bytes.size(); ++i) {
@@ -717,6 +859,8 @@ private:
     std::unique_ptr<TrajectDbRecorderCore> core_;
     size_t upload_budget_bytes_ = 2 * 1024 * 1024;
     bool require_upload_ack_ = true;
+    bool allow_plaintext_ = false;
+    int64_t last_dropped_ = 0;
     rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr clip_pub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr clip_ack_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr clip_nack_sub_;
@@ -842,6 +986,54 @@ int main() {
     cfg.initial_policy_json = policy_v1;
 
     {
+        RecorderConfig missing;
+        missing.encryption_key_env.clear();
+        missing.db_path = (tmp_dir / "without_key.tedge").string();
+        require(!TrajectDbRecorderCore::create(missing), "require a key by default");
+        require(!std::filesystem::exists(missing.db_path), "validate before opening the recorder");
+        missing.allow_plaintext = true;
+        auto plain = TrajectDbRecorderCore::create(missing).value();
+        require(!plain->is_encrypted().value(), "explicit plaintext mode");
+        require(detail_ros2::reason_text("a\xC2\xB0\xF0\x9F\x8C\x8D") == "a\xC2\xB0\xF0\x9F\x8C\x8D",
+                "preserve valid multibyte text");
+        require(detail_ros2::reason_text("x\xB0") == "x\xEF\xBF\xBD", "replace incomplete text");
+        require(detail_ros2::sensor_time_ms(2'147'483'647'000, 11'000) == 11'000, "future sensor time");
+        require(detail_ros2::sensor_time_ms(10'500, 11'000) == 10'500, "nearby sensor time");
+        require(detail_ros2::sensor_time_ms(100, 11'000) == 11'000, "stale sensor time");
+    }
+
+    {
+        RecorderConfig separate = cfg;
+        separate.db_path = (tmp_dir / "events.tedge").string();
+        separate.initial_policy_json.replace(separate.initial_policy_json.find("524288"), 6,
+                                             "8388608,\"compress_clips\":false");
+        auto core = TrajectDbRecorderCore::create(separate).value();
+        std::vector<std::byte> scan(3 * 1024 * 1024, std::byte{0x4a});
+        require(core->on_lidar_scan(13'000, scan, 12., 3.).has_value(), "capture large scan");
+        const auto adjusted = detail_ros2::sensor_time_ms(2'147'483'647'000, 14'000);
+        require(core->on_imu(adjusted, ImuSample{}).has_value(), "accept corrected sensor time");
+        auto result = core->on_disengagement(15'000, 7.8, 5.2, "brake temp 90\xB0" "C");
+        require(result && result.value().find("\"triggered\":true") != std::string::npos,
+                "record a disengagement with a malformed reason");
+        require(core->periodic_flush(16'000).has_value(), "finish incident");
+        auto spans = core->query_sql("SELECT COUNT(*) FROM spans WHERE status = 'error'").value();
+        require(spans.find("[1]") != std::string::npos, "record error span");
+        auto clips = core->drain_encrypted_clips(separate.upload_budget_bytes).value();
+        require(clips.size() == 1 && clips[0].priority == 0 && clips[0].encrypted &&
+                    clips[0].frame_count == 3 && clips[0].tdfr_bytes.size() > separate.upload_budget_bytes,
+                "deliver one incident even when larger than the upload budget");
+        const auto now = TrajectDbRecorderCore::Clock::now();
+        require(core->requeue_expired(now).value() == 0, "fresh delivery remains in flight");
+        require(core->drain_encrypted_clips(1024 * 1024).value().empty(), "no immediate repeat");
+        require(core->requeue_expired(now + separate.upload_ack_timeout).value() == 1, "retry missing ACK");
+        auto again = core->drain_encrypted_clips(separate.upload_budget_bytes).value();
+        require(again.size() == 1 && again[0].clip_id == clips[0].clip_id, "retry same clip");
+        require(core->ack_clip(again[0].clip_id).value(), "confirm retry");
+        require(core->requeue_expired(now + separate.upload_ack_timeout * 2).value() == 0,
+                "confirmed delivery stays complete");
+    }
+
+    {
         auto core = TrajectDbRecorderCore::create(cfg).value();
 
         // Anti-rollback check: re-installing policy v1 must fail closed!
@@ -919,8 +1111,12 @@ int main() {
 
     // Reopen persistent encrypted DB -> verify disengagement span & IMU frames survived!
     {
-        auto reopened = TrajectDbRecorderCore::create(cfg).value();
+        auto defaults = cfg;
+        defaults.max_ring_duration_ms = 30'000;
+        auto reopened = TrajectDbRecorderCore::create(defaults).value();
         auto state = reopened->flight_stats().value();
+        require(detail::extract_json_i64(state, "max_ring_duration_ms") == 20'000,
+                "a deployed policy retains its ring duration");
         require(detail::extract_json_i64(state, "active_policy_version") == 2,
                 "startup v1 must preserve stored OTA v2");
         require(reopened->drain_encrypted_clips(1024 * 1024).value().empty(),
