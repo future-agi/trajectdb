@@ -41721,6 +41721,11 @@ mod tests {
                 assert_eq!(leader.owned_traces(), HashSet::from([tid]));
                 assert!(leader.runtime.lock().unwrap().tombstone_traces.contains(&tid));
                 assert_eq!(db.get_trace_spans(&tid)?.len(), 1);
+                if split {
+                    // The batched case must export solely from the reinsert's ownership.
+                    let scores = make_volatile_ext_test_scores(std::slice::from_ref(&last));
+                    commit_cmd_at_level(&leader, level, MultiRaftCmd::from_scores(term, &scores))?;
+                }
                 let at = leader.force_compact_snapshot()?;
                 let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
                 assert_eq!(at, manifest.applied_index);
@@ -41734,6 +41739,11 @@ mod tests {
                 assert_eq!(actual.len(), 1);
                 assert_eq!(actual[0].span_id, last.span_id);
                 assert_eq!(actual[0].name, "replacement");
+                if split {
+                    let received = fdb.export_scores_for_trace(&tid)?;
+                    assert_eq!(received.len(), 1);
+                    assert_eq!(received[0].span_id, Some(last.span_id));
+                }
                 commit_cmd_at_level(&leader, level, delete())?;
                 assert!(!leader.owned_traces().contains(&tid));
                 assert!(leader.runtime.lock().unwrap().tombstone_traces.contains(&tid));
@@ -41744,6 +41754,59 @@ mod tests {
                 drop(reopened);
                 let _ = fs::remove_dir_all(root);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_stops_at_halted_entry_and_keeps_the_successful_http_prefix() -> Result<()> {
+        for level in 1..=3 {
+            let dir = temp_dir("ownership_prefix");
+            let (db, g, term) = open_test_leader_at_level(&dir, level)?;
+            let id = TraceId::new_random();
+            let mut spans = make_volatile_ext_test_spans(2);
+            for span in &mut spans {
+                span.trace_id = id;
+            }
+            let mut drop_trace = post_spans_http_cmd("");
+            if let MultiRaftCmd::ApplyLocalHttpWrite {
+                method, path, fencing_term, ..
+            } = &mut drop_trace {
+                *fencing_term = term;
+                *method = "DELETE".into();
+                *path = format!("/api/v1/traces/{}", id.to_hex());
+            }
+            let mut rt = g.runtime.lock().unwrap();
+            let prefix = [
+                MultiRaftCmd::from_spans(term, &spans[..1]),
+                drop_trace,
+                MultiRaftCmd::from_spans(term, &spans[1..]),
+            ];
+            for cmd in prefix {
+                rt.node.propose(cmd.to_log_bytes(level))?;
+            }
+            let invalid = rt.node.propose(b"invalid command".to_vec())?;
+            let suffix = MultiRaftCmd::DeleteByFilter {
+                fencing_term: term,
+                trace_id: Some(id.to_hex()),
+                user_id: None,
+            };
+            let end = rt.node.propose(suffix.to_log_bytes(level))?;
+            rt.node.commit_index = end;
+            drop(rt);
+            assert!(g.apply_committed().is_err());
+            assert_eq!(g.apply_halted_index(), Some(invalid));
+            assert_eq!(g.last_applied_index(), invalid - 1);
+            assert_eq!(g.owned_traces(), HashSet::from([id]));
+            let rows = db.get_trace_spans(&id)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].span_id, spans[1].span_id);
+            for file in ["owned_traces.state", "tombstone_traces.state"] {
+                assert_eq!(load_owned_traces(&g.persist_dir.join(file), 0, None)?,
+                    Some(HashSet::from([id])));
+            }
+            drop((db, g));
+            let _ = fs::remove_dir_all(dir);
         }
         Ok(())
     }
@@ -41832,7 +41895,33 @@ mod tests {
                     assert_eq!(load_owned_traces(&dir.join("tombstone_traces.state"), 0, kr.as_ref())?,
                         Some(HashSet::from([trace_id])));
                     assert!(next.owned_traces().contains(&trace_id));
+                    let next_term = term + 1;
+                    let entry = MultiRaftCmd::DeleteByFilter {
+                        fencing_term: next_term,
+                        trace_id: Some(trace_id.to_hex()),
+                        user_id: None,
+                    };
+                    let idx = at + 1;
+                    let ae = AppendEntriesReq {
+                        term: next_term,
+                        leader_id: 2,
+                        prev_log_index: at,
+                        prev_log_term: term,
+                        entries: vec![RaftLogEntry {
+                            index: idx,
+                            term: next_term,
+                            command: entry.to_log_bytes(1),
+                        }],
+                        leader_commit: idx,
+                    };
+                    assert!(next.handle_append_entries_deferred(&ae)?.0.success);
+                    next.apply_committed()?;
+                    assert_eq!(next.last_applied_index(), idx);
                     drop(next);
+                    let deleted = open()?;
+                    assert!(!deleted.owned_traces().contains(&trace_id));
+                    assert!(deleted.runtime.lock().unwrap().tombstone_traces.contains(&trace_id));
+                    drop(deleted);
                     let _ = fs::remove_dir_all(root);
                 }
             }
