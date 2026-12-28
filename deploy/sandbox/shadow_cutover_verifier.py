@@ -437,14 +437,110 @@ def has_top_level_order_by(sql: str) -> bool:
     return bool(re.search(r"\bORDER\s+BY\b", outer_sql, flags=re.IGNORECASE))
 
 
-def load_workload_file(path: Path) -> List[QuerySpec]:
+# A `$` after a word character belongs to a name.
+_DOLLAR_QUOTE_RE = re.compile(r"(?<![\w$])\$\w*\$")
+_ESCAPE_STRING_RE = re.compile(r"(?<![\w$])[eE]'")
+_HEADER_RE = re.compile(r"(?:name|category|ordered):", re.IGNORECASE)
+
+
+def split_sql_statements(text: str, backslash_escapes: bool = True) -> List[Tuple[str, List[str]]]:
+    """
+    Split SQL text into `(statement, headers)` pairs at every `;` that ends a statement.
+
+    A `;` inside a quoted string or name, a `$$` string or a comment does not end a statement, so a
+    commented-out statement is never returned. Comments are removed from the statement. Its headers
+    are the `-- name:`, `-- category:` and `-- ordered:` lines in front of it or inside it.
+
+    Quotes and comments follow ClickHouse: a doubled quote and a backslash before a quote both continue
+    the string, block comments nest, and `# ` and `#!` start a comment like `--` does. A line that
+    starts with `#` is a comment unless a digit follows. Without `backslash_escapes` a backslash is an
+    ordinary character except in `E'...'`, as in standard SQL. A quote or comment that never ends
+    raises ValueError with its line number, because everything after it would be misread.
+    """
+    out: List[Tuple[str, List[str]]] = []
+    sql: List[str] = []
+    headers: List[str] = []
+    line_is_blank = True  # no SQL so far on this line of the current statement
+    i = 0
+
+    def unterminated(what: str, start: int) -> ValueError:
+        return ValueError(f"line {text.count(chr(10), 0, start) + 1}: {what} is never closed")
+
+    def end_statement() -> None:
+        statement = "".join(sql).strip()
+        if statement:
+            out.append((statement, list(headers)))
+        sql.clear()
+        headers.clear()
+
+    def skip_comment(body: str) -> None:
+        # A comment with a `;` in front of a statement is a statement that is switched off, and so are its headers.
+        if ";" in body and not "".join(sql).strip():
+            headers.clear()
+
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"`":
+            escapes = backslash_escapes or (i > 0 and _ESCAPE_STRING_RE.match(text, i - 1) is not None)
+            end = i + 1
+            while end < len(text) and (text[end] != ch or text[end + 1 : end + 2] == ch):
+                end += 2 if text[end] == ch or (escapes and text[end] == "\\") else 1
+            if end >= len(text):
+                raise unterminated(f"quote {ch}", i)
+            sql.append(text[i : end + 1])
+            line_is_blank = False
+            i = end + 1
+        elif text.startswith(("--", "# ", "#!"), i) or (
+            ch == "#" and line_is_blank and not text[i + 1 : i + 2].isdigit()
+        ):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            header = text[i + 2 : end].rstrip("; \t\r").strip()
+            if ch == "-" and line_is_blank and _HEADER_RE.match(header):
+                headers.append(header)
+            else:
+                skip_comment(text[i:end])
+            i = end
+        elif text.startswith("/*", i):
+            depth, end = 1, i + 2
+            while depth:
+                opened, closed = text.find("/*", end), text.find("*/", end)
+                if closed < 0:
+                    raise unterminated("comment /* (a /* inside a comment opens a nested one)", i)
+                nested = 0 <= opened < closed
+                depth += 1 if nested else -1
+                end = (opened if nested else closed) + 2
+            skip_comment(text[i + 2 : end - 2])
+            sql.append(" ")
+            i = end
+        elif ch == "$" and (tag := _DOLLAR_QUOTE_RE.match(text, i)):
+            end = text.find(tag.group(), tag.end())
+            if end < 0:
+                raise unterminated(f"quote {tag.group()}", i)
+            sql.append(text[i : end + len(tag.group())])
+            line_is_blank = False
+            i = end + len(tag.group())
+        else:
+            if ch == ";":
+                end_statement()
+                line_is_blank = True
+            else:
+                sql.append(ch)
+                line_is_blank = ch == "\n" or (line_is_blank and ch.isspace())
+            i += 1
+    end_statement()
+    return out
+
+
+def load_workload_file(path: Path, backslash_escapes: bool = True) -> List[QuerySpec]:
     text = path.read_text(encoding="utf-8")
     suffix = path.suffix.lower()
     specs: List[QuerySpec] = []
 
     if suffix in (".jsonl", ".ndjson"):
         idx = 0
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        # Split on LF only: str.splitlines() also breaks at U+0085 or U+2028 inside a JSON string.
+        for lineno, line in enumerate(text.split("\n"), start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or stripped.startswith("//"):
                 continue
@@ -487,31 +583,24 @@ def load_workload_file(path: Path) -> List[QuerySpec]:
                     )
                 )
     else:
-        # Parse semicolon-delimited .sql file with optional `-- name:` / `-- ordered:` headers
-        chunks = text.split(";")
+        # Parse a .sql file with optional `-- name:` / `-- category:` / `-- ordered:` headers
+        try:
+            statements = split_sql_statements(text, backslash_escapes)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from None
         idx = 0
-        for raw_chunk in chunks:
+        for sql, headers in statements:
             name_override: Optional[str] = None
             category_override = "custom-sql"
             ordered_override: Optional[bool] = None
-            sql_lines: List[str] = []
-            for ln in raw_chunk.splitlines():
-                s = ln.strip()
-                if s.startswith("--"):
-                    meta = s[2:].strip()
-                    low = meta.lower()
-                    if low.startswith("name:"):
-                        name_override = meta[5:].strip()
-                    elif low.startswith("category:"):
-                        category_override = meta[9:].strip()
-                    elif low.startswith("ordered:"):
-                        ordered_override = meta[8:].strip().lower() in ("1", "true", "yes")
-                    continue
-                if s:
-                    sql_lines.append(ln)
-            sql = "\n".join(sql_lines).strip()
-            if not sql:
-                continue
+            for meta in headers:
+                low = meta.lower()
+                if low.startswith("name:"):
+                    name_override = meta[5:].strip()
+                elif low.startswith("category:"):
+                    category_override = meta[9:].strip()
+                elif low.startswith("ordered:"):
+                    ordered_override = meta[8:].strip().lower() in ("1", "true", "yes")
             idx += 1
             ordered = (
                 ordered_override
@@ -590,6 +679,44 @@ class ClickHouseHttpClient(QueryClient):
                 self.headers["X-ClickHouse-Key"] = password
         if extra_headers:
             self.headers.update(extra_headers)
+        self._read_only_params: Optional[Dict[str, str]] = None
+
+    def _resolve_read_only_params(self) -> Dict[str, str]:
+        """
+        Return the URL parameters that make a statement read-only. Decided once per client.
+
+        `readonly=2` refuses writes and DDL and still allows SETTINGS in a query, except `readonly`
+        itself. ClickHouse does not accept the parameter for an account whose profile sets readonly=1.
+        Such an account cannot write either, so the parameter is left out after the account itself
+        reports that it is read-only. An account that can write and does not accept the parameter gets
+        every query refused. A proxy in front of the server has to pass the parameter on.
+
+        The answer to a workload statement never decides this: ClickHouse reports a refused write with
+        the same error code, and sending it again without the parameter would execute it.
+        """
+        if self._read_only_params is not None:
+            return self._read_only_params
+        params = {"readonly": "2"}
+        status, raw = self._post("SELECT 1", params)
+        known = 200 <= status < 300
+        if not known and b"READONLY" in raw:
+            status, raw = self._post("SELECT value FROM system.settings WHERE name = 'readonly'", {})
+            known = status == 200
+            if known and int(json.loads(raw)["data"][0][0]) > 0:
+                params = {}
+        # Any other answer, such as one of a busy proxy, says nothing: the next statement asks again.
+        if known:
+            self._read_only_params = params
+        return params
+
+    def _post(self, sql: str, extra_params: Dict[str, str]) -> Tuple[int, bytes]:
+        return _http_request(
+            url=self._endpoint_url(extra_params),
+            method="POST",
+            body=sql.strip().encode("utf-8"),
+            headers=self.headers,
+            timeout=self.timeout,
+        )
 
     def _endpoint_url(self, extra_params: Optional[Dict[str, str]] = None) -> str:
         params: Dict[str, str] = {"default_format": "JSONCompact"}
@@ -600,17 +727,11 @@ class ClickHouseHttpClient(QueryClient):
         return f"{self.base_url}/?{urllib.parse.urlencode(params)}"
 
     def execute(self, sql: str) -> QueryExecResult:
-        url = self._endpoint_url()
-        payload = sql.strip().encode("utf-8")
         t0 = time.perf_counter()
         try:
-            status, raw = _http_request(
-                url=url,
-                method="POST",
-                body=payload,
-                headers=self.headers,
-                timeout=self.timeout,
-            )
+            read_only = self._resolve_read_only_params()
+            t0 = time.perf_counter()
+            status, raw = self._post(sql, read_only)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -718,6 +839,8 @@ class TrajectDbJsonClient(QueryClient):
         self.headers: Dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            # The server refuses writes and DDL in every request with this header.
+            "X-TrajectDB-Read-Only": "1",
         }
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
@@ -811,6 +934,9 @@ class DuckDbClient(QueryClient):
     Optional DuckDB baseline client supporting either:
       - Local DuckDB database URI (`duckdb:///path/to/file.duckdb`, requires `duckdb` Python package)
       - DuckDB HTTP query endpoint (`http://...` accepting POST JSON `{"query": sql}` or SQL body)
+
+    A database file is opened read-only. An HTTP endpoint has no common read-only switch, so point it
+    at a database that is opened read-only.
     """
 
     def __init__(
@@ -2426,7 +2552,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--workload-file",
         default=None,
-        help="Path to custom .jsonl/.ndjson or .sql query workload (default: built-in 12-query production suite).",
+        help="Path to custom .jsonl/.ndjson or .sql query workload (default: built-in 12-query production suite). "
+        "Queries to ClickHouse and TrajectDB are sent read-only; use an account that can only read. A DuckDB HTTP "
+        "endpoint has no such switch and has to serve a database that is opened read-only.",
     )
     p.add_argument("--iterations", type=int, default=5, help="Timed iterations per query (default: 5).")
     p.add_argument("--warmup", type=int, default=1, help="Warmup rounds per query (default: 1).")
@@ -2512,7 +2640,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     queries = (
-        load_workload_file(Path(args.workload_file))
+        load_workload_file(
+            Path(args.workload_file),
+            backslash_escapes=any(isinstance(c, ClickHouseHttpClient) for c in (baseline_client, candidate_client)),
+        )
         if args.workload_file
         else list(BUILTIN_CUTOVER_SUITE)
     )
