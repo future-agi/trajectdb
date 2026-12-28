@@ -17688,6 +17688,7 @@ fn execute_statement_inner_body(
             }
             let rls_policies = check_table_and_rls(db, active_role, &source_table_name, false)?;
             let mut custom_owned_by_caller = false;
+            let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
             if let MvSourceTable::Custom(ref tbl) = def.source_table
                 && let Some(actual) = resolve_custom_table_name(db, tbl)
             {
@@ -17703,7 +17704,6 @@ fn execute_statement_inner_body(
                     custom_owned_by_caller = true;
                 }
                 if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
-                    let mut map_defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
                     for col in &schema.columns {
                         if matches!(
                             unwrap_custom_col_type(&col.col_type),
@@ -17714,10 +17714,10 @@ fn execute_statement_inner_body(
                             map_defaults.insert(col.name.to_ascii_lowercase(), def_val);
                         }
                     }
-                    if !map_defaults.is_empty() {
-                        def = def.with_map_col_defaults(map_defaults);
-                    }
                 }
+            }
+            if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                def = def.with_map_col_defaults(map_defaults);
             }
 
             let rls_pairs: Vec<(String, String)> = rls_policies
@@ -18039,6 +18039,7 @@ fn execute_statement_inner_body(
                     populated_rows = 0;
                 }
             }
+            db.bump_data_generation();
             Ok(QueryResult {
                 columns: vec!["view_name".into(), "status".into(), "row_count".into()],
                 rows: vec![vec![

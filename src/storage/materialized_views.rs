@@ -1413,7 +1413,9 @@ pub struct MaterializedViewDef {
     pub const_array_joins: Vec<(String, Vec<String>)>,
     /// Declared missing-key value defaults for `Map(K, V)` columns on custom source tables
     /// (keyed by lowercase column name, e.g. `""` for `Map(String, String)`, `0` for `Map(String, Int64)`).
-    pub map_col_defaults: BTreeMap<String, JsonValue>,
+    /// `None` marks a view created by v1.13.2 or at apply level 1 or 2 so it keeps v1.13.2
+    /// map-key grouping rules until rebuilt.
+    pub map_col_defaults: Option<BTreeMap<String, JsonValue>>,
 }
 
 const CUSTOM_MV_TENANT_COLS: &[&str] = &[
@@ -1518,7 +1520,7 @@ impl MaterializedViewDef {
             tenant_scope: None,
             rls_filters: Vec::new(),
             const_array_joins: Vec::new(),
-            map_col_defaults: BTreeMap::new(),
+            map_col_defaults: None,
         }
     }
 
@@ -1528,7 +1530,7 @@ impl MaterializedViewDef {
     }
 
     pub fn with_map_col_defaults(mut self, defaults: BTreeMap<String, JsonValue>) -> Self {
-        self.map_col_defaults = defaults;
+        self.map_col_defaults = Some(defaults);
         self
     }
 
@@ -2045,10 +2047,10 @@ impl MaterializedViewDef {
                 ),
             );
         }
-        if !self.map_col_defaults.is_empty() {
+        if let Some(ref map_col_defaults) = self.map_col_defaults {
             m.insert(
                 "map_col_defaults".into(),
-                JsonValue::Object(self.map_col_defaults.clone()),
+                JsonValue::Object(map_col_defaults.clone()),
             );
         }
         JsonValue::Object(m)
@@ -2128,12 +2130,14 @@ impl MaterializedViewDef {
                 }
             }
         }
-        let mut map_col_defaults = BTreeMap::new();
-        if let Some(obj) = v.get("map_col_defaults").and_then(|x| x.as_object()) {
-            for (k, val) in obj {
-                map_col_defaults.insert(k.to_ascii_lowercase(), val.clone());
-            }
-        }
+        let map_col_defaults = v
+            .get("map_col_defaults")
+            .and_then(|x| x.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, val)| (k.to_ascii_lowercase(), val.clone()))
+                    .collect::<BTreeMap<String, JsonValue>>()
+            });
         Ok(Self {
             name,
             source_table,
@@ -10412,6 +10416,9 @@ trait RowAccessor {
     fn map_missing_default(&self, _col: &str) -> Option<JsonValue> {
         None
     }
+    fn keeps_v1132_map_rules(&self) -> bool {
+        false
+    }
 }
 
 struct MvDefRowAccessor<'a> {
@@ -10442,10 +10449,14 @@ impl RowAccessor for MvDefRowAccessor<'_> {
         let bare = low.rsplit('.').next().unwrap_or(&low);
         self.def
             .map_col_defaults
-            .get(&low)
-            .or_else(|| self.def.map_col_defaults.get(bare))
+            .as_ref()
+            .and_then(|defaults| defaults.get(&low).or_else(|| defaults.get(bare)))
             .cloned()
             .or_else(|| self.inner.map_missing_default(col))
+    }
+
+    fn keeps_v1132_map_rules(&self) -> bool {
+        self.def.map_col_defaults.is_none()
     }
 }
 
@@ -11142,7 +11153,9 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
-                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+                    || (!row.is_span_row() && row.keeps_v1132_map_rules())
+                {
                     let bare = col.rsplit('.').next().unwrap_or(col);
                     if matches!(
                         bare.to_ascii_lowercase().as_str(),
