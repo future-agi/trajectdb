@@ -658,7 +658,9 @@ Native persistent opens, including encrypted opens, reserve both the snapshot an
 until the handle closes. A competing persistent open from the CLI or an SDK fails
 immediately with `already open`. When a WAL exists, even `stats`, `query`,
 `sync-manifest` and `export-ndjson` open the database for recovery. Close the owner
-first. Flushing or checkpointing does not release ownership. A Rust clone is detached
+first. `ingest-ndjson --wal` stores each line as it arrives and owns the file until its
+input ends. Without `--wal` it reads the whole input first, up to 256 MiB, and stores it
+at once. Flushing or checkpointing does not release ownership. A Rust clone is detached
 from the file. After its original owner writes or checkpoints, the stale clone
 rejects writes and checkpoints.
 
