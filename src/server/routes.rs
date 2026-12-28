@@ -20442,8 +20442,17 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         } else {
             crate::storage::custom_tables::CompactionOptions::for_current_context(false)
         };
-        return match db.custom_tables().compact_table_with(&table, opts) {
+        let compact_result = db.custom_tables().compact_table_with(&table, opts);
+        // Compaction may remove TTL-expired rows or collapse replacing rows. Invalidate
+        // node-local cached SELECT results after the files have been published, including
+        // the error path where a partial compaction may have changed the catalog.
+        db.bump_data_generation();
+        let _ = db.mv_catalog().flush();
+        return match compact_result {
             Ok(report) => {
+                if let Err(e) = db.sync_catalog_to_stateless_s3() {
+                    return HttpResponse::error_json(e.http_status(), &e.to_string());
+                }
                 let mut m = BTreeMap::new();
                 m.insert("status".into(), JsonValue::String("compacted".into()));
                 m.insert("table".into(), JsonValue::String(table));
