@@ -382,18 +382,24 @@ pub enum EdgeDistanceMetric {
 }
 
 impl EdgeDistanceMetric {
-    pub fn parse(s: &str) -> Self {
+    /// Parse a metric name in any letter case. An unknown name is an error.
+    pub fn parse(s: &str) -> Result<Self> {
         let t = s.trim();
-        if t.eq_ignore_ascii_case("dot")
-            || t.eq_ignore_ascii_case("ip")
-            || t.eq_ignore_ascii_case("inner_product")
-        {
-            Self::Dot
-        } else if t.eq_ignore_ascii_case("l2") || t.eq_ignore_ascii_case("euclidean") {
-            Self::L2
-        } else {
-            Self::Cosine
+        for (name, metric) in [
+            ("cosine", Self::Cosine),
+            ("dot", Self::Dot),
+            ("ip", Self::Dot),
+            ("inner_product", Self::Dot),
+            ("l2", Self::L2),
+            ("euclidean", Self::L2),
+        ] {
+            if t.eq_ignore_ascii_case(name) {
+                return Ok(metric);
+            }
         }
+        Err(inv_arg(
+            "unknown vector metric; use cosine, dot, ip, inner_product, l2 or euclidean",
+        ))
     }
 }
 

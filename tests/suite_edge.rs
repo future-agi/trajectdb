@@ -70,3 +70,5 @@ mod edge_recorder_wal_regression;
 mod edge_camera_regression;
 #[path = "edge_sync_regression.rs"]
 mod edge_sync_regression;
+#[path = "edge_metric_regression.rs"]
+mod edge_metric_regression;

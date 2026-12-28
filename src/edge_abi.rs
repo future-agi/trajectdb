@@ -1777,9 +1777,11 @@ pub(crate) fn dispatch_json_op(db: &mut TrajectEdgeDb, req: &JsonValue) -> Resul
             let vector = parse_f32_vec(obj.get("vector"), "vector")?;
             let namespace = j_str_opt(req, "namespace");
             let top_k = opt_usize_checked(obj, "top_k", 10)?;
-            let metric = j_str_opt(req, "metric")
-                .map(EdgeDistanceMetric::parse)
-                .unwrap_or_default();
+            let metric = match obj.get("metric") {
+                None | Some(JsonValue::Null) => EdgeDistanceMetric::default(),
+                // A value that is not a string fails like an unknown name.
+                Some(v) => EdgeDistanceMetric::parse(v.as_str().unwrap_or_default())?,
+            };
             let hits = if op == "search_vectors_rabitq4" {
                 db.search_vectors_rabitq4_with_metric(&vector, namespace, top_k, metric)
             } else {
