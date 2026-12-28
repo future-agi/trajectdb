@@ -1111,11 +1111,11 @@ fn test_pillar9_iceberg_v2_rest_catalog_and_external_parquet_iceberg_sql_join_se
     assert!(db
         .query_as_role("SELECT * FROM ext_pq", Some("role_ice_a"))
         .is_err());
-    // Regression guard: `i64::MIN % -1` and `ABS(i64::MIN)` NEVER panic!
+    // Regression guard: `i64::MIN % -1` and `ABS(i64::MIN)` never panic and are exact.
     let min_mod = db
         .query("SELECT (-9223372036854775807 - 1) % -1, ABS(-9223372036854775807 - 1)")
         .unwrap();
-    assert_eq!(min_mod.rows[0][0], JsonValue::Null);
+    assert_eq!(min_mod.rows[0], vec![JsonValue::Int(0), JsonValue::Float(9_223_372_036_854_775_808.0)]);
 
     // Clean DROP EXTERNAL TABLE (must NOT delete underlying Parquet file!)
     db.query("DROP EXTERNAL TABLE ext_pq").unwrap();

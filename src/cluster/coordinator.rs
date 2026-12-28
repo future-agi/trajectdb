@@ -47321,7 +47321,7 @@ fn eval_dremel_scalar_fn(
             }
         }
         "ABS" => match args.first() {
-            Some(JsonValue::Int(i)) => JsonValue::Int(i.saturating_abs()),
+            Some(JsonValue::Int(i)) => crate::query::executor::abs_int(*i),
             Some(v) => v.as_f64().map(|f| JsonValue::Float(f.abs())).unwrap_or(JsonValue::Null),
             None => JsonValue::Null,
         },
@@ -71835,10 +71835,14 @@ mod route_fence_cutover_tests {
         let (_, hav_out) = eval_select_over_derived_table(&hav_sel, &cols, &big_row).unwrap();
         assert_eq!(hav_out, vec![vec![JsonValue::Int(1)]]);
 
-        // i64::MIN % -1 must return NULL (matching single-node checked_rem).
+        // i64::MIN % -1 is 0 and abs(i64::MIN) is its full magnitude, as on a single node.
         assert_eq!(
             evaluate(&[vec![JsonValue::Int(i64::MIN)]], "x % -1 AS m"),
-            vec![JsonValue::Null]
+            vec![JsonValue::Int(0)]
+        );
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(i64::MIN)]], "abs(x) AS m"),
+            vec![JsonValue::Float(9_223_372_036_854_775_808.0)]
         );
         // Positive control: small integer modulo stays Int, not Float.
         assert_eq!(

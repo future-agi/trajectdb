@@ -3,7 +3,7 @@
 //! Where a fix changes the value or text a statement can store, the test also runs the statement
 //! as replicated apply and expects the earlier result, so replicas on different builds agree.
 use trajectdb::cluster::apply_level::ApplyLevelScope;
-use trajectdb::codec::json::JsonValue::{self, Array, Bool, Int, Null};
+use trajectdb::codec::json::JsonValue::{self, Array, Bool, Float, Int, Null};
 use trajectdb::{DbConfig, DbError, QueryResult, SpanId, TrajectDb};
 
 fn with_db(test: impl FnOnce(&TrajectDb)) {
@@ -219,5 +219,82 @@ fn as_of_is_refused_on_tables_without_snapshots() {
                 vec![vec![Int(1)]]
             );
         }
+    });
+}
+
+#[test]
+fn abs_and_modulo_are_exact_for_the_smallest_int64() {
+    const MAGNITUDE: JsonValue = Float(9_223_372_036_854_775_808.0);
+    with_db(|db| {
+        run(db, "CREATE TABLE n (id Int64, x Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO n VALUES (0, -9223372036854775808), (1, -7), (2, NULL)");
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("n").unwrap();
+            }
+            let sql = "SELECT abs(x), x % -1, modulo(x, -1), abs(abs(x)), x % 0 FROM n WHERE id < 2 ORDER BY id";
+            let small = vec![Int(7), Int(0), Int(0), Int(7), Null];
+            assert_eq!(
+                rows(db, sql),
+                vec![vec![MAGNITUDE, Int(0), Int(0), MAGNITUDE, Null], small.clone()],
+                "flushed: {flush}"
+            );
+            assert_eq!(
+                replicated(db, sql).rows,
+                vec![vec![Int(i64::MAX), Null, Null, Int(i64::MAX), Null], small],
+                "flushed: {flush}"
+            );
+            assert_eq!(rows(db, "SELECT abs(min(x)), min(x) % -1 FROM n"), vec![vec![MAGNITUDE, Int(0)]]);
+            // Conversions and aggregates take the magnitude like any other number.
+            assert_eq!(
+                rows(db, "SELECT toFloat64(abs(x)), abs(x)::Float64, max(abs(x)) OVER () FROM n WHERE id = 0"),
+                vec![vec![MAGNITUDE, MAGNITUDE, MAGNITUDE]]
+            );
+            assert_eq!(rows(db, "SELECT count() FROM n WHERE toFloat64(abs(x)) > 100"), vec![vec![Int(1)]]);
+        }
+
+        // On the PostgreSQL protocol `abs()` of an integer is a `bigint`, as in PostgreSQL.
+        let pg = |sql: &str| {
+            db.execute_sql_in_database_as_role_with_pg_dialect(sql, None, None, None, "pg", true)
+        };
+        let err = pg("SELECT max(abs(x)) FROM n").unwrap_err().to_string();
+        assert!(err.contains("bigint out of range"), "{err}");
+        assert_eq!(
+            pg("SELECT abs(x), x % -1 FROM n WHERE id = 1").unwrap().rows,
+            vec![vec![Int(7), Int(0)]]
+        );
+
+        // Filters over 256 or more rows run in the expression VM, whose registers hold Int64 only.
+        run(db, "CREATE TABLE many (id Int64, x Int64) ENGINE = MergeTree ORDER BY id");
+        let values: Vec<String> = (0..2000i64)
+            .map(|i| format!("({i},{})", if i == 1500 { i64::MIN } else { i }))
+            .collect();
+        run(db, &format!("INSERT INTO many VALUES {}", values.join(",")));
+        let big = "SELECT id FROM (SELECT id, x FROM many LIMIT 5000) q WHERE abs(x) > 9223372036854775807";
+        assert_eq!(rows(db, big), vec![vec![Int(1500)]]);
+        assert_eq!(
+            rows(db, "SELECT count() FROM (SELECT id, x FROM many LIMIT 5000) q WHERE abs(x) >= 1990"),
+            vec![vec![Int(11)]]
+        );
+        assert_eq!(
+            rows(db, "SELECT count() FROM (SELECT id, x FROM many LIMIT 5000) q WHERE x % -1 = 0"),
+            vec![vec![Int(2000)]]
+        );
+        assert_eq!(
+            replicated(db, "SELECT count() FROM (SELECT id, x FROM many LIMIT 5000) q WHERE x % -1 = 0").rows,
+            vec![vec![Int(1999)]]
+        );
+
+        // One such value must not change how a replica compares the other rows.
+        run(db, "CREATE TABLE pairs (id Int64, x Int64, y Float64) ENGINE = MergeTree ORDER BY id");
+        let mut values = vec![
+            format!("(1,{},9223372036854775808.0)", i64::MIN),
+            "(2,9007199254740993,9007199254740992.0)".to_string(),
+        ];
+        values.extend((3..=402).map(|i| format!("({i},{i},5.5)")));
+        run(db, &format!("INSERT INTO pairs VALUES {}", values.join(",")));
+        let above = "SELECT id FROM pairs WHERE abs(x) > y ORDER BY id LIMIT 3";
+        assert_eq!(rows(db, above), vec![vec![Int(2)], vec![Int(6)], vec![Int(7)]]);
+        assert_eq!(replicated(db, above).rows, vec![vec![Int(6)], vec![Int(7)], vec![Int(8)]]);
     });
 }

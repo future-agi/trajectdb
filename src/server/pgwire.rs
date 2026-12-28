@@ -6239,6 +6239,9 @@ fn pg_statement_state(msg: &str) -> &'static str {
         "40001"
     } else if detail == "cannot parse number in comparison (SQLSTATE 22P02)" {
         "22P02"
+    } else if detail == crate::query::executor::PG_BIGINT_OUT_OF_RANGE {
+        // `numeric_value_out_of_range`.
+        "22003"
     } else if is_container_text_refusal(detail) {
         // A value of the wrong type for an `Array`, `Tuple` or `Map` column: PostgreSQL reports
         // an expression of the wrong type for a column as datatype_mismatch.
@@ -17584,6 +17587,7 @@ mod p1_pgwire_hardening_tests {
             (DbError::InvalidArgument(r#"shard query HTTP 400: {"error":"Query parse error: bad token"}"#.into()), "42601"),
             (DbError::InvalidArgument(r#"shard query HTTP 400: {"error":"Not found: table 'cancelled_orders'"}"#.into()), "42P01"),
             (DbError::InvalidArgument("unknown table or materialized view 'x SQLSTATE 22P02'".into()), "42P01"),
+            (DbError::InvalidArgument("bigint out of range".into()), "22003"),
             (DbError::InvalidArgument("cannot parse number in comparison (SQLSTATE 22P02)".into()), "22P02"),
             (DbError::InvalidArgument("Invalid argument: cannot parse number in comparison (SQLSTATE 22P02)".into()), "22P02"),
             (DbError::InvalidArgument(r#"shard query HTTP 400: {"error":"Invalid argument: cannot parse number in comparison (SQLSTATE 22P02)"}"#.into()), "22P02"),

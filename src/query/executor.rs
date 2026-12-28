@@ -68522,7 +68522,15 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             "ABS" => args
                 .first()
                 .map(|a| match eval_expr(a, row, ctx) {
-                    JsonValue::Int(i) => JsonValue::Int(i.saturating_abs()),
+                    // PostgreSQL announces `abs(bigint)` as `bigint`, which cannot hold this one.
+                    JsonValue::Int(i64::MIN)
+                        if ctx.extras.as_deref().is_some_and(|e| e.pg_dialect)
+                            && !keeps_replicated_rules() =>
+                    {
+                        ctx.record_eval_error(DbError::InvalidArgument(PG_BIGINT_OUT_OF_RANGE.into()));
+                        JsonValue::Null
+                    }
+                    JsonValue::Int(i) => abs_int(i),
                     JsonValue::Float(f) => JsonValue::Float(f.abs()),
                     _ => JsonValue::Null,
                 })
@@ -136591,6 +136599,30 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
     }
 }
 
+/// PostgreSQL's text for an integer result that does not fit `bigint`.
+pub(crate) const PG_BIGINT_OUT_OF_RANGE: &str = "bigint out of range";
+
+/// SQL `abs()` of an Int64. The magnitude of the smallest Int64 is one more than Int64 holds. It is
+/// returned as a Float64, which holds it exactly and is the type `abs()` is announced with.
+/// Replicated apply keeps the earlier clamp to the largest Int64.
+pub(crate) fn abs_int(i: i64) -> JsonValue {
+    match i.checked_abs() {
+        Some(a) => JsonValue::Int(a),
+        None if keeps_replicated_rules() => JsonValue::Int(i64::MAX),
+        None => JsonValue::Float(9_223_372_036_854_775_808.0),
+    }
+}
+
+/// SQL `a % b` of two Int64 values, `None` for NULL. `i64::MIN % -1` is 0: only the division
+/// behind it overflows. Replicated apply keeps the earlier NULL.
+pub(crate) fn rem_int(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        return None;
+    }
+    a.checked_rem(b)
+        .or_else(|| (!keeps_replicated_rules()).then_some(0))
+}
+
 pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return JsonValue::Null;
@@ -136607,15 +136639,7 @@ pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> Json
                     JsonValue::Float(*a as f64 / *b as f64)
                 }
             }
-            BinOp::Mod => {
-                if *b == 0 {
-                    JsonValue::Null
-                } else {
-                    a.checked_rem(*b)
-                        .map(JsonValue::Int)
-                        .unwrap_or(JsonValue::Null)
-                }
-            }
+            BinOp::Mod => rem_int(*a, *b).map_or(JsonValue::Null, JsonValue::Int),
             _ => JsonValue::Null,
         };
     }
@@ -141453,21 +141477,10 @@ fn try_filter_rows_with_expr_vm(
         return Err(rows);
     };
 
-    // Execute over 1,024-row L1 batches and keep rows whose selection bit is 1.
-    let mut kept = Vec::with_capacity(rows.len() / 2 + 16);
-    let mut iter = rows.into_iter();
-    let mut chunk: Vec<RowMap> = Vec::with_capacity(VM_BATCH_SIZE);
-    loop {
-        chunk.clear();
-        for _ in 0..VM_BATCH_SIZE {
-            match iter.next() {
-                Some(r) => chunk.push(r),
-                None => break,
-            }
-        }
-        if chunk.is_empty() {
-            break;
-        }
+    // Execute over 1,024-row L1 batches first, then keep the rows whose selection bit is 1. No row
+    // is dropped before every batch has a mask, because the VM can still hand all of them back.
+    let mut masks: Vec<Vec<u64>> = Vec::with_capacity(rows.len().div_ceil(VM_BATCH_SIZE));
+    for chunk in rows.chunks(VM_BATCH_SIZE) {
         let n = chunk.len();
         let words = n.div_ceil(64);
         let mut batch = VmColumnBatch::new(n);
@@ -141513,11 +141526,22 @@ fn try_filter_rows_with_expr_vm(
                 }
             }
         }
-        let mask = prog.eval_filter(&batch);
-        for (idx, row) in chunk.drain(..).enumerate() {
-            if ((mask[idx >> 6] >> (idx & 63)) & 1) == 1 {
-                kept.push(row);
-            }
+        // The row path also compares integers with floats exactly, which the VM does not, so the
+        // fallback can change the answer for other rows. Replicated apply has none.
+        if keeps_replicated_rules() {
+            masks.push(prog.eval_filter(&batch));
+            continue;
+        }
+        match prog.eval_filter_exact(&batch) {
+            Some(mask) => masks.push(mask),
+            None => return Err(rows),
+        }
+    }
+    let mut kept = Vec::with_capacity(rows.len() / 2 + 16);
+    for (i, row) in rows.into_iter().enumerate() {
+        let idx = i % VM_BATCH_SIZE;
+        if ((masks[i / VM_BATCH_SIZE][idx >> 6] >> (idx & 63)) & 1) == 1 {
+            kept.push(row);
         }
     }
     Ok(kept)
