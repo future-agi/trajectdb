@@ -95,6 +95,16 @@ fn column_exprs(column: &ClickHouseColSpec) -> impl Iterator<Item = &Expr> {
         .flatten()
 }
 
+/// The names that `SELECT * FROM {text}` reads. The executor builds this query in the Standard
+/// dialect. A quoted name can hold a subquery, a join or a WHERE.
+fn names_in_table_text(text: &str) -> BTreeSet<String> {
+    match parse_as_applied(&format!("SELECT * FROM {text}"), SqlDialect::Standard) {
+        Ok(stmt) => source_names(&stmt),
+        // It does not run at apply either.
+        Err(_) => BTreeSet::from([bare_name(text)]),
+    }
+}
+
 /// Enumerate the tables actually read, including nested expressions. Targets alone are
 /// not sources. The common SQL visitor handles JOIN, CTE, window and set-operation scope.
 /// The list of statements is complete, so a new one does not compile until it has a place.
@@ -121,9 +131,13 @@ pub(super) fn source_names(stmt: &Statement) -> BTreeSet<String> {
             return source_names(s);
         }
         Statement::Explain(_) => {}
-        // Both run `SELECT * FROM` the named table or view.
-        Statement::AnalyzeTable { table_name: table, .. } | Statement::CopyTo { table, .. } => {
-            out.insert(bare_name(table));
+        Statement::CopyTo { table, .. } => return names_in_table_text(table),
+        Statement::AnalyzeTable { table_name, .. } => {
+            // Later levels quote the name before they build the query.
+            if crate::cluster::apply_level::legacy_analyze_table_scoped_role_active() {
+                return names_in_table_text(table_name);
+            }
+            out.insert(bare_name(table_name));
         }
         Statement::AnalyzeCohortRetention {
             table,
@@ -1638,6 +1652,17 @@ mod tests {
             "COPY v TO 'rows.csv'".into(),
             "COPY default.V TO 'rows.csv'".into(),
         ];
+        // The quoted text stands behind `SELECT * FROM`, so it can be more than a name. The
+        // parser accepts it only without a dot.
+        let quoted = [
+            "'(SELECT id FROM v)'",
+            "'v WHERE id > 1'",
+            "'local_rows WHERE id IN (SELECT id FROM v)'",
+            "'local_rows JOIN v USING (id)'",
+            "'local_rows UNION ALL SELECT id FROM v'",
+            "'parquet(''missing'') p'",
+        ];
+        reads.extend(quoted.map(|text| format!("COPY {text} TO 'rows.csv'")));
         for source in ["v", uri] {
             reads.extend([
                 format!("ANALYZE COHORT_RETENTION FROM {source} (id, day)"),
@@ -1668,6 +1693,21 @@ mod tests {
             for sql in &reads {
                 let label = format!("{level} {sql}");
                 assert_refused(admit(&db, &migration(&[sql], &[]), level), &label);
+            }
+            for local in ["'(SELECT 1 AS id)'", "'local_rows WHERE id IN (SELECT 1)'", "'v v v'"] {
+                let sql = format!("COPY {local} TO 'rows.csv'");
+                let result = admit(&db, &migration(&[&sql], &[]), level);
+                assert!(matches!(result, Ok(false)), "{level} {sql}: {result:?}");
+            }
+            for text in quoted {
+                let sql = format!("ANALYZE TABLE {text}");
+                let result = admit(&db, &migration(&[&sql], &[]), level);
+                if level < 3 {
+                    assert_refused(result, &format!("{level} {sql}"));
+                } else {
+                    // Only a name is accepted there, so the handler reports the syntax error.
+                    assert!(matches!(result, Ok(false)), "{sql}: {result:?}");
+                }
             }
             let analyze = migration(&["ANALYZE TABLE v"], &[]);
             assert_refused(admit(&db, &analyze, level), &format!("{level} ANALYZE"));
