@@ -176,6 +176,16 @@ impl<'a> Sources<'a> {
         let stmt = unwrap_explain_stmt(stmt);
         let mut names = match stmt {
             Statement::PrepareStmt { name, sql_template } => {
+                // A template is logged verbatim. A direct URI cannot be safely
+                // materialized before its parameters are supplied.
+                let template = replace_prepared_placeholders_with_zero(sql_template);
+                if let Ok(body) = parse_query_with_dialect(&template, dialect)
+                    && source_names(&body).iter().any(|n| {
+                        matches!(n.as_str(), "__external_parquet__" | "__external_iceberg__")
+                    })
+                {
+                    return Err(refuse());
+                }
                 self.prepared.insert(
                     name.to_ascii_lowercase(),
                     Some((sql_template.clone(), dialect)),
@@ -189,9 +199,15 @@ impl<'a> Sources<'a> {
             Statement::ExecutePrepared { name, params } => {
                 let pair = match self.prepared.get(&name.to_ascii_lowercase()) {
                     Some(v) => v.clone(),
-                    None => self
+                    None => match self
                         .db
-                        .get_prepared_statement_with_dialect(self.role, name)?,
+                        .get_prepared_statement_with_dialect(self.role, name)?
+                    {
+                        None if self.role.is_some() && self.db.is_role_superuser(self.role) => {
+                            self.db.get_prepared_statement_with_dialect(None, name)?
+                        }
+                        other => other,
+                    },
                 };
                 let Some((template, template_dialect)) = pair else {
                     // Missing/stale templates are handled by the existing prepared-entry gate.
@@ -234,13 +250,7 @@ impl<'a> Sources<'a> {
             if self.is_external(&name)? {
                 return Ok(true);
             }
-            let view = self
-                .db
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .eval_lsm
-                .get_materialized_view(&name)?;
+            let view = self.db.migration_catalog_stored_view(&name)?;
             if let Some(view) = view {
                 let sql = view
                     .query_sql
@@ -390,6 +400,15 @@ fn freeze(
     {
         return Err(refuse());
     }
+    if matches!(
+        &source.from,
+        TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. }
+    ) && !db.is_role_superuser(role)
+    {
+        return Err(DbError::PermissionDenied(
+            "external source access denied".into(),
+        ));
+    }
     executor::pre_check_dml_correlation(db, stmt, role).map_err(|e| match e {
         DbError::PermissionDenied(_) => {
             DbError::PermissionDenied("external source access denied".into())
@@ -424,6 +443,11 @@ fn freeze(
         }
         _ => refuse(),
     })?;
+    if Instant::now() >= deadline {
+        return Err(DbError::ResourceExhausted(
+            "source read exceeded proposal deadline".into(),
+        ));
+    }
     if result.columns.len() != 1 {
         return Err(refuse());
     }
@@ -509,6 +533,10 @@ fn replace_body(req: &HttpRequest, sql: &str, replacement: String) -> Result<Vec
             obj.insert(key.into(), JsonValue::String(replacement));
         }
         "/api/v1/admin/migrations/rollback" => {
+            if !matches!(obj.get("inverse_sqls"), Some(JsonValue::Array(items)) if items.len() == 1)
+            {
+                return Err(refuse());
+            }
             obj.insert(
                 "inverse_sqls".into(),
                 JsonValue::Array(vec![JsonValue::String(replacement)]),
@@ -517,6 +545,9 @@ fn replace_body(req: &HttpRequest, sql: &str, replacement: String) -> Result<Vec
         "/api/v1/admin/migrations/record" => {
             if obj.contains_key("down")
                 || (obj.contains_key("sql") && obj.contains_key("statements"))
+                || obj
+                    .get("statements")
+                    .is_some_and(|v| !matches!(v, JsonValue::Array(items) if items.len() == 1))
             {
                 return Err(refuse());
             }
@@ -596,4 +627,78 @@ pub(super) fn http(
         return Ok(Some(body));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_lake_membership_preserves_typed_cells_and_empty_sets() {
+        for d in [SqlDialect::Standard, SqlDialect::ClickHouse] {
+            for rows in [
+                Vec::new(),
+                vec![vec![JsonValue::Null]],
+                vec![
+                    vec![JsonValue::Int(9_007_199_254_740_993)],
+                    vec![JsonValue::Int(9_007_199_254_740_993)],
+                ],
+                vec![vec![JsonValue::Float(1.25)]],
+                vec![vec![JsonValue::String("O'Reilly \\ 東京".into())]],
+            ] {
+                let text = literal_query(&rows, d).unwrap();
+                let sql = format!("DELETE FROM t WHERE id NOT IN ({text})");
+                let stmt = parse_query_with_dialect(&sql, d).unwrap();
+                let (_, sub, negated) = membership(&stmt).unwrap();
+                assert!(negated && check_literals(sub, &rows), "{sql}");
+                assert!(source_names(&stmt).is_empty());
+            }
+        }
+        for bad in [
+            vec![vec![JsonValue::Int(1)]; MAX_SOURCE_ROWS + 1],
+            vec![vec![JsonValue::String("x".repeat(MAX_SOURCE_SQL))]],
+            vec![vec![JsonValue::Float(f64::NAN)]],
+            vec![vec![JsonValue::Array(Vec::new())]],
+            vec![vec![JsonValue::Int(1), JsonValue::Int(2)]],
+        ] {
+            assert!(literal_query(&bad, SqlDialect::Standard).is_err());
+        }
+    }
+
+    #[test]
+    fn frozen_lake_sources_cover_nested_statements_and_prepared_sql() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_source_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let sql = "DELETE FROM dst WHERE id IN (SELECT p.id FROM parquet('missing.parquet') p)";
+        db.prepare_statement("external_delete", sql).unwrap();
+        for level in 1..=3 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for query in [
+                "EXECUTE external_delete".to_owned(),
+                format!("EXPLAIN ANALYZE {sql}"),
+                "DELETE FROM dst WHERE id IN (SELECT y.id FROM (SELECT p.id FROM parquet('missing.parquet') p) y)".to_owned(),
+            ] {
+                let err = ddl(&db, &query, None, level, deadline).unwrap_err();
+                assert!(err.to_string().contains("replicated table"), "{err}");
+                assert!(!err.to_string().contains("missing.parquet"));
+            }
+            assert!(
+                ddl(
+                    &db,
+                    "DELETE FROM dst WHERE id IN (SELECT 1)",
+                    None,
+                    level,
+                    deadline
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

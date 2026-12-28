@@ -16198,6 +16198,33 @@ impl ShardRaftGroup {
             HashSet::with_capacity(existing_spans.len());
         let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
         let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
+        // A matching LWW key is insufficient for receiver reconciliation. A snapshot can carry
+        // the same key at the same version with different fields, and importing it without first
+        // removing the complete trace leaves the old value visible. Reuse the stream receiver's
+        // logical comparison so single-payload installs have identical repair semantics.
+        let local_trace_ids: HashSet<TraceId> = existing_spans
+            .iter()
+            .map(|sp| sp.trace_id)
+            .filter(|tid| owned_traces.contains(tid) || snap_all_traces.contains(tid))
+            .collect();
+        let compare_rows: Vec<&Span> = snap
+            .spans
+            .iter()
+            .filter(|sp| !sp.is_lww_deleted() && local_trace_ids.contains(&sp.trace_id))
+            .collect();
+        let content_refill = self.db.snapshot_rows_to_refill(&compare_rows, snap_apply_level)?;
+        let mut content_refill_traces: HashSet<TraceId> = HashSet::new();
+        let mut content_reclaim_hashes: Vec<crate::Hash256> = Vec::new();
+        for (_key, tid, hashes) in content_refill.refill {
+            content_refill_traces.insert(tid);
+            content_reclaim_hashes.extend(hashes);
+        }
+        if !content_refill_traces.is_empty() {
+            partially_deleted_traces.extend(content_refill_traces.iter().copied());
+            if !content_reclaim_hashes.is_empty() {
+                self.db.queue_merkle_reclaim_hashes(content_reclaim_hashes)?;
+            }
+        }
 
         for sp in &existing_spans {
             // The export also returns LWW tombstone rows (a compact copy kept in the memtable, or
@@ -16279,6 +16306,7 @@ impl ShardRaftGroup {
             .filter(|s| {
                 !existing_keys.contains(&s.lww_key())
                     || partially_deleted_traces.contains(&s.trace_id)
+                    || content_refill_traces.contains(&s.trace_id)
             })
             .cloned()
             .collect();
@@ -23595,6 +23623,12 @@ impl ShardRaftGroup {
                     && materialized_builtin_insert_body.is_none()
                     && deferred_http_write_precheck_err.is_none()
                 {
+                    if let Some(ref key) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(key, expected_fencing_term)?
+                    {
+                        return Ok(LocalProposeStep::Done(replayed));
+                    }
                     let mut final_req = auth_req.clone();
                     final_req.query.clone_from(query);
                     final_req.body = base64_decode(body_b64)?;
@@ -51427,6 +51461,117 @@ mod tests {
         Ok(())
     }
 
+    /// A single-payload receiver must repair a same-key, same-version row whose content differs
+    /// from the authoritative snapshot. Matching only the LWW key would leave the stale local
+    /// value visible after the install.
+    #[test]
+    fn single_snapshot_repairs_same_version_different_row() -> Result<()> {
+        let dir = temp_dir("single_snapshot_same_version_repair");
+        let group = purge_test_group(&dir)?;
+        let tid = TraceId::from_hex("f0f92f3577b34da6a3ce929d0e0e4740").unwrap();
+        let sid = SpanId::from_hex("f0f067aa0ba902b7").unwrap();
+        let local = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"stale","output":"old","start_ns":1760000000000000000,"_version":1}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        ))?)?;
+        let authoritative = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"fresh","output":"new","start_ns":1760000000000000000,"_version":1}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        ))?)?;
+        group.db.ingest_spans_lww(vec![local])?;
+        group.db.flush()?;
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: vec![authoritative],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
+        };
+        group.install_snapshot_into_db(&snap, &HashSet::from([tid]))?;
+        let rows = group.db.get_trace_spans_hydrated_by_str(&tid.to_hex())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "fresh");
+        assert_eq!(rows[0].output_text, "new");
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Streamed installation uses the same logical comparison as the single-payload path and
+    /// repairs a differing authoritative row when the LWW key and version are unchanged.
+    #[test]
+    fn streamed_snapshot_repairs_same_version_different_row() -> Result<()> {
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("stream_snapshot_same_version_repair_l{apply_level}"));
+            let (db, group) = open_test_follower_at_level(&dir, apply_level)?;
+            let tid = TraceId::from_hex("f1f92f3577b34da6a3ce929d0e0e4740").unwrap();
+            let sid = SpanId::from_hex("f1f067aa0ba902b7").unwrap();
+            let local = Span::from_json(&json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"stale","output":"old","start_ns":1760000000000000000,"_version":1}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))?)?;
+            let authoritative = Span::from_json(&json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"fresh","output":"new","start_ns":1760000000000000000,"_version":1}}"#,
+                tid.to_hex(),
+                sid.to_hex()
+            ))?)?;
+            db.ingest_spans_lww(vec![local])?;
+            db.flush()?;
+            let chunk = SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                chunk_seq: 0,
+                total_chunks: 1,
+                applied_index: 1,
+                fencing_term: 1,
+                fencing_leader_id: 1,
+                spans: vec![authoritative],
+                scores: Vec::new(),
+                lww_tombstones: Vec::new(),
+                keyed_tables_json: None,
+                custom_tables_json: None,
+                custom_tables_chunk_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                catalog_part: None,
+                shredded_keys: None,
+                refused_rollup_views: None,
+                builtin_schema_extensions_json: None,
+                active_features: BTreeMap::new(),
+                geo_residency_policies: None,
+            };
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: 1,
+                last_included_term: 1,
+                data: chunk.to_bytes_at_level(Some(apply_level)),
+            };
+            assert!(group.handle_install_snapshot_chunk(&req, 0, 1, true)?.success);
+            let rows = db.get_trace_spans_hydrated_by_str(&tid.to_hex())?;
+            assert_eq!(rows.len(), 1, "level {apply_level}");
+            assert_eq!(rows[0].name, "fresh", "level {apply_level}");
+            assert_eq!(rows[0].output_text, "new", "level {apply_level}");
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
     /// Test 10 (idempotency guard): Second and third real multi-chunk snapshot installs leave
     /// `wal_last_lsn()` unchanged across apply levels 1, 2, and 3 (live and reopened) for:
     /// - long texts (Merkle blobs, prompt DAG, and FastCDC JSON with `u64 > i64::MAX`),
@@ -51781,26 +51926,30 @@ mod tests {
                     );
                     lsn_before_2 = follower_db.wal_last_lsn();
 
-                    // Install #2: unreadable local text must be kept (not dropped, no error),
-                    // leaving `last_lsn` strictly unchanged!
-                    install_real_chunks_onto(&follower, &m2, t2, &c2)?;
-                    assert_eq!(follower.status()?.snapshot_index, m2.applied_index);
-                    assert_eq!(
-                        follower_db.wal_last_lsn(),
-                        lsn_before_2,
-                        "l{apply_level}: unreadable local text 2nd install must leave last_lsn unchanged"
+                    // Install #2: unreadable local text makes equivalence unknowable, so the
+                    // receiver must fail closed and leave the prior snapshot index durable.
+                    let err = install_real_chunks_onto(&follower, &m2, t2, &c2)
+                        .expect_err("unreadable local payload must reject snapshot install");
+                    assert!(
+                        err.to_string().contains("cannot compare local span")
+                            || err.to_string().contains("unreadable long value"),
+                        "unexpected refusal: {err}"
                     );
+                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
+                    assert_eq!(follower_db.wal_last_lsn(), lsn_before_2);
                 }
                 {
                     let (follower_db, follower) =
                         open_test_follower_at_level(&follower_dir, apply_level)?;
-                    install_real_chunks_onto(&follower, &m3, t3, &c3)?;
-                    assert_eq!(follower.status()?.snapshot_index, m3.applied_index);
-                    assert_eq!(
-                        follower_db.wal_last_lsn(),
-                        lsn_before_2,
-                        "l{apply_level}: unreadable local text 3rd install must leave last_lsn unchanged"
+                    let err = install_real_chunks_onto(&follower, &m3, t3, &c3)
+                        .expect_err("unreadable local payload must reject retry");
+                    assert!(
+                        err.to_string().contains("cannot compare local span")
+                            || err.to_string().contains("unreadable long value"),
+                        "unexpected retry refusal: {err}"
                     );
+                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
+                    assert_eq!(follower_db.wal_last_lsn(), lsn_before_2);
                 }
 
                 drop((leader, leader_db));

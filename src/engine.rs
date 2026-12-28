@@ -47123,13 +47123,11 @@ impl TrajectDb {
                     if span_has_unhydrated_refs(&l_span)
                         && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
                     {
-                        eprintln!(
-                            "[trajectdb] snapshot compare keeping local span {}/{} (unreadable local long value: {err})",
+                        return Err(DbError::Corruption(format!(
+                            "snapshot receiver cannot compare local span {}/{}: unreadable long value: {err}",
                             c.trace_id.to_hex(),
                             c.span_id.to_hex(),
-                        );
-                        outcome.kept.push((key, c.trace_id));
-                        continue;
+                        )));
                     }
                     // Clear hydrated local ref pointers so loaded equality inspects inline values.
                     l_span.context_dag_head = None;
