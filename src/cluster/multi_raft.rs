@@ -20921,7 +20921,7 @@ impl ShardRaftGroup {
                 }
             }
             Statement::DropMaterializedView { name, if_exists } => {
-                // Apply refuses to drop another role's incremental view, also with `IF EXISTS`.
+                // Apply refuses to drop another role's view, also with `IF EXISTS`.
                 let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
                 let mvs = self.db.mv_catalog();
                 let def = match mvs.get_mv(bare)? {
@@ -20930,6 +20930,8 @@ impl ShardRaftGroup {
                 };
                 if let Some(def) = def {
                     def.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
+                } else {
+                    self.db.check_stored_view_owner(bare, active_role, "drop")?;
                 }
                 // `DROP VIEW` and `DROP MATERIALIZED VIEW` both parse to this statement. Apply
                 // looks in the materialized-view catalog first, then in the view store, and
@@ -20968,6 +20970,10 @@ impl ShardRaftGroup {
                         return Err(DbError::NotFound(format!("view '{name}' does not exist")));
                     }
                 }
+            }
+            Statement::RefreshMaterializedView { name } => {
+                let bare = resolve_default_dict_name(name, "default").unwrap_or(name);
+                self.db.check_stored_view_owner(bare, active_role, "refresh")?;
             }
             Statement::TruncateTable {
                 database,
@@ -95415,13 +95421,20 @@ mod tests {
     fn mutation_targets_are_checked_before_append_across_levels() {
         let token = "mutation-target-admin";
         let mixed = "CREATE TABLE MixedItems (id Int64, n Int64) ENGINE = MergeTree ORDER BY id";
+        let denied = "object access denied";
         let changes = [
-            ("p_delete", "ALTER TABLE owned_items DELETE WHERE id = 1"),
-            ("p_update", "ALTER TABLE owned_items UPDATE n = 2 WHERE id = 1"),
-            ("p_truncate", "TRUNCATE TABLE owned_items"),
-            ("p_rename", "RENAME TABLE owned_items TO other_items"),
-            ("p_drop", "DROP TABLE owned_items"),
-            ("p_drop_view", "DROP VIEW owned_counts"),
+            ("p_delete", "ALTER TABLE owned_items DELETE WHERE id = 1", denied),
+            ("p_update", "ALTER TABLE owned_items UPDATE n = 2 WHERE id = 1", denied),
+            ("p_truncate", "TRUNCATE TABLE owned_items", denied),
+            ("p_rename", "RENAME TABLE owned_items TO other_items", denied),
+            ("p_drop", "DROP TABLE owned_items", denied),
+            ("p_drop_counts", "DROP VIEW owned_counts", denied),
+            (
+                "p_refresh_rows",
+                "REFRESH MATERIALIZED VIEW owned_rows",
+                "only the owner or an admin may refresh",
+            ),
+            ("p_drop_rows", "DROP VIEW owned_rows", "only the owner or an admin may drop"),
         ];
         let gzip = |raw: &[u8]| {
             use std::io::Write;
@@ -95499,12 +95512,16 @@ mod tests {
                     "CREATE MATERIALIZED VIEW owned_counts ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
                     Some("table_owner"),
                 ),
+                (
+                    "CREATE MATERIALIZED VIEW owned_rows AS SELECT id FROM owned_items",
+                    Some("table_owner"),
+                ),
             ] {
                 commits(ddl(sql, role), sql);
             }
             for db in &dbs {
                 for role in ["table_owner", "other_writer"] {
-                    for (name, sql) in changes {
+                    for (name, sql, _) in changes {
                         db.prepare_statement_as_role(name, sql, Some(role)).unwrap();
                     }
                     db.prepare_statement_as_role(
@@ -95516,7 +95533,7 @@ mod tests {
                 }
             }
 
-            for (name, sql) in changes {
+            for (name, sql, expected) in changes {
                 for form in [
                     sql.to_string(),
                     format!("EXECUTE {name}"),
@@ -95526,7 +95543,11 @@ mod tests {
                     for cmd in [ddl(&form, Some("other_writer")), sql_http("other_writer_key", &form)] {
                         let err = refused(cmd, &form);
                         assert!(
-                            matches!(&err, DbError::PermissionDenied(m) if m.contains("object access denied")),
+                            matches!(
+                                &err,
+                                DbError::PermissionDenied(m) | DbError::InvalidArgument(m)
+                                    if m.contains(expected)
+                            ),
                             "{form} at level {level}: {err:?}"
                         );
                     }
@@ -95552,7 +95573,7 @@ mod tests {
             ] {
                 let err = refused(insert("other_writer_key", query, &body, encoding), label);
                 assert!(
-                    matches!(&err, DbError::PermissionDenied(m) if m.contains("object access denied")),
+                    matches!(&err, DbError::PermissionDenied(m) if m.contains(denied)),
                     "{label} at level {level}: {err:?}"
                 );
             }
@@ -95586,13 +95607,16 @@ mod tests {
                 ("ALTER TABLE OWNED_ITEMS UPDATE n = 3 WHERE id = 1", Some("table_owner")),
                 ("EXECUTE p_update", Some("table_owner")),
                 ("EXECUTE p_add_drop", Some("table_owner")),
+                ("EXECUTE p_refresh_rows", Some("table_owner")),
                 ("EXECUTE p_truncate", Some("table_owner")),
-                ("EXECUTE p_drop_view", Some("table_owner")),
+                ("EXECUTE p_drop_counts", Some("table_owner")),
+                ("EXECUTE p_drop_rows", Some("table_owner")),
             ] {
                 commits(ddl(sql, role), sql);
             }
             for db in &dbs {
                 assert!(db.mv_catalog().get_mv("owned_counts").unwrap().is_none(), "level {level}");
+                assert!(db.list_materialized_views().unwrap().is_empty(), "level {level}");
                 assert_eq!(count(db, "owned_items"), Some(0), "level {level}");
                 assert_eq!(count(db, "MixedItems"), Some(0), "level {level}");
             }

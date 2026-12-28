@@ -27633,6 +27633,32 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// The refusal that a drop or refresh (`action`) of the stored view `name` would give `role`.
+    pub(crate) fn check_stored_view_owner(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        let owner = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.eval_lsm.materialized_view_header_if_exists(name, true)?
+        };
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        let (caller_is_admin, caller_low) = self.role_admin_info(role)?;
+        if !caller_is_admin && owner != caller_low {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: only the owner or an admin may {action} materialized view '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn role_admin_info(&self, role: Option<&str>) -> Result<(bool, Option<String>)> {
         let Some(rname) = role else {
             return Ok((true, None));
