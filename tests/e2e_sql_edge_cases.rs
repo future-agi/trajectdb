@@ -1586,3 +1586,161 @@ fn correlated_subquery_is_exact_when_the_outer_key_probe_gives_up() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// For tests/e2e_sql_edge_cases.rs; uses its helper `run` and its imports.
+//
+// These two tests pin the exact output of both statements. They pass on the base as well: the
+// fix changes how the rows are counted, not what is printed. The tests that fail on the base are
+// unit tests inside the patch, because reading or cloning rows is not visible from outside.
+
+/// The user objects a listing shows to `role`, one `a|b|c` line per row, without the built-in
+/// tables of `SHOW TABLES` and without the timestamp column of `SHOW VIEWS`.
+fn listing(db: &TrajectDb, sql: &str, role: Option<&str>) -> Vec<String> {
+    let res = match role {
+        None => db.query(sql),
+        Some(_) => db.query_as_role(sql, role),
+    }
+    .unwrap_or_else(|e| panic!("{sql} as {role:?}: {e}"));
+    let stamp = res.columns.iter().position(|c| c == "last_refreshed_ns");
+    res.rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != stamp)
+                .map(|(_, v)| match v {
+                    JsonValue::String(s) => s.clone(),
+                    JsonValue::Int(n) => n.to_string(),
+                    other => panic!("{sql}: unexpected cell {other:?}"),
+                })
+                .collect();
+            cells.join("|")
+        })
+        .filter(|line| !line.contains("|NATIVE_"))
+        .collect()
+}
+
+#[test]
+fn listings_count_rows_in_memory_on_disk_after_reopen_and_in_a_transaction() {
+    let dir = std::env::temp_dir().join(format!("listing-{}", SpanId::new_random().to_hex()));
+    let open = || {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let db = open();
+    for sql in [
+        "CREATE TABLE b_notes (id INT PRIMARY KEY, body TEXT)",
+        "INSERT INTO b_notes (id, body) VALUES (1,'a'),(2,'b\"}],\"rows\":[{'),(3,'c')",
+        "CREATE TABLE A_empty (id INT)",
+        "CREATE TABLE m (id Int64, v Float64) ENGINE = MergeTree() ORDER BY id",
+        "CREATE MATERIALIZED VIEW snap AS SELECT id, body FROM b_notes",
+        "CREATE VIEW live AS SELECT id FROM b_notes",
+        "CREATE MATERIALIZED VIEW per_id ENGINE = AggregatingMergeTree() ORDER BY id AS SELECT id, countState() AS n FROM m GROUP BY id",
+        "INSERT INTO m VALUES (1,1.0),(1,2.0),(2,2.0),(3,3.0)",
+    ] {
+        run(&db, sql);
+    }
+    let shared = [
+        "m|MergeTree|2 cols, ORDER BY (id)",
+        "per_id|MATERIALIZED_VIEW|FROM m (AggregatingMergeTree)",
+        "live|MATERIALIZED_VIEW|/*__VIEW__*/SELECT id FROM b_notes",
+        "snap|MATERIALIZED_VIEW|SELECT id, body FROM b_notes",
+    ];
+    let tables = |user_tables: &[&'static str]| [&shared[..], user_tables].concat();
+    let committed = tables(&["a_empty|USER_TABLE|1 cols, 0 rows", "b_notes|USER_TABLE|2 cols, 3 rows"]);
+    let views = [
+        "live|0|SELECT id FROM b_notes",
+        "snap|3|SELECT id, body FROM b_notes",
+        "per_id|3|AggregatingMergeTree FROM m (1 aggs)",
+    ];
+    let system = "SELECT name, total_rows FROM system.tables \
+                  WHERE engine IN ('MaterializedView', 'View') ORDER BY name";
+    let check = |db: &TrajectDb, state: &str| {
+        assert_eq!(listing(db, "SHOW TABLES", None), committed, "{state}");
+        assert_eq!(listing(db, "SHOW VIEWS", None), views, "{state}");
+        assert_eq!(listing(db, system, None), ["live|0", "per_id|3", "snap|3"], "{state}");
+    };
+    check(&db, "in memory");
+
+    for sql in [
+        "BEGIN",
+        "INSERT INTO b_notes (id, body) VALUES (4,'d'),(5,'e')",
+        "DELETE FROM b_notes WHERE id = 1",
+        "UPDATE b_notes SET body = 'z' WHERE id = 2",
+        "ALTER TABLE b_notes ADD COLUMN extra TEXT",
+        "DROP TABLE a_empty",
+        "CREATE TABLE c_new (x INT, y INT)",
+        "INSERT INTO c_new (x, y) VALUES (1,2)",
+    ] {
+        run(&db, sql);
+    }
+    assert_eq!(
+        listing(&db, "SHOW TABLES", None),
+        tables(&["b_notes|USER_TABLE|3 cols, 4 rows", "c_new|USER_TABLE|2 cols, 1 rows"]),
+        "in the transaction"
+    );
+    run(&db, "ROLLBACK");
+    check(&db, "rolled back");
+
+    db.flush().unwrap();
+    check(&db, "flushed");
+    drop(db);
+    let db = open();
+    check(&db, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn listings_show_a_role_its_objects_and_a_tenant_its_groups() {
+    with_db(|db| {
+        for sql in [
+            "CREATE TABLE b_notes (id INT PRIMARY KEY, body TEXT)",
+            "INSERT INTO b_notes (id, body) VALUES (1,'a'),(2,'b'),(3,'c')",
+            "CREATE TABLE a_empty (id INT)",
+            "CREATE TABLE m (project_id String, id Int64) ENGINE = MergeTree() ORDER BY id",
+            "CREATE MATERIALIZED VIEW snap AS SELECT id, body FROM b_notes",
+            "CREATE MATERIALIZED VIEW hidden AS SELECT id FROM b_notes",
+            "CREATE MATERIALIZED VIEW per_project ENGINE = AggregatingMergeTree() ORDER BY project_id AS SELECT project_id, countState() AS n FROM m GROUP BY project_id",
+            "CREATE MATERIALIZED VIEW per_id ENGINE = AggregatingMergeTree() ORDER BY id AS SELECT id, countState() AS n FROM m GROUP BY id",
+            "INSERT INTO m VALUES ('p1',1),('p1',2),('p2',3)",
+            "CREATE ROLE viewer",
+            "GRANT SELECT ON snap TO viewer",
+            "GRANT SELECT ON b_notes TO viewer",
+            "GRANT SELECT ON per_project TO viewer",
+            "GRANT SELECT ON per_id TO viewer",
+            "CREATE ROLE scoped",
+            "CREATE POLICY only_p1 ON spans FOR scoped USING (project_id = 'p1')",
+            "GRANT SELECT ON snap TO scoped",
+            "GRANT SELECT ON per_project TO scoped",
+            "GRANT SELECT ON per_id TO scoped",
+        ] {
+            run(db, sql);
+        }
+        let granted = [
+            "per_id|MATERIALIZED_VIEW|FROM m (AggregatingMergeTree)",
+            "per_project|MATERIALIZED_VIEW|FROM m (AggregatingMergeTree)",
+            "snap|MATERIALIZED_VIEW|SELECT id, body FROM b_notes",
+        ];
+        assert_eq!(
+            listing(db, "SHOW TABLES", Some("viewer")),
+            [&granted[..], &["b_notes|USER_TABLE|2 cols, 3 rows"]].concat()
+        );
+        assert_eq!(listing(db, "SHOW TABLES", Some("scoped")), granted);
+        // (role, groups of `per_id`, groups of `per_project`): the tenant role sees only the
+        // groups that name its tenant.
+        for (role, per_id, per_project) in [("viewer", 3, 2), ("scoped", 0, 1)] {
+            assert_eq!(
+                listing(db, "SHOW VIEWS", Some(role)),
+                [
+                    "snap|3|SELECT id, body FROM b_notes".to_string(),
+                    format!("per_id|{per_id}|AggregatingMergeTree FROM m (1 aggs)"),
+                    format!("per_project|{per_project}|AggregatingMergeTree FROM m (1 aggs)"),
+                ],
+                "{role}"
+            );
+        }
+    });
+}

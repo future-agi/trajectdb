@@ -280,6 +280,20 @@ impl MaterializedView {
         Self::from_json(&json::parse(s)?)
     }
 
+    /// Decode a stored view without its rows: the view with `rows` left empty, and how many rows
+    /// it holds. [`Self::encode_bin`] writes `row_count` and every other key before `rows`; a
+    /// text in any other layout is decoded in full.
+    pub(crate) fn decode_without_rows(data: &[u8]) -> Result<(Self, usize)> {
+        if let Some((head, _)) = crate::storage::relations::split_before_rows(data)
+            && let Some(row_count) = head.get("row_count").and_then(|n| n.as_u64())
+        {
+            return Ok((Self::from_json(&head)?, row_count as usize));
+        }
+        let mut view = Self::decode_bin(data)?;
+        let row_count = std::mem::take(&mut view.rows).len();
+        Ok((view, row_count))
+    }
+
     /// Extract only `owner_role` from an encoded [`MaterializedView`] JSON object without
     /// deserializing its `rows` array. Canonical JSON emitted by [`Self::encode_bin`] stores
     /// top-level keys in lexicographical order, so `"owner_role"` always precedes `"rows"`; when
@@ -3254,6 +3268,50 @@ mod tests {
             MaterializedView::decode_owner_role_header(non_canonical).unwrap(),
             Some("late_owner".into())
         );
+    }
+
+    /// A view decoded without its rows keeps every other field and the stored row count, and
+    /// never looks at the rows unless the text is not in the layout `encode_bin` writes.
+    #[test]
+    fn view_decoded_without_rows_keeps_the_header_and_the_row_count() {
+        let view = MaterializedView {
+            name: "v".into(),
+            query_sql: r#"SELECT ',"rows":[1]' AS "rows""#.into(),
+            columns: vec!["rows".into(), r#"x,"rows":"#.into()],
+            rows: vec![vec![JsonValue::String(r#"],"rows":["#.into()), JsonValue::Int(1)]; 5],
+            created_ns: 100,
+            last_refreshed_ns: 200,
+            owner_role: Some("team".into()),
+        };
+        let mut data = view.encode_bin();
+        let check = |data: &[u8]| {
+            let (got, row_count) = MaterializedView::decode_without_rows(data).unwrap();
+            assert!(got.rows.is_empty());
+            assert_eq!(row_count, 5);
+            assert_eq!(
+                (got.name, got.query_sql, got.columns, got.owner_role),
+                (
+                    view.name.clone(),
+                    view.query_sql.clone(),
+                    view.columns.clone(),
+                    view.owner_role.clone()
+                )
+            );
+            assert_eq!((got.created_ns, got.last_refreshed_ns), (100, 200));
+        };
+        check(&data);
+        // Cut inside the rows: a full decode fails, the header does not need them.
+        data.truncate(data.len() - 10);
+        assert!(MaterializedView::decode_bin(&data).is_err());
+        check(&data);
+
+        for other in [
+            br#"{"rows":[[1],[2]],"name":"v","query_sql":"SELECT 1"}"#.as_slice(),
+            br#"{"name":"v","query_sql":"SELECT 1","rows":[[1],[2]]}"#.as_slice(),
+        ] {
+            let (got, row_count) = MaterializedView::decode_without_rows(other).unwrap();
+            assert_eq!((got.name.as_str(), got.rows.len(), row_count), ("v", 0, 2));
+        }
     }
 
     #[test]

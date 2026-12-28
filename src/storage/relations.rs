@@ -578,6 +578,80 @@ impl UserTable {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
         Self::from_json(&json::parse(s)?)
     }
+
+    /// Name, columns and row count of an encoded table, without building its rows.
+    /// [`Self::encode_bin`] writes the name and the columns before `rows`; a text in any other
+    /// layout is decoded in full.
+    pub(crate) fn decode_header(data: &[u8]) -> Result<UserTableHeader> {
+        if let Some((head, rows)) = split_before_rows(data)
+            && let Some(row_count) = count_row_objects(rows)
+        {
+            let table = Self::from_json(&head)?;
+            return Ok(UserTableHeader { name: table.name, columns: table.columns, row_count });
+        }
+        let table = Self::decode_bin(data)?;
+        Ok(UserTableHeader {
+            name: table.name,
+            columns: table.columns,
+            row_count: table.rows.len(),
+        })
+    }
+}
+
+/// Name, columns and row count of a relational table, for listings that do not read its rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UserTableHeader {
+    pub(crate) name: String,
+    pub(crate) columns: Vec<ColumnDef>,
+    pub(crate) row_count: usize,
+}
+
+/// Split the canonical JSON of a stored table or view in front of its `rows` key: the parsed
+/// keys before it, and the text of its value onwards. Canonical JSON sorts its keys, so
+/// everything a listing needs comes first and the rows are never parsed. A quote inside a JSON
+/// string is escaped, so the text looked for can only be a key, and the part before a nested
+/// key does not parse. `None` for any other layout.
+pub(crate) fn split_before_rows(data: &[u8]) -> Option<(JsonValue, &[u8])> {
+    const ROWS_KEY: &[u8] = b",\"rows\":";
+    let at = data.windows(ROWS_KEY.len()).position(|w| w == ROWS_KEY)?;
+    let head = std::str::from_utf8(&data[..at]).ok()?;
+    let head = json::parse(&format!("{head}}}")).ok()?;
+    Some((head, &data[at + ROWS_KEY.len()..]))
+}
+
+/// Number of objects in the JSON array at the start of `data`, without building them. `None`
+/// when `data` does not start with a complete array.
+fn count_row_objects(data: &[u8]) -> Option<usize> {
+    if data.first() != Some(&b'[') {
+        return None;
+    }
+    let (mut rows, mut depth, mut i) = (0usize, 0usize, 0usize);
+    loop {
+        match *data.get(i)? {
+            b'"' => {
+                i += 1;
+                loop {
+                    match *data.get(i)? {
+                        b'"' => break,
+                        b'\\' => i += 2,
+                        _ => i += 1,
+                    }
+                }
+            }
+            open @ (b'[' | b'{') => {
+                rows += usize::from(depth == 1 && open == b'{');
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rows);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 /// O(1) relational-table WAL delta operation stored under `WalRecordType::UserTableDelta`.
@@ -3181,6 +3255,30 @@ impl StagedTableOverlay {
             .map(|(tbl, _)| tbl)
     }
 
+    /// Header of the table [`Self::materialize_over_live`] returns, without cloning its rows.
+    pub(crate) fn effective_header(
+        &self,
+        committed: Option<&LiveUserTable>,
+    ) -> Option<UserTableHeader> {
+        let columns = self.effective_columns(committed.map(|c| c.table.columns.as_slice()))?;
+        let name = match &self.created_or_dropped {
+            Some(Some(tbl)) => tbl.name.clone(),
+            _ => committed?.table.name.clone(),
+        };
+        let kept = match committed {
+            Some(live) if !self.ignores_committed_rows() => {
+                let deleted = self
+                    .deleted_rows
+                    .iter()
+                    .filter(|key| Self::lookup_committed_row(committed, **key).is_some())
+                    .count();
+                live.table.rows.len().saturating_sub(deleted)
+            }
+            _ => 0,
+        };
+        Some(UserTableHeader { name, columns, row_count: kept + self.inserted_rows.len() })
+    }
+
     /// Materialize the effective table visible to the owning transaction (for `SELECT`, etc.).
     pub fn materialize_over(&self, committed: Option<&UserTable>) -> Option<UserTable> {
         let live = committed.map(|t| LiveUserTable::from_user_table(t.clone()));
@@ -4460,6 +4558,102 @@ mod tests {
             let decoded = UserTableWalRecord::decode_bin(&bytes).unwrap();
             assert_eq!(decoded, rec);
         }
+    }
+
+    /// The header of a stored table says what the decoded table says, whatever its rows hold.
+    #[test]
+    fn stored_table_header_matches_the_decoded_table() {
+        let col = |name: &str| ColumnDef {
+            name: name.into(),
+            col_type: "JSON".into(),
+            primary_key: name == "id",
+            not_null: false,
+        };
+        let mut table = UserTable::new("t,\"rows\":[{}]".into(), vec![col("id"), col("rows")]);
+        let check = |data: &[u8]| {
+            let full = UserTable::decode_bin(data).unwrap();
+            let header = UserTable::decode_header(data).unwrap();
+            assert_eq!(header.name, full.name);
+            assert_eq!(header.columns, full.columns);
+            assert_eq!(header.row_count, full.rows.len());
+            full.rows.len()
+        };
+        assert_eq!(check(&table.encode_bin()), 0);
+        for (id, value) in [
+            JsonValue::String("]}],\"rows\":[{\"a\":1},{".into()),
+            JsonValue::String("ends with a backslash \\".into()),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::new()), JsonValue::Null]),
+            JsonValue::Object(BTreeMap::from([(
+                "rows".into(),
+                JsonValue::Array(vec![JsonValue::Object(BTreeMap::new())]),
+            )])),
+            JsonValue::Null,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            table.rows.push(BTreeMap::from([
+                ("id".into(), JsonValue::Int(id as i64)),
+                ("rows".into(), value),
+            ]));
+        }
+        let data = table.encode_bin();
+        assert_eq!(check(&data), 5);
+        // The rows are counted, not decoded: a value no parser accepts does not matter.
+        let bad = String::from_utf8(data).unwrap().replacen("\"id\":4", "\"id\":?", 1);
+        assert!(UserTable::decode_bin(bad.as_bytes()).is_err());
+        assert_eq!(UserTable::decode_header(bad.as_bytes()).unwrap().row_count, 5);
+        // Other layouts are decoded in full.
+        assert_eq!(check(br#"{"rows":[{"a":1},{"a":2}],"name":"x","columns":[]}"#), 2);
+        assert_eq!(check(br#"{"name":"x"}"#), 0);
+        assert!(UserTable::decode_header(b"{\"name\":\"x\",\"rows\":[{").is_err());
+    }
+
+    /// The header of a table changed in a transaction says what the materialized table says.
+    #[test]
+    fn overlay_header_matches_the_materialized_table() {
+        let col = |name: &str| ColumnDef {
+            name: name.into(),
+            col_type: "INT".into(),
+            primary_key: false,
+            not_null: false,
+        };
+        let row = |v: i64| -> BTreeMap<String, JsonValue> {
+            BTreeMap::from([("a".into(), JsonValue::Int(v))])
+        };
+        let mut table = UserTable::new("t".into(), vec![col("a")]);
+        table.rows = (0..4).map(row).collect();
+        let live = LiveUserTable::from_user_table(table);
+        let check = |ov: &StagedTableOverlay, committed: Option<&LiveUserTable>| {
+            let full = ov.materialize_over_live(committed).map(|t| UserTableHeader {
+                name: t.name,
+                columns: t.columns,
+                row_count: t.rows.len(),
+            });
+            assert_eq!(ov.effective_header(committed), full);
+            full.map(|h| h.row_count)
+        };
+        let mut ov = StagedTableOverlay::new_for_existing();
+        assert_eq!(check(&ov, None), None);
+        assert_eq!(check(&ov, Some(&live)), Some(4));
+        ov.inserted_rows.insert(0, Arc::new(row(9)));
+        ov.added_columns.push(col("b"));
+        let key = |idx: usize| TxRowKey::Committed(live.row_uid_at(idx).unwrap());
+        ov.updated_rows.insert(key(0), Arc::new(row(8)));
+        ov.deleted_rows.insert(key(1));
+        ov.deleted_rows.insert(key(3));
+        // A row another session deleted after this transaction did.
+        ov.deleted_rows.insert(TxRowKey::Committed(u64::MAX));
+        assert_eq!(check(&ov, Some(&live)), Some(3));
+        ov.truncated = true;
+        assert_eq!(check(&ov, Some(&live)), Some(1));
+
+        let mut created = UserTable::new("n".into(), vec![col("a")]);
+        created.rows = vec![row(1), row(2)];
+        let created = StagedTableOverlay::new_created(created);
+        assert_eq!(check(&created, None), Some(2));
+        assert_eq!(check(&created, Some(&live)), Some(2));
+        assert_eq!(check(&StagedTableOverlay::new_dropped(), Some(&live)), None);
     }
 
     #[test]

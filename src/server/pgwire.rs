@@ -11967,8 +11967,8 @@ fn try_handle_pg_catalog_query(
                 }
             }
         }
-        if let Ok(mvs) = db.list_materialized_views() {
-            for mv in mvs {
+        if let Ok(mvs) = db.list_materialized_view_headers() {
+            for (mv, _) in mvs {
                 if catalog_access.can_see_legacy_mv(&mv)
                     && seen.insert(mv.name.to_ascii_lowercase())
                 {

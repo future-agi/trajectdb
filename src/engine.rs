@@ -169,7 +169,7 @@ use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
     ColumnDef, ColumnStat, LiveUserTable, PkKey, SecondaryIndexDef, StagedBuiltinWrite,
     StagedTableOverlay, TransactionState, TxDeleteEntry, TxDelta, TxInsertEntry, TxRowKey,
-    TxUpdateEntry, UserTable, UserTableDeltaOp, UserTableWalRecord,
+    TxUpdateEntry, UserTable, UserTableDeltaOp, UserTableHeader, UserTableWalRecord,
 };
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable_until, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
@@ -27664,6 +27664,16 @@ impl TrajectDb {
         db.eval_lsm.all_materialized_views()
     }
 
+    /// The views of [`Self::list_materialized_views`] with `rows` left empty, each with the
+    /// number of rows it holds, for callers that do not read the rows.
+    pub(crate) fn list_materialized_view_headers(&self) -> Result<Vec<(MaterializedView, usize)>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.all_materialized_view_headers()
+    }
+
     /// Hot consistent snapshot backup with BLAKE3 per-file manifest across ALL stores
     /// (spans/WAL/segments/indexes/Merkle/eval_lsm/KMS, `.ctseg` custom tables, incremental MVs,
     /// dictionaries, migrations, databases, and built-in schema extensions).
@@ -31193,9 +31203,9 @@ impl TrajectDb {
             return Vec::new();
         };
         db.eval_lsm
-            .all_user_tables()
+            .all_user_table_headers()
             .unwrap_or_default()
-            .into_iter()
+            .into_values()
             .map(|t| {
                 let mut pks = Vec::new();
                 let mut cols = Vec::with_capacity(t.columns.len());
@@ -34675,6 +34685,36 @@ impl TrajectDb {
 
     pub fn list_user_tables(&self) -> Result<Vec<UserTable>> {
         self.list_user_tables_in(DEFAULT_TX_SESSION)
+    }
+
+    /// Headers of the tables [`Self::list_user_tables`] returns, in the same order, without
+    /// cloning any row.
+    pub(crate) fn list_user_table_headers(&self) -> Result<Vec<UserTableHeader>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut map = db.eval_lsm.all_user_table_headers()?;
+        if let Some(tx) = db.active_txs.get(DEFAULT_TX_SESSION) {
+            for (k, ov) in tx.overlays.iter() {
+                let stored;
+                let live = if let Some(live) = db.eval_lsm.get_cached_live_user_table(k) {
+                    Some(live)
+                } else {
+                    stored = db.eval_lsm.get_user_table(k)?.map(LiveUserTable::from_user_table);
+                    stored.as_ref()
+                };
+                match ov.effective_header(live) {
+                    Some(header) => {
+                        map.insert(k.clone(), header);
+                    }
+                    None => {
+                        map.remove(k);
+                    }
+                }
+            }
+        }
+        Ok(map.into_values().collect())
     }
 
     pub fn list_user_tables_in(&self, session_id: &str) -> Result<Vec<UserTable>> {
@@ -44850,7 +44890,7 @@ impl TrajectDb {
             let voice_sessions_cnt = db.eval_lsm.all_voice_sessions()?.len();
             let voice_turns_cnt = db.eval_lsm.all_voice_turns()?.len();
             let media_tracks_cnt = media_tracks.len();
-            let mat_views_cnt = db.eval_lsm.all_materialized_views()?.len();
+            let mat_views_cnt = db.eval_lsm.all_materialized_view_headers()?.len();
 
             let mut unique_traces = HashSet::new();
             let mut unique_users = HashSet::new();

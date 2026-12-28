@@ -15527,7 +15527,7 @@ fn execute_statement_inner_body(
             let role_scope = active_role.and_then(|r| db.role_table_scope(r).ok().flatten());
             let caller_low = active_role.map(|r| r.to_ascii_lowercase());
             let is_priv = role_scope.as_ref().map(|(adm, _)| *adm).unwrap_or(true);
-            let mvs = db.list_materialized_views()?;
+            let mvs = db.list_materialized_view_headers()?;
             let idxs = db.list_indexes()?;
             let rows = idxs
                 .into_iter()
@@ -15540,7 +15540,9 @@ fn execute_statement_inner_body(
                         if !allowed.contains("*") && !allowed.contains(&low) {
                             return false;
                         }
-                        if let Some(mv) = mvs.iter().find(|m| m.name.eq_ignore_ascii_case(&low)) {
+                        if let Some((mv, _)) =
+                            mvs.iter().find(|(m, _)| m.name.eq_ignore_ascii_case(&low))
+                        {
                             return mv.owner_role == caller_low || allowed.contains(&low);
                         }
                     }
@@ -16476,7 +16478,7 @@ fn execute_statement_inner_body(
                     }
                 }
             }
-            for mv in db.list_materialized_views()? {
+            for (mv, _) in db.list_materialized_view_headers()? {
                 let low = mv.name.to_ascii_lowercase();
                 let explicit_grant = role_scope
                     .as_ref()
@@ -16491,13 +16493,13 @@ fn execute_statement_inner_body(
                     ]);
                 }
             }
-            for ut in db.list_user_tables()? {
+            for ut in db.list_user_table_headers()? {
                 let low = ut.name.to_ascii_lowercase();
                 if (is_priv || table_visible(&low)) && seen_names.insert(low) {
                     rows.push(vec![
                         JsonValue::String(ut.name),
                         JsonValue::String("USER_TABLE".into()),
-                        JsonValue::String(format!("{} cols, {} rows", ut.columns.len(), ut.rows.len())),
+                        JsonValue::String(format!("{} cols, {} rows", ut.columns.len(), ut.row_count)),
                     ]);
                 }
             }
@@ -16516,17 +16518,17 @@ fn execute_statement_inner_body(
             let role_scope = active_role.and_then(|r| db.role_table_scope(r).ok().flatten());
             let caller_low = active_role.map(|r| r.to_ascii_lowercase());
             let is_priv = role_scope.as_ref().map(|(adm, _)| *adm).unwrap_or(true);
-            let views = db.list_materialized_views()?;
+            let views = db.list_materialized_view_headers()?;
             let mut rows: Vec<Vec<JsonValue>> = views
                 .iter()
-                .filter(|mv| {
+                .filter(|(mv, _)| {
                     let low = mv.name.to_ascii_lowercase();
                     let explicit_grant = role_scope
                         .as_ref()
                         .is_some_and(|(_, allowed)| allowed.contains(&low));
                     is_priv || mv.owner_role == caller_low || explicit_grant
                 })
-                .map(|mv| {
+                .map(|(mv, row_count)| {
                     let display_sql = strip_view_dialect_prefix(
                         mv.query_sql
                             .strip_prefix(LIVE_VIEW_PREFIX)
@@ -16536,7 +16538,7 @@ fn execute_statement_inner_body(
                     .to_string();
                     vec![
                         JsonValue::String(mv.name.clone()),
-                        JsonValue::Int(mv.rows.len() as i64),
+                        JsonValue::Int(*row_count as i64),
                         JsonValue::Int(mv.last_refreshed_ns as i64),
                         JsonValue::String(display_sql),
                     ]
@@ -16558,12 +16560,11 @@ fn execute_statement_inner_body(
                 if is_priv || owner_ok || (mv.owner_role.is_none() && mv.tenant_scope.is_none() && explicit_grant) {
                     let row_cnt = db
                         .mv_catalog()
-                        .query_mv_rows_scoped(
+                        .count_mv_rows_scoped(
                             &mv.name,
                             caller.tenant_scope.as_deref(),
                             caller.is_admin,
                         )
-                        .map(|r| r.len())
                         .unwrap_or(0);
                     let mut desc = format!(
                         "AggregatingMergeTree FROM {} ({} aggs)",
@@ -146629,7 +146630,7 @@ fn build_show_create_ddl(
                 ));
             }
             let caller_low = caller.role_name.as_deref().map(|r| r.to_ascii_lowercase());
-            for legacy in db.list_materialized_views()? {
+            for (legacy, _) in db.list_materialized_view_headers()? {
                 if legacy.name.eq_ignore_ascii_case(name) {
                     if !caller.is_admin && legacy.owner_role != caller_low {
                         return Err(DbError::PermissionDenied(format!(
@@ -146867,12 +146868,11 @@ fn materialize_system_table(
                         .unwrap_or_default();
                     let row_cnt = db
                         .mv_catalog()
-                        .query_mv_rows_scoped(
+                        .count_mv_rows_scoped(
                             &mv.name,
                             caller.tenant_scope.as_deref(),
                             caller.is_admin,
                         )
-                        .map(|v| v.len())
                         .unwrap_or(0);
                     let mut r = BTreeMap::new();
                     r.insert("database".into(), JsonValue::String("default".into()));
@@ -146895,7 +146895,7 @@ fn materialize_system_table(
                 }
             }
             let caller_low = caller.role_name.as_deref().map(|r| r.to_ascii_lowercase());
-            for legacy in db.list_materialized_views()? {
+            for (legacy, row_count) in db.list_materialized_view_headers()? {
                 if !caller.is_admin && legacy.owner_role != caller_low {
                     continue;
                 }
@@ -146910,7 +146910,7 @@ fn materialize_system_table(
                         "engine".into(),
                         JsonValue::String(if is_live_view { "View" } else { "MaterializedView" }.into()),
                     );
-                    r.insert("total_rows".into(), JsonValue::Int(legacy.rows.len() as i64));
+                    r.insert("total_rows".into(), JsonValue::Int(row_count as i64));
                     r.insert("total_bytes".into(), JsonValue::Int(0));
                     r.insert("sorting_key".into(), JsonValue::String(String::new()));
                     r.insert("partition_key".into(), JsonValue::String(String::new()));
@@ -154080,6 +154080,38 @@ mod tests {
                 );
             }
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SHOW TABLES` and the PostgreSQL catalog take a relational table's header from memory. They
+    /// do not read its stored image, which holds every row.
+    #[test]
+    fn listings_do_not_read_the_stored_rows_of_a_relational_table() {
+        use crate::storage::eval_lsm::eval_lsm_sst_block_read_count;
+        let dir = test_temp_dir("listing_reads");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)").unwrap();
+        let body = "x".repeat(4_000);
+        let values: Vec<String> = (0..100).map(|i| format!("({i}, '{body}')")).collect();
+        db.query(&format!("INSERT INTO notes (id, body) VALUES {}", values.join(","))).unwrap();
+        db.flush().unwrap();
+
+        let start = eval_lsm_sst_block_read_count();
+        let listed = db.query("SHOW TABLES").unwrap().rows;
+        let schemas = db.list_user_table_schemas_with_pks();
+        assert_eq!(eval_lsm_sst_block_read_count(), start, "a listing read stored rows");
+        assert_eq!(
+            listed.last().unwrap(),
+            &["notes", "USER_TABLE", "2 cols, 100 rows"].map(|s| JsonValue::String(s.into()))
+        );
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].2, vec!["id".to_string()]);
+        // The image is on disk: the listing that returns rows does read it.
+        assert_eq!(db.list_user_tables().unwrap()[0].rows.len(), 100);
+        assert!(eval_lsm_sst_block_read_count() > start);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
