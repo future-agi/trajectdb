@@ -11617,6 +11617,103 @@ fn is_idempotent_ddl_replay_applied_stmt(
     }
 }
 
+/// The columns, indexes and projections that the actions of an `ALTER TABLE` on a custom table
+/// find when they run one after another, as at apply.
+struct AlterTargets<'a> {
+    table: &'a str,
+    columns: Vec<&'a str>,
+    indexes: Vec<&'a str>,
+    projections: Vec<&'a str>,
+}
+
+impl<'a> AlterTargets<'a> {
+    fn new(schema: &'a crate::storage::custom_tables::CustomTableSchema) -> Self {
+        Self {
+            table: &schema.name,
+            columns: schema.columns.iter().map(|c| c.name.as_str()).collect(),
+            indexes: schema.indexes.iter().map(|i| i.name.as_str()).collect(),
+            projections: schema.projections.iter().map(|p| p.name.as_str()).collect(),
+        }
+    }
+
+    /// Follow `action`. `Err` is the executor's refusal of a name that is missing at this point.
+    /// `Ok(false)` means that the action fails for another reason, so no later action runs.
+    fn follow(&mut self, action: &'a crate::query::ast::AlterTableAction) -> Result<bool> {
+        use crate::query::ast::AlterTableAction as Act;
+        let (kind, place, names, if_exists, name) = match action {
+            Act::AddColumn { if_not_exists, column, .. } => {
+                return Ok(Self::add(&mut self.columns, &column.name, *if_not_exists));
+            }
+            Act::AddIndex { if_not_exists, index } => {
+                return Ok(Self::add(&mut self.indexes, &index.name, *if_not_exists));
+            }
+            Act::AddProjection { if_not_exists, projection } => {
+                return Ok(Self::add(&mut self.projections, &projection.name, *if_not_exists));
+            }
+            Act::DropColumn { if_exists, name }
+            | Act::ClearColumn { if_exists, name }
+            | Act::ModifyColumn { if_exists, name, .. }
+            | Act::RenameColumn { if_exists, old_name: name, .. } => {
+                ("column", "in", &mut self.columns, *if_exists, name.as_str())
+            }
+            Act::DropIndex { if_exists, name }
+            | Act::MaterializeIndex { if_exists, name, .. }
+            | Act::ClearIndex { if_exists, name, .. } => {
+                ("index", "on", &mut self.indexes, *if_exists, name.as_str())
+            }
+            Act::DropProjection { if_exists, name }
+            | Act::MaterializeProjection { if_exists, name, .. }
+            | Act::ClearProjection { if_exists, name, .. } => {
+                ("projection", "on", &mut self.projections, *if_exists, name.as_str())
+            }
+            _ => return Ok(true),
+        };
+        let Some(pos) = names.iter().position(|n| *n == name) else {
+            if if_exists {
+                return Ok(true);
+            }
+            return Err(DbError::NotFound(format!(
+                "{kind} '{name}' not found {place} table '{}'",
+                self.table
+            )));
+        };
+        match action {
+            Act::DropColumn { .. } | Act::DropIndex { .. } | Act::DropProjection { .. } => {
+                names.remove(pos);
+            }
+            Act::RenameColumn { new_name, .. } if new_name != name => {
+                if names.contains(&new_name.as_str()) {
+                    return Ok(false);
+                }
+                names[pos] = new_name;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn add(names: &mut Vec<&'a str>, name: &'a str, if_not_exists: bool) -> bool {
+        let exists = names.contains(&name);
+        if !exists {
+            names.push(name);
+        }
+        !exists || if_not_exists
+    }
+
+    /// Whether an `ExecuteDdl` entry with `actions` records the refusal of a name that is missing
+    /// now as the repeat of an applied statement ([`is_idempotent_ddl_replay_applied_stmt`]).
+    fn missing_name_is_repeat(&self, actions: &[crate::query::ast::AlterTableAction]) -> bool {
+        use crate::query::ast::AlterTableAction as Act;
+        let has = |name: &str| self.columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+        actions.iter().all(|action| match action {
+            Act::DropColumn { name, .. } => !has(name),
+            Act::RenameColumn { old_name, new_name, .. } => !has(old_name) && has(new_name),
+            Act::DropIndex { .. } | Act::DropProjection { .. } | Act::RemoveTtl => true,
+            _ => false,
+        })
+    }
+}
+
 enum PeerGroupRpc {
     PreVote(RequestVoteReq, u64),
     Vote(RequestVoteReq),
@@ -20711,38 +20808,9 @@ impl ShardRaftGroup {
                 if let Some(schema) = sql_schema(table)? {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
                     schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
-                    // Columns that an earlier action of this statement brings in.
-                    let mut added: Vec<&str> = Vec::new();
+                    let mut targets = AlterTargets::new(&schema);
                     for act in actions {
                         match act {
-                            AlterTableAction::DropColumn {
-                                if_exists: false,
-                                name,
-                            }
-                            | AlterTableAction::ClearColumn {
-                                if_exists: false,
-                                name,
-                            }
-                            | AlterTableAction::ModifyColumn {
-                                if_exists: false,
-                                name,
-                                ..
-                            }
-                            | AlterTableAction::RenameColumn {
-                                if_exists: false,
-                                old_name: name,
-                                ..
-                            } if !schema
-                                .columns
-                                .iter()
-                                .map(|c| c.name.as_str())
-                                .chain(added.iter().copied())
-                                .any(|c| c.eq_ignore_ascii_case(name)) =>
-                            {
-                                return Err(DbError::NotFound(format!(
-                                    "column '{name}' does not exist in table '{table}'"
-                                )));
-                            }
                             AlterTableAction::RenameColumn {
                                 old_name, new_name, ..
                             } if old_name != new_name
@@ -20769,10 +20837,28 @@ impl ShardRaftGroup {
                             }
                             _ => {}
                         }
-                        match act {
-                            AlterTableAction::AddColumn { column, .. } => added.push(&column.name),
-                            AlterTableAction::RenameColumn { new_name, .. } => added.push(new_name),
-                            _ => {}
+                        match targets.follow(act) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                // Apply takes some of these refusals as the repeat of an applied
+                                // statement and reports success. Leave them to apply, but not a
+                                // column that the table never had.
+                                let unknown_column = matches!(
+                                    act,
+                                    AlterTableAction::DropColumn { name, .. }
+                                    | AlterTableAction::RenameColumn { old_name: name, .. }
+                                        if !schema.columns.iter().any(|c| c.name == *name)
+                                );
+                                if request.is_none()
+                                    && std::ptr::eq(target, stmt)
+                                    && !unknown_column
+                                    && targets.missing_name_is_repeat(actions)
+                                {
+                                    break;
+                                }
+                                return Err(err);
+                            }
                         }
                     }
                 } else if has_legacy_user_table(table)? {
@@ -96268,6 +96354,24 @@ mod tests {
             ),
             ("p_drop_rows", "DROP VIEW owned_rows", "only the owner or an admin may drop"),
         ];
+        // Columns, indexes and projections that are missing when the action that names them runs.
+        let misses = [
+            ("m_drop", "ALTER TABLE MixedItems DROP COLUMN N"),
+            ("m_modify", "ALTER TABLE MixedItems MODIFY COLUMN N String"),
+            ("m_clear", "ALTER TABLE MixedItems CLEAR COLUMN N"),
+            ("m_rename", "ALTER TABLE MixedItems RENAME COLUMN N TO m"),
+            ("m_added", "ALTER TABLE MixedItems ADD COLUMN extra Int64, DROP COLUMN EXTRA"),
+            (
+                "m_twice",
+                "ALTER TABLE MixedItems ADD COLUMN twice Int64, DROP COLUMN twice, DROP COLUMN twice",
+            ),
+            ("m_build_index", "ALTER TABLE MixedItems MATERIALIZE INDEX absent"),
+            ("m_clear_index", "ALTER TABLE MixedItems CLEAR INDEX absent"),
+            ("m_build_projection", "ALTER TABLE MixedItems MATERIALIZE PROJECTION absent"),
+            ("m_clear_projection", "ALTER TABLE MixedItems CLEAR PROJECTION absent"),
+            ("m_drop_index", "ALTER TABLE MixedItems DROP INDEX absent"),
+            ("m_drop_projection", "ALTER TABLE MixedItems DROP PROJECTION absent"),
+        ];
         let gzip = |raw: &[u8]| {
             use std::io::Write;
             let mut enc =
@@ -96368,6 +96472,9 @@ mod tests {
                         Some(role),
                     )
                     .unwrap();
+                }
+                for (name, sql) in misses {
+                    db.prepare_statement_as_role(name, sql, None).unwrap();
                 }
             }
 
@@ -96487,6 +96594,23 @@ mod tests {
                     assert_eq!(err.to_string(), expected, "{sql} at level {level}");
                 }
             }
+            for (name, sql) in misses {
+                let expected = plain.query(sql).unwrap_err().to_string();
+                let prepared = format!("EXECUTE {name}");
+                let mut forms =
+                    vec![sql_http(token, sql), sql_http(token, &prepared), ddl(&prepared, None)];
+                // An `ExecuteDdl` entry takes these drops as the repeat of an applied statement.
+                if matches!(name, "m_drop_index" | "m_drop_projection") {
+                    commits(ddl(sql, None), sql);
+                } else {
+                    forms.push(ddl(sql, None));
+                }
+                for cmd in forms {
+                    let err = refused(cmd, sql);
+                    assert!(matches!(err, DbError::NotFound(_)), "{sql} at level {level}: {err:?}");
+                    assert_eq!(err.to_string(), expected, "{sql} at level {level}");
+                }
+            }
 
             commits(insert("table_owner_key", "", &json_body, None), "owner insert");
             let gzip_body = gzip(&text("owned_items", "JSONEachRow", br#"{"id":8,"n":8}"#));
@@ -96498,6 +96622,26 @@ mod tests {
             for db in &dbs {
                 assert_eq!(count(db, "owned_items"), Some(3), "level {level}");
                 assert_eq!(count(db, "shared_items"), Some(2), "level {level}");
+            }
+            let twice = "ALTER TABLE shared_items DROP COLUMN n, DROP COLUMN n";
+            let err = refused(sql_http(token, twice), twice);
+            assert!(matches!(err, DbError::NotFound(_)), "level {level}: {err:?}");
+            for cmd in [
+                sql_http(
+                    token,
+                    "ALTER TABLE shared_items DROP COLUMN IF EXISTS N, ADD INDEX i n TYPE minmax GRANULARITY 1, DROP INDEX i, DROP PROJECTION IF EXISTS absent",
+                ),
+                sql_http(
+                    token,
+                    "ALTER TABLE shared_items RENAME COLUMN n TO m, MODIFY COLUMN m String, RENAME COLUMN m TO n",
+                ),
+                ddl(twice, None),
+            ] {
+                commits(cmd, "ALTER of shared_items");
+            }
+            for db in &dbs {
+                let schema = db.custom_tables().describe_table("shared_items").unwrap();
+                assert_eq!(schema.columns.len(), 1, "level {level}");
             }
             for (sql, role) in [
                 ("INSERT INTO MixedItems (id, n) VALUES (1, 1)", None),
