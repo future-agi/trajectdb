@@ -526,3 +526,39 @@ fn sql_pattern_like_limits_cover_constants_and_running_queries() {
         assert!(matches!(res, Err(DbError::QueryCancelled(_))), "{res:?}");
     });
 }
+
+#[test]
+fn sql_pattern_fuzzy_unicode_row_and_column_parity_and_deadline() {
+    use trajectdb::error::DbError;
+
+    let dir = DirGuard(temp_dir("fuzzy_limits"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.max_query_ms = Some(500);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.ingest_span(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "café 東京".into(),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_001_000_000,
+        ..Span::default()
+    }).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        for needle in ["'CAFÉ 京東', 1", "'café 東京', 0"] {
+            for col in ["name, ", ""] {
+                let sql = format!("SELECT name FROM spans WHERE FUZZY_SEARCH({col}{needle})");
+                assert_eq!(query_strings(&db, &sql), vec!["café 東京"]);
+            }
+        }
+    }
+    let query = format!(
+        "SELECT FUZZY_SEARCH('{}', '{}', 1)",
+        "zzz ".repeat(50_000) + "abc", "abc ".repeat(15_000),
+    );
+    assert!(matches!(db.query(&query), Err(DbError::Timeout(_))));
+}

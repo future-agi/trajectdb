@@ -71394,6 +71394,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if args.is_empty() {
                     return JsonValue::Bool(false);
                 }
+                let guard = regex_abort_scope(ctx);
+                let mark = eval_thread_charged();
                 let (hay_opt, needle, max_dist_opt) = match args.len() {
                     1 => (None, format_cell(&eval_expr(&args[0], row, ctx)), None),
                     2 => {
@@ -71426,11 +71428,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         )
                     }
                 };
-                let matched = match hay_opt {
-                    Some(hay) => text_matches_fuzzy(&hay, &needle, max_dist_opt),
-                    None => row_matches_fuzzy(row, &needle, max_dist_opt, ctx),
-                };
-                JsonValue::Bool(matched)
+                let matched = fuzzy_search(row, hay_opt.as_deref(), &needle, max_dist_opt, ctx);
+                let _release = EvalMemReleaseGuard::new(ctx, eval_thread_charged().saturating_sub(mark));
+                if regex_abort_tripped(ctx, &guard) || !ctx.check_limits() {
+                    return JsonValue::Null;
+                }
+                matched.map_or(JsonValue::Null, JsonValue::Bool)
             }
             "CONCAT" => {
                 let mut s = String::new();
@@ -81011,24 +81014,6 @@ fn phrase_tokenize(text: &str) -> Vec<String> {
     toks
 }
 
-fn collect_json_phrase_tokens(v: &JsonValue, out: &mut Vec<String>) {
-    match v {
-        JsonValue::String(s) => out.extend(phrase_tokenize(s)),
-        JsonValue::Array(arr) => {
-            for x in arr {
-                collect_json_phrase_tokens(x, out);
-            }
-        }
-        JsonValue::Object(map) => {
-            for (k, val) in map {
-                out.extend(phrase_tokenize(k));
-                collect_json_phrase_tokens(val, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn tokens_contain_phrase(doc_toks: &[String], phrase_toks: &[String]) -> bool {
     if phrase_toks.is_empty() || doc_toks.len() < phrase_toks.len() {
         return false;
@@ -81909,94 +81894,168 @@ fn span_bm25_corpus_stats(
     stats_map
 }
 
-/// Bounded Optimal String Alignment (Damerau-Levenshtein) edit distance supporting
-/// insertions, deletions, substitutions, and adjacent transpositions (`<= max_dist`) using
-/// only O(n) 3-row rolling buffers (zero 2D matrix allocation!).
-fn damerau_levenshtein_within(a: &str, b: &str, max_dist: usize) -> bool {
-    if a == b {
-        return true;
+const MAX_FUZZY_TOKEN_CHARS: usize = 256 * 1024;
+
+fn fuzzy_check(ctx: &EvalContext) -> Option<()> {
+    (!crate::query::regex::abort_tick(1024) && ctx.check_limits()).then_some(())
+}
+
+/// Grow the token index and scalar buffers under the caller's evaluation charge.
+fn fuzzy_push<T>(vec: &mut Vec<T>, item: T, ctx: &EvalContext) -> Option<()> {
+    if vec.len() == vec.capacity() {
+        let extra = vec.capacity().max(4);
+        if !ctx.reserve_eval_memory(extra.saturating_mul(std::mem::size_of::<T>())) {
+            return None;
+        }
+        vec.reserve_exact(extra);
     }
-    if max_dist == 0 {
-        return false;
-    }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let m = ac.len();
-    let n = bc.len();
-    if m.abs_diff(n) > max_dist {
-        return false;
-    }
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-    for i in 1..=m {
-        curr[0] = i;
-        let mut row_min = i;
-        for j in 1..=n {
-            let cost = usize::from(ac[i - 1] != bc[j - 1]);
-            let mut val = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
-            if i > 1
-                && j > 1
-                && ac[i - 1] == bc[j - 2]
-                && ac[i - 2] == bc[j - 1]
-            {
-                val = val.min(prev2[j - 2] + 1);
+    vec.push(item);
+    Some(())
+}
+
+/// Same Unicode word boundaries and scalar folding as phrase_tokenize, with bounded
+/// token storage. Decode each token once, independent of the number of comparisons.
+fn fuzzy_tokenize(text: &str, out: &mut Vec<Vec<char>>, ctx: &EvalContext) -> Option<()> {
+    let mut word = Vec::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i.is_multiple_of(1024) {
+            fuzzy_check(ctx)?;
+        }
+        if ch.is_alphanumeric() {
+            for folded in ch.to_lowercase() {
+                if word.len() == MAX_FUZZY_TOKEN_CHARS
+                    && !crate::cluster::apply_level::skip_eval_budget_active()
+                {
+                    ctx.record_eval_error(DbError::ResourceExhausted(format!(
+                        "FUZZY_SEARCH token exceeds {MAX_FUZZY_TOKEN_CHARS} characters"
+                    )));
+                    return None;
+                }
+                fuzzy_push(&mut word, folded, ctx)?;
             }
-            curr[j] = val;
-            if val < row_min {
-                row_min = val;
+        } else if !word.is_empty() {
+            fuzzy_push(out, std::mem::take(&mut word), ctx)?;
+        }
+    }
+    if !word.is_empty() {
+        fuzzy_push(out, word, ctx)?;
+    }
+    Some(())
+}
+
+fn collect_fuzzy_tokens(value: &JsonValue, out: &mut Vec<Vec<char>>, ctx: &EvalContext) -> Option<()> {
+    match value {
+        JsonValue::String(s) => fuzzy_tokenize(s, out, ctx)?,
+        JsonValue::Array(values) => {
+            for (i, v) in values.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    fuzzy_check(ctx)?;
+                }
+                collect_fuzzy_tokens(v, out, ctx)?;
             }
         }
-        if row_min > max_dist {
-            return false;
+        JsonValue::Object(map) => {
+            for (key, v) in map {
+                fuzzy_tokenize(key, out, ctx)?;
+                collect_fuzzy_tokens(v, out, ctx)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Optimal String Alignment with a diagonal band. SQL clamps d to 0..=3, so three
+/// rows of seven cells plus two sentinels suffice regardless of the token lengths.
+/// Cell k = j + d + 1 - i holds the distance for prefixes of length i and j.
+fn fuzzy_within(a: &[char], b: &[char], d: usize, ctx: &EvalContext) -> Option<bool> {
+    debug_assert!(d <= 3);
+    if a.len().abs_diff(b.len()) > d {
+        return Some(false);
+    }
+    if a == b {
+        return Some(true);
+    }
+    if d == 0 {
+        return Some(false);
+    }
+    let inf = d + 1;
+    let mut prev2 = [inf; 9];
+    let mut prev = [inf; 9];
+    let mut curr = [inf; 9];
+    for j in 0..=d.min(b.len()) {
+        prev[j + d + 1] = j;
+    }
+    for i in 1..=a.len() {
+        if i.is_multiple_of(256) {
+            fuzzy_check(ctx)?;
+        }
+        curr.fill(inf);
+        let mut best = i;
+        if i <= d {
+            curr[d + 1 - i] = i;
+        }
+        for j in i.saturating_sub(d).max(1)..=(i + d).min(b.len()) {
+            let k = j + d + 1 - i;
+            let mut dist = (prev[k + 1] + 1)
+                .min(curr[k - 1] + 1)
+                .min(prev[k] + usize::from(a[i - 1] != b[j - 1]));
+            if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                dist = dist.min(prev2[k] + 1);
+            }
+            curr[k] = dist;
+            best = best.min(dist);
+        }
+        if best > d {
+            return Some(false);
         }
         std::mem::swap(&mut prev2, &mut prev);
         std::mem::swap(&mut prev, &mut curr);
     }
-    prev[n] <= max_dist
+    Some(prev[b.len() + d + 1 - a.len()] <= d)
 }
 
-fn fuzzy_tokens_match(doc_toks: &[String], query_toks: &[String], max_dist_opt: Option<usize>) -> bool {
-    if query_toks.is_empty() {
-        return false;
-    }
-    query_toks.iter().all(|qt| {
-        let max_d = max_dist_opt.unwrap_or(if qt.chars().count() <= 5 { 1 } else { 2 });
-        doc_toks
-            .iter()
-            .any(|dt| damerau_levenshtein_within(dt, qt, max_d))
-    })
-}
-
-fn text_matches_fuzzy(text: &str, needle: &str, max_dist_opt: Option<usize>) -> bool {
-    let q_toks = phrase_tokenize(needle);
-    if q_toks.is_empty() {
-        return false;
-    }
-    let d_toks = phrase_tokenize(text);
-    fuzzy_tokens_match(&d_toks, &q_toks, max_dist_opt)
-}
-
-fn row_matches_fuzzy(
+fn fuzzy_search(
     row: &RowMap,
+    text: Option<&str>,
     needle: &str,
-    max_dist_opt: Option<usize>,
+    distance: Option<usize>,
     ctx: &EvalContext,
-) -> bool {
-    let q_toks = phrase_tokenize(needle);
-    if q_toks.is_empty() {
-        return false;
+) -> Option<bool> {
+    fuzzy_check(ctx)?;
+    let mut query = Vec::new();
+    fuzzy_tokenize(needle, &mut query, ctx)?;
+    if query.is_empty() {
+        return Some(false);
     }
-    let mut doc_toks = Vec::with_capacity(64);
-    for (k, v) in row {
-        if k != SPAN_ROW_SEARCH_INPUT_TEXT
-            && !is_span_row_raw_attr_map_key(k)
-            && !is_span_delete_search_skip_key(ctx, row, k)
-        {
-            collect_json_phrase_tokens(v, &mut doc_toks);
+    let mut doc = Vec::new();
+    if let Some(text) = text {
+        fuzzy_tokenize(text, &mut doc, ctx)?;
+    } else {
+        for (key, value) in row {
+            if key != SPAN_ROW_SEARCH_INPUT_TEXT
+                && !is_span_row_raw_attr_map_key(key)
+                && !is_span_delete_search_skip_key(ctx, row, key)
+            {
+                collect_fuzzy_tokens(value, &mut doc, ctx)?;
+            }
         }
     }
-    fuzzy_tokens_match(&doc_toks, &q_toks, max_dist_opt)
+    let mut pairs = 0usize;
+    'query: for token in &query {
+        let d = distance.unwrap_or(if token.len() <= 5 { 1 } else { 2 });
+        for word in &doc {
+            if pairs.is_multiple_of(256) {
+                fuzzy_check(ctx)?;
+            }
+            pairs += 1;
+            if fuzzy_within(word, token, d, ctx)? {
+                continue 'query;
+            }
+        }
+        return Some(false);
+    }
+    Some(true)
 }
 
 // Limit compiled pattern storage before either a pushdown or a row expression builds it.
@@ -168897,6 +168956,79 @@ SQL: {stmt}"));
         assert!(ctx.take_eval_error().is_none());
         assert_eq!(eval_expr(&make_like(Literal::Str("value".into())), &row, &ctx), JsonValue::Null);
         assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
+    }
+
+    #[test]
+    fn sql_pattern_fuzzy_band_matches_full_osa_matrix() {
+        fn reference(a: &[char], b: &[char]) -> usize {
+            let mut dp = vec![vec![0; b.len() + 1]; a.len() + 1];
+            for (i, row) in dp.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, v) in dp[0].iter_mut().enumerate() {
+                *v = j;
+            }
+            for i in 1..=a.len() {
+                for j in 1..=b.len() {
+                    let mut v = (dp[i - 1][j] + 1)
+                        .min(dp[i][j - 1] + 1)
+                        .min(dp[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+                    if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        v = v.min(dp[i - 2][j - 2] + 1);
+                    }
+                    dp[i][j] = v;
+                }
+            }
+            dp[a.len()][b.len()]
+        }
+        let ctx = EvalContext::default();
+        let words: Vec<Vec<char>> = (1..128u32).map(|n| {
+            (0..n.ilog2()).map(|i| if n & (1 << i) == 0 { 'δ' } else { 'a' }).collect()
+        }).collect();
+        for a in &words {
+            for b in &words {
+                let expected = reference(a, b);
+                for d in 0..=3 {
+                    assert_eq!(fuzzy_within(a, b, d, &ctx), Some(expected <= d), "{a:?} {b:?} {d}");
+                }
+            }
+        }
+        let a = vec!['a'; 100_000];
+        let mut b = a.clone();
+        b[99_998..].fill('b');
+        assert_eq!(fuzzy_within(&a, &b, 1, &ctx), Some(false));
+        assert_eq!(fuzzy_within(&a, &b, 2, &ctx), Some(true));
+    }
+
+    #[test]
+    fn sql_pattern_fuzzy_limits_propagate_without_retaining_tokens() {
+        let qctx = QueryExecutionContext::new(None, 8 << 20, None);
+        let ctx = EvalContext {
+            extras: Some(Box::new(EvalContextExtras {
+                regex_abort: regex_abort_hook_from_qctx(&qctx),
+                qctx: Some(qctx.clone()),
+                ..EvalContextExtras::default()
+            })),
+            ..EvalContext::default()
+        };
+        let make_search = |doc: &str| Expr::Function {
+            name: "FUZZY_SEARCH".into(),
+            args: vec![
+                Expr::Literal(Literal::Str(doc.into())),
+                Expr::Literal(Literal::Str("aδ".into())),
+            ],
+        };
+        let row = RowMap::new();
+        assert_eq!(eval_expr(&make_search("ΔA"), &row, &ctx), JsonValue::Bool(true));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        let oversized = "a".repeat(MAX_FUZZY_TOKEN_CHARS + 1);
+        assert_eq!(eval_expr(&make_search(&oversized), &row, &ctx), JsonValue::Null);
+        assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        qctx.cancel.store(true, AtomicOrdering::Release);
+        assert_eq!(eval_expr(&make_search("abc"), &row, &ctx), JsonValue::Null);
+        assert!(matches!(ctx.take_eval_error(), Some(DbError::QueryCancelled(_))));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]
