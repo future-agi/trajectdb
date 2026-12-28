@@ -683,6 +683,18 @@ export class OpfsSnapshotCorruptError extends Error {
   );
 }
 
+export type OpfsWalPendingErrorCode = "OPFS_WAL_PENDING";
+
+export class OpfsWalPendingError extends Error {
+  readonly code: OpfsWalPendingErrorCode;
+  readonly filename: string;
+  constructor(
+    filename: string,
+    message: string,
+    options?: { code?: OpfsWalPendingErrorCode; cause?: unknown }
+  );
+}
+
 export class TrajectEdgeWasm {
   static init(
     wasmSource: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module

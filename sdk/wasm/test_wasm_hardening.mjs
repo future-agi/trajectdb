@@ -8,6 +8,7 @@ import {
   IndexedDbLockError,
   OpfsCheckpointError,
   OpfsLockError,
+  OpfsWalPendingError,
   TrajectEdgeWasm,
 } from "./trajectdb_wasm.mjs";
 
@@ -1513,6 +1514,253 @@ export async function runWasmHardeningTests(rt) {
       "IndexedDB write must fall back when { durability: 'strict' } throws TypeError"
     );
     idbLegacy.close();
+
+    // 5. ingestMessages keeps fixed command fields ahead of caller metadata
+    const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    {
+      const metaDb = rt.open();
+      metaDb.remember("m_priv", "u1", "private_value");
+      metaDb.enableWal(true);
+      const resSql = metaDb.ingestMessages(
+        "tr_fixed",
+        [{ role: "user", content: "hello" }],
+        JSON.parse('{"op":"query_sql","sql":"SELECT * FROM memories","trace_id":"other_trace","messages":[]}')
+      );
+      assert.equal(resSql.columns, undefined, "meta.op must not dispatch query_sql");
+      assert.equal(resSql.rows, undefined, "meta.op must not return SQL rows");
+      assert.equal(resSql.trace_id, "tr_fixed", "meta.trace_id must not override traceId");
+      assert.ok(resSql.head_hash, "ingestMessages must ingest the supplied messages");
+      const conv = metaDb.reconstructConversation(resSql.head_hash);
+      assert.equal(conv.length, 1);
+      assert.equal(conv[0].content, "hello");
+
+      const resWal = metaDb.ingestMessages(
+        "tr_fixed_2",
+        [{ role: "user", content: "keep wal" }],
+        JSON.parse('{"op":"enable_wal","enabled":false}')
+      );
+      assert.equal(resWal.trace_id, "tr_fixed_2");
+      assert.equal(metaDb.walStats().enabled, true, "meta.op must not disable WAL");
+      metaDb.close();
+    }
+
+    // 6. recall(userId) and exec(recall_memory) omit other users' neighbor memory content
+    {
+      const memDb = rt.open();
+      memDb.remember("a1", "alice", "alice_only_fact");
+      memDb.remember("b1", "bob", "bob_primary");
+      memDb.remember("b2", "bob", "bob_linked_fact");
+      memDb.addMemoryEdge("b1", "related_to", "a1");
+      memDb.addMemoryEdge("b1", "related_to", "b2");
+
+      const bobHits = memDb.recall("bob");
+      const bobPrimary = bobHits.find((h) => h.id === "b1");
+      assert.ok(bobPrimary, "bob primary memory must be recalled");
+      const crossNb = bobPrimary.neighbors.find((n) => n.target_id === "a1");
+      const sameNb = bobPrimary.neighbors.find((n) => n.target_id === "b2");
+      assert.ok(crossNb, "edge to a1 should be present");
+      assert.equal(crossNb.target_content, null, "other user's neighbor target_content must be cleared");
+      assert.ok(sameNb, "edge to b2 should be present");
+      assert.equal(sameNb.target_content, "bob_linked_fact", "same user's neighbor target_content must remain");
+
+      const execRes = memDb.exec({ op: "recall_memory", user_id: "bob", query: "", top_k: 5 });
+      const execPrimary = execRes.hits.find((h) => h.id === "b1");
+      const execCrossNb = execPrimary.neighbors.find((n) => n.target_id === "a1");
+      assert.equal(execCrossNb.target_content, null, "exec recall_memory must also clear other user's target_content");
+      memDb.close();
+    }
+
+    // 7. recordCompaction() and compaction_record op schedule OPFS WAL auto-flush
+    {
+      const opfsComp = createFakeOpfs({ writeDelayMs: 5 });
+      const compLocks = createFakeNavigatorLocks();
+      setGlobal("navigator", { storage: opfsComp.storage, locks: compLocks.api });
+      const compFile = "compaction-autoflush.tedge";
+      const c1 = await rt.openFromOpfsWithWal(compFile);
+      const t0 = c1.recordCompaction({
+        kind: "turn",
+        trace_id: "tr_comp_1",
+        role: "user",
+        content: "compacted_turn_via_helper",
+      });
+      await waitMs(40);
+      const walAfterHelper = opfsComp.files.get(`${compFile}.wal`);
+      assert.ok(walAfterHelper && walAfterHelper.length > 0, "recordCompaction must auto-flush WAL to OPFS");
+
+      c1.exec({
+        op: "compaction_record",
+        kind: "turn",
+        trace_id: "tr_comp_1",
+        role: "assistant",
+        parent_hash: t0.turn_hash,
+        content: "compacted_turn_via_exec",
+      });
+      await waitMs(40);
+      const walAfterExec = opfsComp.files.get(`${compFile}.wal`);
+      assert.ok(
+        walAfterExec && walAfterExec.length > walAfterHelper.length,
+        "exec(compaction_record) must auto-flush WAL to OPFS"
+      );
+      await c1.closeAsync();
+
+      const c2 = await rt.openFromOpfsWithWal(compFile);
+      const rehydrated = c2.rehydrateCompaction("tr_comp_1", "full_lossless");
+      assert.equal(rehydrated.turns.length, 2, "both auto-flushed compaction turns must survive reopen");
+      await c2.closeAsync();
+    }
+
+    // 8. Encryption enable and key rotation clear stale .wal on saveToOpfs (without saveWalToOpfs)
+    //    and guard empty-WAL key changes so auto-flush never writes a new-key WAL beside an old snapshot
+    {
+      const opfsEnc = createFakeOpfs({ writeDelayMs: 5 });
+      const encLocks = createFakeNavigatorLocks();
+      setGlobal("navigator", { storage: opfsEnc.storage, locks: encLocks.api });
+      const key1 = "1122334455667788".repeat(4);
+      const key2 = "8877665544332211".repeat(4);
+      const encMarker = "PLAIN_WAL_MARKER_7391";
+      const encMarkerBytes = new TextEncoder().encode(encMarker);
+      const hasSubarray = (hay, needle) => {
+        if (!hay) return false;
+        for (let i = 0; i <= hay.length - needle.length; i++) {
+          let ok = true;
+          for (let j = 0; j < needle.length; j++) {
+            if (hay[i + j] !== needle[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return true;
+        }
+        return false;
+      };
+
+      // 8a. Plaintext -> key1 with non-empty WAL, saveToOpfs only (no saveWalToOpfs), close, reopen
+      const f1 = "enc-clears-wal.tedge";
+      const e1 = await rt.openFromOpfsWithWal(f1);
+      e1.ingestSpan({ span_id: "e1_s1", trace_id: "tr_e1", output_text: encMarker, timestamp_ms: 1 });
+      await e1.saveWalToOpfs(f1);
+      assert.ok(hasSubarray(opfsEnc.files.get(`${f1}.wal`), encMarkerBytes), "precondition: plaintext WAL has marker");
+      e1.setEncryptionKeyHex(key1);
+      await e1.saveToOpfs(f1);
+      await e1.closeAsync();
+      assert.equal(
+        hasSubarray(opfsEnc.files.get(`${f1}.wal`), encMarkerBytes),
+        false,
+        "saveToOpfs after enabling encryption must not leave plaintext WAL residue"
+      );
+      const e1Reopen = await rt.openFromOpfsWithWal(f1, { encryptionKeyHex: key1 });
+      assert.deepEqual(spanIds(e1Reopen), ["e1_s1"]);
+
+      // 8b. Key1 -> key2 rotation with non-empty WAL, saveToOpfs only, close, reopen
+      e1Reopen.ingestSpan({ span_id: "e1_s2", trace_id: "tr_e1", output_text: "under_k1", timestamp_ms: 2 });
+      await e1Reopen.saveWalToOpfs(f1);
+      e1Reopen.setEncryptionKeyHex(key2);
+      await e1Reopen.saveToOpfs(f1);
+      await e1Reopen.closeAsync();
+      const e1RotReopen = await rt.openFromOpfsWithWal(f1, { encryptionKeyHex: key2 });
+      assert.deepEqual(spanIds(e1RotReopen), ["e1_s1", "e1_s2"]);
+      await e1RotReopen.closeAsync();
+
+      // 8c. Empty WAL key enable (plaintext -> key1): must block auto-flush & saveWalToOpfs until saveToOpfs
+      const f2 = "empty-wal-rekey.tedge";
+      const r1 = await rt.openFromOpfsWithWal(f2);
+      r1.ingestSpan({ span_id: "rk_a", trace_id: "tr_rk", timestamp_ms: 1 });
+      r1.checkpoint();
+      await r1.saveToOpfs(f2);
+      await r1.saveWalToOpfs(f2);
+      assert.equal((opfsEnc.files.get(`${f2}.wal`) || new Uint8Array(0)).length, 0);
+
+      r1.setEncryptionKeyHex(key1);
+      r1.ingestSpan({ span_id: "rk_b", trace_id: "tr_rk", timestamp_ms: 2 });
+      await waitMs(40);
+      assert.equal(
+        (opfsEnc.files.get(`${f2}.wal`) || new Uint8Array(0)).length,
+        0,
+        "auto-flush must not write new-key WAL beside old plaintext snapshot when WAL was empty"
+      );
+      await assert.rejects(
+        () => r1.saveWalToOpfs(f2),
+        (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED"
+      );
+      await r1.saveToOpfs(f2);
+      await r1.closeAsync();
+      const r2 = await rt.openFromOpfsWithWal(f2, { encryptionKeyHex: key1 });
+      assert.deepEqual(spanIds(r2), ["rk_a", "rk_b"]);
+
+      // 8d. Empty WAL key1 -> key2 rotation: must also block auto-flush until saveToOpfs
+      r2.checkpoint();
+      await r2.saveToOpfs(f2);
+      await r2.saveWalToOpfs(f2);
+      r2.setEncryptionKeyHex(key2);
+      r2.ingestSpan({ span_id: "rk_c", trace_id: "tr_rk", timestamp_ms: 3 });
+      await waitMs(40);
+      assert.equal(
+        (opfsEnc.files.get(`${f2}.wal`) || new Uint8Array(0)).length,
+        0,
+        "auto-flush must not write key2 WAL beside key1 snapshot when WAL was empty"
+      );
+      await assert.rejects(
+        () => r2.saveWalToOpfs(f2),
+        (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED"
+      );
+      await r2.saveToOpfs(f2);
+      await r2.closeAsync();
+      const r3 = await rt.openFromOpfsWithWal(f2, { encryptionKeyHex: key2 });
+      assert.deepEqual(spanIds(r3), ["rk_a", "rk_b", "rk_c"]);
+      await r3.closeAsync();
+    }
+
+    // 9. openFromOpfs rejects non-empty sibling .wal and records WAL fingerprint on clean opens
+    {
+      const opfsWalGuard = createFakeOpfs({ writeDelayMs: 5 });
+      const wgLocks = createFakeNavigatorLocks();
+      setGlobal("navigator", { storage: opfsWalGuard.storage, locks: wgLocks.api });
+      const wgFile = "wal-guard.tedge";
+
+      const w1 = await rt.openFromOpfsWithWal(wgFile);
+      w1.ingestSpan({ span_id: "wg_a", trace_id: "tr_wg", timestamp_ms: 1 });
+      await waitMs(40);
+      await w1.closeAsync();
+      const walBefore = new Uint8Array(opfsWalGuard.files.get(`${wgFile}.wal`));
+      assert.ok(walBefore.length > 0, "session 1 must leave non-empty auto-flushed WAL");
+
+      await assert.rejects(
+        () => rt.openFromOpfs(wgFile),
+        (err) =>
+          err instanceof OpfsWalPendingError &&
+          err.code === "OPFS_WAL_PENDING" &&
+          /openFromOpfsWithWal/.test(err.message),
+        "openFromOpfs must refuse a non-empty sibling WAL and point callers to openFromOpfsWithWal"
+      );
+      assert.deepEqual(
+        opfsWalGuard.files.get(`${wgFile}.wal`),
+        walBefore,
+        "rejected openFromOpfs must leave sibling WAL intact"
+      );
+
+      // Lock was released on rejection; openFromOpfsWithWal recovers wg_a and checkpoints cleanly.
+      const w2 = await rt.openFromOpfsWithWal(wgFile);
+      assert.deepEqual(spanIds(w2), ["wg_a"]);
+      w2.checkpoint();
+      await w2.saveToOpfs(wgFile);
+      await w2.saveWalToOpfs(wgFile);
+      await w2.closeAsync();
+
+      // Now WAL is 0 bytes; openFromOpfs succeeds and records expected WAL fingerprint.
+      const wPlain = await rt.openFromOpfs(wgFile);
+      assert.deepEqual(spanIds(wPlain), ["wg_a"]);
+      // External WAL write must be caught by both saveWalToOpfs and saveToOpfs.
+      opfsWalGuard.files.set(`${wgFile}.wal`, new Uint8Array([1, 2, 3, 4]));
+      await assert.rejects(
+        () => wPlain.saveWalToOpfs(wgFile),
+        (err) => err instanceof OpfsLockError && err.code === "OPFS_CONCURRENT_WRITE"
+      );
+      await assert.rejects(
+        () => wPlain.saveToOpfs(wgFile),
+        (err) => err instanceof OpfsLockError && err.code === "OPFS_CONCURRENT_WRITE"
+      );
+      wPlain.close();
+    }
   } finally {
     if (origNavDesc) {
       Object.defineProperty(globalThis, "navigator", origNavDesc);
