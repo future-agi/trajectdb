@@ -50104,6 +50104,8 @@ impl TrajectDb {
 
         // Phase 5b: Apply tombstones and prune superseded older copies under a single write lock.
         if need_cleanup {
+            // The CDC sink catalog can stay locked during a file sync: read it before `inner`.
+            let cdc_targets = self.cdc_outbox_targets();
             // Hold the spans source gate across the storage deletes and the tombstone feed
             // to views. Take it before the flush gate and `inner`: a POPULATE cut takes
             // `inner.read` while it holds the gate. A POPULATE cut or publish then sees these
@@ -50455,6 +50457,11 @@ impl TrajectDb {
                 if wan_feed_on {
                     self.stage_wan_lww_feed(tomb_spans.clone());
                 }
+                // Outbound CDC sinks get the same committed deletes, here so that no later error
+                // return can skip them: Phase 5a queued this batch's live rows before, and other
+                // writers cannot commit while the exclusive flush gate is held, so every sink
+                // sees changes in commit order. Queueing only takes the in-memory outbox.
+                self.enqueue_cdc_spans_to(&cdc_targets, &tomb_spans);
                 logged_tombstones = tomb_spans
                     .into_iter()
                     .zip(encoded_tombs)
@@ -76084,19 +76091,27 @@ impl TrajectDb {
     /// Sequence numbers are assigned inside the outbox registry lock immediately before
     /// pushing so every sink's queue stays strictly monotonically ordered under concurrency.
     fn enqueue_cdc_spans(&self, spans: &[Span]) {
-        if spans.is_empty() || !self.cdc_outbox_enabled() {
-            return;
+        if !spans.is_empty() {
+            self.enqueue_cdc_spans_to(&self.cdc_outbox_targets(), spans);
         }
-        let targets: Vec<(String, String)> = {
-            let Ok(mgr) = self.cdc_sinks.read() else {
-                return;
-            };
-            mgr.enabled_sink_snapshots()
-                .into_iter()
-                .map(|s| (s.sink_id, s.tenant_id))
-                .collect()
+    }
+
+    /// `(sink_id, tenant_id)` of every enabled outbound sink; empty when this write is not queued.
+    fn cdc_outbox_targets(&self) -> Vec<(String, String)> {
+        if !self.cdc_outbox_enabled() {
+            return Vec::new();
+        }
+        let Ok(mgr) = self.cdc_sinks.read() else {
+            return Vec::new();
         };
-        if targets.is_empty() {
+        mgr.enabled_sink_snapshots()
+            .into_iter()
+            .map(|s| (s.sink_id, s.tenant_id))
+            .collect()
+    }
+
+    fn enqueue_cdc_spans_to(&self, targets: &[(String, String)], spans: &[Span]) {
+        if spans.is_empty() || targets.is_empty() {
             return;
         }
         let mut records: Vec<CdcRecord> = spans
@@ -76116,7 +76131,7 @@ impl TrajectDb {
             for rec in &mut records {
                 rec.seq = self.cdc_sink_seq.fetch_add(1, Ordering::Relaxed) + 1;
             }
-            for (sink_id, tenant_id) in &targets {
+            for (sink_id, tenant_id) in targets {
                 let sink_q = registry.entry(sink_id.clone()).or_default().clone();
                 if let Ok(mut q) = sink_q.queue.lock() {
                     let mut dropped_here = 0u64;
