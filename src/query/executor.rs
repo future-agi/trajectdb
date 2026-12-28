@@ -158049,12 +158049,35 @@ fn try_execute_cbo_hybrid_search(
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
     //   multi-message span, or doc_count != corpus_rows)!
     // - Replicated apply at level 3 skips local vector indexes so replicas evaluate identical rows!
+    //
+    // A complete `FullTextIndex` holds the unflushed spans too, and candidates are read from the
+    // memtable snapshot as well, so `mem_rows` does not matter for a query with only a BM25 leg.
+    let earlier_bm25_paths = log_entry_keeps_earlier_sql();
+    let bm25_only = matches!(spec.kind, HybridQueryKind::Bm25Only);
+    // The index also holds the internal attributes that keep a non-hexadecimal ID as it was sent.
+    // A scan leaves them out, so with such spans only the scan knows the exact matches. The text of
+    // a linked media asset, action or voice turn is added to the document of its span and stays
+    // there when the record is replaced, which the scan does not read either.
+    let index_matches_scan = bm25_only
+        && !earlier_bm25_paths
+        && !eval_lsm_snap.may_hold_linked_span_text()
+        && indexes_arc.read().is_ok_and(|g| {
+            [
+                crate::model::ids::ATTR_RAW_TRACE_ID,
+                crate::model::ids::ATTR_RAW_SPAN_ID,
+                crate::model::ids::ATTR_RAW_PARENT_SPAN_ID,
+                crate::model::ids::ATTR_WRITE_EPOCH,
+            ]
+            .iter()
+            .all(|key| !g.fulltext.has_live_json_path_attr(key))
+        });
+    let index_has_memtable = index_matches_scan && ft_is_complete;
     let use_index_first = !hp.push_prefilter
         && !skip_local_vector_index
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
         && !lww_dedup
-        && mem_rows == 0
+        && (mem_rows == 0 || index_has_memtable)
         && !(rls_active && spec.bm25_query.is_some())
         && !(spec.bm25_query.is_some() && !ft_is_complete)
         && match spec.kind {
@@ -158196,14 +158219,21 @@ fn try_execute_cbo_hybrid_search(
         let max_attempts = if effective_fallback_expand { 2 } else { 1 };
         for attempt in 0..max_attempts {
             qctx.check()?;
+            let mut bm25_index_read = false;
             let bm25_raw: Vec<(TraceId, SpanId, f64)> = if let Some(ref bm25_q) = spec.bm25_query {
                 indexes_arc
                     .read()
-                    .map(|g| g.fulltext.search_with_prefilter(bm25_q, m, None))
+                    .map(|g| {
+                        bm25_index_read = true;
+                        g.fulltext.search_with_prefilter(bm25_q, m, None)
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
+            // Fewer hits than asked for are all the matches there are, so a scan of the corpus
+            // cannot add one.
+            let bm25_exhausted = index_matches_scan && bm25_index_read && bm25_raw.len() < m;
             let mut dropped_inline_tenant = false;
             let mut ivf_used_exact = false;
             let vec_raw: Vec<(TraceId, SpanId, f32)> =
@@ -158401,7 +158431,7 @@ fn try_execute_cbo_hybrid_search(
                     final_rows.push(row);
                 }
             }
-            if !leg_starved && final_rows.len() >= needed_k {
+            if bm25_exhausted || (!leg_starved && final_rows.len() >= needed_k) {
                 break;
             }
             if !leg_starved && m >= (corpus_rows as usize).max(1) && !effective_fallback_expand {

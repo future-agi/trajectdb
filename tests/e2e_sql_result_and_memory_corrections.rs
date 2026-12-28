@@ -5,6 +5,7 @@
 //! The corrected results that can reach stored data are checked at apply level 3 too, where a
 //! replicated log entry keeps the result of earlier builds.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use trajectdb::cluster::apply_level::ApplyLevelScope;
@@ -12,6 +13,8 @@ use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
+use trajectdb::server::http::{HttpRequest, HttpResponse};
+use trajectdb::server::routes::handle_request;
 
 const BASE_NS: u64 = 1_760_000_000_000_000_000;
 
@@ -258,6 +261,106 @@ fn ranked_text_applies_row_policy_attributes_in_any_case() {
     let _entry = ApplyLevelScope::enter(3);
     let ranked = "SELECT span_id FROM spans ORDER BY BM25_SCORE('timeout') DESC LIMIT 10";
     assert!(db.query_as_role(ranked, Some("support")).unwrap().rows.is_empty());
+}
+
+#[test]
+fn ranked_text_uses_the_complete_index() {
+    let (_dir, db) = open("bm25_index");
+    let doc = |n: u64, words: &str| Span { output_text: words.into(), ..span(n) };
+    let mut docs: Vec<Span> = (0..300).map(|n| doc(n, "plain filler text")).collect();
+    docs.extend((300..303).map(|n| doc(n, "rare finding")));
+    docs.extend((303..400).map(|n| doc(n, &format!("common word {}", "pad ".repeat(n as usize % 9)))));
+    db.ingest_spans(docs).unwrap();
+    db.flush().unwrap();
+    let ranked = |word: &str, limit: usize| {
+        rows(
+            &db,
+            &format!(
+                "SELECT span_id, BM25_SCORE('{word}') AS s FROM spans ORDER BY BM25_SCORE('{word}') DESC LIMIT {limit}"
+            ),
+        )
+    };
+    let scores = |r: &[Vec<JsonValue>]| -> Vec<f64> { r.iter().map(|x| x[1].as_f64().unwrap()).collect() };
+    let check = |stage: &str, rare: usize, common: usize| {
+        assert_eq!(ranked("rare", 10).len(), rare, "{stage}");
+        let all = scores(&ranked("common", 1_000));
+        assert_eq!(all.len(), common, "{stage}");
+        assert_eq!(scores(&ranked("common", 5)), all[..5], "{stage}");
+        assert!(ranked("absent", 10).is_empty(), "{stage}");
+    };
+    check("flushed", 3, 97);
+    let fresh = doc(401, "rare finding");
+    let fresh_id = fresh.span_id.to_hex();
+    db.ingest_spans(vec![fresh, doc(402, "common word")]).unwrap();
+    check("one part in the memtable", 4, 98);
+    assert!(
+        ranked("rare", 10).iter().any(|r| r[0] == text(&fresh_id)),
+        "an unflushed span takes part in the ranking"
+    );
+    // The ID as it was sent is indexed too, but it is not searchable text.
+    let doc = format!(
+        r#"{{"trace_id":"order-7781","span_id":"step-1","start_ns":{BASE_NS},"end_ns":{},"output_text":"rare limit"}}"#,
+        BASE_NS + 5
+    );
+    db.ingest_spans(vec![Span::from_json(&json::parse(&doc).unwrap()).unwrap()]).unwrap();
+    assert!(ranked("order", 10).is_empty());
+    assert_eq!(ranked("rare", 10).len(), 5);
+}
+
+#[test]
+fn ranked_text_skips_words_of_a_replaced_voice_turn() {
+    // The index keeps the words of a voice turn that was replaced by a corrected one.
+    let (_dir, db) = open("bm25_linked");
+    // Each span has text of its own, so the index is complete, and there are more spans than hits
+    // the index is asked for.
+    let docs: Vec<Span> =
+        (1..=60).map(|n| Span { output_text: "plain call".into(), ..span(n) }).collect();
+    let (tid, sid) = (docs[0].trace_id.to_hex(), docs[0].span_id.to_hex());
+    db.ingest_spans(docs).unwrap();
+    for words in ["refund approved", "refund denied"] {
+        let turn = format!(
+            r#"{{"turn_id":"t1","session_id":"s1","trace_id":"{tid}","span_id":"{sid}","turn_index":0,"speech_start_ns":{BASE_NS},"speech_end_ns":{},"generated_text":"{words}"}}"#,
+            BASE_NS + 5
+        );
+        let resp = post(&db, "/api/v1/voice/turns", "", &turn, &[]);
+        assert!(resp.status < 300, "{}: {}", resp.status, body(&resp));
+    }
+    let hits = |word: &str| {
+        rows(&db, &format!("SELECT span_id FROM spans ORDER BY BM25_SCORE('{word}') DESC LIMIT 10"))
+    };
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.flush().unwrap();
+        }
+        assert_eq!(hits("denied"), vec![vec![text(&sid)]], "{stage}");
+        assert!(hits("approved").is_empty(), "{stage}");
+    }
+}
+
+fn post(
+    db: &TrajectDb,
+    path: &str,
+    query: &str,
+    payload: &str,
+    headers: &[(&str, &str)],
+) -> HttpResponse {
+    handle_request(
+        db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>(),
+            body: payload.as_bytes().to_vec(),
+        },
+    )
+}
+
+fn body(resp: &HttpResponse) -> String {
+    String::from_utf8_lossy(&resp.body).trim().to_string()
 }
 
 #[test]

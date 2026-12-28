@@ -1937,6 +1937,42 @@ impl EvalLsmLinkedSnapshot {
         self.charged
     }
 
+    /// Whether a media asset, computer action or voice turn may be stored. A deletion mark or a
+    /// file that cannot be read counts as one.
+    pub(crate) fn may_hold_linked_span_text(&self) -> bool {
+        [
+            LsmNamespace::MediaAsset,
+            LsmNamespace::ComputerAction,
+            LsmNamespace::VoiceTurn,
+        ]
+        .into_iter()
+        .any(|ns| {
+            let prefix = EvalLsmStore::composite_key(ns, "");
+            let in_memtable = self
+                .memtable
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix));
+            in_memtable
+                || self.ssts.iter().any(|sst| {
+                    if !sst_key_range_overlaps_prefix(sst, &prefix) {
+                        return false;
+                    }
+                    let mut found = false;
+                    let read = visit_sst_prefix_streaming(
+                        sst,
+                        &prefix,
+                        self.key_ring.as_ref(),
+                        |k, _| {
+                            found = k.starts_with(&prefix);
+                            Ok(!found)
+                        },
+                    );
+                    read.is_err() || found
+                })
+        })
+    }
+
     /// Approximate heap bytes of the memtable entries cloned into this snapshot (key, payload
     /// and a fixed per-entry overhead), so a query can charge the clone to its memory budget.
     pub fn memtable_bytes(&self) -> usize {
