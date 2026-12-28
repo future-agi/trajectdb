@@ -5005,6 +5005,7 @@ pub struct TrajectDb {
     /// Cached lowest Multi-Raft apply level observed on this database (`u32::MAX` = standalone /
     /// none recorded yet).
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
+    single_server: bool,
     /// Serializes Multi-Raft apply-level transitions and tracks each attached shard's apply level
     /// (`shard_id -> level`) so `raft_apply_level.state` always persists the exact minimum across
     /// all shards sharing this database.
@@ -7656,7 +7657,7 @@ impl TrajectDb {
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let view_replay_eqver = view_replay_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
-        let allow_replay_join_v0_parts = replay_apply_level
+        let allow_replay_join_v0_parts = view_replay_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
         let mut rollup_replay_spans: Vec<(u64, Span)> = Vec::new();
@@ -11195,6 +11196,7 @@ impl TrajectDb {
             rollup_watermark_path,
             raft_apply_level_path,
             raft_apply_level,
+            single_server,
             raft_apply_level_shards: Arc::new(Mutex::new(BTreeMap::new())),
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
@@ -16198,7 +16200,9 @@ impl TrajectDb {
         if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
             level >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS
         } else {
-            !self.shard_apply_level_below(crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS)
+            self.single_server
+                || !self
+                    .shard_apply_level_below(crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS)
         }
     }
 
@@ -61537,6 +61541,8 @@ impl DbInner {
         let use_durable_tombs = self.use_durable_lww_tombstones();
         let mut trace_rows: HashMap<TraceId, TraceReadState> =
             HashMap::with_capacity(unique_traces.len());
+        // Same file order as `load_trace_spans_inner`: a merge appends its output to the list.
+        let segs = self.columnar.in_write_order();
         for tid in unique_traces {
             if span_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 trace_rows.insert(tid, TraceReadState::TimedOut);
@@ -61573,7 +61579,7 @@ impl DbInner {
             let mut failed_elapsed = std::time::Duration::ZERO;
             let mut tenant_half_read: Option<DbError> = None;
 
-            for seg in &self.columnar.segments {
+            for seg in &segs {
                 if want_t.is_none()
                     && failed_elapsed >= std::time::Duration::from_secs(1)
                     && seg.is_remote()
@@ -72590,7 +72596,7 @@ enum RollupFillSource {
     Local {
         segments: Vec<Arc<ColumnarSegment>>,
         mem: Vec<Arc<Span>>,
-        merkle: crate::storage::merkle_dag::MerkleReadHandle,
+        merkle: Box<crate::storage::merkle_dag::MerkleReadHandle>,
         /// Cold segments were detached when the snapshot was pinned (replicated apply
         /// only), so it leaves out the spans held only in them. Read under the same engine
         /// lock as `segments`.
@@ -74509,12 +74515,14 @@ impl TrajectDb {
         if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
             level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE
         } else {
-            self.rollup_engine
-                .shard_apply_level()
-                .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE)
-                && !self.shard_apply_level_below(
-                    crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE,
-                )
+            self.single_server
+                || (self
+                    .rollup_engine
+                    .shard_apply_level()
+                    .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE)
+                    && !self.shard_apply_level_below(
+                        crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE,
+                    ))
         }
     }
 
@@ -74705,7 +74713,7 @@ impl TrajectDb {
         Ok(RollupFillSource::Local {
             segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
-            merkle: db.merkle.read_handle(),
+            merkle: Box::new(db.merkle.read_handle()),
             misses_cold,
             wal_lsn,
             join_v0_parts,

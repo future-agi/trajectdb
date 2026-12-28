@@ -602,7 +602,6 @@ impl TrajectDb {
                         {
                             let affected_traces: HashSet<TraceId> =
                                 missing_ids.iter().map(|(tid, _)| *tid).collect();
-                            let mut surviving_voices = Vec::new();
                             match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
                                 Ok((media, actions, voices, chunks)) => {
                                     for a in &media {
@@ -641,7 +640,6 @@ impl TrajectDb {
                                             ),
                                         ));
                                     }
-                                    surviving_voices = voices;
                                 }
                                 Err(e) => {
                                     eprintln!(
@@ -703,24 +701,6 @@ impl TrajectDb {
                                         {
                                             idx.fulltext_complete = false;
                                             mm_res = Err(e);
-                                        } else {
-                                            for vt in &surviving_voices {
-                                                let sid = vt.span_id.unwrap_or_else(|| {
-                                                    synthetic_multimodal_span_id(
-                                                        "voice",
-                                                        &vt.turn_id,
-                                                    )
-                                                });
-                                                if missing_ids.contains(&(vt.trace_id, sid)) {
-                                                    let tags = extract_multimodal_tenant_tags(
-                                                        &vt.attributes,
-                                                    );
-                                                    if !tags.is_empty() {
-                                                        idx.multimodal_vector_tenants
-                                                            .insert((vt.trace_id, sid), tags);
-                                                    }
-                                                }
-                                            }
                                         }
                                         let remote_dim = idx.remote_ivf_dim;
                                         let carried_delta = std::mem::take(&mut idx.ivf_delta);

@@ -113517,6 +113517,17 @@ pub(crate) fn prepare_span_delete<'a>(
         p.attr_maps = None;
     }
 
+    let want_dotted_attr_fallback = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
+    let cur_dotted_attr_fallback = prepared
+        .as_ref()
+        .map_or(ctx.span_delete_dotted_attrs_fallback, |p| {
+            p.span_delete_dotted_attrs_fallback
+        });
+    if cur_dotted_attr_fallback != want_dotted_attr_fallback {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_dotted_attrs_fallback = want_dotted_attr_fallback;
+    }
+
     // Part 3: `metadata` / `resource_attrs` / `attributes_extra` rewritten `WHERE` copies
     // (`LEVEL_DOTTED_ATTR_ROW_PATH`). Runs independently of Part 2 so queries without any
     // `attrs_*` attribute-map name still build their copies.
@@ -113655,17 +113666,6 @@ pub(crate) fn prepare_span_delete<'a>(
     {
         let p = prepared.get_or_insert_with(|| ctx.clone());
         p.span_delete_attrs_string_fallback = None;
-    }
-
-    let want_dotted_attr_fallback = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
-    let cur_dotted_attr_fallback = prepared
-        .as_ref()
-        .map_or(ctx.span_delete_dotted_attrs_fallback, |p| {
-            p.span_delete_dotted_attrs_fallback
-        });
-    if cur_dotted_attr_fallback != want_dotted_attr_fallback {
-        let p = prepared.get_or_insert_with(|| ctx.clone());
-        p.span_delete_dotted_attrs_fallback = want_dotted_attr_fallback;
     }
 
     Ok(match prepared {
@@ -181569,6 +181569,118 @@ mod tests {
                     assert_eq!(
                         removed, 0,
                         "flushed={flushed}, alter={is_alter}, pred={pred}: dotted key holding object must not be treated as NULL at level 3"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 2b. Dotted attribute key holding an object when Part 3 (`metadata.*`) or Part 4
+        //     (`attrs_string` fallback) runs a second probe check: both DELETE and ALTER remove 1
+        //     flushed and unflushed because both probe contexts carry `span_delete_dotted_attrs_fallback`.
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                // Case A (Part 3 with added `metadata` column): `attributes.llm.usage.total = 5 AND metadata.tier = 'gold'` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_meta_eq");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN metadata Map(String, String)")
+                        .unwrap();
+                    let raw = crate::codec::json::parse(&format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"s_llm_usage_gold","start_ns":1700000001000000000,"end_ns":1700000002000000000,"attributes":{{"llm.usage":{{"total":5}},"tier":"gold"}},"metadata":{{"tier":"gold"}}}}"#,
+                        TraceId::new_random().to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ))
+                    .unwrap();
+                    let mut sp = Span::from_json(&raw).unwrap();
+                    let exts = db.builtin_table_extensions("spans");
+                    crate::server::routes::apply_span_builtin_extensions_with_exts(&exts, &raw, &mut sp);
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attributes.llm.usage.total = 5 AND metadata.tier = 'gold'",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with metadata.tier = 'gold' must delete 1 span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                // Case B (Part 3 on plain spans): `attributes.llm.usage.total = 5 AND metadata.tier IS NULL` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_meta_null");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_llm_usage_nometa".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(
+                        &db,
+                        is_alter,
+                        "attributes.llm.usage.total = 5 AND metadata.tier IS NULL",
+                    );
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with metadata.tier IS NULL must delete 1 span"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                // Case C (Part 4 with added `attrs_string` column): `attributes.llm.usage.total = 5` -> 1.
+                {
+                    let dir = test_temp_dir("del_dotted_obj_and_attrs_str");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let exts = db.builtin_table_extensions("spans");
+                    let ext_key = exts[0].attr_key.clone();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_llm_usage_as".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_002_000_000_000,
+                        ..Default::default()
+                    };
+                    let mut inner = BTreeMap::new();
+                    inner.insert("total".into(), JsonValue::Int(5));
+                    sp.attributes
+                        .insert("llm.usage".into(), JsonValue::Object(inner));
+                    let mut as_map = BTreeMap::new();
+                    as_map.insert("extra".into(), JsonValue::String("v".into()));
+                    sp.attributes.insert(ext_key, JsonValue::Object(as_map));
+                    db.ingest_span(sp).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let removed = run_del(&db, is_alter, "attributes.llm.usage.total = 5");
+                    assert_eq!(
+                        removed, 1,
+                        "flushed={flushed}, alter={is_alter}: dotted key with attrs_string second check must delete 1 span"
                     );
                     drop(db);
                     let _ = std::fs::remove_dir_all(&dir);

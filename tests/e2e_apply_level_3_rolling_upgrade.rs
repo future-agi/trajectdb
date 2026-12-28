@@ -2587,6 +2587,239 @@ fn e2e_single_server_span_mv_replay_levels_1_2_3_case2_case11_and_offline_guard(
 }
 
 #[test]
+fn e2e_single_server_split_span_parts_views_levels_1_2_3_and_offline_guard() {
+    use trajectdb::cluster::apply_level::encode_apply_level_state;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::Span;
+    use trajectdb::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+    let by_model_ddl = "CREATE MATERIALIZED VIEW by_model         ENGINE = AggregatingMergeTree ORDER BY model AS         SELECT model, countState() AS c FROM spans GROUP BY model";
+    let by_model_pop_ddl = "CREATE MATERIALIZED VIEW by_model_pop         ENGINE = AggregatingMergeTree ORDER BY model POPULATE AS         SELECT model, countState() AS c FROM spans GROUP BY model";
+    let parse_span = |raw: &str| {
+        Span::from_json(&trajectdb::codec::json::parse(raw).expect("parse span json"))
+            .expect("span from_json")
+    };
+    let make_split_parts = |tid: &str, sid: &str| {
+        let part1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","user_id":"u_keep","start_ns":1700000001000000000,"end_ns":1700000002000000000}}"#
+        ));
+        let part2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output_tokens":42}}"#
+        ));
+        (part1, part2)
+    };
+    let make_other_user_span = || {
+        parse_span(&format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"other","model":"other-model","user_id":"u_other","start_ns":1700000003000000000,"end_ns":1700000004000000000}}"#,
+            TraceId::new_random().to_hex(),
+            SpanId::new_random().to_hex(),
+        ))
+    };
+    let assert_only_gpt4o = |rows: &[Vec<JsonValue>], label: &str| {
+        assert_eq!(
+            rows,
+            &[vec![JsonValue::String("gpt-4o".into()), JsonValue::Int(1)]],
+            "{label}: expected only gpt-4o -> 1 and no empty model, got {rows:?}"
+        );
+    };
+    let check_rollup_only_gpt4o = |db: &TrajectDb, view_name: &str, label: &str| {
+        let def = RollupViewDef {
+            name: view_name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::Count {
+                alias: "c".into(),
+            }],
+            max_groups_per_view: 128,
+            created_ns: 1,
+        };
+        db.create_rollup_view(def).expect("create rollup view");
+        let res = db
+            .query_rollup_view(view_name, "", None, None)
+            .expect("query rollup view");
+        let model_idx = res
+            .columns
+            .iter()
+            .position(|col| col == "model")
+            .unwrap_or_else(|| panic!("{label}: missing model column in {:?}", res.columns));
+        let c_idx = res
+            .columns
+            .iter()
+            .position(|col| col == "c")
+            .unwrap_or_else(|| panic!("{label}: missing c column in {:?}", res.columns));
+        let pairs: Vec<(String, i64)> = res
+            .rows
+            .iter()
+            .map(|r| {
+                let m = r[model_idx].as_str().unwrap_or_default().to_string();
+                let c = r[c_idx].as_i64().unwrap_or_else(|| {
+                    panic!("{label}: non-integer rollup count {:?}", r[c_idx])
+                });
+                (m, c)
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("gpt-4o".to_string(), 1)],
+            "{label}: rollup must report gpt-4o -> 1 and no empty model, got {pairs:?}"
+        );
+    };
+
+    for level in [1u32, 2, 3] {
+        let dir = make_temp_dir(&format!("single_server_split_parts_l{level}"));
+        let saved_state = encode_apply_level_state(level);
+        fs::write(dir.join("raft_apply_level.state"), &saved_state).unwrap();
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).unwrap();
+        fs::write(s0.join("apply_level.state"), &saved_state).unwrap();
+
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let (part1, part2) = make_split_parts(&tid, &sid);
+
+        // Live: two calls for one span -> gpt-4o 1, no empty model.
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.query(by_model_ddl).unwrap();
+            db.ingest_spans(vec![part1.clone()]).unwrap();
+            db.ingest_spans(vec![part2.clone()]).unwrap();
+            let live = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&live, &format!("level {level} live"));
+            // Drop without FLUSH.
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        // Two restarts without FLUSH: gpt-4o 1, no empty model.
+        for restart in 1..=2 {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            let rows = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&rows, &format!("level {level} restart {restart}"));
+        }
+
+        // After DELETE USER of another user, with POPULATE, and with a new rollup.
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.ingest_spans(vec![make_other_user_span()]).unwrap();
+            db.flush().unwrap();
+            db.query("DELETE USER 'u_other'").unwrap();
+
+            let after_del = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&after_del, &format!("level {level} after DELETE USER"));
+
+            db.query(by_model_pop_ddl).unwrap();
+            let pop_rows = db
+                .query("SELECT model, countMerge(c) AS c FROM by_model_pop GROUP BY model ORDER BY model")
+                .unwrap()
+                .rows;
+            assert_only_gpt4o(&pop_rows, &format!("level {level} POPULATE"));
+
+            check_rollup_only_gpt4o(&db, "rollup_by_model", &format!("level {level} rollup"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Guard: the same folder at level 2 with `single_server = false` gives the level-2 answer
+    // (empty model "" -> 1 instead of joining the two v0 parts).
+    {
+        let dir = make_temp_dir("single_server_split_parts_guard_l2_false");
+        let saved_l2 = encode_apply_level_state(2);
+        fs::write(dir.join("raft_apply_level.state"), &saved_l2).unwrap();
+        let s0 = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&s0).unwrap();
+        fs::write(s0.join("apply_level.state"), &saved_l2).unwrap();
+
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let (part1, part2) = make_split_parts(&tid, &sid);
+        {
+            let db = TrajectDb::open(open_single_server_cfg(&dir, true)).unwrap();
+            db.query(by_model_ddl).unwrap();
+            db.ingest_spans(vec![part1]).unwrap();
+            db.ingest_spans(vec![part2]).unwrap();
+            // Drop without FLUSH.
+        }
+        assert!(!dir.join("mv_watermark.lsn").exists());
+
+        let db = TrajectDb::open(open_single_server_cfg(&dir, false)).unwrap();
+        let replay_rows = db
+            .query("SELECT model, countMerge(c) AS c FROM by_model GROUP BY model ORDER BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            replay_rows,
+            vec![vec![JsonValue::String(String::new()), JsonValue::Int(1)]],
+            "level-2 single_server=false replay must give level-2 answer (empty model -> 1), got {replay_rows:?}"
+        );
+
+        db.query(by_model_pop_ddl).unwrap();
+        let pop_rows = db
+            .query("SELECT model, countMerge(c) AS c FROM by_model_pop GROUP BY model ORDER BY model")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            pop_rows,
+            vec![vec![JsonValue::String(String::new()), JsonValue::Int(1)]],
+            "level-2 single_server=false POPULATE must give level-2 answer (empty model -> 1), got {pop_rows:?}"
+        );
+        let rdef = RollupViewDef {
+            name: "rollup_l2_guard".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::Count {
+                alias: "c".into(),
+            }],
+            max_groups_per_view: 128,
+            created_ns: 1,
+        };
+        db.create_rollup_view(rdef).expect("create guard rollup");
+        let rres = db
+            .query_rollup_view("rollup_l2_guard", "", None, None)
+            .expect("query guard rollup");
+        let model_idx = rres
+            .columns
+            .iter()
+            .position(|col| col == "model")
+            .unwrap_or_else(|| panic!("guard rollup missing model column in {:?}", rres.columns));
+        let c_idx = rres
+            .columns
+            .iter()
+            .position(|col| col == "c")
+            .unwrap_or_else(|| panic!("guard rollup missing c column in {:?}", rres.columns));
+        let rpairs: Vec<(String, i64)> = rres
+            .rows
+            .iter()
+            .map(|r| {
+                let m = r[model_idx].as_str().unwrap_or_default().to_string();
+                let c = r[c_idx].as_i64().unwrap_or_else(|| {
+                    panic!("guard rollup non-integer count {:?}", r[c_idx])
+                });
+                (m, c)
+            })
+            .collect();
+        assert_eq!(
+            rpairs,
+            vec![(String::new(), 1)],
+            "level-2 single_server=false rollup must give level-2 answer (empty model -> 1), got {rpairs:?}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn e2e_single_server_custom_table_mv_catchup_case5_level_2() {
     use trajectdb::cluster::apply_level::encode_apply_level_state;
 

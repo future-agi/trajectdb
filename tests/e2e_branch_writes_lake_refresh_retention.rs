@@ -3136,3 +3136,212 @@ fn coordinator_http_shards_sql_insert_spans_respects_request_branch() {
     drop(dbs);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_sql_insert_spans_with_dict_get_routes_to_request_branch() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http_req = |addr: &str,
+                        method: &str,
+                        path: &str,
+                        body: &[u8],
+                        extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(addr).expect("tcp connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_coord_dict_insert_branch_{}",
+        TraceId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.join(format!("shard_{sid}")));
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).expect("open shard"));
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard");
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+    let caddr = coord.addr.to_string();
+
+    let post_query = |path: &str, query: &str, body_branch: Option<&str>, headers: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(query.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http_req(&caddr, "POST", path, payload.as_bytes(), headers)
+    };
+    let main_span_count = |dbs: &[Arc<TrajectDb>]| -> i64 {
+        dbs.iter()
+            .map(|db| {
+                db.query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap()
+            })
+            .sum()
+    };
+    let all_exp_spans = |dbs: &[Arc<TrajectDb>]| -> Vec<Span> {
+        let mut out = Vec::new();
+        for db in dbs {
+            let meta = db.branches.get_branch("exp", "default").unwrap();
+            out.extend(meta.overlay_spans.values().cloned());
+        }
+        out
+    };
+
+    let (st, b) = post_query(
+        "/api/v1/query",
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+        None,
+        &[],
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels failed: {b}");
+    let (st, b) = raw_http_req(
+        &caddr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        br#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+        &[],
+    );
+    assert!((200..300).contains(&st), "upsert labels failed ({st}): {b}");
+
+    let (st, b) = raw_http_req(&caddr, "POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+    assert!((200..300).contains(&st), "create branch exp failed ({st}): {b}");
+
+    // 1. Branch in body `"branch": "exp"`.
+    let tid1 = TraceId::new_random().to_hex();
+    let sql1 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid1}', '0000000000000d01', 'dict_body', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql1, Some("exp"), &[]);
+    assert_eq!(st, 200, "dict body branch failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "dict body branch must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter().any(|s| s.name == "dict_body" && s.output_text == "good"),
+        "dict_body missing from exp: {exp:?}"
+    );
+
+    // 2. Branch in query string `?branch=exp`.
+    let tid2 = TraceId::new_random().to_hex();
+    let sql2 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid2}', '0000000000000d02', 'dict_query', dictGet('labels', 'value', 'b'))"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql2, None, &[]);
+    assert_eq!(st, 200, "dict ?branch=exp failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "dict ?branch=exp must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert_eq!(exp.len(), 2, "expected 2 spans on exp: {exp:?}");
+    assert!(
+        exp.iter().any(|s| s.name == "dict_query" && s.output_text == "beta"),
+        "dict_query missing from exp: {exp:?}"
+    );
+
+    // 3. `?branch=main` overrides `X-TrajectDB-Branch: exp` -> lands on main, exp untouched.
+    let tid3 = TraceId::new_random().to_hex();
+    let sql3 = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid3}', '0000000000000d03', 'dict_main_override', dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query?branch=main",
+        &sql3,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "dict ?branch=main with header exp failed: {b}");
+    assert_eq!(main_span_count(&dbs), 1, "dict ?branch=main must land on main");
+    assert_eq!(all_exp_spans(&dbs).len(), 2, "exp must stay untouched by ?branch=main");
+    let main_text: Vec<String> = dbs
+        .iter()
+        .flat_map(|db| {
+            db.query("SELECT output_text FROM spans WHERE name = 'dict_main_override'")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|r| r[0].as_str().map(str::to_string))
+        })
+        .collect();
+    assert_eq!(main_text, vec!["good".to_string()]);
+
+    // 4. Non-existent branch name (body and ?branch=) -> error, nothing stored.
+    for (label, path, body_br) in [
+        ("missing_body", "/api/v1/query", Some("no_such_branch")),
+        ("missing_query", "/api/v1/query?branch=no_such_branch", None),
+    ] {
+        let tid = TraceId::new_random().to_hex();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid}', '0000000000000d99', '{label}', dictGet('labels', 'value', 'a'))"
+        );
+        let (st, b) = post_query(path, &sql, body_br, &[]);
+        assert!(
+            (st == 400 || st == 404) && b.contains("no_such_branch"),
+            "{label}: expected 400/404 naming unknown branch, got {st}: {b}"
+        );
+        assert_eq!(main_span_count(&dbs), 1, "{label}: main count must stay unchanged");
+        assert_eq!(all_exp_spans(&dbs).len(), 2, "{label}: exp count must stay unchanged");
+    }
+
+    drop(coord);
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}

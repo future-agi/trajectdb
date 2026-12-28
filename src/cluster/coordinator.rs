@@ -10257,6 +10257,10 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                         }
                     }
                 }
+                let mut dict_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+                if url_branch_is_main {
+                    dict_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                }
                 if in_default_db
                     && dict_target.is_none()
                     && let Some(resp) = try_route_dict_builtin_sql_insert(
@@ -10268,7 +10272,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
                             col_names: &col_names,
                             values: &values,
                             sql_dialect,
-                            fwd_hdrs,
+                            fwd_hdrs: &dict_fwd_hdrs,
                             leader_timeout: dict_leader_timeout,
                         },
                     )
@@ -14946,7 +14950,11 @@ fn route_span_write(
                                                 sp.span_id = sid_val;
                                             }
                                             if let Some(st) = map.get("start_ns").and_then(|v| v.as_u64()) {
+                                                // Without a start time, `raw` was read at a later clock than the pinned start:
+                                                // move the end with it, so a `latency_ms` sent alone keeps its length.
+                                                let duration_ns = sp.duration_ns();
                                                 sp.start_ns = st;
+                                                sp.end_ns = st.saturating_add(duration_ns);
                                             }
                                             if let Some(en) = map.get("end_ns").and_then(|v| v.as_u64()) {
                                                 sp.end_ns = en;
@@ -79831,6 +79839,7 @@ tb_writer:KB:project_id=tb
             let tid = TraceId::new_random().to_hex();
             let sid1 = SpanId::new_random().to_hex();
             let sid2 = SpanId::new_random().to_hex();
+            let sid3 = SpanId::new_random().to_hex();
             let full_batch = format!(
                 r#"[
                     {{"trace_id":"{tid}","span_id":"{sid1}","name":"span_one","model":"gpt-4o","input_tokens":11,"output_tokens":22,"start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}},
@@ -79862,7 +79871,8 @@ tb_writer:KB:project_id=tb
             let partial_batch = format!(
                 r#"[
                     {{"trace_id":"{tid}","span_id":"{sid1}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc1","type":"function","function":{{"name":"lookup","arguments":"{{\"k\":1}}"}}}}]}}],"_version":2}},
-                    {{"trace_id":"{tid}","span_id":"{sid2}","cost_usd":0.42,"_version":2}}
+                    {{"trace_id":"{tid}","span_id":"{sid2}","cost_usd":0.42,"_version":2}},
+                    {{"trace_id":"{tid}","span_id":"{sid3}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc3","type":"function","function":{{"name":"ping","arguments":"{{}}"}}}}]}}],"latency_ms":500,"_version":2}}
                 ]"#
             );
             let (st2, b2) = post_http(
@@ -79881,12 +79891,12 @@ tb_writer:KB:project_id=tb
                 for (idx, db) in dbs.iter().enumerate() {
                     wait_until(&format!("replica {idx} has branch {br} overlay"), || {
                         db.list_branch_spans(br, "default", None)
-                            .map(|v| v.iter().filter(|s| s.trace_id == tid_parsed).count() == 2)
+                            .map(|v| v.iter().filter(|s| s.trace_id == tid_parsed).count() == 3)
                             .unwrap_or(false)
                     });
                     let br_spans = db.list_branch_spans(br, "default", None).unwrap();
                     let mine: Vec<_> = br_spans.iter().filter(|s| s.trace_id == tid_parsed).collect();
-                    assert_eq!(mine.len(), 2, "replica {idx}: expected 2 overlay spans on {br}");
+                    assert_eq!(mine.len(), 3, "replica {idx}: expected 3 overlay spans on {br}");
                     for sp in mine {
                         assert!(
                             sp.has_incomplete_partial_mask(),
@@ -79905,11 +79915,12 @@ tb_writer:KB:project_id=tb
             }
 
             let check_sql = format!(
-                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd FROM spans WHERE trace_id = '{tid}' ORDER BY span_id ASC"
+                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd, start_ns, end_ns FROM spans WHERE trace_id = '{tid}' ORDER BY span_id ASC"
             );
             let mut expected = vec![
                 (sid1.clone(), "span_one", "gpt-4o", 11i64, 22i64),
                 (sid2.clone(), "span_two", "claude-3", 33i64, 44i64),
+                (sid3.clone(), "", "", 0i64, 0i64),
             ];
             expected.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -79918,20 +79929,31 @@ tb_writer:KB:project_id=tb
                     let Ok(res) = db.query(&check_sql) else {
                         return false;
                     };
-                    res.rows.len() == 2
+                    res.rows.len() == 3
                         && res.rows.iter().any(|r| {
                             r[0].as_str() == Some(sid2.as_str())
                                 && r[5].as_f64().is_some_and(|c| (c - 0.42).abs() < 1e-6)
                         })
+                        && res.rows.iter().any(|r| r[0].as_str() == Some(sid3.as_str()))
                 });
                 let rows = db.query(&check_sql).unwrap().rows;
-                assert_eq!(rows.len(), 2, "replica {idx} ({branch_opt:?}): {rows:?}");
+                assert_eq!(rows.len(), 3, "replica {idx} ({branch_opt:?}): {rows:?}");
                 for (row, exp) in rows.iter().zip(&expected) {
                     assert_eq!(row[0].as_str(), Some(exp.0.as_str()), "replica {idx} span_id");
                     assert_eq!(row[1].as_str(), Some(exp.1), "replica {idx} ({branch_opt:?}) name emptied: {rows:?}");
                     assert_eq!(row[2].as_str(), Some(exp.2), "replica {idx} ({branch_opt:?}) model emptied: {rows:?}");
                     assert_eq!(row[3].as_i64(), Some(exp.3), "replica {idx} ({branch_opt:?}) input_tokens emptied: {rows:?}");
                     assert_eq!(row[4].as_i64(), Some(exp.4), "replica {idx} ({branch_opt:?}) output_tokens emptied: {rows:?}");
+                    if exp.0 == sid3 {
+                        let st = row[6].as_i64().unwrap();
+                        let en = row[7].as_i64().unwrap();
+                        assert_eq!(
+                            en - st,
+                            500_000_000,
+                            "replica {idx} ({branch_opt:?}): latency_ms=500 span must keep exact 500 ms duration, got {} ns (st={st}, en={en})",
+                            en - st
+                        );
+                    }
                 }
             }
         }
