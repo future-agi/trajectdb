@@ -34565,17 +34565,61 @@ fn inspect_expr_for_fast_path(
 
 const MAX_SELECT_DEPTH: usize = 32;
 
-#[allow(clippy::type_complexity)]
-type CteMap = HashMap<
-    String,
-    (
-        Vec<String>,
-        Vec<RowMap>,
-        HashMap<String, CustomColType>,
-        HashSet<String>,
-        HashMap<String, SortExprType>,
-    ),
->;
+/// Cloning a scope shares both the immutable rows and their schema.
+type CteMap = HashMap<String, Arc<MaterializedCte>>;
+
+#[derive(Default)]
+struct MaterializedCte {
+    columns: Vec<String>,
+    rows: Vec<RowMap>,
+    col_types: HashMap<String, CustomColType>,
+    already_ns: HashSet<String>,
+    sort_types: HashMap<String, SortExprType>,
+}
+
+impl MaterializedCte {
+    fn from_result(
+        result: QueryResult,
+        col_types: HashMap<String, CustomColType>,
+        already_ns: HashSet<String>,
+        sort_types: HashMap<String, SortExprType>,
+        scratch: &mut QueryScratch<'_>,
+    ) -> Result<Arc<Self>> {
+        let columns = result.columns;
+        let metadata = columns.iter().map(String::len)
+            .chain(col_types.keys().map(String::len))
+            .chain(already_ns.iter().map(String::len))
+            .chain(sort_types.keys().map(String::len))
+            .fold(std::mem::size_of::<Self>(), |sum, len| {
+                sum.saturating_add(48).saturating_add(len)
+            });
+        scratch.reserve(metadata)?;
+        let mut rows = Vec::with_capacity(result.rows.len().min(4096));
+        for vals in result.rows {
+            // Values move from the result. Each row map owns its own column names.
+            scratch.check()?;
+            let row: RowMap = columns.iter().cloned().zip(vals).collect();
+            scratch.reserve(crate::storage::custom_tables::estimate_custom_row_bytes(&row))?;
+            rows.push(row);
+        }
+        Ok(Arc::new(Self {
+            columns,
+            rows,
+            col_types,
+            already_ns,
+            sort_types,
+        }))
+    }
+
+    fn mutable_rows(&self, scratch: &mut QueryScratch<'_>) -> Result<Vec<RowMap>> {
+        let mut rows = Vec::with_capacity(self.rows.len().min(4096));
+        for row in &self.rows {
+            scratch.reserve(crate::storage::custom_tables::estimate_custom_row_bytes(row))?;
+            rows.push(row.clone());
+        }
+        Ok(rows)
+    }
+}
 
 fn remap_col_types_with_aliases(
     col_types: &HashMap<String, CustomColType>,
@@ -34678,10 +34722,10 @@ fn infer_select_already_ns_cols(
                 if let Some((cols, ns)) = local_cte_ns.get(&low) {
                     orig_cols = cols.clone();
                     tbl_ns = ns.clone();
-                } else if let Some((cols, _, ct, ns, _)) = ctes.get(&low) {
-                    orig_cols = cols.clone();
-                    tbl_types = ct.clone();
-                    tbl_ns = ns.clone();
+                } else if let Some(cte) = ctes.get(&low) {
+                    orig_cols = cte.columns.clone();
+                    tbl_types = cte.col_types.clone();
+                    tbl_ns = cte.already_ns.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
                     && let Ok(schema) = db.custom_tables().describe_table(&actual)
                 {
@@ -34881,9 +34925,9 @@ fn infer_select_subscript_types(
                 let low = name.to_ascii_lowercase();
                 if let Some(lt) = local_cte_types.get(&low) {
                     tbl_types = lt.clone();
-                } else if let Some((cols, _, ct, _, _)) = ctes.get(&low) {
-                    orig_cols = cols.clone();
-                    tbl_types = ct.clone();
+                } else if let Some(cte) = ctes.get(&low) {
+                    orig_cols = cte.columns.clone();
+                    tbl_types = cte.col_types.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
                     && let Ok(schema) = db.custom_tables().describe_table(&actual)
                 {
@@ -36114,8 +36158,8 @@ fn resolve_table_ref_known_cols(
 ) -> Option<Vec<String>> {
     let check_name = |cand: &str| -> Option<Vec<String>> {
         let low = cand.to_ascii_lowercase();
-        if let Some((cols, _, _, _, _)) = ctes.get(&low) {
-            return Some(cols.clone());
+        if let Some(cte) = ctes.get(&low) {
+            return Some(cte.columns.clone());
         }
         if let Some(actual) = resolve_custom_table_name(db, cand)
             && let Ok(schema) = db.custom_tables().describe_table(&actual)
@@ -37983,7 +38027,10 @@ fn subquery_is_correlated_dml_scoped(
         if let Some(cols) = infer_cte_output_cols_dml(db, &cte.query, &local_ctes) {
             local_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (cols, Vec::new(), HashMap::new(), HashSet::new(), HashMap::new()),
+                Arc::new(MaterializedCte {
+                    columns: cols,
+                    ..Default::default()
+                }),
             );
         }
     }
@@ -53591,6 +53638,9 @@ fn execute_select_with_ctes_depth_inner(
     if has_local_ctes || has_set_ops || has_from_subquery {
         let local_cte_defs = std::mem::take(&mut stmt.ctes);
         let trailing_set_ops = std::mem::take(&mut stmt.set_ops);
+        // Declare the owner before its consumers. Nested and correlated reads finish
+        // before this scope exits, including every trailing set operation.
+        let mut cte_scratch = QueryScratch::new_scan(qctx);
         let mut merged_ctes = ctes.clone();
         for cte in local_cte_defs {
             qctx.check()?;
@@ -53614,20 +53664,15 @@ fn execute_select_with_ctes_depth_inner(
             if !cte_sort_types.is_empty() {
                 refine_sort_types_with_rows(&mut cte_sort_types, &res.columns, &res.rows);
             }
-            let rows: Vec<RowMap> = res
-                .rows
-                .into_iter()
-                .map(|vals| {
-                    let mut m = BTreeMap::new();
-                    for (c, v) in res.columns.iter().zip(vals) {
-                        m.insert(c.clone(), v);
-                    }
-                    m
-                })
-                .collect();
             merged_ctes.insert(
                 cte.name.to_ascii_lowercase(),
-                (res.columns, rows, cte_col_types, cte_already_ns, cte_sort_types),
+                MaterializedCte::from_result(
+                    *res,
+                    cte_col_types,
+                    cte_already_ns,
+                    cte_sort_types,
+                    &mut cte_scratch,
+                )?,
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
@@ -53745,29 +53790,15 @@ fn execute_select_with_ctes_depth_inner(
                     &from_col_aliases,
                     "derived table",
                 )?;
-                let mut sub_scratch = QueryScratch::new_scan(qctx);
-                let mut rows: Vec<RowMap> = Vec::with_capacity(sub_res.rows.len().min(4096));
-                let mut pending = 0usize;
-                for (i, vals) in sub_res.rows.into_iter().enumerate() {
-                    let mut m = BTreeMap::new();
-                    for (c, v) in sub_res.columns.iter().zip(vals) {
-                        m.insert(c.clone(), v);
-                    }
-                    pending = pending
-                        .saturating_add(crate::storage::custom_tables::estimate_custom_row_bytes(&m));
-                    if (i + 1).is_multiple_of(256) {
-                        sub_scratch.reserve(pending)?;
-                        pending = 0;
-                    }
-                    rows.push(m);
-                }
-                if pending > 0 {
-                    sub_scratch.reserve(pending)?;
-                }
-                drop(sub_scratch);
                 merged_ctes.insert(
                     synth_name,
-                    (sub_res.columns, rows, sub_col_types, sub_already_ns, sub_sort_types),
+                    MaterializedCte::from_result(
+                        *sub_res,
+                        sub_col_types,
+                        sub_already_ns,
+                        sub_sort_types,
+                        &mut cte_scratch,
+                    )?,
                 );
             }
         }
@@ -60489,16 +60520,16 @@ fn execute_select_leaf_inner(
             let low = view_name.to_ascii_lowercase();
             if low == "__dual__" {
                 (Vec::new(), vec![BTreeMap::new()])
-            } else if let Some((cols, rows, col_types, already_ns, sort_types)) = ctes.get(&low) {
+            } else if let Some(cte) = ctes.get(&low) {
                 from_cte = true;
                 let qual = stmt.from_alias.as_deref().unwrap_or(view_name.as_str());
-                ctx.bind_subscript_types_map(col_types, Some(qual));
+                ctx.bind_subscript_types_map(&cte.col_types, Some(qual));
                 ctx.comparison_sources
-                    .bind_col_classes_map_with_ns(col_types, already_ns, qual);
+                    .bind_col_classes_map_with_ns(&cte.col_types, &cte.already_ns, qual);
                 if !join_exact_int_agg_legacy() {
-                    ctx.bind_wide_sort_types_map(sort_types, Some(qual));
+                    ctx.bind_wide_sort_types_map(&cte.sort_types, Some(qual));
                 }
-                (cols.clone(), rows.clone())
+                (cte.columns.clone(), cte.mutable_rows(&mut scan_scratch)?)
             } else if let Some(mv_def) = db
                 .mv_catalog()
                 .get_mv(view_name)?
@@ -63098,6 +63129,11 @@ fn execute_select_leaf_inner(
         .map(str::to_string);
     if let Some(ref alias) = effective_from_alias {
         for r in &mut source_rows {
+            if from_cte {
+                let keys = alias.len().saturating_add(1).saturating_mul(r.len());
+                let bytes = crate::storage::custom_tables::estimate_custom_row_bytes(r);
+                scan_scratch.reserve(bytes.saturating_add(keys))?;
+            }
             qualify_source_row(r, alias);
         }
     }
@@ -65133,8 +65169,10 @@ fn finish_select_with_scratch<'a>(
             }
         }
     }
+    // Window cells remain in the source rows or grouped sort environments through projection.
+    let mut window_output = qctx.map(QueryScratch::new_scan);
     if has_window && !has_agg {
-        compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
+        compute_window_columns(&stmt, &mut filtered, ctx, qctx, false, &mut window_output)?;
     }
 
     let mut pre_sliced_limit = false;
@@ -65219,7 +65257,7 @@ fn finish_select_with_scratch<'a>(
                     .iter_mut()
                     .map(|(_, _, sa)| std::mem::take(sa))
                     .collect();
-                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx, true)?;
+                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx, true, &mut window_output)?;
                 // Map projection items back to exact positional column slots.
                 let mut win_proj_slots: Vec<(usize, &Expr, String, bool)> = Vec::new();
                 let mut col_cursor = 0usize;
@@ -83575,10 +83613,10 @@ fn infer_select_sort_types(
                 if let Some((lc, ls)) = local_cte_types.get(&low) {
                     tbl_col = lc.clone();
                     tbl_sort = ls.clone();
-                } else if let Some((cols, _, ct, _, st)) = ctes.get(&low) {
-                    orig_cols = cols.clone();
-                    tbl_col = ct.clone();
-                    tbl_sort = st.clone();
+                } else if let Some(cte) = ctes.get(&low) {
+                    orig_cols = cte.columns.clone();
+                    tbl_col = cte.col_types.clone();
+                    tbl_sort = cte.sort_types.clone();
                 } else if let Some(actual) = resolve_custom_table_name(db, name)
                     && let Ok(schema) = db.custom_tables().describe_table(&actual)
                 {
@@ -144261,7 +144299,21 @@ fn eval_win_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             return v;
         }
     }
-    eval_expr(expr, row, ctx)
+    // Partition and output scratch take over any retained value below.
+    let mark = eval_thread_charged();
+    let value = eval_expr(expr, row, ctx);
+    ctx.release_eval_memory(eval_thread_charged().saturating_sub(mark));
+    value
+}
+
+fn window_heap_bytes(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::String(text) => text.len(),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            json_value_mem_bytes(value).saturating_sub(JSON_VALUE_SLOT_BYTES)
+        }
+        _ => 0,
+    }
 }
 
 /// Evaluate Postgres/ClickHouse SQL Window Functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`,
@@ -144272,8 +144324,12 @@ fn compute_window_columns(
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
     has_agg: bool,
+    output: &mut Option<QueryScratch<'_>>,
 ) -> Result<()> {
     let check_ctx = || -> Result<()> {
+        if let Some(err) = ctx.take_eval_error() {
+            return Err(err);
+        }
         if let Some(qc) = qctx {
             qc.check()?;
         }
@@ -144319,6 +144375,17 @@ fn compute_window_columns(
             continue;
         };
         let wkey = window_key(&wexpr);
+        let mut index_mem = qctx.map(QueryScratch::new_scan);
+        if let Some(sc) = &mut index_mem {
+            let row_bytes = std::mem::size_of::<(usize, JsonValue)>()
+                .saturating_add(2 * std::mem::size_of::<usize>());
+            sc.reserve(rows.len().saturating_mul(row_bytes))?;
+        }
+        if let Some(sc) = output.as_mut() {
+            // One BTreeMap entry per row, including the owned key and value slot.
+            let cell = wkey.len().saturating_add(48 + JSON_VALUE_SLOT_BYTES);
+            sc.reserve(rows.len().saturating_mul(cell))?;
+        }
 
         // Group row indices by partition key (supporting both `partition_by_exprs` and `partition_by`).
         let mut partitions: BTreeMap<Vec<TypedGroupKey>, Vec<usize>> = BTreeMap::new();
@@ -144337,6 +144404,13 @@ fn compute_window_columns(
                     .map(|c| to_group_key(&lookup_group_col(r, c, ctx)))
                     .collect()
             };
+            if let Some(sc) = &mut index_mem
+                && !partitions.contains_key(&pkey)
+            {
+                let bytes = pkey.iter().map(typed_group_key_bytes)
+                    .fold(96usize, usize::saturating_add);
+                sc.reserve(bytes)?;
+            }
             partitions.entry(pkey).or_default().push(idx);
         }
 
@@ -144346,6 +144420,17 @@ fn compute_window_columns(
             let n = raw_idxs.len();
             if n == 0 {
                 continue;
+            }
+            let mut frame_mem = qctx.map(QueryScratch::new_scan);
+            if let Some(sc) = &mut frame_mem {
+                let mut row_bytes = 2 * std::mem::size_of::<usize>(); // peer bounds
+                if !order_by.is_empty() {
+                    // Keyed rows, the stable sort workspace and the unzipped order keys.
+                    row_bytes = row_bytes
+                        .saturating_add(2 * std::mem::size_of::<(usize, Vec<JsonValue>)>())
+                        .saturating_add(order_by.len().saturating_mul(JSON_VALUE_SLOT_BYTES));
+                }
+                sc.reserve(n.saturating_mul(row_bytes))?;
             }
             let win_sort_types: Vec<Option<SortExprType>> = if join_exact_int_agg_legacy() {
                 vec![None; order_by.len()]
@@ -144433,6 +144518,12 @@ fn compute_window_columns(
                             }
                         })
                         .collect();
+                    if let Some(sc) = &mut frame_mem {
+                        let bytes = keys.iter().map(window_heap_bytes).fold(0usize, usize::saturating_add);
+                        if bytes > 0 {
+                            sc.reserve(bytes)?;
+                        }
+                    }
                     keyed.push((idx, keys));
                 }
                 check_ctx()?;
@@ -144547,30 +144638,39 @@ fn compute_window_columns(
                 }
             }
 
-            let part_vals: Vec<JsonValue> = if let Some(a) = args.first() {
-                let mut v = Vec::with_capacity(n);
+            let mut collect_values = |arg: Option<&Expr>| -> Result<Vec<JsonValue>> {
+                let Some(expr) = arg else { return Ok(Vec::new()) };
+                if let Some(sc) = &mut frame_mem {
+                    sc.reserve(n.saturating_mul(JSON_VALUE_SLOT_BYTES))?;
+                }
+                let mut values = Vec::with_capacity(n);
                 for (pi, &i) in idxs.iter().enumerate() {
                     if (pi & 1023) == 0 {
                         check_ctx()?;
                     }
-                    v.push(eval_win_expr(a, &rows[i], ctx));
+                    // Reserve direct column payloads before cloning them.
+                    let direct = match expr {
+                        Expr::Column(name) => rows[i].get(name),
+                        _ => None,
+                    };
+                    let value = if let Some(value) = direct {
+                        if let Some(sc) = &mut frame_mem {
+                            sc.reserve(window_heap_bytes(value))?;
+                        }
+                        value.clone()
+                    } else {
+                        let value = eval_win_expr(expr, &rows[i], ctx);
+                        if let Some(sc) = &mut frame_mem {
+                            sc.reserve(window_heap_bytes(&value))?;
+                        }
+                        value
+                    };
+                    values.push(value);
                 }
-                v
-            } else {
-                Vec::new()
+                Ok(values)
             };
-            let part_keys: Vec<JsonValue> = if let Some(a) = args.get(1) {
-                let mut v = Vec::with_capacity(n);
-                for (pi, &i) in idxs.iter().enumerate() {
-                    if (pi & 1023) == 0 {
-                        check_ctx()?;
-                    }
-                    v.push(eval_win_expr(a, &rows[i], ctx));
-                }
-                v
-            } else {
-                Vec::new()
-            };
+            let part_vals = collect_values(args.first())?;
+            let part_keys = collect_values(args.get(1))?;
 
             let is_count_star = args.is_empty()
                 || matches!(args.first(), Some(Expr::Column(c)) if c == "*");
@@ -144583,47 +144683,60 @@ fn compute_window_columns(
                 "QUANTILEEXACTWEIGHTED" | "QUANTILEEXACTWEIGHTEDIF"
             );
 
-            // O(1)-query prefix sums for COUNT / exact i128 & float SUM / AVG + prefix MIN / MAX / ARGMIN / ARGMAX.
-            let mut pref_non_null = vec![0usize; n + 1];
-            let mut pref_num_cnt = vec![0usize; n + 1];
-            let mut pref_float_cnt = vec![0usize; n + 1];
-            let mut pref_int_sum = vec![0i128; n + 1];
-            let mut pref_exact_sum: Vec<JsonValue> = if need_exact_sum {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
+            // One prefix index per extremum. The payload stays in part_vals.
+            let extremum = match func.as_str() {
+                "MIN" | "ARGMIN" | "ARG_MIN" => Some(Ordering::Less),
+                "MAX" | "ARGMAX" | "ARG_MAX" => Some(Ordering::Greater),
+                _ => None,
             };
+            let count_len = if func == "COUNT" && !is_count_star { n + 1 } else { 0 };
+            let sum_len = if need_exact_sum || need_float_sum { n + 1 } else { 0 };
+            if let Some(sc) = &mut frame_mem {
+                sc.reserve(count_len.saturating_mul(std::mem::size_of::<usize>()))?;
+                sc.reserve(sum_len.saturating_mul(
+                    2 * std::mem::size_of::<usize>() + std::mem::size_of::<i128>(),
+                ))?;
+                if need_exact_sum {
+                    sc.reserve(n.saturating_mul(JSON_VALUE_SLOT_BYTES))?;
+                }
+                if need_float_sum {
+                    sc.reserve(sum_len.saturating_mul(std::mem::size_of::<f64>()))?;
+                }
+                if extremum.is_some() {
+                    sc.reserve(n.saturating_mul(std::mem::size_of::<Option<usize>>()))?;
+                }
+            }
+            let mut pref_non_null = vec![0usize; count_len];
+            let mut pref_num_cnt = vec![0usize; sum_len];
+            let mut pref_float_cnt = vec![0usize; sum_len];
+            let mut pref_int_sum = vec![0i128; sum_len];
+            let mut pref_exact_sum = Vec::with_capacity(if need_exact_sum { n } else { 0 });
             let mut exact_sum_acc = ExactSumAcc::default();
-            let mut pref_float_sum: Vec<f64> = if need_float_sum {
-                vec![0.0f64; n + 1]
-            } else {
-                Vec::new()
-            };
-            let mut pref_min: Vec<Option<JsonValue>> = Vec::with_capacity(n);
-            let mut pref_max: Vec<Option<JsonValue>> = Vec::with_capacity(n);
-            let mut pref_argmin: Vec<JsonValue> = if need_argmin {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
-            };
-            let mut pref_argmax: Vec<JsonValue> = if need_argmax {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
-            };
-            let mut cur_min: Option<JsonValue> = None;
-            let mut cur_max: Option<JsonValue> = None;
-            let mut cur_argmin_k: Option<&JsonValue> = None;
-            let mut cur_argmin_v = JsonValue::Null;
-            let mut cur_argmax_k: Option<&JsonValue> = None;
-            let mut cur_argmax_v = JsonValue::Null;
+            let mut pref_float_sum = vec![0.0f64; if need_float_sum { sum_len } else { 0 }];
+            let mut pref_extreme = Vec::with_capacity(if extremum.is_some() { n } else { 0 });
+            let mut best: Option<usize> = None;
             for i in 0..n {
                 if (i & 1023) == 0 {
                     check_ctx()?;
                 }
                 let v = part_vals.get(i).unwrap_or(&JsonValue::Null);
+                if let Some(direction) = extremum {
+                    let keys = if need_argmin || need_argmax { &part_keys } else { &part_vals };
+                    if let Some(key) = keys.get(i)
+                        && !agg_minmax_skip_val(key)
+                        && best.is_none_or(|j| compare_json_total(key, &keys[j]) == direction)
+                    {
+                        best = Some(i);
+                    }
+                    pref_extreme.push(best);
+                }
                 let is_nn = !matches!(v, JsonValue::Null);
-                pref_non_null[i + 1] = pref_non_null[i] + usize::from(is_nn);
+                if count_len > 0 {
+                    pref_non_null[i + 1] = pref_non_null[i] + usize::from(is_nn);
+                }
+                if sum_len == 0 {
+                    continue;
+                }
                 let (nc, fc, iv) = match v {
                     JsonValue::Int(x) => (1usize, 0usize, *x as i128),
                     JsonValue::Bool(b) => (1usize, 0usize, i128::from(*b)),
@@ -144648,46 +144761,17 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if !agg_minmax_skip_val(v) {
-                    cur_min = Some(match cur_min {
-                        Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
-                        _ => v.clone(),
-                    });
-                    cur_max = Some(match cur_max {
-                        Some(m) if compare_json_total(&m, v) != Ordering::Less => m,
-                        _ => v.clone(),
-                    });
-                }
-                pref_min.push(cur_min.clone());
-                pref_max.push(cur_max.clone());
-                if need_argmin {
-                    if let Some(k) = part_keys.get(i)
-                        && !agg_minmax_skip_val(k)
-                        && cur_argmin_k
-                            .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
-                    {
-                        cur_argmin_k = Some(k);
-                        cur_argmin_v = v.clone();
-                    }
-                    pref_argmin.push(cur_argmin_v.clone());
-                }
-                if need_argmax {
-                    if let Some(k) = part_keys.get(i)
-                        && !agg_minmax_skip_val(k)
-                        && cur_argmax_k
-                            .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Greater)
-                    {
-                        cur_argmax_k = Some(k);
-                        cur_argmax_v = v.clone();
-                    }
-                    pref_argmax.push(cur_argmax_v.clone());
-                }
             }
 
             // Pre-extract quantileExactWeighted(If) (value, weight) pairs once per partition.
             let qw_pairs_all: Vec<Option<(f64, f64)>> = if is_qw {
                 let is_if = func == "QUANTILEEXACTWEIGHTEDIF";
                 if args.len() >= if is_if { 4 } else { 3 } {
+                    if let Some(sc) = &mut frame_mem {
+                        let bytes = std::mem::size_of::<Option<(f64, f64)>>()
+                            + 2 * std::mem::size_of::<(f64, f64)>();
+                        sc.reserve(n.saturating_mul(bytes))?;
+                    }
                     let mut v = Vec::with_capacity(n);
                     for (pi, &ri) in idxs.iter().enumerate() {
                         if (pi & 1023) == 0 {
@@ -144750,6 +144834,9 @@ fn compute_window_columns(
             // gives exactly the frames of the pre full scan.
             let (ord_f64, nn_start, nn_end, nn_sorted): (Vec<Option<f64>>, usize, usize, bool) =
                 if has_numeric_range_offset {
+                    if let Some(sc) = &mut frame_mem {
+                        sc.reserve(n.saturating_mul(std::mem::size_of::<Option<f64>>()))?;
+                    }
                     let mut vals = Vec::with_capacity(n);
                     let mut first_nn: Option<usize> = None;
                     let mut last_nn: usize = 0;
@@ -144979,6 +145066,14 @@ fn compute_window_columns(
                 }
             };
 
+            let mut copy_output = |value: Option<&JsonValue>| -> Result<JsonValue> {
+                let Some(value) = value else { return Ok(JsonValue::Null) };
+                let bytes = window_heap_bytes(value);
+                if bytes > 0 && let Some(sc) = output.as_mut() {
+                    sc.reserve(bytes)?;
+                }
+                Ok(value.clone())
+            };
             let mut dense_rank = 1i64;
             let mut qw_cache: Option<((usize, usize, u64), JsonValue)> = None;
             let mut inner_steps = 0usize;
@@ -145017,40 +145112,26 @@ fn compute_window_columns(
                             JsonValue::Int(bucket as i64)
                         }
                     }
-                    "LAG" => {
+                    "LAG" | "LEAD" => {
                         let offset = args
                             .get(1)
                             .and_then(|a| eval_win_expr(a, &rows[row_idx], ctx).as_i64())
                             .unwrap_or(1)
                             .max(0) as usize;
-                        if pos >= offset {
-                            part_vals.get(pos - offset).cloned().unwrap_or(JsonValue::Null)
+                        let target = if func == "LAG" {
+                            pos.checked_sub(offset)
                         } else {
-                            args.get(2)
-                                .map(|a| eval_win_expr(a, &rows[row_idx], ctx))
-                                .unwrap_or(JsonValue::Null)
+                            pos.checked_add(offset)
+                        };
+                        if let Some(value) = target.and_then(|i| part_vals.get(i)) {
+                            copy_output(Some(value))?
+                        } else {
+                            let fallback = args.get(2).map(|a| eval_win_expr(a, &rows[row_idx], ctx));
+                            copy_output(fallback.as_ref())?
                         }
                     }
-                    "LEAD" => {
-                        let offset = args
-                            .get(1)
-                            .and_then(|a| eval_win_expr(a, &rows[row_idx], ctx).as_i64())
-                            .unwrap_or(1)
-                            .max(0) as usize;
-                        if pos + offset < part_vals.len() {
-                            part_vals[pos + offset].clone()
-                        } else {
-                            args.get(2)
-                                .map(|a| eval_win_expr(a, &rows[row_idx], ctx))
-                                .unwrap_or(JsonValue::Null)
-                        }
-                    }
-                    "FIRST_VALUE" => frame_range
-                        .and_then(|(s, _)| part_vals.get(s).cloned())
-                        .unwrap_or(JsonValue::Null),
-                    "LAST_VALUE" => frame_range
-                        .and_then(|(_, e)| part_vals.get(e).cloned())
-                        .unwrap_or(JsonValue::Null),
+                    "FIRST_VALUE" => copy_output(frame_range.and_then(|(s, _)| part_vals.get(s)))?,
+                    "LAST_VALUE" => copy_output(frame_range.and_then(|(_, e)| part_vals.get(e)))?,
                     "COUNT" => match frame_range {
                         None => JsonValue::Int(0),
                         Some((s, e)) => {
@@ -145117,95 +145198,32 @@ fn compute_window_columns(
                             }
                         }
                     },
-                    "MIN" => match frame_range {
-                        None => JsonValue::Null,
-                        Some((0, e)) => pref_min[e].clone().unwrap_or(JsonValue::Null),
-                        Some((s, e)) => {
-                            let mut m: Option<&JsonValue> = None;
-                            for v in &part_vals[s..=e] {
-                                inner_steps = inner_steps.wrapping_add(1);
-                                if (inner_steps & 1023) == 0 {
-                                    check_ctx()?;
+                    "MIN" | "MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAX" | "ARG_MAX" => {
+                        let winner = match frame_range {
+                            None => None,
+                            Some((0, e)) => pref_extreme[e],
+                            Some((s, e)) => {
+                                let keys = if need_argmin || need_argmax { &part_keys } else { &part_vals };
+                                let mut best: Option<usize> = None;
+                                for i in s..=e {
+                                    inner_steps = inner_steps.wrapping_add(1);
+                                    if (inner_steps & 1023) == 0 {
+                                        check_ctx()?;
+                                    }
+                                    if let Some(key) = keys.get(i)
+                                        && !agg_minmax_skip_val(key)
+                                        && best.is_none_or(|j| {
+                                            Some(compare_json_total(key, &keys[j])) == extremum
+                                        })
+                                    {
+                                        best = Some(i);
+                                    }
                                 }
-                                if !agg_minmax_skip_val(v)
-                                    && m.is_none_or(|cur| {
-                                        compare_json_total(v, cur) == Ordering::Less
-                                    })
-                                {
-                                    m = Some(v);
-                                }
+                                best
                             }
-                            m.cloned().unwrap_or(JsonValue::Null)
-                        }
-                    },
-                    "MAX" => match frame_range {
-                        None => JsonValue::Null,
-                        Some((0, e)) => pref_max[e].clone().unwrap_or(JsonValue::Null),
-                        Some((s, e)) => {
-                            let mut m: Option<&JsonValue> = None;
-                            for v in &part_vals[s..=e] {
-                                inner_steps = inner_steps.wrapping_add(1);
-                                if (inner_steps & 1023) == 0 {
-                                    check_ctx()?;
-                                }
-                                if !agg_minmax_skip_val(v)
-                                    && m.is_none_or(|cur| {
-                                        compare_json_total(v, cur) == Ordering::Greater
-                                    })
-                                {
-                                    m = Some(v);
-                                }
-                            }
-                            m.cloned().unwrap_or(JsonValue::Null)
-                        }
-                    },
-                    "ARGMIN" | "ARG_MIN" => match frame_range {
-                        None => JsonValue::Null,
-                        Some((0, e)) => pref_argmin[e].clone(),
-                        Some((s, e)) => {
-                            let mut bk: Option<&JsonValue> = None;
-                            let mut bv = JsonValue::Null;
-                            for (v, k) in part_vals[s..=e].iter().zip(part_keys[s..=e].iter()) {
-                                inner_steps = inner_steps.wrapping_add(1);
-                                if (inner_steps & 1023) == 0 {
-                                    check_ctx()?;
-                                }
-                                if agg_minmax_skip_val(k) {
-                                    continue;
-                                }
-                                if bk.is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
-                                {
-                                    bk = Some(k);
-                                    bv = v.clone();
-                                }
-                            }
-                            bv
-                        }
-                    },
-                    "ARGMAX" | "ARG_MAX" => match frame_range {
-                        None => JsonValue::Null,
-                        Some((0, e)) => pref_argmax[e].clone(),
-                        Some((s, e)) => {
-                            let mut bk: Option<&JsonValue> = None;
-                            let mut bv = JsonValue::Null;
-                            for (v, k) in part_vals[s..=e].iter().zip(part_keys[s..=e].iter()) {
-                                inner_steps = inner_steps.wrapping_add(1);
-                                if (inner_steps & 1023) == 0 {
-                                    check_ctx()?;
-                                }
-                                if agg_minmax_skip_val(k) {
-                                    continue;
-                                }
-                                if bk.is_none_or(|cur| {
-                                    compare_json_total(k, cur) == Ordering::Greater
-                                }) {
-                                    bk = Some(k);
-                                    bv = v.clone();
-                                }
-                            }
-                            bv
-                        }
-                    },
+                        };
+                        copy_output(winner.and_then(|i| part_vals.get(i)))?
+                    }
                     "QUANTILEEXACTWEIGHTED" | "QUANTILEEXACTWEIGHTEDIF" => {
                         if qw_pairs_all.is_empty() {
                             JsonValue::Null
@@ -145253,7 +145271,7 @@ fn compute_window_columns(
             rows[idx].insert(wkey.clone(), val);
         }
     }
-    Ok(())
+    check_ctx()
 }
 
 /// Canonical table identifier used by the Distributed Arrow IPC Shuffle Exchange to map
@@ -179446,6 +179464,153 @@ SQL: {stmt}"));
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_budget_wide_values_and_cancel_release_all_scratch() {
+        let Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT lag(output_text) OVER (), count(output_text) OVER () FROM ev",
+        ).unwrap() else { panic!("expected a select") };
+        let mut rows = vec![RowMap::new(); 50_001];
+        rows[0].insert("output_text".into(), JsonValue::String("x".repeat(4 << 20)));
+        let ctx = EvalContext::default();
+        let qctx = QueryExecutionContext::new(None, 8 << 20, None);
+        let run = |rows: &mut [RowMap], qc: &QueryExecutionContext| {
+            let mut output = Some(QueryScratch::new_scan(qc));
+            compute_window_columns(&stmt, rows, &ctx, Some(qc), false, &mut output)
+        };
+        assert!(matches!(run(&mut rows, &qctx), Err(DbError::ResourceExhausted(_))));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+
+        qctx.cancel.store(true, AtomicOrdering::Relaxed);
+        assert!(matches!(run(&mut rows, &qctx), Err(DbError::QueryCancelled(_))));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+
+        // One wide value fits both frames when an unrelated prefix does not retain it.
+        let roomy = QueryExecutionContext::new(None, 16 << 20, None);
+        let mut output = Some(QueryScratch::new_scan(&roomy));
+        compute_window_columns(&stmt, &mut rows[..128], &ctx, Some(&roomy), false, &mut output)
+            .unwrap();
+        let SelectItem::Expr { expr, .. } = &stmt.projections[0] else { unreachable!() };
+        assert_eq!(rows[1][&window_key(expr)], rows[0]["output_text"]);
+        let SelectItem::Expr { expr, .. } = &stmt.projections[1] else { unreachable!() };
+        assert_eq!(rows[127][&window_key(expr)], JsonValue::Int(1));
+        assert!(roomy.used_bytes.load(AtomicOrdering::Relaxed) >= 4 << 20);
+        drop(rows);
+        drop(output);
+        assert_eq!(roomy.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn window_budget_extrema_keep_null_and_frame_semantics() {
+        use JsonValue::{Int, Null};
+        let Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT min(v) OVER (ORDER BY id), max(v) OVER (ORDER BY id), \
+             min(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
+             first_value(v) OVER (ORDER BY id) FROM ev",
+        ).unwrap() else { panic!("expected a select") };
+        let rows = [Null, Int(3), Int(1), Int(4), Int(2)].into_iter().enumerate()
+            .map(|(i, v)| RowMap::from([("id".into(), Int(i as i64)), ("v".into(), v)]))
+            .collect();
+        let plan = crate::query::planner::QueryPlanner::plan(&stmt, &[]);
+        let qctx = QueryExecutionContext::new(None, 128 << 10, None);
+        let result = finish_select(
+            stmt, vec!["id".into(), "v".into()], rows, &EvalContext::default(),
+            &plan, Instant::now(), Some(&qctx),
+        ).unwrap();
+        assert_eq!(result.rows, vec![
+            vec![Null, Null, Null, Null],
+            vec![Int(3), Int(3), Int(3), Null],
+            vec![Int(1), Int(3), Int(1), Null],
+            vec![Int(1), Int(4), Int(1), Null],
+            vec![Int(1), Int(4), Int(2), Null],
+        ]);
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn window_budget_charges_repeated_frame_results() {
+        let Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT first_value(v) OVER (ORDER BY id) FROM ev",
+        ).unwrap() else { panic!("expected a select") };
+        let mut rows: Vec<_> = (0..32)
+            .map(|i| RowMap::from([("id".into(), JsonValue::Int(i))]))
+            .collect();
+        rows[0].insert("v".into(), JsonValue::String("x".repeat(64 << 10)));
+        let qctx = QueryExecutionContext::new(None, 256 << 10, None);
+        let mut output = Some(QueryScratch::new_scan(&qctx));
+        let result = compute_window_columns(
+            &stmt, &mut rows, &EvalContext::default(), Some(&qctx), false, &mut output,
+        );
+        assert!(matches!(result, Err(DbError::ResourceExhausted(_))));
+        drop(output);
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cte_budget_shares_schema_and_rows_and_reserves_mutable_copies() {
+        let qctx = QueryExecutionContext::new(None, 96 << 10, None);
+        let materialize = |scratch: &mut QueryScratch<'_>| {
+            MaterializedCte::from_result(
+                QueryResult {
+                    columns: vec!["v".into()],
+                    rows: vec![vec![JsonValue::String("x".repeat(64 << 10))]],
+                    elapsed_ms: 0.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: None,
+                },
+                HashMap::new(), HashSet::new(), HashMap::new(), scratch,
+            )
+        };
+        {
+            let mut owner = QueryScratch::new_scan(&qctx);
+            let scope = CteMap::from([("a".into(), materialize(&mut owner).unwrap())]);
+            let nested = scope.clone();
+            assert!(Arc::ptr_eq(&scope["a"], &nested["a"]));
+            let before = qctx.used_bytes.load(AtomicOrdering::Relaxed);
+            assert!(before > 64 << 10);
+            let mut copy = QueryScratch::new_scan(&qctx);
+            assert!(matches!(nested["a"].mutable_rows(&mut copy), Err(DbError::ResourceExhausted(_))));
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), before);
+            assert!(matches!(materialize(&mut owner), Err(DbError::ResourceExhausted(_))));
+        }
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        qctx.cancel.store(true, AtomicOrdering::Relaxed);
+        assert!(matches!(
+            materialize(&mut QueryScratch::new_scan(&qctx)),
+            Err(DbError::QueryCancelled(_))
+        ));
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cte_budget_nested_derived_aliases_and_combined_limit() {
+        let dir = test_temp_dir("cte_budget");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let run = |sql: &str, limit| {
+            let Statement::Select(stmt) = crate::query::parser::parse_query(sql).unwrap()
+                else { panic!("expected a select") };
+            let qctx = QueryExecutionContext::new(None, limit, None);
+            let result = execute_select(&db, stmt, Instant::now(), None, DEFAULT_TX_SESSION, &qctx);
+            assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+            result
+        };
+        let mut query = "SELECT 1 AS v".to_string();
+        for i in 0..25 {
+            query = format!("SELECT * FROM ({query} LIMIT 1) AS d{i}");
+        }
+        assert_eq!(run(&query, 8 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
+        let payload = "p".repeat(64 << 10);
+        let single = format!("WITH a AS (SELECT '{payload}' AS v) SELECT 1");
+        assert_eq!(run(&single, 96 << 10).unwrap().rows, vec![vec![JsonValue::Int(1)]]);
+        let both = format!(
+            "WITH a AS (SELECT '{payload}' AS v), b AS (SELECT '{payload}' AS v) SELECT 1"
+        );
+        assert!(matches!(run(&both, 96 << 10), Err(DbError::ResourceExhausted(_))));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
