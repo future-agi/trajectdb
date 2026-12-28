@@ -12470,10 +12470,16 @@ pub(crate) fn execute_statement_inner(
     binding: BindMode,
 ) -> Result<QueryResult> {
     let _regex_abort_guard = regex_abort_scope_from_qctx(qctx);
-    let res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    let labels = WrittenLabels::of_statement(&stmt);
+    // `ORDER BY` of a set operation refers to the columns of its first branch by name, so the
+    // branches run without labels and the result gets them at the end.
+    let branch_scope = matches!(stmt, Statement::SetOp { .. }).then(UnlabelledScope::enter);
+    let mut res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    drop(branch_scope);
     if _regex_abort_guard.as_ref().is_some_and(|g| g.tripped()) {
         return Err(regex_abort_error(qctx));
     }
+    labels.apply(&mut res.columns);
     Ok(res)
 }
 
@@ -35289,6 +35295,164 @@ fn execute_select(
         global_plan_feedback().record(&tbl, &sig, input_rows, boxed.rows.len() as u64);
     }
     Ok(*boxed)
+}
+
+thread_local! {
+    static UNLABELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs statements on this thread without [`WrittenLabels`]. It is for the body of a view and the
+/// branches of a set operation: other parts of SQL refer to their columns by name. They keep the
+/// names they have always had, and two joined views never get one name for different columns.
+#[must_use]
+pub(crate) struct UnlabelledScope {
+    prev: bool,
+}
+
+impl UnlabelledScope {
+    pub(crate) fn enter() -> Self {
+        Self {
+            prev: UNLABELLED.replace(true),
+        }
+    }
+}
+
+impl Drop for UnlabelledScope {
+    fn drop(&mut self) {
+        UNLABELLED.set(self.prev);
+    }
+}
+
+pub(crate) fn in_unlabelled_scope() -> bool {
+    UNLABELLED.get()
+}
+
+/// Labels for the unaliased result columns of a statement whose expression is replaced by its
+/// value before it runs.
+///
+/// An unaliased column is named after its expression. Folding leaves a literal behind, and the
+/// column is then named after that value: a different name on every run for `now()`. These labels
+/// name it after the expression as written. They are put on the finished result only, so no name
+/// inside the statement can start to mean this column.
+struct WrittenLabels {
+    projections: usize,
+    /// Positions of the first and the last `*` or `t.*`, which stand for any number of columns.
+    wildcards: Option<(usize, usize)>,
+    /// `(position, expression as written, label)`.
+    labels: Vec<(usize, Expr, String)>,
+}
+
+impl WrittenLabels {
+    /// The labels of a query. A set operation takes the names of its first branch.
+    fn of_statement(stmt: &Statement) -> Self {
+        match stmt {
+            Statement::Select(sel) => Self::of(sel),
+            Statement::SetOp { left, .. } => Self::of_statement(left),
+            _ => Self {
+                projections: 0,
+                wildcards: None,
+                labels: Vec::new(),
+            },
+        }
+    }
+
+    fn of(stmt: &SelectStmt) -> Self {
+        let mut out = Self {
+            projections: stmt.projections.len(),
+            wildcards: None,
+            labels: Vec::new(),
+        };
+        if keeps_replicated_rules() || in_unlabelled_scope() {
+            return out;
+        }
+        for (pos, p) in stmt.projections.iter().enumerate() {
+            match p {
+                SelectItem::Expr { expr, .. } if is_wildcard_expr(expr) => {
+                    out.wildcards = Some((out.wildcards.map_or(pos, |(first, _)| first), pos));
+                }
+                SelectItem::Wildcard => {
+                    out.wildcards = Some((out.wildcards.map_or(pos, |(first, _)| first), pos));
+                }
+                SelectItem::Expr { expr, alias: None } => {
+                    let expr = crate::query::planner::without_mark(expr);
+                    if named_after_its_value(expr) {
+                        out.labels.push((pos, expr.clone(), default_expr_name(expr)));
+                    }
+                }
+                SelectItem::Expr { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// Different expressions can have one label, because a label leaves out parentheses. The
+    /// second one gets a number, so that formats which need unique names can still write them.
+    fn apply(self, columns: &mut [String]) {
+        if self.labels.is_empty() {
+            return;
+        }
+        // Columns before the first wildcard count from the start, those after the last one from
+        // the end. What stands between two wildcards has no certain position.
+        let total = columns.len();
+        let column_of = |pos: usize| match self.wildcards {
+            None => (total == self.projections).then_some(pos),
+            Some((first, _)) if pos < first => Some(pos),
+            Some((_, last)) if pos > last => total.checked_sub(self.projections - pos),
+            Some(_) => None,
+        };
+        let relabel: Vec<(usize, Expr, String)> = self
+            .labels
+            .into_iter()
+            .filter_map(|(pos, expr, label)| {
+                let col = column_of(pos).filter(|c| *c < total)?;
+                (columns[col] != label).then_some((col, expr, label))
+            })
+            .collect();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for (.., label) in &relabel {
+            *uses.entry(label.clone()).or_insert(0) += 1;
+        }
+        let renamed: HashSet<usize> = relabel.iter().map(|(col, ..)| *col).collect();
+        let mut used: HashSet<String> = columns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !renamed.contains(i))
+            .map(|(_, c)| c.clone())
+            .collect();
+        let mut given: HashMap<String, String> = HashMap::new();
+        let mut next_number: HashMap<String, usize> = HashMap::new();
+        for (col, expr, label) in relabel {
+            // The text that tells expressions with one label apart. Few statements need it.
+            let key = (uses[&label] > 1).then(|| format!("{expr:?}"));
+            if let Some(name) = key.as_ref().and_then(|k| given.get(k)) {
+                columns[col].clone_from(name);
+                continue;
+            }
+            let mut name = label.clone();
+            let n = next_number.entry(label.clone()).or_insert(2);
+            while used.contains(&name) {
+                name = format!("{label}_{n}");
+                *n += 1;
+            }
+            used.insert(name.clone());
+            columns[col].clone_from(&name);
+            if let Some(key) = key {
+                given.insert(key, name);
+            }
+        }
+    }
+}
+
+/// Whether folding gives `expr` another name than the one it is written with. The passes are the
+/// ones `execute_select_leaf_inner` runs on its projections.
+fn named_after_its_value(expr: &Expr) -> bool {
+    if matches!(expr, Expr::Column(_) | Expr::Literal(_)) {
+        return false;
+    }
+    let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+        fold_query_clock_consts(expr.clone(), 0),
+    ));
+    folded != *expr && default_expr_name(&folded) != default_expr_name(expr)
 }
 
 fn table_ref_is_builtin_otel(t: &TableRef) -> bool {
@@ -61729,8 +61893,10 @@ fn execute_select_leaf_inner(
             // Stored views belong to default regardless of the caller's USE/header.
             view_qctx.active_database = None;
             view_qctx.clickhouse_dialect = view_is_ch;
+            let body_scope = UnlabelledScope::enter();
             let mut computed =
                 execute_statement_with_ctx(db, parsed_view, active_role, session_id, &view_qctx)?;
+            drop(body_scope);
             apply_column_aliases_to_result(
                 &mut computed,
                 vcols,

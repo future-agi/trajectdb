@@ -24,6 +24,10 @@ fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
     db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows
 }
 
+fn columns(db: &TrajectDb, sql: &str) -> Vec<String> {
+    db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).columns
+}
+
 fn error(db: &TrajectDb, sql: &str) -> String {
     match db.query(sql) {
         Ok(r) => panic!("{sql}: expected an error, got {:?}", r.rows),
@@ -349,4 +353,75 @@ fn hash_join_matches_arrays_that_compare_equal() {
             vec![vec![Array(vec![Float(1.0), Float(2.0)])]]
         );
     });
+}
+
+#[test]
+fn folded_projections_keep_their_written_name() {
+    with_db(|db| {
+        run(db, "CREATE TABLE t (id Int64, label String) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO t VALUES (1,'a'),(2,'b')");
+        for sql in ["SELECT now() FROM t LIMIT 1", "SELECT now64(3)", "SELECT id - now() FROM t LIMIT 1"] {
+            assert_eq!(columns(db, sql), columns(db, sql), "{sql}");
+        }
+        assert_eq!(columns(db, "SELECT now() FROM t LIMIT 1"), ["NOW()"]);
+        assert_eq!(
+            columns(db, "SELECT 1+1, CAST('7' AS Int64), toDate('2026-01-05'), count() * (1+1) FROM t"),
+            ["1 + 1", "CAST('7' AS INT64)", "TODATE('2026-01-05')", "COUNT() * 1 + 1"]
+        );
+        // Written names, aliases and plain literals stay as they are.
+        assert_eq!(
+            columns(db, "SELECT -5, 'x', id, 1+1 AS two, 1+1, 1+1 FROM t"),
+            ["-5", "'x'", "id", "two", "1 + 1", "1 + 1"]
+        );
+        // Columns after a wildcard are named too, and one label for two expressions gets a number.
+        assert_eq!(
+            columns(db, "SELECT 1+1, *, now() > 0, 2*(1+3), 2*1+3 FROM t"),
+            ["1 + 1", "id", "label", "NOW() > 0", "2 * 1 + 3", "2 * 1 + 3_2"]
+        );
+        // The label is for the result only: nothing in the statement can refer to it.
+        assert_eq!(
+            rows(db, "SELECT label, sum(id) * (1-3) FROM t GROUP BY label ORDER BY sum(id) * 1 - 3"),
+            vec![vec![string("a"), Int(-2)], vec![string("b"), Int(-4)]]
+        );
+        // Positions and values are unchanged.
+        assert_eq!(rows(db, "SELECT id, 1+1 FROM t ORDER BY 2, 1 DESC LIMIT 1"), vec![vec![Int(2), Int(2)]]);
+        assert_eq!(columns(db, "SELECT 1+1 UNION ALL SELECT 3"), ["1 + 1"]);
+        let union = "SELECT id, 2*5 FROM t UNION ALL SELECT id, id FROM t";
+        assert_eq!(columns(db, union), ["id", "2 * 5"]);
+        // Inside the statement the column still has its earlier name.
+        assert_eq!(
+            rows(db, &format!("{union} ORDER BY `10`, id LIMIT 3")),
+            vec![vec![Int(1), Int(1)], vec![Int(2), Int(2)], vec![Int(1), Int(10)]]
+        );
+        // A created table or view stores its column names, so replicas keep the earlier ones.
+        assert_eq!(
+            replicated(db, "SELECT 1+1 FROM t").columns,
+            ["2"]
+        );
+    });
+}
+
+/// Other statements use the column names of a view, so a view body keeps the names it had: a
+/// folded column is named after its value, and two joined views keep all their columns.
+#[test]
+fn view_columns_keep_the_names_that_statements_use() {
+    let dir = std::env::temp_dir().join(format!("low-sql-2-{}", SpanId::new_random().to_hex()));
+    // With the result cache on, the body has also run as a statement of its own before.
+    let db = &TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    run(db, "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id");
+    run(db, "INSERT INTO t VALUES (1),(2)");
+    let (low, high) = ("SELECT id, 1+1 FROM t", "SELECT id, 1+2 FROM t");
+    for sql in [low, low, high, high] {
+        assert_ne!(columns(db, sql), ["id", "2"], "{sql}");
+    }
+    for (kind, a, b) in [("VIEW", "live_a", "live_b"), ("MATERIALIZED VIEW", "snap_a", "snap_b")] {
+        run(db, &format!("CREATE {kind} {a} AS {low}"));
+        run(db, &format!("CREATE {kind} {b} AS {high}"));
+        assert_eq!(columns(db, &format!("SELECT * FROM {a}")), ["id", "2"], "{kind}");
+        let joined = format!("SELECT * FROM {a} x JOIN {b} y ON x.id = y.id ORDER BY 1");
+        assert_eq!(rows(db, &joined)[0], vec![Int(1), Int(2), Int(3)], "{kind}");
+    }
+    run(db, "REFRESH MATERIALIZED VIEW snap_a");
+    assert_eq!(columns(db, "SELECT * FROM snap_a"), ["id", "2"]);
+    let _ = std::fs::remove_dir_all(dir);
 }

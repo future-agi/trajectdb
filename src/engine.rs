@@ -27384,12 +27384,14 @@ impl TrajectDb {
                 )));
             }
         }
+        let body_scope = crate::query::executor::UnlabelledScope::enter();
         let res = if is_ch {
             let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
             self.query_as_role_clickhouse_dialect(clean_sql, role)?
         } else {
             self.query_as_role(query_sql, role)?
         };
+        drop(body_scope);
         let now = now_unix_nanos();
         // Level-2+ semantics: only superusers (or unauthenticated admin calls) omit `owner_role`;
         // a non-superuser `can_admin` role still had its MV body filtered by its own RLS policies
@@ -27564,6 +27566,7 @@ impl TrajectDb {
         let run_as_non_owner = existing.owner_role != caller_low;
         let _clear_any_policy = run_as_non_owner
             .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
+        let body_scope = crate::query::executor::UnlabelledScope::enter();
         let res = if is_ch {
             let (clean_sql, _) =
                 crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
@@ -27571,6 +27574,7 @@ impl TrajectDb {
         } else {
             self.query_as_role(&existing.query_sql, existing.owner_role.as_deref())?
         };
+        drop(body_scope);
         drop(_clear_any_policy);
         let mv = MaterializedView {
             name: existing.name,
@@ -42899,6 +42903,9 @@ impl TrajectDb {
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
                     && !crate::cluster::apply_level::legacy_span_path_top_n_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
+                    // The body of a view gives its columns other names than the same statement
+                    // gives them on its own.
+                    && !crate::query::executor::in_unlabelled_scope()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
                     && start_quiescent
