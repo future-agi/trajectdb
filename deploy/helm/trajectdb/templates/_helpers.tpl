@@ -72,6 +72,44 @@ the prefixes, because existing objects live at <prefixRoot>/<release>-shard-<ord
 {{- end -}}
 {{- end -}}
 
+{{- /*
+Checksum of the tuning settings that one role reads from the ConfigMap. Pods take the ConfigMap
+through envFrom, which Kubernetes resolves only when a container starts, so this pod template
+annotation is what makes `helm upgrade` roll a workload after one of its settings changed.
+
+A role lists only settings that it uses, so other changes never restart it: a shard without replicas
+is unavailable while its pod restarts. The bucket, its endpoint and region and the shard list are left
+out on purpose. They decide where data is, so this checksum restarts no pod for them. A container that
+starts later, for any reason, reads the new value. Raft members and the PostgreSQL mirror use
+none of these settings.
+Call with (dict "root" $ "role" "shard").
+*/ -}}
+{{- define "trajectdb.configChecksum" -}}
+{{- $query := list "TRAJECTDB_BLOCK_CACHE_MB" "TRAJECTDB_MAX_QUERY_MS" "TRAJECTDB_MAX_QUERY_MEMORY_MB" "TRAJECTDB_RATE_LIMIT_RPS" -}}
+{{- $shard := concat $query (list "TRAJECTDB_WORKERS" "TRAJECTDB_DRAIN_SECS" "TRAJECTDB_SCRUB_INTERVAL_SECS") -}}
+{{- if .root.Values.statelessS3.enabled -}}
+{{- $shard = append $shard "TRAJECTDB_GC_GRACE_SECS" -}}
+{{- else -}}
+{{- $shard = append $shard "TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS" -}}
+{{- end -}}
+{{- $coordinator := list -}}
+{{- if .root.Values.pgwire.enabled -}}
+{{- $shard = append $shard "TRAJECTDB_PG_MAX_CONNS" -}}
+{{- $coordinator = append $coordinator "TRAJECTDB_PG_MAX_CONNS" -}}
+{{- end -}}
+{{- $compactor := list "TRAJECTDB_COMPACT_INTERVAL_SECS" "TRAJECTDB_GC_GRACE_SECS" "TRAJECTDB_KEEP_MANIFESTS" "TRAJECTDB_OBJECT_STORE_PREFIXES" -}}
+{{- $roles := dict "shard" $shard "reader" $query "coordinator" $coordinator "compactor" $compactor -}}
+{{- $config := include (print .root.Template.BasePath "/configmap.yaml") .root | fromYaml -}}
+{{- if not (kindIs "map" (get $config "data")) -}}
+{{- fail (printf "cannot read the rendered ConfigMap for the config checksum: %v" (get $config "Error")) -}}
+{{- end -}}
+{{- $read := dict -}}
+{{- range get $roles .role -}}
+{{- $_ := set $read . (get $config.data .) -}}
+{{- end -}}
+{{- toJson $read | sha256sum -}}
+{{- end -}}
+
 {{- define "trajectdb.shardPrefixes" -}}
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $root := .Values.objectStore.prefixRoot -}}

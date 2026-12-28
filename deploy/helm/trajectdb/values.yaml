@@ -80,6 +80,8 @@ kms:
   enabled: true
   existingSecret: "trajectdb-kms"
 
+# `helm upgrade` restarts the pods that read a changed setting, shards one at a time. A shard without
+# replicas is unavailable while its pod restarts. See docs/operations/kubernetes.md#change-settings.
 engine:
   workers: 16
   pgMaxConns: 256

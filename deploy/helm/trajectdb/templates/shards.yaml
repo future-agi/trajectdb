@@ -99,6 +99,8 @@ spec:
       labels:
         {{- include "trajectdb.commonLabels" . | nindent 8 }}
         app: {{ include "trajectdb.fullname" . }}-shard
+      annotations:
+        checksum/config: {{ include "trajectdb.configChecksum" (dict "root" $ "role" "shard") }}
     spec:
       serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.shards.terminationGracePeriodSeconds }}

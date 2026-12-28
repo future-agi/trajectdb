@@ -60,6 +60,8 @@ kubectl create secret generic trajectdb-coordinator-mesh-tls -n trajectdb \
 
 ## Cloud overlays
 
+`objectStore.uri` names a bucket without a path. The chart stores the objects of each shard at `<objectStore.prefixRoot>/<release>-shard-<ordinal>` and fails the render when the URI has a path. The namespace is not part of that location, so give every release that shares a bucket its own `objectStore.prefixRoot`. Do not change it on an existing release.
+
 - **EKS**. Use `values-aws-eks.yaml`, set `objectStore.uri=s3://BUCKET` and `objectStore.region` to the bucket region. Leave `objectStore.endpoint` empty for a regional AWS endpoint. Bind the IAM role to the Kubernetes ServiceAccount and replace its `eks.amazonaws.com/role-arn` annotation. The S3 client can use IRSA. [AWS KMS has different requirements](key-management.md).
 - **GKE**. Use `values-gcp-gke.yaml` with native `gs://BUCKET`. Enable Workload Identity Federation for the cluster and node pool. Grant the Google service account `roles/storage.objectAdmin` on the bucket. Grant `roles/iam.workloadIdentityUser` on that account to `serviceAccount:PROJECT_ID.svc.id.goog[trajectdb/trajectdb-sa]`. Set the annotation `iam.gke.io/gcp-service-account` to its email. The overlay suppresses the static S3 Secret. Confirm the pod can use the GKE metadata server.
 - **AKS**. Use `values-azure-aks.yaml` with a compatible S3 gateway, matching endpoint, bucket, region and credentials. Native Azure Blob URIs are outside this configuration.
@@ -75,6 +77,28 @@ helm template trajectdb deploy/helm/trajectdb -n trajectdb \
   --set-string "serviceAccount.annotations.iam\.gke\.io/gcp-service-account=${GSA_EMAIL:?}" \
   --set-string "image.digest=${TRAJECTDB_IMAGE_DIGEST:?}"
 ```
+
+## Change settings on a running release {#change-settings}
+
+`helm upgrade` restarts the pods that use one of the settings below when it changes. Shard pods restart one at a time. A shard without replicas is unavailable while its pod restarts, so plan such a change like a [rolling upgrade](production-deployment.md#rolling-upgrades-and-rollback).
+
+| Setting | Pods that restart |
+| --- | --- |
+| `engine.drainSecs` | Shards, readers and coordinators |
+| `engine.pgMaxConns` | Shards and coordinators, only with `pgwire.enabled=true` |
+| `engine.blockCacheMb`, `engine.maxQueryMs`, `engine.maxQueryMemoryMb`, `engine.rateLimitRps` | Shards and readers |
+| `engine.workers`, `engine.walFsyncEvery`, `engine.piiRedact`, `engine.scrubIntervalSecs` | Shards |
+| `objectStore.publishIntervalMs` | Shards, only with `statelessS3.enabled=false` |
+| `engine.compactIntervalSecs`, `engine.gcGraceSecs`, `engine.keepManifests` | Compactors. With `statelessS3.enabled=true`, `engine.gcGraceSecs` also restarts the shards. |
+
+`objectStore.uri`, `objectStore.endpoint` and `objectStore.region` decide where data is stored. The upgrade restarts no pod for them, except the PostgreSQL mirror for a new `objectStore.uri`. A running pod keeps the old value. A container that starts later, for any reason, and the next garbage collection job use the new one. To move to another bucket:
+
+1. Stop all writes, including the PostgreSQL mirror. Run `helm upgrade` with `compactor.enabled=false`, which removes the compactors and the garbage collection job, so that no object is deleted during the copy. With `statelessS3.enabled=true`, also scale the shards to zero for the copy, because they delete retired objects themselves.
+2. Copy the objects and compare the inventories of both buckets.
+3. Run `helm upgrade` with the new location, still with `compactor.enabled=false`, and restart shards, readers, coordinators and the mirror.
+4. Check reads, then set `compactor.enabled=true` and resume writes.
+
+`shards.replicas` decides how keys are routed, and a new value adds or removes shard pods at once. Read [Scale out without changing the live ring](#scale-out-without-changing-the-live-ring) first. With `multiRaft.enabled=true` the upgrade also restarts all shards and coordinators. A new `raft.replicas` does not restart the running Raft members, which keep their list of peers.
 
 ## Mount replicated cold readers
 

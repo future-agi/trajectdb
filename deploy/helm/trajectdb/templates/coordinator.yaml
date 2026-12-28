@@ -23,6 +23,8 @@ spec:
       labels:
         {{- include "trajectdb.commonLabels" . | nindent 8 }}
         app: {{ include "trajectdb.fullname" . }}-coordinator
+      annotations:
+        checksum/config: {{ include "trajectdb.configChecksum" (dict "root" $ "role" "coordinator") }}
     spec:
       serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
       terminationGracePeriodSeconds: 60

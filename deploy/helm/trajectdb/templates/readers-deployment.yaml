@@ -65,6 +65,8 @@ spec:
         {{- include "trajectdb.commonLabels" . | nindent 8 }}
         app: {{ $full }}-readers
         app.kubernetes.io/component: cold-readers
+      annotations:
+        checksum/config: {{ include "trajectdb.configChecksum" (dict "root" $ "role" "reader") }}
     spec:
       serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.readers.terminationGracePeriodSeconds | default 60 }}
