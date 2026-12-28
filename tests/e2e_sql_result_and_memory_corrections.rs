@@ -410,6 +410,76 @@ fn modify_column_applies_every_clause() {
     assert_ne!(cell(&db, "SELECT batch_no FROM spans"), JsonValue::Int(7));
 }
 
+#[test]
+fn select_star_lists_every_joined_table_without_rows() {
+    let (_dir, db) = open("join_star");
+    for (t, v) in [("a", "av"), ("b", "bv"), ("c", "cv"), ("e", "ev")] {
+        run(&db, &format!("CREATE TABLE {t} (k Int64, {v} String) ENGINE=MergeTree ORDER BY k"));
+    }
+    run(&db, "INSERT INTO b VALUES (1, 'b1')");
+    run(&db, "INSERT INTO c VALUES (1, 'c1'), (3, 'c3')");
+    let queries = [
+        "SELECT * FROM a JOIN b ON a.k=b.k",
+        "SELECT * FROM a JOIN b ON a.k=b.k RIGHT JOIN c ON c.k=a.k",
+        "SELECT * FROM a JOIN b ON a.k=b.k LEFT JOIN c ON c.k=a.k",
+        "SELECT * FROM a JOIN (SELECT k, bv AS renamed FROM b) AS q ON a.k=q.k",
+        "SELECT * FROM a JOIN b USING (k)",
+        "SELECT * FROM a LEFT SEMI JOIN b ON a.k=b.k",
+        "SELECT * FROM a JOIN e ON a.k=e.k LEFT JOIN c ON c.k=a.k",
+        "WITH q AS (SELECT k, bv AS renamed FROM b) SELECT * FROM a LEFT JOIN q ON a.k=q.k",
+        "SELECT * FROM a JOIN (SELECT k, count() FROM b GROUP BY k) AS q ON a.k=q.k",
+        "SELECT * FROM a JOIN b ON a.k=b.k LEFT JOIN c ON c.k=a.k WHERE a.av < b.bv",
+        "SELECT * FROM a JOIN b ON a.k=b.k LEFT JOIN c ON c.k=a.k WHERE a.av > b.bv",
+        "SELECT * FROM a JOIN spans s ON a.av=s.trace_id",
+        "SELECT * FROM a JOIN traces s ON a.av=s.trace_id",
+        "SELECT * FROM a LEFT JOIN spans s ON a.av=s.trace_id",
+        "SELECT * FROM a LEFT JOIN traces s ON a.av=s.trace_id",
+        "SELECT * FROM a JOIN users s ON a.av=s.user_id",
+        "SELECT * FROM a JOIN conversations s ON a.av=s.conversation_id",
+        "SELECT * FROM a JOIN scores s ON a.av=s.trace_id",
+    ];
+    let headers = |stage: &str| -> Vec<Vec<String>> {
+        queries
+            .iter()
+            .map(|q| db.query(q).unwrap_or_else(|e| panic!("{stage}: {q}: {e}")).columns)
+            .collect()
+    };
+    let empty = headers("empty left side");
+    assert_eq!(empty[1], ["k", "av", "bv", "cv"]);
+    // At level 3 a log entry keeps the narrower list.
+    {
+        let _entry = ApplyLevelScope::enter(3);
+        assert_eq!(db.query(queries[1]).unwrap().columns, ["k", "av", "cv"]);
+    }
+    run(&db, "INSERT INTO a VALUES (1, 'a1')");
+    // `e` has no rows yet: an inner join with an empty right side ends the loop as well.
+    assert_eq!(headers("empty right side"), empty);
+    run(&db, "INSERT INTO e VALUES (1, 'e1')");
+    assert_eq!(headers("matching rows"), empty);
+
+    // Listing the columns needs the same grant as reading them.
+    run(&db, "DELETE FROM a WHERE k = 1");
+    run(&db, "CREATE ROLE narrow");
+    run(&db, "GRANT SELECT ON a TO narrow");
+    let as_narrow = |sql: &str| db.query_as_role(sql, Some("narrow"));
+    for sql in [queries[0], queries[3]] {
+        let denied = as_narrow(sql).unwrap_err().to_string();
+        assert!(denied.contains("permission denied"), "{sql}: {denied}");
+    }
+    // A view may be called like a built-in table; a read finds the view.
+    run(&db, "CREATE MATERIALIZED VIEW sessions ENGINE=SummingMergeTree ORDER BY bv AS SELECT bv, count() AS cnt FROM b GROUP BY bv");
+    let viewed = "SELECT * FROM a JOIN sessions s ON a.av=s.bv";
+    assert_eq!(db.query(viewed).unwrap().columns, ["k", "av", "bv", "cnt"]);
+    run(&db, "GRANT SELECT ON sessions TO narrow");
+    assert_eq!(as_narrow(viewed).unwrap().columns, ["k", "av", "bv", "cnt"]);
+    // The tables have no owner. The grant is enough, as it is when rows match.
+    run(&db, "GRANT SELECT ON b TO narrow");
+    for (sql, columns) in [(queries[0], &empty[0]), (queries[3], &empty[3])] {
+        let res = as_narrow(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(res.rows.is_empty() && res.columns == *columns, "{sql}: {:?}", res.columns);
+    }
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,

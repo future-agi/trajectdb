@@ -60621,21 +60621,7 @@ fn execute_select_leaf_inner(
                     &surviving_tids,
                     &mut scan_scratch,
                 )?;
-                let cols = vec![
-                    "trace_id".into(),
-                    "user_id".into(),
-                    "conversation_id".into(),
-                    "agent_name".into(),
-                    "experiment_id".into(),
-                    "span_count".into(),
-                    "max_depth".into(),
-                    "duration_ms".into(),
-                    "total_tokens".into(),
-                    "cost_usd".into(),
-                    "error_count".into(),
-                    "status".into(),
-                    "anomalies".into(),
-                ];
+                let cols: Vec<String> = TRACE_STAR_COLUMNS.iter().map(|c| c.to_string()).collect();
                 // Match the promoted columns of the columnar trace rollup when ranking
                 // on full trace rows (including project_id in the candidate filter).
                 let mut promoted = Vec::new();
@@ -60677,17 +60663,7 @@ fn execute_select_leaf_inner(
                     &surviving_tids,
                     &mut scan_scratch,
                 )?;
-                let cols = vec![
-                    "conversation_id".into(),
-                    "user_id".into(),
-                    "trace_count".into(),
-                    "span_count".into(),
-                    "duration_ms".into(),
-                    "total_tokens".into(),
-                    "cost_usd".into(),
-                    "error_count".into(),
-                    "avg_score".into(),
-                ];
+                let cols: Vec<String> = CONVERSATION_STAR_COLUMNS.iter().map(|c| c.to_string()).collect();
                 let rows = by_conv
                     .into_iter()
                     .map(|(cid, sps)| conversation_to_row(cid, &sps, &scores_by_trace))
@@ -60711,17 +60687,7 @@ fn execute_select_leaf_inner(
                     &surviving_tids,
                     &mut scan_scratch,
                 )?;
-                let cols = vec![
-                    "user_id".into(),
-                    "conversation_count".into(),
-                    "trace_count".into(),
-                    "span_count".into(),
-                    "total_tokens".into(),
-                    "total_cost_usd".into(),
-                    "error_count".into(),
-                    "pass_rate".into(),
-                    "avg_score".into(),
-                ];
+                let cols: Vec<String> = USER_STAR_COLUMNS.iter().map(|c| c.to_string()).collect();
                 let rows = by_user
                     .into_iter()
                     .map(|(uid, sps)| user_to_row(uid, &sps, &scores_by_trace))
@@ -65028,6 +64994,11 @@ fn execute_select_leaf_inner(
 
     // Execute JOINs (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` with O(N+M) Multi-Key Hash Join,
     // right-side projection pushdown, predicate pushdown, and generic semi-join pushdown!)
+    let star_over_joins = !log_entry_keeps_earlier_sql()
+        && stmt.projections.iter().any(|p| match p {
+            SelectItem::Wildcard => true,
+            SelectItem::Expr { expr, .. } => is_wildcard_expr(expr),
+        });
     for (join_idx, jc) in stmt.joins.iter().enumerate() {
         let has_later_right_or_full = stmt.joins[join_idx + 1..].iter().any(|j| {
             matches!(
@@ -65035,24 +65006,36 @@ fn execute_select_leaf_inner(
                 JoinKind::Right | JoinKind::Full | JoinKind::RightSemi | JoinKind::RightAnti
             )
         });
+        // An inner join that cannot match skips reading its right side, and without a later RIGHT
+        // or FULL join it ends the loop. `SELECT *` still lists the columns of every table it
+        // skipped, as it does when rows match.
+        let skipped_joins = if has_later_right_or_full {
+            join_idx..join_idx + 1
+        } else {
+            join_idx..stmt.joins.len()
+        };
         if source_rows.is_empty() && matches!(jc.kind, JoinKind::Inner) {
+            if star_over_joins {
+                add_skipped_join_cols(
+                    db,
+                    &stmt,
+                    skipped_joins,
+                    &mut default_cols,
+                    ctes,
+                    start,
+                    active_role,
+                    session_id,
+                    qctx,
+                    depth,
+                )?;
+            }
             if has_later_right_or_full {
                 source_rows.clear();
                 continue;
             }
             break;
         }
-        let join_raw_name = if jc
-            .table_raw_name
-            .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case("traces"))
-            && let Some(actual) = resolve_custom_table_name(db, "traces")
-            && join_should_use_virtual_traces(db, &actual, jc, &stmt)
-        {
-            None
-        } else {
-            jc.table_raw_name.clone()
-        };
+        let join_raw_name = join_table_raw_name(db, jc, &stmt);
 
         // Direct `.ctseg` Custom-Table Join Fast Path:
         // Bypasses `execute_select_with_ctes` (`RowMap -> Vec<JsonValue> -> RowMap`) round-trip,
@@ -65357,6 +65340,20 @@ fn execute_select_leaf_inner(
 
             if skip_direct_right {
                 if matches!(jc.kind, JoinKind::Inner) {
+                    if star_over_joins {
+                        add_skipped_join_cols(
+                            db,
+                            &stmt,
+                            skipped_joins,
+                            &mut default_cols,
+                            ctes,
+                            start,
+                            active_role,
+                            session_id,
+                            qctx,
+                            depth,
+                        )?;
+                    }
                     source_rows.clear();
                     if has_later_right_or_full {
                         continue;
@@ -65629,6 +65626,20 @@ fn execute_select_leaf_inner(
                 if has_later_right_or_full {
                     continue;
                 }
+                if star_over_joins {
+                    add_skipped_join_cols(
+                        db,
+                        &stmt,
+                        join_idx + 1..stmt.joins.len(),
+                        &mut default_cols,
+                        ctes,
+                        start,
+                        active_role,
+                        session_id,
+                        qctx,
+                        depth,
+                    )?;
+                }
                 break;
             }
             source_rows = execute_join(
@@ -65679,6 +65690,20 @@ fn execute_select_leaf_inner(
                 if !eager_preds.is_empty() {
                     source_rows.retain(|row| eager_preds.iter().all(|p| eval_bool(p, row, &ctx)));
                     if source_rows.is_empty() {
+                        if star_over_joins {
+                            add_skipped_join_cols(
+                                db,
+                                &stmt,
+                                join_idx + 1..stmt.joins.len(),
+                                &mut default_cols,
+                                ctes,
+                                start,
+                                active_role,
+                                session_id,
+                                qctx,
+                                depth,
+                            )?;
+                        }
                         break;
                     }
                 }
@@ -65868,13 +65893,31 @@ fn execute_select_leaf_inner(
                 )?;
             }
             if matches!(jc.kind, JoinKind::Inner) {
+                if star_over_joins {
+                    add_skipped_join_cols(
+                        db,
+                        &stmt,
+                        skipped_joins,
+                        &mut default_cols,
+                        ctes,
+                        start,
+                        active_role,
+                        session_id,
+                        qctx,
+                        depth,
+                    )?;
+                }
                 source_rows.clear();
                 if has_later_right_or_full {
                     continue;
                 }
                 break;
             }
-            let r_pad_cols: Vec<String> = {
+            let r_pad_cols: Vec<String> = if star_over_joins {
+                join_right_star_cols(
+                    db, &stmt, jc, ctes, start, active_role, session_id, qctx, depth,
+                )?
+            } else {
                 let rn = table_ref_name_lower(&jc.table);
                 if let Some(builtin) = builtin_table_core_columns(&rn) {
                     builtin.into_iter().map(|(c, _)| c.to_string()).collect()
@@ -66203,6 +66246,237 @@ fn cte_needs_qualified_rows(stmt: &SelectStmt, alias: &str) -> bool {
         name.split_once('.')
             .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(alias))
     })
+}
+
+/// Name to read the right side of `jc` by. A custom table called `traces` gives way to the built-in
+/// trace view when the join uses columns only that view has.
+fn join_table_raw_name(db: &TrajectDb, jc: &JoinClause, stmt: &SelectStmt) -> Option<String> {
+    if jc
+        .table_raw_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case("traces"))
+        && let Some(actual) = resolve_custom_table_name(db, "traces")
+        && join_should_use_virtual_traces(db, &actual, jc, stmt)
+    {
+        None
+    } else {
+        jc.table_raw_name.clone()
+    }
+}
+
+/// Columns of `SELECT * FROM traces`.
+const TRACE_STAR_COLUMNS: [&str; 13] = [
+    "trace_id", "user_id", "conversation_id", "agent_name", "experiment_id", "span_count",
+    "max_depth", "duration_ms", "total_tokens", "cost_usd", "error_count", "status", "anomalies",
+];
+
+/// Columns of `SELECT * FROM conversations`.
+const CONVERSATION_STAR_COLUMNS: [&str; 9] = [
+    "conversation_id", "user_id", "trace_count", "span_count", "duration_ms", "total_tokens",
+    "cost_usd", "error_count", "avg_score",
+];
+
+/// Columns of `SELECT * FROM users`.
+const USER_STAR_COLUMNS: [&str; 9] = [
+    "user_id", "conversation_count", "trace_count", "span_count", "total_tokens",
+    "total_cost_usd", "error_count", "pass_rate", "avg_score",
+];
+
+/// Schema of a custom table for a caller that may read it: a role needs the grant, and a table
+/// with an owner opens only to that owner.
+fn readable_custom_table_schema(
+    db: &TrajectDb,
+    actual: &str,
+    active_role: Option<&str>,
+) -> Result<CustomTableSchema> {
+    if let Some(role_name) = active_role {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(role) = guard.get_role_effective(role_name)? else {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        let actual_low = actual.to_ascii_lowercase();
+        if !role.allows_table(&actual_low) {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied for role '{}' on table '{actual_low}'",
+                role.role_name
+            )));
+        }
+    }
+    let schema = db.custom_tables().describe_table(actual)?;
+    let caller = resolve_caller_identity(db, active_role)?;
+    if !caller.is_admin && (schema.owner_role.is_some() || schema.tenant_scope.is_some()) {
+        schema.check_owner_access(
+            caller.role_name.as_deref(),
+            caller.is_admin,
+            caller.tenant_scope.as_deref(),
+        )?;
+    }
+    Ok(schema)
+}
+
+/// Add the columns of joins the executor skipped, because no row can match any more, to the
+/// `SELECT *` column list.
+#[allow(clippy::too_many_arguments)]
+fn add_skipped_join_cols(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    joins: std::ops::Range<usize>,
+    default_cols: &mut Vec<String>,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<()> {
+    for jc in &stmt.joins[joins] {
+        let r_cols = join_right_star_cols(
+            db, stmt, jc, ctes, start, active_role, session_id, qctx, depth,
+        )?;
+        merge_join_default_cols(default_cols, &r_cols, jc);
+    }
+    Ok(())
+}
+
+/// Columns the right side of `jc` adds to `SELECT *`, for a join that does not read it. Needs the
+/// same table grants as reading it. The names come from the catalog or the statement where they
+/// are known, so an empty join stays cheap; any other source runs as `SELECT * ... LIMIT 0`.
+#[allow(clippy::too_many_arguments)]
+fn join_right_star_cols(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    jc: &JoinClause,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+) -> Result<Vec<String>> {
+    let raw_name = join_table_raw_name(db, jc, stmt);
+    if jc.column_aliases.is_empty() && jc.time_travel.is_none() {
+        let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // A custom table or a view may carry the name of a built-in one.
+        let shadowed = !matches!(jc.table, TableRef::MaterializedView(_))
+            && [raw_name.clone(), Some(table_ref_name_lower(&jc.table))]
+                .into_iter()
+                .flatten()
+                .any(|n| {
+                    db.mv_catalog().has_mv(&n)
+                        || db.mv_catalog().has_mv(&n.to_ascii_lowercase())
+                        || resolve_custom_table_name(db, &n).is_some()
+                });
+        let known = match &jc.table {
+            // For a role the query runs below, so it passes the same checks as when it is read.
+            TableRef::Subquery(sub) if active_role.is_none() => written_output_names(sub),
+            _ if shadowed => None,
+            TableRef::Spans => Some(builtin_wildcard_columns(
+                "spans",
+                &db.builtin_table_extensions("spans"),
+            )),
+            TableRef::Scores => Some(builtin_wildcard_columns(
+                "scores",
+                &db.builtin_table_extensions("scores"),
+            )),
+            TableRef::Traces => Some(owned(&TRACE_STAR_COLUMNS)),
+            TableRef::Conversations => Some(owned(&CONVERSATION_STAR_COLUMNS)),
+            TableRef::Users => Some(owned(&USER_STAR_COLUMNS)),
+            TableRef::MaterializedView(bare) => {
+                let name = raw_name.as_deref().unwrap_or(bare.as_str());
+                let low = name.to_ascii_lowercase();
+                if let Some(cte) = ctes.get(&low) {
+                    return Ok(cte.columns.clone());
+                }
+                if is_virtual_catalog_table_lower(&low)
+                    || db.mv_catalog().has_mv(name)
+                    || db.mv_catalog().has_mv(&low)
+                {
+                    None
+                } else if let Some(actual) = resolve_custom_table_name(db, name) {
+                    let schema = readable_custom_table_schema(db, &actual, active_role)?;
+                    return Ok(schema.columns.into_iter().map(|c| c.name).collect());
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(cols) = known {
+            if active_role.is_some() {
+                let cte_names: HashSet<String> = ctes.keys().cloned().collect();
+                enforce_explain_table_access(
+                    db,
+                    &jc.table,
+                    raw_name.as_deref(),
+                    active_role,
+                    &cte_names,
+                )?;
+            }
+            return Ok(cols);
+        }
+    }
+    // The names of a written select list do not depend on its rows, so none has to be read.
+    let mut from = jc.table.clone();
+    if let TableRef::Subquery(sub) = &mut from
+        && sub.set_ops.is_empty()
+        && written_output_names(sub).is_some()
+    {
+        sub.limit = Some(0);
+    }
+    let probe = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        projections: vec![SelectItem::Wildcard],
+        from,
+        from_raw_name: raw_name,
+        final_modifier: jc.final_modifier,
+        from_alias: None,
+        from_column_aliases: jc.column_aliases.clone(),
+        time_travel: jc.time_travel.clone(),
+        branch: None,
+        joins: Vec::new(),
+        array_joins: Vec::new(),
+        sample: None,
+        where_clause: None,
+        group_by: Vec::new(),
+        group_by_exprs: Vec::new(),
+        with_rollup: false,
+        having: None,
+        order_by: Vec::new(),
+        limit_by: None,
+        limit: Some(0),
+        offset: 0,
+        set_ops: Vec::new(),
+    };
+    Ok(execute_select_with_ctes_depth(
+        db,
+        Box::new(probe),
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth + 1,
+    )?
+    .columns)
+}
+
+/// Output names of a query whose select list has no `*`.
+fn written_output_names(sel: &SelectStmt) -> Option<Vec<String>> {
+    sel.projections
+        .iter()
+        .map(|p| match p {
+            SelectItem::Expr { expr, alias } if !is_wildcard_expr(expr) => {
+                Some(alias.clone().unwrap_or_else(|| default_expr_name(expr)))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn qualify_source_row(row: &mut RowMap, alias: &str) {
