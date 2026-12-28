@@ -2816,8 +2816,10 @@ mod tests {
             assert!(store.reconstruct_messages(head).is_err());
             assert!(store.get_blob_fastcdc(&manifest, usize::MAX).is_err());
 
+            assert!(!store.has_damaged_records());
             let stored = store.replacing_unreadable(|store| Ok(store_all(store))).unwrap();
             assert_eq!(stored, roots);
+            assert!(store.has_damaged_records(), "the old records stay in the pack");
             store.sync().unwrap();
             let check = |store: &MerkleDagStore| {
                 assert_eq!(store.read_blob(blob_hash).unwrap(), blob);

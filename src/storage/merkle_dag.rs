@@ -7175,6 +7175,8 @@ pub struct MerkleDagStore {
     solid_batch_depth: usize,
     /// Set inside [`Self::replacing_unreadable`].
     replace_unreadable: bool,
+    /// Whether a stored value could not be read since this store was opened.
+    found_unreadable: bool,
     index: Arc<RwLock<MerkleReadIndex>>,
     corrupted_frames: Vec<CorruptedPackFrame>,
     chunk_disk_idx: Arc<DiskHashIndex<CHUNK_LOC_VSIZE>>,
@@ -7468,6 +7470,7 @@ impl MerkleDagStore {
             compaction_edges: Arc::new(RwLock::new(compaction_idx)),
             solid_batch_depth: 0,
             replace_unreadable: false,
+            found_unreadable: false,
             index: Arc::new(RwLock::new(MerkleReadIndex {
                 chunks,
                 nodes,
@@ -7522,6 +7525,12 @@ impl MerkleDagStore {
     /// Corrupted pack or DAG frames detected and quarantined during open (never truncated).
     pub fn corrupted_frames(&self) -> &[CorruptedPackFrame] {
         &self.corrupted_frames
+    }
+
+    /// Whether the packs are known to hold a damaged record: one found at open, or a value that
+    /// could not be read since. A sweep reads every record and fails at a damaged one.
+    pub(crate) fn has_damaged_records(&self) -> bool {
+        self.found_unreadable || !self.corrupted_frames.is_empty()
     }
 
     /// Bytes of packfiles + `dag_nodes.log` replayed during `MerkleDagStore::open`
@@ -7698,6 +7707,7 @@ impl MerkleDagStore {
         &mut self,
         store: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.found_unreadable = true;
         self.replace_unreadable = true;
         self.begin_solid_batch();
         let stored = store(self);

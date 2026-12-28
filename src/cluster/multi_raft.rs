@@ -52457,8 +52457,9 @@ mod tests {
     /// at the same version and below the snapshot's. The values are stored by content, so an
     /// import that only reuses the stored copy would leave them unreadable. Covers every kind of
     /// long value, with the value index in memory and on disk, live and reopened. A sibling whose
-    /// damaged value the snapshot does not have loses it, and the value is queued for reclaim. The
-    /// trace's local score stays.
+    /// damaged value the snapshot does not have loses it. The trace's local score stays. The
+    /// damaged records stay in the pack, where a sweep fails, so the install queues no replaced
+    /// value, readable or not, and a later `VACUUM` succeeds.
     #[test]
     fn snapshot_install_replaces_unreadable_local_values() -> Result<()> {
         let tid_equal = "dcf92f3577b34da6a3ce929d0e0e5736";
@@ -52466,7 +52467,14 @@ mod tests {
         let sid_sibling = "90f067aa0ba903b8";
         let tid_older = "dcf92f3577b34da6a3ce929d0e0e5737";
         let sid_older = "90f067aa0ba903b9";
+        let tid_readable = "dcf92f3577b34da6a3ce929d0e0e5738";
         let start = r#""start_ns":1760000000000000000"#;
+        let readable = |name: &str, letter: &str| {
+            format!(
+                r#"{{"trace_id":"{tid_readable}","span_id":"90f067aa0ba903ba","name":"{name}","output":"{}","_version":1,{start}}}"#,
+                letter.repeat(5_000),
+            )
+        };
         let equal = format!(
             r#"{{"trace_id":"{tid_equal}","span_id":"{sid_equal}","name":"long","output":"{}","tool_args":"{}","tool_result":"{}","input_messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":"{}"}}],"attributes":{{"notes":"{}","payload":{{"pad":"{}"}}}},"_version":1,{start}}}"#,
             "o".repeat(5_000),
@@ -52495,7 +52503,12 @@ mod tests {
             let dir = temp_dir(&format!("snapshot_unreadable_values_l{apply_level}"));
             let (leader_db, leader, _term) =
                 open_test_leader_at_level(&dir.join("leader"), apply_level)?;
-            for body in [equal.clone(), sibling.clone(), versioned("leader_v2", 2)] {
+            for body in [
+                equal.clone(),
+                sibling.clone(),
+                versioned("leader_v2", 2),
+                readable("leader", "w"),
+            ] {
                 commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&body))?;
             }
             leader_db.flush()?;
@@ -52503,7 +52516,7 @@ mod tests {
             let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
             let long_values = |db: &TrajectDb| -> Result<Vec<String>> {
                 let mut out = Vec::new();
-                for tid in [tid_equal, tid_older] {
+                for tid in [tid_equal, tid_older, tid_readable] {
                     let mut rows = db.get_trace_spans_hydrated_by_str(tid)?;
                     rows.sort_by_key(|sp| sp.span_id.to_hex());
                     for sp in rows {
@@ -52520,7 +52533,7 @@ mod tests {
                 Ok(out)
             };
             let expected = long_values(&leader_db)?;
-            assert_eq!(expected.len(), 3 * 7);
+            assert_eq!(expected.len(), 4 * 7);
             assert!(expected.contains(&"o".repeat(5_000)));
 
             for streamed in [true, false] {
@@ -52539,17 +52552,14 @@ mod tests {
                         ])?;
                         db.put_scores(vec![local_only_score("sc-unreadable", tid_equal)])?;
                         db.flush()?;
-                        let replaced_value = db
-                            .get_trace_spans(&TraceId::from_hex(tid_equal).unwrap())?
-                            .iter()
-                            .find(|sp| sp.span_id.to_hex() == sid_sibling)
-                            .and_then(|sp| sp.output_blob_ref)
-                            .expect("the sibling's output is stored by content");
                         if index_on_disk {
                             db.inner.write().unwrap().merkle.spill_ram_index_to_disk()?;
                         }
                         damage_stored_payloads(&follower_dir.join("db"))?;
                         db.inner.read().unwrap().merkle.clear_solid_block_cache();
+                        db.ingest_spans_lww(vec![span_from_json_text(&readable("local", "z"))?])?;
+                        db.flush()?;
+                        assert!(db.get_trace_spans_hydrated_by_str(tid_readable).is_ok());
                         for tid in [tid_equal, tid_older] {
                             assert!(
                                 db.get_trace_spans_hydrated_by_str(tid).is_err(),
@@ -52570,10 +52580,9 @@ mod tests {
                         assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
                         assert!(!db.is_multi_raft_apply_halted(), "{label}");
                         assert_eq!(long_values(&db)?, expected, "{label}: live");
-                        assert!(
-                            db.test_reclaim_pending_hashes()?.contains(&replaced_value),
-                            "{label}: the replaced value must be queued for reclaim"
-                        );
+                        assert!(db.test_reclaim_pending_hashes()?.is_empty(), "{label}");
+                        db.query("VACUUM")?;
+                        assert_eq!(long_values(&db)?, expected, "{label}: after VACUUM");
                     }
                     let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
                     assert_eq!(long_values(&reopened)?, expected, "{label}: reopen");

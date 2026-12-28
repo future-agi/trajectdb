@@ -47347,8 +47347,11 @@ impl TrajectDb {
         Ok(stored)
     }
 
-    /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
-    /// VACUUM checks live references before reclaiming any queued hash.
+    /// Queue superseded Merkle text/long-value hashes of a snapshot install for routine VACUUM
+    /// reclamation. VACUUM checks live references before reclaiming any queued hash.
+    ///
+    /// Nothing is queued while a stored record is known to be damaged. The sweep fails at such a
+    /// record, and an install must not be the reason that a later VACUUM starts one.
     pub(crate) fn queue_merkle_reclaim_hashes(&self, hashes: Vec<Hash256>) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
@@ -47357,6 +47360,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.merkle.has_damaged_records() {
+            return Ok(());
+        }
         db.merkle.queue_reclaim_hashes(hashes)?;
         db.merkle.flush_pins()?;
         Ok(())
@@ -50831,7 +50837,9 @@ impl TrajectDb {
                     }
                 }
             }
+            // As in `queue_merkle_reclaim_hashes`, an install queues nothing beside a damaged record.
             if !superseded_merkle_refs.is_empty()
+                && !(in_snapshot_install() && db.merkle.has_damaged_records())
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
