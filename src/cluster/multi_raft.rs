@@ -3088,6 +3088,9 @@ const APPLY_LEVEL_CHANGED_MSG: &str = "apply level changed";
 const APPLY_LEVEL_ADVANCED_MSG: &str = "advanced to apply level";
 /// Text of the refusal a leader returns when all per-server leader-local read slots are busy.
 const LEADER_LOCAL_READ_SATURATED_MSG: &str = "too many concurrent leader-local reads; retry";
+/// Text of the refusal a leader returns when all slots of a shard for reads of external sources
+/// are busy ([`lake_admission::read_source`]).
+const LAKE_SOURCE_READS_BUSY_MSG: &str = "too many external source reads in progress";
 /// Upper bound on the JSON wrapper fields around `http_body_b64` in a propose reply.
 const PROPOSE_RECEIPT_ENVELOPE_BYTES: usize = 1024;
 /// Maximum concurrent leader-local read proposals per server (half of the 8 propose workers).
@@ -3180,9 +3183,9 @@ enum ProposeRefusalClass {
     /// catches up: its propose worker pool is full, it has not yet applied an earlier schema
     /// change, its catalog reads are not current yet (including leader-local reads and
     /// below-level-3 `CREATE TABLE IF NOT EXISTS` no-op receipts for an existing relational table
-    /// or view), its term or apply level moved during a pre-check, too many leader-local reads are
-    /// running, or fewer than a quorum of replicas have reported support for the command in the
-    /// current term.
+    /// or view), its term or apply level moved during a pre-check, too many leader-local reads or
+    /// reads of external sources are running, or fewer than a quorum of replicas have reported
+    /// support for the command in the current term.
     Unavailable,
     /// A replica has reported that it does not support the command. A retry cannot succeed until
     /// that replica runs a build that does.
@@ -3217,6 +3220,7 @@ impl ProposeRefusalClass {
             || msg.contains(APPLY_LEVEL_CHANGED_MSG)
             || msg.contains(APPLY_LEVEL_ADVANCED_MSG)
             || msg.contains(LEADER_LOCAL_READ_SATURATED_MSG)
+            || msg.contains(LAKE_SOURCE_READS_BUSY_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
             || msg.contains(PROMOTE_PRECHECK_RETRY_MSG)
             || msg.contains(PROMOTE_SCAN_BUSY_MSG)
@@ -140167,6 +140171,19 @@ mod routed_replication_tests {
                 ProposeRefusalClass::of_refusal(&outdated),
                 Some(ProposeRefusalClass::Unavailable)
             ));
+            // The router can retry when every read slot is taken, because nothing was logged.
+            propose(&view(&second)).unwrap();
+            let before = last();
+            group.lake_source_reads.fetch_add(100, Ordering::AcqRel);
+            let busy = propose(delete).unwrap_err();
+            assert!(
+                matches!(&busy, DbError::ResourceExhausted(m)
+                    if ProposeRefusalClass::of_refusal(m) == Some(ProposeRefusalClass::Unavailable)),
+                "level {level}: {busy:?}"
+            );
+            assert_eq!(last(), before);
+            group.lake_source_reads.fetch_sub(100, Ordering::AcqRel);
+            propose(delete).unwrap();
             drop(group);
             drop(db);
             let _ = fs::remove_dir_all(&dir);

@@ -842,10 +842,9 @@ impl ReadSlot {
         let slot = Self(Arc::clone(slots));
         if slots.fetch_add(1, Ordering::AcqRel) >= MAX_SOURCE_READS {
             // The dropped slot takes its count back.
-            return Err(DbError::ResourceExhausted(
-                "too many external source reads in progress; nothing was written, retry the write"
-                    .into(),
-            ));
+            return Err(DbError::ResourceExhausted(format!(
+                "{LAKE_SOURCE_READS_BUSY_MSG}; nothing was written, retry the write"
+            )));
         }
         Ok(slot)
     }
@@ -1732,7 +1731,9 @@ mod tests {
             blocked.push(release);
         }
         assert_eq!(slots.load(Ordering::Acquire), MAX_SOURCE_READS);
-        is_refusal(run_within(&slots, late(), || false, |_| Ok(1)), "too many external source reads");
+        is_refusal(run_within(&slots, late(), || false, |_| Ok(1)), LAKE_SOURCE_READS_BUSY_MSG);
+        // Another read of a slow source would probably end the same way, so it is not repeated.
+        assert_eq!(ProposeRefusalClass::of_refusal(READ_TIMED_OUT), None);
         drop(blocked);
         let end = late();
         while slots.load(Ordering::Acquire) > 0 {
