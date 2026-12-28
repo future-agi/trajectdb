@@ -154993,7 +154993,7 @@ mod routed_replication_tests {
     /// through the following `Noop`. At levels 1 and 2 the configured 4 KiB budget triggers a normal
     /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the replicated entry
     /// limit (four times the larger of `--max-query-memory-mb` and 1 GiB)
-    /// entry floor allows the query to succeed and return rows.
+    /// allows the query to succeed and return rows.
     #[test]
     fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
         let dir = temp_dir("drop_choice_mcp_mem");
@@ -156371,12 +156371,6 @@ mod routed_replication_tests {
         let mut inserts_during_copy: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
         let last_commit_idx = loop {
-            let sending_before: HashSet<u64> =
-                leader_g.runtime.lock().unwrap().snapshot_sending.clone();
-            assert!(
-                sending_before.len() <= 1,
-                "at most one repair snapshot copy may run at a time, saw {sending_before:?}"
-            );
             let tick = Instant::now();
             let sending_before: Vec<u64> = leader_g
                 .runtime
@@ -157050,9 +157044,6 @@ mod routed_replication_tests {
             }
         });
 
-        for n in &nodes {
-            n.set_test_snapshot_hold_final_chunk(true);
-        }
         let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
@@ -158659,16 +158650,21 @@ mod routed_replication_tests {
         );
 
         // `tick > 1600000000000000000` matches all 300 heavy spans, exceeds 64 KiB during the
-        // leader trial, is refused with 429, and leaves the Raft log unchanged.
+        // leader trial, is refused with 503 by the propose call (the coordinator answers 429), and
+        // leaves the Raft log unchanged.
         let log_before = group.runtime.lock().unwrap().node.log.len();
         let high_sql = "DELETE FROM t_tick WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick > 1600000000000000000)";
-        let (st_ref, _, txt_ref) = dispatch_propose_cmd(
+        let (st_ref, v_ref, txt_ref) = dispatch_propose_cmd(
             &mgr,
             &MultiRaftCmd::execute_ddl(1, high_sql.into(), None),
             Some(true),
             10_000,
         );
         assert_eq!(st_ref, 503, "tick > 1600000000000000000 must be refused 503 before the log: {txt_ref}");
+        assert!(
+            is_leader_trial_refusal_msg(v_ref.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+            "{txt_ref}"
+        );
         assert_eq!(
             group.runtime.lock().unwrap().node.log.len(),
             log_before,

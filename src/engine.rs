@@ -16029,7 +16029,7 @@ impl TrajectDb {
         )
     }
 
-    /// Whether a Multi-Raft shard (`!write_order`) checks active LWW delete marks during span
+    /// Whether a Multi-Raft shard (`in_shard()`) checks active LWW delete marks during span
     /// compaction: true starting at [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's
     /// apply level inside a replicated entry, else the shard's active/persisted apply-level
     /// atomics). Callable both from `TrajectDb` methods and from background compactor threads.
@@ -16049,7 +16049,7 @@ impl TrajectDb {
 
     /// Active LWW tombstone snapshot, key ring, and reconciliation mode for a full hot-segment
     /// merge (when read-time LWW dedup is on and active delete marks exist):
-    /// - Standalone stores without a WAN region (`db.columnar.write_order()` and no attached WAN
+    /// - Standalone stores without a WAN region (`!db.columnar.in_shard()` and no attached WAN
     ///   mesh or persisted `<data>/cluster/wan_outbound` / `wan_checkpoint.twnc` region state;
     ///   see [`Self::lww_tombstone_merge_policy`]) use `DropMatched`, dropping live rows at or
     ///   below their mark and applying marks below a higher live partial version as backfill
@@ -16058,7 +16058,7 @@ impl TrajectDb {
     ///   disk) use `KeepMatchedAndLeaveUnreconciled`, keeping matched live rows (`best_ver <=
     ///   mark`) on disk, leaving read-time LWW dedup enabled, and applying marks below a higher
     ///   live partial version as backfill barriers.
-    /// - Multi-Raft shards (`!db.columnar.write_order()`) check active marks starting at
+    /// - Multi-Raft shards (`db.columnar.in_shard()`) check active marks starting at
     ///   [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's apply level inside a
     ///   replicated entry, else the shard's active/persisted apply level), using
     ///   `KeepAndPreserveDedup` to keep matched rows on disk while leaving read-time LWW dedup
@@ -16098,7 +16098,7 @@ impl TrajectDb {
 
     /// Active LWW tombstone snapshot, key ring, and backfill-barrier policy for a partial span
     /// merge (a merge that leaves files out) on a standalone single server
-    /// (`db.columnar.write_order()`) or a Multi-Raft shard at apply level
+    /// (`!db.columnar.in_shard()`) or a Multi-Raft shard at apply level
     /// [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] or above, callable from foreground merges and the
     /// background `AutoTenantCompactor`.
     ///
@@ -56601,12 +56601,6 @@ struct RestoredIvfDelta {
     overflowed: bool,
 }
 
-/// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
-/// local storage carries an explicit embedding matching `ivf.dim()`.
-///
-/// Called on database reopen and remote `.tivf` re-attach so LWW-updated span embeddings remain
-/// searchable via IVF search across restarts until the next IVF build, while deleted/tombstoned
-/// spans and spans without a matching-dimension explicit embedding are never restored.
 type LiveRowRank = (u64, usize, usize);
 
 struct LivingRowsLookup {
@@ -56787,6 +56781,15 @@ fn living_rows_for_ids(
     }
 }
 
+/// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
+/// local storage carries an explicit embedding matching `ivf.dim()`.
+///
+/// Called on database reopen, VACUUM/erasure index rebuilds, and remote `.tivf` re-attach so
+/// LWW-updated and marked-reindexed span embeddings remain searchable via IVF search across
+/// restarts until the next IVF build, while deleted/tombstoned spans and spans without a
+/// matching-dimension explicit embedding are never restored. Sets `overflowed = true` whenever
+/// more live candidates exist than remaining delta capacity (including when no room was left at
+/// entry) so callers switch IVF search to HNSW fallback instead of silently dropping hits.
 #[allow(clippy::too_many_arguments)]
 fn restore_ivf_delta_from_storage(
     candidate_ids: &HashSet<[u8; 24]>,

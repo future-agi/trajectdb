@@ -1093,8 +1093,9 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
 /// segments by exact file path rather than numeric `segment_id`, replaces or retires
 /// branch-pinned and `.tdv`-marked shared-manifest segments in Phase 3 through the shared
-/// object-store manifest only when every due living row and every locally hidden row is also due, or erased in the purge ledger
-/// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
+/// object-store manifest only when every due living row and every locally hidden row is also due
+/// with hidden rows included, or the hidden row is erased in the purge ledger (including
+/// `.tdv`-marked shared-manifest files with no due living row
 /// and `.tdv`-marked or pinned zero-live shared-manifest files of any age whose hidden rows all
 /// pass the due-or-erased test — where a hidden row passes via the purge ledger at or above the
 /// file's `max_lsn`, and for files younger than policy expiry only the purge ledger counts —
@@ -1276,19 +1277,7 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    built from those attributes), skips transparent materialized view auto-rewrite for dotted
 ///    attribute column paths (such as `attrs_string.<key>`, `attrs_number.<key>`,
 ///    `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those queries scan spans
-///    instead of matching built-in column views, takes the first attribute map prefix in
-///    `extract_dotted_attr_col` (so e.g. `attrs_string.http.attributes.method` resolves to key
-///    `http.attributes.method` instead of matching `.attributes.` first as `method`), evaluates
-///    dotted attribute map names (`attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`,
-///    and qualified `<table>.attributes.<key>`) consistently across span `DELETE`,
-///    `ALTER TABLE ... DELETE WHERE`, and whole-row `SELECT`/`UPDATE`/comparison/sorting/
-///    aggregation/window/single-node migration paths, and evaluates rewritten `WHERE` copies for
-///    `metadata`, `resource_attrs`, and `attributes_extra` (dotted, arrow, subscript,
-///    `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and `JSONExtract*` forms, targeting a
-///    stored added column of the same name when present on the span and `attributes` otherwise)
-///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so missing-key predicates keep
-///    spans that hold the value (`metadata.region = 'eu'` still removes nothing;
-///    `attributes.region` works).
+///    instead of matching built-in column views.
 /// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) as unindexed during
 ///    flushed-segment columnar prefiltering when both the path's first segment (`attr_path_root`)
 ///    is in `unindexed_attr_val_keys` and some shorter prefix is stored whole in the segment
@@ -1297,7 +1286,7 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    segments yet (keeping unfiltered streaming array aggregates on the fast path). Flat scalar
 ///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
 ///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
-/// 4. Takes the first attribute map prefix in `extract_dotted_attr_col` (so e.g.
+/// 3. Takes the first attribute map prefix in `extract_dotted_attr_col` (so e.g.
 ///    `attrs_string.http.attributes.method` resolves to key `http.attributes.method` instead of
 ///    matching `.attributes.` first as `method`), evaluates dotted attribute map names
 ///    (`attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`, and qualified
@@ -1310,22 +1299,22 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
 ///    non-inline keys in top-N `ORDER BY` and single-node migrations).
-/// 5. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+/// 4. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
 ///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
 ///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
 ///    span and `attributes` otherwise) during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so
 ///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
 ///    removes nothing; `attributes.region` works).
-/// 6. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
+/// 5. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
 ///    column whose name or `attr_key` is `attrs_string` and `WHERE` reads `attributes` or
 ///    `attrs_string` in any form: whenever the primary decision would delete a span whose stored
 ///    `attr_key` value holds keys missing from `attributes` (and the span is not cleared by epoch),
 ///    re-evaluates on a temporary copy augmented with those missing keys using fresh error slots
 ///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
-/// 7. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
+/// 6. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
 ///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
 ///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column.
-/// 8. Keeps a leading `$` that starts a key name (`$name`, `$items[0]`, `$a.b`) in
+/// 7. Keeps a leading `$` that starts a key name (`$name`, `$items[0]`, `$a.b`) in
 ///    [`crate::codec::json::strip_json_path_root`] across `JsonValue::json_path`,
 ///    `resolve_json_nested_path`, and `eval_span_top_key_path`, stripping `$` only when it is
 ///    the entire path or followed by `.` or `[`. This applies to span attributes, custom `JSON`

@@ -1426,7 +1426,7 @@ fn hybrid_search_skips_voice_turn_when_record_file_deleted_in_fresh_store() {
     );
 }
 
-/// Startup must not fail when one data block of a flushed voice-turn SST is damaged;
+/// Startup must not fail when a block other than the first is damaged and the saved indexes load;
 /// other searches continue to work.
 #[test]
 fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {

@@ -10938,8 +10938,6 @@ fn apply_retention_tier_manifest_save_failure_keeps_recorded_tape() {
 }
 
 
-// =====================================================================}
-
 fn restore_running_query_config(dir: &std::path::Path) -> DbConfig {
     let mut cfg = DbConfig::new(dir);
     cfg.copy_allowed_dir = Some(dir.to_path_buf());
@@ -11092,6 +11090,7 @@ fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// ============================================================================
 // Waiting erasures on object-store-primary mount (Tests 2 through 10)
 // ============================================================================
 

@@ -160305,32 +160305,6 @@ mod tests {
     #[test]
     fn attr_map_log_entry_select_ignores_added_col_long_text() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
-
-        fn http_post_spans(addr: &str, rows_json: &[String]) {
-            let body = format!("[{}]", rows_json.join(","));
-            let mut stream = TcpStream::connect(addr).expect("tcp connect");
-            let req = format!(
-                "POST /api/v1/spans HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(req.as_bytes()).expect("http write");
-            stream.flush().expect("http flush");
-            let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).expect("http read");
-            let text = String::from_utf8_lossy(&raw);
-            let status: u16 = text
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            assert!(
-                status == 200 || status == 201,
-                "POST /api/v1/spans failed: status={status} resp={text}"
-            );
-        }
 
         let ddl = include_str!("../../tests/fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
         let long_note = "a".repeat(3_000);
@@ -160354,7 +160328,7 @@ mod tests {
             db.query("INSERT INTO res VALUES (1, -1)").unwrap();
 
             // Simulate pre-level-3 spans whose long `attrs_string.note` was pruned from
-            // `Span.attributes` and stored only in the added `attrs_string` column (#448 retains
+            // `Span.attributes` and stored only in the added `attrs_string` column (#464 retains
             // `attrs_string` keys in `Span.attributes` at level 3 / direct HTTP ingest).
             let ingest_pre_l3 = |db: &TrajectDb| {
                 let raw = crate::codec::json::parse(&span_row).unwrap();
@@ -160365,7 +160339,6 @@ mod tests {
                 db.ingest_spans(vec![sp]).unwrap();
                 db.flush().unwrap();
             };
-            let _ = &http_post_spans;
             ingest_pre_l3(&db);
             if dedup {
                 ingest_pre_l3(&db);

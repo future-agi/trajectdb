@@ -1981,14 +1981,7 @@ pub(super) fn visit_joined_rows(
     })
 }
 
-/// Visit pinned segments (in `in_write_order_or_id()` order) and memtable rows for full-scan
-/// view reads (`try_finish_span_view_rebuild`, `fill_rollup_views`, `mv_populate::backfill`),
-/// reusing [`DupBitTables`], [`scan_tracked_ids`], [`MultiRowPartitions`], and [`SpanLwwMerger`].
-///
-/// Unique rows are emitted unchanged without full payload hydration; repeated spans are joined
-/// with [`SpanLwwMerger`] ONLY when all their stored rows are live with `_version == 0`,
-/// `!span_id.is_zero()`, and no delete mark exists in `tomb_snap`, otherwise handing over the
-/// winning (last) row unchanged.
+/// True when the batch is full or its charged bytes reach an eighth of the statement's limit.
 fn view_batch_ready(
     batch_len: usize,
     max_rows: usize,
@@ -2010,6 +2003,14 @@ fn view_batch_ready(
     false
 }
 
+/// Visit pinned segments (in `in_write_order_or_id()` order) and memtable rows for full-scan
+/// view reads (`try_finish_span_view_rebuild`, `fill_rollup_views`, `mv_populate::backfill`),
+/// reusing [`DupBitTables`], [`scan_tracked_ids`], [`MultiRowPartitions`], and [`SpanLwwMerger`].
+///
+/// Unique rows are emitted unchanged without full payload hydration; repeated spans are joined
+/// with [`SpanLwwMerger`] ONLY when all their stored rows are live with `_version == 0`,
+/// `!span_id.is_zero()`, and no delete mark exists in `tomb_snap`, otherwise handing over the
+/// winning (last) row unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_view_span_rows(
     storage_root: &Path,

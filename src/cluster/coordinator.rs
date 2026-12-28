@@ -77778,8 +77778,9 @@ mod erase_seq_backfill_tests {
             );
         }
 
-        // 5. Built-in default spans/scores/traces allow clock comparisons; customer tables and
-        //    non-default databases keep clock NULL inside comparisons.
+        // 5. Built-in default spans/scores/traces set builtin_ns_tables; customer tables and
+        //    non-default databases rely on declared temporal types for clock comparisons and keep
+        //    clock NULL when the declared-type comparison gives no answer.
         for (tbl, expected) in [
             ("spans", true),
             ("default.spans", true),
