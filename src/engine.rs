@@ -47009,8 +47009,8 @@ impl TrajectDb {
     /// row extends the copy at equal version).
     ///
     /// A local row whose long value cannot be read is refilled too. Long values are stored by
-    /// content, so the copy's values are written again here first: the refilled row would
-    /// otherwise reuse the damaged ones.
+    /// content, so those of the copy are stored here first, again where the stored one cannot be
+    /// read: the refilled row would otherwise reuse it.
     pub(crate) fn snapshot_rows_to_refill(
         &self,
         copy_rows: &[&Span],
@@ -47136,7 +47136,7 @@ impl TrajectDb {
             let _ = redact_span_pii(&mut cr);
             cr
         };
-        let mut replaced_values: Vec<Span> = Vec::new();
+        let mut unreadable: Vec<(SpanLwwKey, Vec<Hash256>, std::borrow::Cow<'_, Span>)> = Vec::new();
 
         for (key, c) in candidate_order {
             let Some(rows) = local_rows.remove(&key) else {
@@ -47162,28 +47162,24 @@ impl TrajectDb {
             let c_ver = span_lww_version(c);
             // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
             // hydrate losslessly even for level-1 snapshots.
+            // Read twice before the row counts as unreadable: one failed open or read can have a
+            // passing cause, and the second attempt goes on where the first one stopped.
             if span_has_unhydrated_refs(&l_span)
+                && hydrate_span_with_handle(&mut l_span, &merkle_handle).is_err()
                 && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
             {
-                let refs = local_refs.remove(&key).unwrap_or_default();
-                let quarantined = merkle_handle.quarantine_unreadable(&refs);
                 eprintln!(
-                    "[trajectdb] snapshot compare {} local span {}/{} (unreadable local long value: {err})",
-                    if quarantined.is_ok() { "replacing" } else { "keeping" },
+                    "[trajectdb] snapshot compare replacing local span {}/{} (unreadable local long value: {err})",
                     c.trace_id.to_hex(),
                     c.span_id.to_hex(),
                 );
-                if quarantined.is_ok() {
-                    replaced_values.push(if import_would_redact {
-                        redacted_as_imported(c)
-                    } else {
-                        c.clone()
-                    });
-                    outcome.refill.push((key, c.trace_id, refs));
+                let copy = if import_would_redact {
+                    std::borrow::Cow::Owned(redacted_as_imported(c))
                 } else {
-                    // The value index itself is damaged, so a new copy could not be stored.
-                    outcome.kept.push((key, c.trace_id));
-                }
+                    std::borrow::Cow::Borrowed(c)
+                };
+                let refs = local_refs.remove(&key).unwrap_or_default();
+                unreadable.push((key, refs, copy));
                 continue;
             }
             match c_ver.cmp(&l_ver) {
@@ -47286,47 +47282,69 @@ impl TrajectDb {
                 }
             }
         }
-        self.store_long_values(replaced_values)?;
+        let copies: Vec<&Span> = unreadable.iter().map(|(_, _, copy)| &**copy).collect();
+        let stored = self.replace_unreadable_long_values(&copies)?;
+        for ((key, refs, _), stored) in unreadable.into_iter().zip(stored) {
+            let tid = key.trace_id;
+            if stored {
+                outcome.refill.push((key, tid, refs));
+            } else {
+                outcome.kept.push((key, tid));
+            }
+        }
 
         Ok(outcome)
     }
 
-    /// Store the long values of `rows` durably without storing the rows. The caller drops local
-    /// spans only afterwards, so an install that stops in between finds the values intact.
-    fn store_long_values(&self, rows: Vec<Span>) -> Result<()> {
+    /// Store the long values of `rows` durably without storing the rows, again where the stored
+    /// value cannot be read. The caller drops local spans only afterwards, so an install that
+    /// stops in between finds the values intact. Returns for each row whether its values are
+    /// stored, which a damaged index of stored values prevents.
+    fn replace_unreadable_long_values(&self, rows: &[&Span]) -> Result<Vec<bool>> {
+        /// Bytes stored before the database lock is released for other shard groups.
+        const LOCKED_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut stored: Vec<bool> = Vec::with_capacity(rows.len());
         if rows.is_empty() {
-            return Ok(());
+            return Ok(stored);
         }
-        let mut db = self
-            .inner
+        while stored.len() < rows.len() {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.replacing_unreadable(|merkle| {
+                let mut bytes = 0usize;
+                for sp in &rows[stored.len()..] {
+                    match store_span_long_values(merkle, sp) {
+                        Ok(()) => stored.push(true),
+                        Err(DbError::Corruption(err)) => {
+                            eprintln!(
+                                "[trajectdb] snapshot compare keeping local span {}/{} (its values cannot be stored again: {err})",
+                                sp.trace_id.to_hex(),
+                                sp.span_id.to_hex(),
+                            );
+                            stored.push(false);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    bytes = bytes.saturating_add(crate::storage::relations::estimate_span_bytes(sp));
+                    if bytes >= LOCKED_BYTES {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(db);
+            #[cfg(test)]
+            self.pause_maintenance("replace_long_values");
+        }
+        self.inner
             .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        db.merkle.begin_solid_batch();
-        let stored = rows.iter().try_for_each(|sp| -> Result<()> {
-            db.merkle.intern_messages(&sp.input_messages)?;
-            for text in [&sp.output_text, &sp.tool_args, &sp.tool_result] {
-                if !text.is_empty() {
-                    db.merkle.intern_blob(text.as_bytes())?;
-                }
-            }
-            for (name, value) in &sp.attributes {
-                if inline_identity_attr(name) {
-                    continue;
-                }
-                let raw = match value {
-                    JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
-                    JsonValue::Object(_) | JsonValue::Array(_) => value.to_canonical_string().into(),
-                    _ => continue,
-                };
-                if raw.len() >= ATTR_INTERN_MIN_BYTES {
-                    db.merkle.put_blob_fastcdc_large(raw.as_bytes())?;
-                }
-            }
-            Ok(())
-        });
-        db.merkle.end_solid_batch()?;
-        stored?;
-        db.merkle.flush_local_batch(true)
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .merkle
+            .flush_local_batch(true)?;
+        Ok(stored)
     }
 
     /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
@@ -71971,6 +71989,30 @@ fn json_values_bit_equal_with_uint(a: &JsonValue, b: &JsonValue) -> bool {
         }
         _ => false,
     }
+}
+
+/// Store the long values of `sp` the way an ingest of the row would, without storing the row.
+fn store_span_long_values(merkle: &mut MerkleDagStore, sp: &Span) -> Result<()> {
+    merkle.intern_messages(&sp.input_messages)?;
+    for text in [&sp.output_text, &sp.tool_args, &sp.tool_result] {
+        if !text.is_empty() {
+            merkle.intern_blob(text.as_bytes())?;
+        }
+    }
+    for (name, value) in &sp.attributes {
+        if inline_identity_attr(name) {
+            continue;
+        }
+        let raw = match value {
+            JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            JsonValue::Object(_) | JsonValue::Array(_) => value.to_canonical_string().into(),
+            _ => continue,
+        };
+        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+            merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 fn span_has_unhydrated_refs(sp: &Span) -> bool {

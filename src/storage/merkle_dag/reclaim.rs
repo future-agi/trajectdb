@@ -314,63 +314,6 @@ impl MerkleRoots {
     }
 }
 
-impl MerkleReadHandle {
-    /// Quarantine the stored values under `roots` (message heads, blobs and FastCDC manifests)
-    /// that can no longer be read, as open does for a damaged pack frame. The next write of the
-    /// same content then stores it again instead of reusing the damaged copy.
-    pub(crate) fn quarantine_unreadable(&self, roots: &[Hash256]) -> Result<()> {
-        let mut damaged: HashMap<Hash256, String> = HashMap::new();
-        let mut visited: HashSet<Hash256> = HashSet::new();
-        for &root in roots {
-            if !visited.insert(root) {
-                continue;
-            }
-            if let Some(head) = self.get_dag_node(root)? {
-                let mut next = Some(head);
-                while let Some(node) = next.take() {
-                    if visited.insert(node.chunk_hash)
-                        && let Err(err) = self.read_blob(node.chunk_hash)
-                    {
-                        damaged.insert(node.chunk_hash, err.to_string());
-                    }
-                    if let Some(parent) = node.parent_hash
-                        && visited.insert(parent)
-                    {
-                        next = self.get_dag_node(parent)?;
-                    }
-                }
-                continue;
-            }
-            let mut parts = HashSet::new();
-            if let Err(err) = self
-                .read_blob(root)
-                .and_then(|raw| LocalRepack::protect_dependencies(root, &raw, &mut parts))
-            {
-                damaged.insert(root, err.to_string());
-            }
-            for part in parts {
-                if let Err(err) = self.read_blob(part) {
-                    // A repeated value is recognised by its manifest alone, so the manifest has
-                    // to be written again together with the part.
-                    damaged.insert(root, err.to_string());
-                    damaged.insert(part, err.to_string());
-                }
-            }
-        }
-        // A value this store does not hold is stored by the next write anyway. One whose index
-        // entry cannot be read counts as held.
-        damaged.retain(|hash, _| self.contains_chunk_fast(hash).unwrap_or(true));
-        if !damaged.is_empty() {
-            self.index
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .corrupted_chunks
-                .extend(damaged);
-        }
-        Ok(())
-    }
-}
-
 fn mark_manifest(raw: &[u8], marked: &mut HashSet<Hash256>) -> Result<()> {
     if raw.len() < 16 || !raw.starts_with(FASTCDC_MANIFEST_MAGIC) {
         return Err(DbError::Corruption("invalid FastCDC root during reclaim".into()));
@@ -2833,10 +2776,10 @@ mod tests {
     }
 
     /// Values damaged behind an index checkpoint are not checked at open, so writing them again
-    /// is taken as a repeat. Quarantine makes the write store them, and the new location also
-    /// replaces the one in the disk index, which the next open reads.
+    /// is taken as a repeat. A replacing batch stores them, and the new location also replaces
+    /// the one in the disk index, which the next open reads.
     #[test]
-    fn quarantined_values_are_stored_again_and_stay_readable_after_reopen() {
+    fn unreadable_values_are_stored_again_and_stay_readable_after_reopen() {
         for key in [None, Some([7u8; 32])] {
             let root = std::env::temp_dir().join(format!("requarantine_{}", SpanId::new_random()));
             let dir = root.join("chunks");
@@ -2873,8 +2816,8 @@ mod tests {
             assert!(store.reconstruct_messages(head).is_err());
             assert!(store.get_blob_fastcdc(&manifest, usize::MAX).is_err());
 
-            store.read_handle().quarantine_unreadable(&roots).unwrap();
-            assert_eq!(store_all(&mut store), roots);
+            let stored = store.replacing_unreadable(|store| Ok(store_all(store))).unwrap();
+            assert_eq!(stored, roots);
             store.sync().unwrap();
             let check = |store: &MerkleDagStore| {
                 assert_eq!(store.read_blob(blob_hash).unwrap(), blob);
@@ -2888,6 +2831,94 @@ mod tests {
             drop(store);
             check(&MerkleDagStore::open_with_encryption(&dir, key).unwrap());
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A replacing batch writes only what cannot be read: the list of a large value's parts, one
+    /// of its parts, or one message of a conversation. Another value that shares a damaged part
+    /// repairs it as well. Holds for damage found at open and for damage behind the index.
+    #[test]
+    fn a_replacing_batch_writes_only_unreadable_records() {
+        let large: Vec<u8> =
+            (0..40_000u32).flat_map(|n| format!("{n} item;").into_bytes()).collect();
+        let longer = [large.as_slice(), b"another end".as_slice()].concat();
+        let messages: Vec<ChatMessage> =
+            (0..3).map(|n| ChatMessage::new("user", format!("question {n}"))).collect();
+        // This profile writes one record per chunk, so each one can be damaged alone.
+        let open = |dir: &Path| {
+            MerkleDagStore::open(dir).unwrap().with_profile(CompressionProfile::Fast)
+        };
+        let store_all = |store: &mut MerkleDagStore| -> Result<[Hash256; 2]> {
+            let manifest = store.put_blob_fastcdc_large(&large)?.blob_hash;
+            let head = store.intern_messages(&messages)?.0.unwrap();
+            store.intern_blob(b"last record")?;
+            Ok([manifest, head])
+        };
+        for index_on_disk in [false, true] {
+            for case in ["manifest", "part", "message", "shared part"] {
+                let label = format!("{case} index_on_disk={index_on_disk}");
+                let root = std::env::temp_dir().join(format!("replace_one_{}", SpanId::new_random()));
+                let dir = root.join("chunks");
+                let pack = pack_path(&dir, 1);
+                let (roots, damaged) = {
+                    let mut store = open(&dir);
+                    let roots = store_all(&mut store).unwrap();
+                    let list = store.read_blob(roots[0]).unwrap();
+                    assert!(list.len() > 16 + 32, "expected a value in several parts");
+                    let damaged = match case {
+                        "manifest" => roots[0],
+                        "message" => store.node_chain(roots[1]).unwrap()[1].chunk_hash,
+                        _ => Hash256(list[16..48].try_into().unwrap()),
+                    };
+                    let loc = store.read_handle().lookup_chunk_location(damaged).unwrap().unwrap();
+                    if index_on_disk {
+                        store.spill_ram_index_to_disk().unwrap();
+                    }
+                    drop(store);
+                    let mut bytes = fs::read(&pack).unwrap();
+                    bytes[loc.offset as usize + 44] ^= 0xFF;
+                    fs::write(&pack, &bytes).unwrap();
+                    (roots, damaged)
+                };
+
+                let mut store = open(&dir);
+                assert!(store.read_blob(damaged).is_err(), "{label}");
+                let before = fs::metadata(&pack).unwrap().len();
+                let shared = case == "shared part";
+                store
+                    .replacing_unreadable(|store| {
+                        if shared {
+                            store.put_blob_fastcdc_large(&longer)?;
+                        } else {
+                            assert_eq!(store_all(store)?, roots);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                store.sync().unwrap();
+                let mut added = File::open(&pack).unwrap();
+                added.seek(SeekFrom::Start(before)).unwrap();
+                let (mut blocks, mut records) = (Vec::new(), Vec::new());
+                read_raw_pack_records(added, &mut blocks, &mut records).unwrap();
+                let written: Vec<Hash256> = records.into_iter().map(|(hash, _)| hash).collect();
+                if shared {
+                    assert!(written.contains(&damaged), "{label}");
+                } else {
+                    assert_eq!(written, [damaged], "{label}");
+                }
+                let check = |store: &MerkleDagStore| {
+                    assert_eq!(
+                        store.get_blob_fastcdc(&roots[0], usize::MAX).unwrap().as_deref(),
+                        Some(large.as_slice()),
+                        "{label}"
+                    );
+                    assert_eq!(store.reconstruct_messages(roots[1]).unwrap(), messages, "{label}");
+                };
+                check(&store);
+                drop(store);
+                check(&open(&dir));
+                fs::remove_dir_all(root).unwrap();
+            }
         }
     }
 

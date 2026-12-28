@@ -52549,6 +52549,7 @@ mod tests {
                             db.inner.write().unwrap().merkle.spill_ram_index_to_disk()?;
                         }
                         damage_stored_payloads(&follower_dir.join("db"))?;
+                        db.inner.read().unwrap().merkle.clear_solid_block_cache();
                         for tid in [tid_equal, tid_older] {
                             assert!(
                                 db.get_trace_spans_hydrated_by_str(tid).is_err(),
@@ -52586,6 +52587,83 @@ mod tests {
             }
             drop((leader, leader_db));
             let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Reads that fail for a passing reason during the comparison have no lasting effect: a value
+    /// that a trace outside the snapshot shares with a compared row stays readable there, whichever
+    /// reads fail. With one failure the comparison still sees the whole local row, so a row that
+    /// holds more than the snapshot's is kept.
+    #[test]
+    fn snapshot_install_survives_passing_read_errors() -> Result<()> {
+        let tid_shared = "ddf92f3577b34da6a3ce929d0e0e5a01";
+        let tid_replaced = "ddf92f3577b34da6a3ce929d0e0e5a02";
+        let tid_more = "ddf92f3577b34da6a3ce929d0e0e5a03";
+        let row = |tid: &str, version: u64, fields: &str| {
+            span_from_json_text(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"a7f067aa0ba90301","start_ns":1760000000000000000,"_version":{version},{fields}}}"#
+            ))
+        };
+        let prompt = |system: &str, question: &str| {
+            format!(
+                r#""name":"chat","input_messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"{}"}}]"#,
+                system.repeat(5_000),
+                question.repeat(5_000),
+            )
+        };
+        let long_output = "m".repeat(5_000);
+        for apply_level in [1u32, 2, 3] {
+            for streamed in [true, false] {
+                for failing_reads in 1..=3u32 {
+                    let label =
+                        format!("l{apply_level} streamed={streamed} failing_reads={failing_reads}");
+                    let dir = temp_dir(&format!(
+                        "snapshot_read_errors_l{apply_level}_{streamed}_{failing_reads}"
+                    ));
+                    let shared = row(tid_shared, 1, &prompt("s", "b"))?;
+                    let sent = if failing_reads == 1 {
+                        vec![row(tid_more, 1, r#""name":"chat""#)?]
+                    } else {
+                        vec![row(tid_replaced, 2, &prompt("t", "q"))?]
+                    };
+                    let check = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let rows = db.get_trace_spans_hydrated_by_str(tid_shared)?;
+                        assert_eq!(rows.len(), 1, "{label} {stage}");
+                        assert_eq!(rows[0].input_messages, shared.input_messages, "{label} {stage}");
+                        let rows = db.get_trace_spans_hydrated_by_str(&sent[0].trace_id.to_hex())?;
+                        assert_eq!(rows.len(), 1, "{label} {stage}");
+                        assert_eq!(rows[0].input_messages, sent[0].input_messages, "{label} {stage}");
+                        if failing_reads == 1 {
+                            assert_eq!(rows[0].output_text, long_output, "{label} {stage}");
+                        }
+                        Ok(())
+                    };
+                    {
+                        let (db, follower) = open_test_follower_at_level(&dir, apply_level)?;
+                        db.ingest_spans(vec![
+                            shared.clone(),
+                            row(tid_replaced, 1, &prompt("s", "q"))?,
+                            row(tid_more, 1, &format!(r#""name":"chat","output":"{long_output}""#))?,
+                        ])?;
+                        db.flush()?;
+                        db.inner.read().unwrap().merkle.clear_solid_block_cache();
+                        let (manifest, chunks) =
+                            snapshot_pieces(5, apply_level, vec![sent.clone()]);
+                        crate::storage::merkle_dag::test_fail_chunk_reads(failing_reads);
+                        if streamed {
+                            install_real_chunks_onto(&follower, &manifest, 3, &chunks)?;
+                        } else {
+                            install_single_payload_onto(&follower, &manifest, 3, &chunks, apply_level)?;
+                        }
+                        let left = crate::storage::merkle_dag::test_fail_chunk_reads(0);
+                        assert_eq!(left, 0, "{label}: every read error must hit the comparison");
+                        check(&db, "live")?;
+                    }
+                    check(&TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?, "reopen")?;
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
         }
         Ok(())
     }
