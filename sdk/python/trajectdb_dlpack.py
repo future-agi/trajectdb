@@ -2976,7 +2976,7 @@ def _dlpack_require_response_tenant(payload: Any, tenant_id: Optional[str]) -> N
         raise ValueError(
             f"priority response has no tenant_id; expected {expected!r}. The endpoint accepted the "
             f"update but did not confirm which tenant it changed. A service that cannot return "
-            f"tenant_id needs priority_callback instead of priority_endpoint"
+            f"tenant_id needs priority_callback"
         )
     actual = payload["tenant_id"]
     if not isinstance(actual, str) or actual != expected:
@@ -3438,9 +3438,10 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
 
         The response of the built-in route and of an explicit `priority_endpoint` must be a JSON
         object whose `tenant_id` equals the dataset's tenant (`"default"` when none is set);
-        anything else raises `ValueError`. Use `priority_callback` for services that cannot
-        return it. The `<endpoint>/priorities` route derived from a custom stream URL may omit
-        `tenant_id`, which is logged; a `tenant_id` it does return must match as well.
+        anything else raises `ValueError`. The same holds for the `<endpoint>/priorities` route
+        derived from a custom stream URL when a tenant is set by argument, stream URL, header, or
+        restored state. Without a tenant that route may omit `tenant_id`, which is logged; one it
+        does return must be `"default"`. Use `priority_callback` for services that cannot return it.
         """
         ids_list = list(sample_ids)
         prios_list = list(priorities)
@@ -3558,7 +3559,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 else:
                     parsed = {"status": status, "updated": len(validated_ids)}
                 names_tenant = isinstance(parsed, dict) and "tenant_id" in parsed
-                if names_tenant or self.priority_endpoint is not None:
+                if names_tenant or self.priority_endpoint is not None or eff_tenant is not None:
                     _dlpack_require_response_tenant(parsed, eff_tenant)
                 else:
                     logger.warning(

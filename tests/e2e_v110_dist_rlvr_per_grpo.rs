@@ -1112,7 +1112,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         received_prios.append(body)
-        resp = json.dumps({"ok": True, "updated": len(body["sample_ids"])}).encode("utf-8")
+        resp = json.dumps(
+            {"ok": True, "updated": len(body["sample_ids"]), "tenant_id": body["tenant_id"]}
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
@@ -1141,6 +1143,7 @@ try:
     # Live PER priority feedback over HTTP POST!
     upd_res = ds_http.update_priorities([1, 2, 3], [4.5, 0.25, 9.0])
     assert upd_res["ok"] is True and upd_res["updated"] == 3
+    assert upd_res["tenant_id"] == received_prios[0]["tenant_id"] == "tenant_py"
     assert received_prios[0]["sample_ids"] == [1, 2, 3]
     assert received_prios[0]["priorities"] == [4.5, 0.25, 9.0]
 

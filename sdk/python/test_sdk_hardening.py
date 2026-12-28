@@ -4842,21 +4842,52 @@ class PythonSdkHardeningRegressionTests(unittest.TestCase):
         wrong_tenants = ("other", "", None, 7, ["acme"])
         srv, thr, url = _start_server(PriorityReplyHandler)
         try:
-            # The route derived from a custom stream URL may omit the tenant, but not name another one.
-            legacy = dlp.TrajectDbRlvrIterableDataset(
-                endpoint=f"{url}/v1/rlvr/stream", tenant_id="acme", max_retries=0
-            )
+            # The route derived from a custom stream URL must confirm a configured tenant, whichever
+            # way it was configured.
+            stream = f"{url}/v1/rlvr/stream"
+            restored = dlp.TrajectDbRlvrIterableDataset(endpoint=stream, max_retries=0)
+            restored.load_state_dict({"version": 1, "tenant_id": "acme"})
+            configured = {
+                "argument": dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=stream, tenant_id="acme", max_retries=0
+                ),
+                "restored state": restored,
+            }
+            for query in ("tenant_id", "tenant"):
+                configured[f"URL {query}"] = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{stream}?{query}=acme", max_retries=0
+                )
+            for header in ("X-TrajectDB-Tenant", "x-tenant-id"):
+                configured[f"header {header}"] = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=stream, headers={header: "acme"}, max_retries=0
+                )
+            for source, ds in configured.items():
+                with self.subTest(derived_route_tenant_from=source):
+                    reply[0] = {"ok": True, "tenant_id": "acme"}
+                    self.assertEqual(ds.update_priorities([1], [0.9]), reply[0])
+                    for unnamed in ({"ok": True, "updated": 1}, {}, [1], True, None):
+                        reply[0] = unnamed
+                        with self.assertRaisesRegex(ValueError, "no tenant_id; expected 'acme'"):
+                            ds.update_priorities([1], [0.9])
+                    for wrong in wrong_tenants + ("default",):
+                        reply[0] = {"ok": True, "tenant_id": wrong}
+                        with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                            ds.update_priorities([1], [0.9])
+
+            # With no tenant configured there is nothing to confirm: a reply that omits the tenant is
+            # logged, but one that names another tenant is still refused.
+            untenanted = dlp.TrajectDbRlvrIterableDataset(endpoint=stream, max_retries=0)
             for ok_reply in ({"ok": True, "updated": 1}, [1], True):
                 reply[0] = ok_reply
                 with self.assertLogs("trajectdb_dlpack", level="WARNING") as logs:
-                    self.assertEqual(legacy.update_priorities([1], [0.9]), ok_reply)
+                    self.assertEqual(untenanted.update_priorities([1], [0.9]), ok_reply)
                 self.assertIn("without a tenant_id", logs.output[0])
-            reply[0] = {"ok": True, "tenant_id": "acme"}
-            self.assertEqual(legacy.update_priorities([1], [0.9]), reply[0])
+            reply[0] = {"ok": True, "tenant_id": "default"}
+            self.assertEqual(untenanted.update_priorities([1], [0.9]), reply[0])
             for wrong in wrong_tenants:
                 reply[0] = {"ok": True, "tenant_id": wrong}
                 with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
-                    legacy.update_priorities([1], [0.9])
+                    untenanted.update_priorities([1], [0.9])
 
             for priority_endpoint in (None, f"{url}/custom/priorities"):
                 for tenant in (None, "acme"):
