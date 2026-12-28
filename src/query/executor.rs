@@ -98987,7 +98987,7 @@ impl VjAcc {
         Ok(())
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
         match (self, other) {
             (VjAcc::Count(a), VjAcc::Count(b)) => *a += b,
             (VjAcc::CountDistinctInt(a), VjAcc::CountDistinctInt(b)) => a.merge(b),
@@ -99091,18 +99091,29 @@ impl VjAcc {
                     *a = Some(b);
                 }
             }
-            (VjAcc::MinStr(a), VjAcc::MinStr(Some(b))) => {
-                if a.as_deref().is_none_or(|cur| b.as_str() < cur) {
-                    *a = Some(b);
+            (VjAcc::MinStr(a), VjAcc::MinStr(b)) => {
+                let b_len = b.as_ref().map_or(0, String::len);
+                if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b < cur)) {
+                    let old_len = a.as_ref().map_or(0, String::len);
+                    *a = b;
+                    budget.release_text(old_len);
+                } else {
+                    budget.release_text(b_len);
                 }
             }
-            (VjAcc::MaxStr(a), VjAcc::MaxStr(Some(b)))
-                if a.as_deref().is_none_or(|cur| b.as_str() > cur) =>
-            {
-                *a = Some(b);
+            (VjAcc::MaxStr(a), VjAcc::MaxStr(b)) => {
+                let b_len = b.as_ref().map_or(0, String::len);
+                if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b > cur)) {
+                    let old_len = a.as_ref().map_or(0, String::len);
+                    *a = b;
+                    budget.release_text(old_len);
+                } else {
+                    budget.release_text(b_len);
+                }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn finalize(&self) -> JsonValue {
@@ -101198,6 +101209,15 @@ impl<'a> VjBudget<'a> {
             self.ctx.release_memory(old - new.len());
         }
         Ok(())
+    }
+
+    #[inline]
+    fn release_text(&self, bytes: usize) {
+        if bytes == 0 || self.exempt || self.ctx.max_memory_bytes == 0 {
+            return;
+        }
+        self.held.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        self.ctx.release_memory(bytes);
     }
 
     fn load(
@@ -103309,7 +103329,7 @@ fn try_execute_copart_ctseg_join_agg(
             for (_, accs) in entries {
                 if let Some(ref mut dst) = merged {
                     for (d, s) in dst.iter_mut().zip(accs) {
-                        d.merge(s);
+                        d.merge(s, budget)?;
                     }
                 } else {
                     merged = Some(accs);
@@ -103338,7 +103358,7 @@ fn try_execute_copart_ctseg_join_agg(
             let tkey: Vec<TypedGroupKey> = gkeys.iter().map(to_group_key).collect();
             if let Some((_, dst)) = merged.get_mut(&tkey) {
                 for (d, s) in dst.iter_mut().zip(accs) {
-                    d.merge(s);
+                    d.merge(s, budget)?;
                 }
             } else {
                 budget.reserve(128usize.saturating_add(tkey.len().saturating_mul(std::mem::size_of::<TypedGroupKey>())))?;
@@ -104564,7 +104584,7 @@ fn try_stream_probe_ctseg_join_rows(
                         if let Some(src) = opt {
                             if let Some(ref mut dst) = merged[s] {
                                 for (d, x) in dst.iter_mut().zip(src) {
-                                    d.merge(x);
+                                    d.merge(x, budget)?;
                                 }
                             } else {
                                 merged[s] = Some(src);
@@ -104854,7 +104874,7 @@ fn try_stream_probe_ctseg_join_rows(
             .collect();
         for (p, _) in partials {
             for (d, s) in merged.iter_mut().zip(p) {
-                d.merge(s);
+                d.merge(s, budget)?;
             }
         }
         let avals: Vec<JsonValue> = merged.iter().map(VjAcc::finalize).collect();
@@ -104983,7 +105003,7 @@ fn try_stream_probe_ctseg_join_rows(
                 if let Some(src) = opt {
                     if let Some(ref mut dst) = merged[s] {
                         for (d, x) in dst.iter_mut().zip(src) {
-                            d.merge(x);
+                            d.merge(x, budget)?;
                         }
                     } else {
                         merged[s] = Some(src);
@@ -105284,7 +105304,7 @@ fn try_stream_probe_ctseg_join_rows(
                     if let Some(src) = opt {
                         if let Some(ref mut dst) = merged[s] {
                             for (d, x) in dst.iter_mut().zip(src) {
-                                d.merge(x);
+                                d.merge(x, budget)?;
                             }
                         } else {
                             merged[s] = Some(src);
@@ -106170,7 +106190,7 @@ fn try_stream_probe_ctseg_join_rows(
             if i & 1023 == 0 { budget.check()?; }
             if let Some(dst) = merged.get_mut(&k) {
                 for (d, x) in dst.iter_mut().zip(accs) {
-                    d.merge(x);
+                    d.merge(x, budget)?;
                 }
             } else {
                 merged.insert(k, accs);
@@ -110708,7 +110728,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         if let Some(src) = opt {
                             if let Some(ref mut dst) = merged[s] {
                                 for (d, x) in dst.iter_mut().zip(src) {
-                                    d.merge(x);
+                                    d.merge(x, &budget)?;
                                 }
                             } else {
                                 merged[s] = Some(src);
@@ -110924,7 +110944,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 .collect();
             for p in partials {
                 for (d, s) in merged.iter_mut().zip(p) {
-                    d.merge(s);
+                    d.merge(s, &budget)?;
                 }
             }
             let avals: Vec<JsonValue> = merged.iter().map(VjAcc::finalize).collect();
@@ -111010,7 +111030,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     if let Some(src) = opt {
                         if let Some(ref mut dst) = merged[s] {
                             for (d, x) in dst.iter_mut().zip(src) {
-                                d.merge(x);
+                                d.merge(x, &budget)?;
                             }
                         } else {
                             merged[s] = Some(src);
@@ -111114,7 +111134,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 if i & 1023 == 0 { budget.check()?; }
                 if let Some(dst) = merged.get_mut(&k) {
                     for (d, x) in dst.iter_mut().zip(accs) {
-                        d.merge(x);
+                        d.merge(x, &budget)?;
                     }
                 } else {
                     merged.insert(k, accs);
@@ -111254,7 +111274,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             .collect();
         for p in partials {
             for (d, s) in merged.iter_mut().zip(p) {
-                d.merge(s);
+                d.merge(s, &budget)?;
             }
         }
         let avals: Vec<JsonValue> = merged.iter().map(VjAcc::finalize).collect();
@@ -111331,7 +111351,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             if i & 1023 == 0 { budget.check()?; }
             if let Some(dst) = merged.get_mut(&k) {
                 for (d, x) in dst.iter_mut().zip(accs) {
-                    d.merge(x);
+                    d.merge(x, &budget)?;
                 }
             } else {
                 merged.insert(k, accs);
@@ -114279,7 +114299,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Ok(())
         }
 
-        fn merge(&mut self, other: Self) {
+        fn merge(&mut self, other: Self, budget: &VjBudget<'_>) -> Result<()> {
             match (self, other) {
                 (Self::Count(a), Self::Count(b)) => *a += b,
                 (
@@ -114384,18 +114404,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         *a = Some(b);
                     }
                 }
-                (Self::MinStr(a), Self::MinStr(Some(b))) => {
-                    if a.as_deref().is_none_or(|c| b.as_str() < c) {
-                        *a = Some(b);
+                (Self::MinStr(a), Self::MinStr(b)) => {
+                    let b_len = b.as_ref().map_or(0, String::len);
+                    if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b < cur)) {
+                        let old_len = a.as_ref().map_or(0, String::len);
+                        *a = b;
+                        budget.release_text(old_len);
+                    } else {
+                        budget.release_text(b_len);
                     }
                 }
-                (Self::MaxStr(a), Self::MaxStr(Some(b)))
-                    if a.as_deref().is_none_or(|c| b.as_str() > c) =>
-                {
-                    *a = Some(b);
+                (Self::MaxStr(a), Self::MaxStr(b)) => {
+                    let b_len = b.as_ref().map_or(0, String::len);
+                    if b.as_deref().is_some_and(|b| a.as_deref().is_none_or(|cur| b > cur)) {
+                        let old_len = a.as_ref().map_or(0, String::len);
+                        *a = b;
+                        budget.release_text(old_len);
+                    } else {
+                        budget.release_text(b_len);
+                    }
                 }
                 _ => {}
             }
+            Ok(())
         }
 
         fn finalize(&self, exact_int_agg: bool) -> JsonValue {
@@ -115150,7 +115181,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         for st in states {
             if let LjWorkerState::Ungrouped(accs) = st {
                 for (d, s) in merged.iter_mut().zip(accs) {
-                    d.merge(s);
+                    d.merge(s, &budget)?;
                 }
             }
         }
@@ -115165,7 +115196,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 for (k, accs) in map {
                     if let Some(dst) = merged.get_mut(&k) {
                         for (d, s) in dst.iter_mut().zip(accs) {
-                            d.merge(s);
+                            d.merge(s, &budget)?;
                         }
                     } else {
                         if let Some(st_lim) = spill_thresh_opt
@@ -182174,6 +182205,132 @@ SQL: {stmt}"));
             drop(hook);
             assert_eq!(tripped.load(AtomicOrdering::Relaxed), cancelled);
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn vectorized_grouped_join_partial_string_merge_releases_budget() {
+        use crate::storage::custom_tables::{with_ct_worker_cap_for_test, BulkColumnInput};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_grouped_join_string_merge_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE gj_fact (id Int64, g Int64) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE gj_dim (id Int64, s String) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+
+        // Four independent probe segments force four partial workers. Every worker contributes
+        // the same group key and the same two string extrema, so merge must release the discarded
+        // worker-held copies.
+        let rows = 16_384usize;
+        for _ in 0..4 {
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "gj_fact",
+                    rows,
+                    vec![
+                        (
+                            "id".into(),
+                            BulkColumnInput::Int64 {
+                                values: vec![1; rows],
+                                null_bm: None,
+                            },
+                        ),
+                        (
+                            "g".into(),
+                            BulkColumnInput::Int64 {
+                                values: vec![7; rows],
+                                null_bm: None,
+                            },
+                        ),
+                    ],
+                )
+                .unwrap();
+        }
+        let text = "s".repeat(256 << 10);
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "gj_dim",
+                1,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: vec![1],
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "s".into(),
+                        BulkColumnInput::Str {
+                            values: vec![text.clone()],
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let Statement::Select(stmt) = crate::query::parser::parse_query(
+            "SELECT f.g, min(d.s), max(d.s) FROM gj_fact f              INNER JOIN gj_dim d ON f.id = d.id GROUP BY f.g",
+        )
+        .unwrap() else {
+            panic!("expected SELECT");
+        };
+        let run = |limit: usize| {
+            let qc = QueryExecutionContext::new(None, limit, None);
+            qc.reserve_memory(17).unwrap();
+            let result = with_ct_worker_cap_for_test(4, || {
+                try_execute_vectorized_ctseg_join_agg(
+                    &db,
+                    &stmt,
+                    "gj_fact",
+                    &CteMap::new(),
+                    None,
+                    true,
+                    None,
+                    true,
+                    &[],
+                    &[],
+                    &EvalContext::default(),
+                    &qc,
+                    &mut None,
+                    Instant::now(),
+                )
+            });
+            assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 17);
+            result
+        };
+
+        let roomy = run(64 << 20).unwrap().expect("expected vectorized grouped join");
+        assert_eq!(
+            roomy.rows,
+            vec![vec![
+                JsonValue::Int(7),
+                JsonValue::String(text.clone()),
+                JsonValue::String(text.clone()),
+            ]]
+        );
+
+        // The limit covers the final live extrema and the fixed join state. A lower limit fails,
+        // and both paths return the caller's pre-existing reservation exactly.
+        let success = run(4 << 20).unwrap().expect("final live strings should fit");
+        assert_eq!(success.rows.len(), 1);
+        assert!(matches!(
+            run(256 << 10),
+            Err(DbError::ResourceExhausted(_))
+        ));
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
