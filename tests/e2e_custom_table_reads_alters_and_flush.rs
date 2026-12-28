@@ -514,3 +514,137 @@ fn json_subcol_case_fix_is_off_in_replicated_apply() {
     .expect("sum both keys");
     assert_eq!(res.rows, vec![vec![JsonValue::Int(10), JsonValue::Int(10)]]);
 }
+
+/// Add a role that may read every table and sees only the rows of `tenant` in `table`.
+fn create_tenant_reader(db: &TrajectDb, table: &str, role: &str, tenant: &str) {
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    db.create_role(RoleDef {
+        role_name: role.into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .expect("create role");
+    db.create_policy(RlsPolicy {
+        policy_name: format!("{role}_{table}"),
+        table_name: table.into(),
+        role_name: role.into(),
+        filter_column: "tenant_id".into(),
+        filter_value: tenant.into(),
+        created_ns: 1,
+    })
+    .expect("create policy");
+}
+
+/// Rows of `sql`, read as `role` (`None` is an administrator).
+fn rows_as_role(db: &TrajectDb, role: Option<&str>, sql: &str) -> Vec<Vec<JsonValue>> {
+    let res = match role {
+        Some(_) => db.query_as_role(sql, role),
+        None => db.query(sql),
+    };
+    res.unwrap_or_else(|e| panic!("{role:?}: {sql}: {e}")).rows
+}
+
+#[test]
+fn summing_final_applies_row_policy_before_merge() {
+    let dir = TestDir::new("summing_final_policy");
+    let db = open_without_result_cache(&dir);
+    for sql in [
+        "CREATE TABLE usage (day String, tenant_id String, tokens UInt64) \
+         ENGINE = SummingMergeTree(tokens) ORDER BY day",
+        "CREATE TABLE days (day String) ENGINE = MergeTree ORDER BY day",
+        "INSERT INTO usage VALUES ('2026-12-01', 'acme', 10)",
+        "INSERT INTO usage VALUES ('2026-12-01', 'globex', 1000)",
+        "INSERT INTO days VALUES ('2026-12-01')",
+    ] {
+        db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    create_tenant_reader(&db, "usage", "acme_reader", "acme");
+    create_tenant_reader(&db, "usage", "globex_reader", "globex");
+
+    let text = |s: &str| JsonValue::String(s.into());
+    let check = |phase: &str| {
+        // A merged row keeps the columns of its first row, so an administrator sees `acme`.
+        for (role, tenant, tokens) in [
+            (Some("acme_reader"), "acme", 10),
+            (Some("globex_reader"), "globex", 1000),
+            (None, "acme", 1010),
+        ] {
+            assert_eq!(
+                rows_as_role(&db, role, "SELECT day, tenant_id, tokens FROM usage FINAL"),
+                [vec![text("2026-12-01"), text(tenant), JsonValue::Int(tokens)]],
+                "{phase}: {role:?} reads the table"
+            );
+            assert_eq!(
+                rows_as_role(
+                    &db,
+                    role,
+                    "SELECT d.day, u.tokens FROM days AS d JOIN usage AS u FINAL ON d.day = u.day",
+                ),
+                [vec![text("2026-12-01"), JsonValue::Int(tokens)]],
+                "{phase}: {role:?} reads the table on the right side of a join"
+            );
+        }
+    };
+    check("memtable");
+    db.custom_tables().flush_table("usage").expect("flush usage");
+    check("segment");
+}
+
+#[test]
+fn collapsing_and_replacing_final_row_policy_order() {
+    let dir = TestDir::new("collapsing_final_policy");
+    let db = open_without_result_cache(&dir);
+    for (table, engine) in [
+        ("visits", "CollapsingMergeTree(sign)"),
+        ("visits_versioned", "VersionedCollapsingMergeTree(sign, ver)"),
+    ] {
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (day String, tenant_id String, sign Int8, ver UInt64) \
+                 ENGINE = {engine} ORDER BY day"
+            ),
+            format!("INSERT INTO {table} VALUES ('d1', 'acme', 1, 1)"),
+            format!("INSERT INTO {table} VALUES ('d1', 'globex', -1, 1)"),
+        ] {
+            db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        create_tenant_reader(&db, table, &format!("{table}_reader"), "acme");
+    }
+    for sql in [
+        "CREATE TABLE accounts (id Int64, tenant_id String, ver UInt64) \
+         ENGINE = ReplacingMergeTree(ver) ORDER BY id",
+        "INSERT INTO accounts VALUES (1, 'acme', 1)",
+        "INSERT INTO accounts VALUES (1, 'globex', 2)",
+    ] {
+        db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    create_tenant_reader(&db, "accounts", "accounts_reader", "acme");
+
+    let text = |s: &str| JsonValue::String(s.into());
+    let check = |phase: &str| {
+        // The row of another tenant must not cancel the visible one.
+        for table in ["visits", "visits_versioned"] {
+            let role = format!("{table}_reader");
+            let sql = format!("SELECT day, tenant_id, sign FROM {table} FINAL");
+            assert_eq!(
+                rows_as_role(&db, Some(&role), &sql),
+                [vec![text("d1"), text("acme"), JsonValue::Int(1)]],
+                "{phase}: {table}"
+            );
+        }
+        // The newest version belongs to another tenant, so the older one is not current.
+        let sql = "SELECT id, tenant_id, ver FROM accounts FINAL";
+        let rows = rows_as_role(&db, Some("accounts_reader"), sql);
+        assert!(rows.is_empty(), "{phase}: accounts returned {rows:?}");
+    };
+    check("memtable");
+    for table in ["visits", "visits_versioned", "accounts"] {
+        db.custom_tables().flush_table(table).expect("flush table");
+    }
+    check("segment");
+}

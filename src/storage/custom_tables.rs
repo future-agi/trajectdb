@@ -22463,8 +22463,8 @@ impl CustomTableStore {
 
     /// RLS-aware variant of [`Self::read_rows_filtered_with_final_ctx`]. When `rls_scope` is
     /// `Some`, pre-decode table/segment row-count checks are skipped, invisible rows are filtered
-    /// before memory charging (or after LWW dedup on `need_lww` tables), and budget errors never
-    /// disclose hidden row or byte counts.
+    /// before memory charging (or after LWW dedup on `need_lww` `ReplacingMergeTree` tables), and
+    /// budget errors never disclose hidden row or byte counts.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_rows_filtered_with_final_rls_ctx(
         &self,
@@ -23011,6 +23011,22 @@ impl CustomTableStore {
             .map(|c| c.col_id)
             .collect();
 
+        // Summing and collapsing build one row out of several, so the row policy must drop
+        // invisible rows before they are combined. `ReplacingMergeTree` picks one of the stored
+        // rows: its policy runs after the merge, so that a newer invisible version still hides an
+        // older visible one. Replicated apply runs the policy after the merge for every engine.
+        let pre_merge_row_filter = if !ct_int_expr_legacy()
+            && matches!(
+                state.schema.engine,
+                CustomTableEngine::SummingMergeTree { .. }
+                    | CustomTableEngine::CollapsingMergeTree { .. }
+                    | CustomTableEngine::VersionedCollapsingMergeTree { .. }
+            ) {
+            rls_row_filter
+        } else {
+            None
+        };
+
         let mut combined: Vec<StoredRow> = Vec::new();
         let mut pgm_tiles_skipped = 0u64;
         for seg in &state.segments {
@@ -23055,7 +23071,7 @@ impl CustomTableStore {
                 budget_exempt,
                 None,
                 rls_skip_predecode,
-                None,
+                pre_merge_row_filter,
             )?;
             total_charge.absorb(seg_charged);
             combined.reserve(seg_rows.len());
@@ -23100,6 +23116,11 @@ impl CustomTableStore {
                 &state.schema,
                 lww_materialize_set.as_ref(),
             );
+            if let Some(rf) = pre_merge_row_filter
+                && !rf(&stored.data)
+            {
+                continue;
+            }
             if qctx.is_some() {
                 mem_pending = mem_pending.saturating_add(estimate_custom_row_bytes(&stored.data));
                 if (mem_i + 1).is_multiple_of(256) {
@@ -76967,7 +76988,8 @@ fn min_custom_row_bytes(out_col_count: usize) -> usize {
 /// Optional row-level visibility scope for custom-table scans. When present, pre-decode
 /// row-count checks are skipped, `ResourceExhausted` messages are redacted to avoid disclosing
 /// hidden row or byte counts, and `row_filter` (when provided) drops invisible rows before
-/// memory charging on non-LWW scans (and after LWW deduplication on LWW scans).
+/// memory charging on non-LWW scans, before the merge on summing and collapsing engines, and
+/// after LWW deduplication on LWW scans.
 pub(crate) struct CtRlsScope<'a> {
     pub(crate) row_filter: Option<&'a (dyn Fn(&CustomRow) -> bool + Sync)>,
 }
@@ -156343,6 +156365,70 @@ mod maintenance_io_concurrency_tests {
             &[("nan", "nan_v2"), ("-inf", "neg_inf_v1")],
             "after DELETE +Inf",
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `SELECT ... FINAL` under a row policy sums only the rows the policy shows. A replicated
+    /// entry merges first and applies the policy to the merged row, at every apply level so far.
+    #[test]
+    fn replicated_apply_keeps_final_merge_before_policy() {
+        let dir = scratch_dir("final_policy_order");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "usage",
+            vec![
+                CustomColDef::new("day", CustomColType::String),
+                CustomColDef::new("tenant_id", CustomColType::String),
+                CustomColDef::new("tokens", CustomColType::UInt64),
+            ],
+            CustomTableEngine::SummingMergeTree {
+                cols: vec!["tokens".into()],
+            },
+            vec!["day".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        for (tenant, tokens) in [("acme", 10), ("globex", 1000)] {
+            let row = CustomRow::from([
+                ("day".into(), JsonValue::String("2026-12-01".into())),
+                ("tenant_id".into(), JsonValue::String(tenant.into())),
+                ("tokens".into(), JsonValue::Int(tokens)),
+            ]);
+            store.insert_rows("usage", vec![row]).unwrap();
+        }
+
+        let is_acme = |row: &CustomRow| -> bool {
+            row.get("tenant_id").and_then(JsonValue::as_str) == Some("acme")
+        };
+        let scope = CtRlsScope {
+            row_filter: Some(&is_acme),
+        };
+        let read_tokens = || -> Vec<Option<i64>> {
+            let (rows, _) = store
+                .read_rows_filtered_with_final_rls_ctx(
+                    "usage",
+                    true,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    Some(&scope),
+                )
+                .unwrap();
+            rows.iter()
+                .map(|r| r.get("tokens").and_then(JsonValue::as_i64))
+                .collect()
+        };
+        for phase in ["memtable", "segment"] {
+            if phase == "segment" {
+                store.flush_table("usage").unwrap();
+            }
+            let in_entry =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 99, read_tokens);
+            assert_eq!(in_entry, [Some(1010)], "{phase}: inside a replicated entry");
+            assert_eq!(read_tokens(), [Some(10)], "{phase}: outside a replicated entry");
+        }
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
