@@ -57165,6 +57165,7 @@ fn execute_select_leaf_inner(
                 && !has_hybrid_order
                 && !has_rrf
                 && !has_deferred_span_where_alias
+                && (!is_direct_read_context() || !select_has_row_multiplying_func(&stmt))
                 && stmt.projections.iter().all(|p| match p {
                     SelectItem::Wildcard => true,
                     SelectItem::Expr { expr, .. } => {
@@ -57682,6 +57683,7 @@ fn execute_select_leaf_inner(
         let can_stream_spans = non_main_branch.is_none()
             && matches!(stmt.from, TableRef::Spans)
             && stmt.array_joins.is_empty()
+            && (!is_direct_read_context() || !select_has_row_multiplying_func(&stmt))
             && stmt.from_column_aliases.is_empty()
             && !has_deferred_span_where_alias
             && !ctx.has_correlated_subqueries;
@@ -59225,7 +59227,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready && !has_deferred_span_where_alias {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready && !has_deferred_span_where_alias && (!is_direct_read_context() || !select_has_row_multiplying_func(&stmt)) {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -59781,6 +59783,7 @@ fn execute_select_leaf_inner(
                     let can_prefilter_where = stmt.joins.is_empty()
                         && !stmt_uses_bm25
                         && !has_deferred_span_where_alias
+                        && (!is_direct_read_context() || !select_has_row_multiplying_func(&stmt))
                         && bare_row_where
                         && (ranking.is_none()
                             || (stmt.from_alias.is_none() && stmt.array_joins.is_empty()));
@@ -65299,11 +65302,103 @@ fn rewrite_array_join_expr(expr: &mut Expr, slots: &mut Vec<(String, Expr)>) {
     }
 }
 
+fn expr_contains_scalar_array_join(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args } if name == "ARRAYJOIN" => {
+            args.first().is_some_and(|inner| !expr_contains_agg(inner))
+        }
+        Expr::Function { args, .. } | Expr::Window { args, .. } => {
+            args.iter().any(expr_contains_scalar_array_join)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_scalar_array_join(left) || expr_contains_scalar_array_join(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_contains_scalar_array_join(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_scalar_array_join(expr)
+                || expr_contains_scalar_array_join(low)
+                || expr_contains_scalar_array_join(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_contains_scalar_array_join)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_scalar_array_join(c) || expr_contains_scalar_array_join(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_scalar_array_join)
+        }
+        _ => false,
+    }
+}
+
+fn combine_and_conjuncts(mut conjuncts: Vec<Expr>) -> Option<Expr> {
+    let mut iter = conjuncts.drain(..);
+    let mut acc = iter.next()?;
+    for c in iter {
+        acc = Expr::Binary {
+            left: Box::new(acc),
+            op: BinOp::And,
+            right: Box::new(c),
+        };
+    }
+    Some(acc)
+}
+
+fn filter_rows_with_where_expr(
+    eff_w: &Expr,
+    rows: Vec<RowMap>,
+    ctx: &EvalContext,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<Vec<RowMap>> {
+    match try_filter_rows_with_expr_vm(eff_w, rows) {
+        Ok(vm_filtered) => Ok(vm_filtered),
+        Err(fallback_rows) => {
+            // `agg_row_check` checks cancel/deadline every `EVAL_CHECK_STRIDE` (256)
+            // rows outside replicated apply (same as the earlier `idx & 255` probe)
+            // and also surfaces pending eval errors and thread-local limits.
+            let mut kept = Vec::new();
+            for (idx, row) in fallback_rows.into_iter().enumerate() {
+                agg_row_check(idx, ctx, qctx)?;
+                if eval_bool(eff_w, &row, ctx) {
+                    kept.push(row);
+                } else if let Some(err) = ctx.take_eval_error() {
+                    return Err(err);
+                }
+            }
+            agg_finish_eval_error(ctx)?;
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
+            Ok(kept)
+        }
+    }
+}
+
 fn expand_scalar_array_joins(
     stmt: &mut SelectStmt,
+    post_where: Option<&mut Expr>,
     rows: Vec<RowMap>,
     ctx: &EvalContext,
     mut scratch: Option<&mut QueryScratch<'_>>,
+    direct_read: bool,
 ) -> Result<Vec<RowMap>> {
     let mut slots: Vec<(String, Expr)> = Vec::new();
     for proj in &mut stmt.projections {
@@ -65316,8 +65411,11 @@ fn expand_scalar_array_joins(
             }
         }
     }
-    if slots.is_empty() {
+    if !direct_read && slots.is_empty() {
         return Ok(rows);
+    }
+    if let Some(pw) = post_where {
+        rewrite_array_join_expr(pw, &mut slots);
     }
     for ge in &mut stmt.group_by_exprs {
         rewrite_array_join_expr(ge, &mut slots);
@@ -65327,8 +65425,20 @@ fn expand_scalar_array_joins(
     }
     for ob in &mut stmt.order_by {
         if let Some(ref mut oe) = ob.expr {
+            let before = slots.len();
+            let was_aj = expr_contains_scalar_array_join(oe);
             rewrite_array_join_expr(oe, &mut slots);
+            if direct_read && (slots.len() > before || was_aj) {
+                if let Expr::Column(ref slot_col) = *oe {
+                    ob.column = slot_col.clone();
+                } else {
+                    ob.column.clear();
+                }
+            }
         }
+    }
+    if slots.is_empty() {
+        return Ok(rows);
     }
     let mut expanded = Vec::with_capacity(rows.len().min(4096));
     let mut input_bytes = scratch.as_ref().map_or(0, |s| s.charged_bytes());
@@ -65346,20 +65456,44 @@ fn expand_scalar_array_joins(
         if let Some(err) = ctx.take_eval_error() {
             return Err(err);
         }
-        let len = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
         let row_bytes = crate::storage::custom_tables::estimate_custom_row_bytes(&row);
-        for i in 0..len {
+        // Outside direct reads several arrays advance together, as they always have. A direct
+        // read combines every element of one with every element of the others.
+        let mut idxs = vec![0usize; arrays.len()];
+        let mut left = if direct_read {
+            arrays.iter().map(Vec::len).fold(1usize, usize::saturating_mul)
+        } else {
+            arrays.iter().map(Vec::len).min().unwrap_or(0)
+        };
+        while left > 0 {
+            left -= 1;
             if let Some(sc) = &mut scratch {
-                let bytes = slots.iter().zip(&arrays).fold(row_bytes, |bytes, ((slot, _), arr)| {
-                    array_join_bytes(bytes, slot, &arr[i])
-                });
+                if left & 63 == 0 {
+                    sc.check()?;
+                }
+                let bytes = slots.iter().zip(&arrays).zip(&idxs).fold(
+                    row_bytes,
+                    |bytes, (((slot, _), arr), &i)| array_join_bytes(bytes, slot, &arr[i]),
+                );
                 charge_array_join_row(sc, bytes)?;
             }
             let mut r = row.clone();
-            for ((slot, _), arr) in slots.iter().zip(&arrays) {
+            for (((slot, _), arr), &i) in slots.iter().zip(&arrays).zip(&idxs) {
                 r.insert(slot.clone(), arr[i].clone());
             }
             expanded.push(r);
+            if direct_read {
+                // The last array advances first.
+                for (idx, arr) in idxs.iter_mut().zip(&arrays).rev() {
+                    *idx += 1;
+                    if *idx < arr.len() {
+                        break;
+                    }
+                    *idx = 0;
+                }
+            } else {
+                idxs.iter_mut().for_each(|idx| *idx += 1);
+            }
         }
         if let Some(sc) = &mut scratch {
             let release = input_share(row_bytes).min(input_bytes);
@@ -66552,51 +66686,81 @@ fn finish_select_with_scratch<'a>(
     } else {
         (HashMap::new(), HashSet::new())
     };
-    let mut filtered: Vec<RowMap> = match &stmt.where_clause {
-        Some(w) => {
-            let eff_w = if where_alias_map.is_empty() {
-                w.clone()
-            } else {
-                substitute_select_aliases_bounded_default(
-                    w,
-                    &where_alias_map,
-                    &where_source_cols,
-                    qctx,
-                )?
-            };
-            match try_filter_rows_with_expr_vm(&eff_w, source_rows) {
-                Ok(vm_filtered) => vm_filtered,
-                Err(fallback_rows) => {
-                    // `agg_row_check` checks cancel/deadline every `EVAL_CHECK_STRIDE` (256)
-                    // rows outside replicated apply (same as the earlier `idx & 255` probe)
-                    // and also surfaces pending eval errors and thread-local limits.
-                    let mut kept = Vec::new();
-                    for (idx, row) in fallback_rows.into_iter().enumerate() {
-                        agg_row_check(idx, ctx, qctx)?;
-                        if eval_bool(&eff_w, &row, ctx) {
-                            kept.push(row);
-                        } else if let Some(err) = ctx.take_eval_error() {
-                            return Err(err);
-                        }
-                    }
-                    agg_finish_eval_error(ctx)?;
-                    if let Some(err) = ctx.take_eval_error() {
-                        return Err(err);
-                    }
-                    kept
+    let direct_read_aj = is_direct_read_context();
+    let mut local_source = qctx.map(QueryScratch::new_scan);
+    let mut source_scratch = source_scratch.or(local_source.as_mut());
+    // Expansion replaces the calls with columns, so look for them first.
+    let array_join = select_has_row_multiplying_func(&stmt);
+    let eff_where = match &stmt.where_clause {
+        Some(w) => Some(if where_alias_map.is_empty() {
+            w.clone()
+        } else {
+            substitute_select_aliases_bounded_default(
+                w,
+                &where_alias_map,
+                &where_source_cols,
+                qctx,
+            )?
+        }),
+        None => None,
+    };
+    let mut filtered: Vec<RowMap> = match eff_where {
+        Some(eff_w) if direct_read_aj && expr_contains_scalar_array_join(&eff_w) => {
+            let mut pre_conj = Vec::new();
+            let mut post_conj = Vec::new();
+            for conj in split_and_conjuncts_vec(&eff_w) {
+                if expr_contains_scalar_array_join(&conj) {
+                    post_conj.push(conj);
+                } else {
+                    pre_conj.push(conj);
                 }
             }
+            let pre_rows = if let Some(pre_w) = combine_and_conjuncts(pre_conj) {
+                filter_rows_with_where_expr(&pre_w, source_rows, ctx, qctx)?
+            } else {
+                source_rows
+            };
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
+            let mut post_w = combine_and_conjuncts(post_conj)
+                .expect("post_conj is non-empty when WHERE contains scalar arrayJoin");
+            let expanded = expand_scalar_array_joins(
+                &mut stmt,
+                Some(&mut post_w),
+                pre_rows,
+                ctx,
+                source_scratch.as_deref_mut(),
+                true,
+            )?;
+            filter_rows_with_where_expr(&post_w, expanded, ctx, qctx)?
         }
-        None => source_rows,
+        Some(eff_w) => {
+            let pre_rows = filter_rows_with_where_expr(&eff_w, source_rows, ctx, qctx)?;
+            if let Some(err) = ctx.take_eval_error() {
+                return Err(err);
+            }
+            expand_scalar_array_joins(
+                &mut stmt,
+                None,
+                pre_rows,
+                ctx,
+                source_scratch.as_deref_mut(),
+                direct_read_aj,
+            )?
+        }
+        None => expand_scalar_array_joins(
+            &mut stmt,
+            None,
+            source_rows,
+            ctx,
+            source_scratch.as_deref_mut(),
+            direct_read_aj,
+        )?,
     };
     if let Some(err) = ctx.take_eval_error() {
         return Err(err);
     }
-
-    let mut local_source = qctx.map(QueryScratch::new_scan);
-    let mut source_scratch = source_scratch.or(local_source.as_mut());
-    let array_join = select_has_row_multiplying_func(&stmt);
-    filtered = expand_scalar_array_joins(&mut stmt, filtered, ctx, source_scratch.as_deref_mut())?;
     let ranked = rank_fusion::prepare(&stmt, &mut filtered, ctx, qctx)?;
     let ctx = ranked.as_ref().unwrap_or(ctx);
     if let Some(qctx) = qctx {
