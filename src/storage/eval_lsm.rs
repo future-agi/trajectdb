@@ -211,8 +211,22 @@ pub struct EvalScoreGroupAgg {
     pub value_num_sum_sq: f64,
     pub value_num_min: Option<f64>,
     pub value_num_max: Option<f64>,
+    /// Sum of squared deviations from the mean, when the caller asked for exact variance.
+    pub value_num_m2: Option<f64>,
     pub pass_count: u64,
     pub fail_count: u64,
+}
+
+impl EvalScoreGroupAgg {
+    /// Whether `sum(x*x) / n - mean^2` keeps at least about eleven digits: the variance is not
+    /// tiny against the mean square it is the small difference of.
+    fn sums_give_variance(&self) -> bool {
+        let n = self.value_num_count as f64;
+        let mean_square = self.value_num_sum_sq / n;
+        let mean = self.value_num_sum / n;
+        self.value_num_count == 0
+            || (mean_square.is_finite() && mean_square - mean * mean > mean_square * 1e-4)
+    }
 }
 
 #[derive(Clone)]
@@ -7241,13 +7255,30 @@ impl EvalLsmStore {
         group_by: EvalScoreGroupBy,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<EvalScoreGroupAgg>> {
+        self.aggregate_scores_with_variance_until(filter, group_by, deadline, false)
+    }
+
+    /// [`Self::aggregate_scores_filtered_until`] that also fills
+    /// [`EvalScoreGroupAgg::value_num_m2`] when `exact_variance` is set. `sum(x*x) / n - mean^2`
+    /// loses every digit once the values are large against their spread. The stored rollups hold
+    /// only those sums, so they answer when the spread is large enough, and the scores are read
+    /// otherwise.
+    pub(crate) fn aggregate_scores_with_variance_until(
+        &self,
+        filter: &EvalScoreFilter,
+        group_by: EvalScoreGroupBy,
+        deadline: Option<std::time::Instant>,
+        exact_variance: bool,
+    ) -> Result<Vec<EvalScoreGroupAgg>> {
         check_score_deadline(deadline)?;
         if filter.is_statically_empty() || self.all_sources_pruned_by_zonemap(filter) {
             return Ok(empty_score_agg_result(group_by));
         }
 
         // O(1) zero-I/O metadata rollup fast path (works on BOTH Hot SSD & stateless Cold S3/GCS!).
-        if let Some(rolled) = self.try_aggregate_scores_from_rollups(filter, group_by) {
+        if let Some(rolled) = self.try_aggregate_scores_from_rollups(filter, group_by)
+            && (!exact_variance || rolled.iter().all(EvalScoreGroupAgg::sums_give_variance))
+        {
             return Ok(rolled);
         }
 
@@ -7259,9 +7290,9 @@ impl EvalLsmStore {
                 .ok()
                 .and_then(|g| g.clone());
             if let Some(hot) = cached {
-                return Ok(hot.aggregate(filter, group_by));
+                return Ok(hot.aggregate(filter, group_by, exact_variance));
             }
-            let mut acc = ScoreAggAccumulator::new(group_by);
+            let mut acc = ScoreAggAccumulator::new(group_by, exact_variance);
             let mut scan_filter = filter.clone();
             scan_filter.limit = None;
             scan_filter.desc_created_at = false;
@@ -7277,10 +7308,10 @@ impl EvalLsmStore {
         }
 
         if let Some(hot) = self.get_or_build_hot_score_index_until(deadline)? {
-            return Ok(hot.aggregate(filter, group_by));
+            return Ok(hot.aggregate(filter, group_by, exact_variance));
         }
 
-        let mut acc = ScoreAggAccumulator::new(group_by);
+        let mut acc = ScoreAggAccumulator::new(group_by, exact_variance);
         let mut scan_filter = filter.clone();
         scan_filter.limit = None;
         scan_filter.desc_created_at = false;
@@ -13181,6 +13212,7 @@ fn aggregate_sst_from_scol(
     key_ring: Option<&KeyRing>,
     acc: &mut ScoreAggAccumulator,
 ) -> Result<()> {
+    let exact_variance = acc.exact_variance;
     let grans = &sst.scol_granules;
     if grans.is_empty() {
         return Ok(());
@@ -13572,7 +13604,7 @@ fn aggregate_sst_from_scol(
                         return Ok(());
                     }
                     EvalScoreGroupBy::Name => {
-                        let mut slots: Vec<AggSlot> = vec![AggSlot::new(); name_dict.len()];
+                        let mut slots: Vec<AggSlot> = vec![AggSlot::with_variance(exact_variance); name_dict.len()];
                         let mut vc = 0usize;
                         for i in 0..n {
                             let vnum = if all_vals_valid {
@@ -13615,7 +13647,7 @@ fn aggregate_sst_from_scol(
 
             let mut flat_name_slots: Vec<AggSlot> =
                 if matches!(acc.group_by, EvalScoreGroupBy::Name) {
-                    vec![AggSlot::new(); name_dict.len()]
+                    vec![AggSlot::with_variance(exact_variance); name_dict.len()]
                 } else {
                     Vec::new()
                 };
@@ -13718,7 +13750,7 @@ fn aggregate_sst_from_scol(
                                     if let Some(slot) = acc.by_non_null_str.get_mut(p) {
                                         slot.add_dense(vnum, ptag);
                                     } else {
-                                        let mut slot = AggSlot::new();
+                                        let mut slot = AggSlot::with_variance(exact_variance);
                                         slot.add_dense(vnum, ptag);
                                         acc.by_non_null_str.insert(p.to_string(), slot);
                                     }
@@ -13726,7 +13758,7 @@ fn aggregate_sst_from_scol(
                                 None => {
                                     acc.by_str
                                         .entry(None)
-                                        .or_insert_with(AggSlot::new)
+                                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                         .add_dense(vnum, ptag);
                                 }
                             }
@@ -13751,7 +13783,7 @@ fn aggregate_sst_from_scol(
                                     if let Some(slot) = acc.by_non_null_str.get_mut(c) {
                                         slot.add_dense(vnum, ptag);
                                     } else {
-                                        let mut slot = AggSlot::new();
+                                        let mut slot = AggSlot::with_variance(exact_variance);
                                         slot.add_dense(vnum, ptag);
                                         acc.by_non_null_str.insert(c.to_string(), slot);
                                     }
@@ -13759,7 +13791,7 @@ fn aggregate_sst_from_scol(
                                 None => {
                                     acc.by_str
                                         .entry(None)
-                                        .or_insert_with(AggSlot::new)
+                                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                         .add_dense(vnum, ptag);
                                 }
                             }
@@ -13768,7 +13800,7 @@ fn aggregate_sst_from_scol(
                             let hb = (created_ns_vec[i] / HOUR_NS) * HOUR_NS;
                             acc.by_hour
                                 .entry(hb)
-                                .or_insert_with(AggSlot::new)
+                                .or_insert_with(|| AggSlot::with_variance(exact_variance))
                                 .add_dense(vnum, ptag);
                         }
                     }
@@ -14711,6 +14743,7 @@ fn decode_agg_slot(buf: &[u8], pos: &mut usize) -> Result<AggSlot> {
         value_num_max,
         pass_count,
         fail_count,
+        ..AggSlot::new()
     })
 }
 
@@ -15143,11 +15176,26 @@ struct AggSlot {
     value_num_max: f64,
     pass_count: u64,
     fail_count: u64,
+    /// Welford mean and sum of squared deviations. Kept only when set at creation, and never
+    /// part of a stored rollup.
+    exact_variance: bool,
+    value_num_mean: f64,
+    value_num_m2: f64,
 }
 
 impl AggSlot {
+    fn with_variance(exact_variance: bool) -> Self {
+        Self {
+            exact_variance,
+            ..Self::new()
+        }
+    }
+
     fn new() -> Self {
         Self {
+            exact_variance: false,
+            value_num_mean: 0.0,
+            value_num_m2: 0.0,
             count: 0,
             value_num_count: 0,
             value_num_sum: 0.0,
@@ -15166,6 +15214,11 @@ impl AggSlot {
             self.value_num_count += 1;
             self.value_num_sum += vnum;
             self.value_num_sum_sq += vnum * vnum;
+            if self.exact_variance {
+                let delta = vnum - self.value_num_mean;
+                self.value_num_mean += delta / self.value_num_count as f64;
+                self.value_num_m2 += delta * (vnum - self.value_num_mean);
+            }
             if vnum < self.value_num_min {
                 self.value_num_min = vnum;
             }
@@ -15184,6 +15237,16 @@ impl AggSlot {
     fn merge(&mut self, other: &AggSlot) {
         self.count += other.count;
         if other.value_num_count > 0 {
+            if self.exact_variance && self.value_num_count == 0 {
+                self.value_num_mean = other.value_num_mean;
+                self.value_num_m2 = other.value_num_m2;
+            } else if self.exact_variance {
+                // Chan et al. combination of two (count, mean, m2) triples.
+                let (na, nb) = (self.value_num_count as f64, other.value_num_count as f64);
+                let delta = other.value_num_mean - self.value_num_mean;
+                self.value_num_mean += delta * (nb / (na + nb));
+                self.value_num_m2 += other.value_num_m2 + delta * (delta * (na * (nb / (na + nb))));
+            }
             self.value_num_count += other.value_num_count;
             self.value_num_sum += other.value_num_sum;
             self.value_num_sum_sq += other.value_num_sum_sq;
@@ -15216,6 +15279,7 @@ impl AggSlot {
             } else {
                 None
             },
+            value_num_m2: self.exact_variance.then_some(self.value_num_m2),
             pass_count: self.pass_count,
             fail_count: self.fail_count,
         }
@@ -15231,6 +15295,7 @@ fn empty_score_agg_result(group_by: EvalScoreGroupBy) -> Vec<EvalScoreGroupAgg> 
 
 struct ScoreAggAccumulator {
     group_by: EvalScoreGroupBy,
+    exact_variance: bool,
     global: AggSlot,
     by_str: HashMap<Option<String>, AggSlot>,
     by_non_null_str: HashMap<String, AggSlot>,
@@ -15238,10 +15303,11 @@ struct ScoreAggAccumulator {
 }
 
 impl ScoreAggAccumulator {
-    fn new(group_by: EvalScoreGroupBy) -> Self {
+    fn new(group_by: EvalScoreGroupBy, exact_variance: bool) -> Self {
         Self {
             group_by,
-            global: AggSlot::new(),
+            exact_variance,
+            global: AggSlot::with_variance(exact_variance),
             by_str: HashMap::new(),
             by_non_null_str: HashMap::new(),
             by_hour: HashMap::new(),
@@ -15250,6 +15316,7 @@ impl ScoreAggAccumulator {
 
     #[inline]
     fn add_raw_fields(&mut self, raw: &RawScoreAggFields<'_>) {
+        let exact_variance = self.exact_variance;
         let vnum = raw.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         let eff_pass = raw.value_bool.or_else(|| raw.value_num.map(|n| n >= 0.5));
         let pass_tag = match eff_pass {
@@ -15263,7 +15330,7 @@ impl ScoreAggAccumulator {
                 if let Some(slot) = self.by_non_null_str.get_mut(raw.name) {
                     slot.add_dense(vnum, pass_tag);
                 } else {
-                    let mut slot = AggSlot::new();
+                    let mut slot = AggSlot::with_variance(exact_variance);
                     slot.add_dense(vnum, pass_tag);
                     self.by_non_null_str.insert(raw.name.to_string(), slot);
                 }
@@ -15275,7 +15342,7 @@ impl ScoreAggAccumulator {
                         if let Some(slot) = self.by_non_null_str.get_mut(p.as_ref()) {
                             slot.add_dense(vnum, pass_tag);
                         } else {
-                            let mut slot = AggSlot::new();
+                            let mut slot = AggSlot::with_variance(exact_variance);
                             slot.add_dense(vnum, pass_tag);
                             self.by_non_null_str.insert(p.into_owned(), slot);
                         }
@@ -15283,7 +15350,7 @@ impl ScoreAggAccumulator {
                     None => self
                         .by_str
                         .entry(None)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(vnum, pass_tag),
                 }
             }
@@ -15294,7 +15361,7 @@ impl ScoreAggAccumulator {
                         if let Some(slot) = self.by_non_null_str.get_mut(c.as_ref()) {
                             slot.add_dense(vnum, pass_tag);
                         } else {
-                            let mut slot = AggSlot::new();
+                            let mut slot = AggSlot::with_variance(exact_variance);
                             slot.add_dense(vnum, pass_tag);
                             self.by_non_null_str.insert(c.into_owned(), slot);
                         }
@@ -15302,19 +15369,20 @@ impl ScoreAggAccumulator {
                     None => self
                         .by_str
                         .entry(None)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(vnum, pass_tag),
                 }
             }
             EvalScoreGroupBy::HourBucket => {
                 let bucket = (raw.created_ns / HOUR_NS) * HOUR_NS;
-                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                let slot = self.by_hour.entry(bucket).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
         }
     }
 
     fn add_score(&mut self, sc: &EvalScore) {
+        let exact_variance = self.exact_variance;
         let vnum = sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         let pass_tag = match sc.effective_pass() {
             Some(true) => 2u8,
@@ -15327,7 +15395,7 @@ impl ScoreAggAccumulator {
                 if let Some(slot) = self.by_non_null_str.get_mut(sc.name.as_str()) {
                     slot.add_dense(vnum, pass_tag);
                 } else {
-                    let mut slot = AggSlot::new();
+                    let mut slot = AggSlot::with_variance(exact_variance);
                     slot.add_dense(vnum, pass_tag);
                     self.by_non_null_str.insert(sc.name.clone(), slot);
                 }
@@ -15336,25 +15404,26 @@ impl ScoreAggAccumulator {
                 let pid = extract_rationale_meta_fast(&sc.rationale)
                     .project_id
                     .map(|c| c.into_owned());
-                let slot = self.by_str.entry(pid).or_insert_with(AggSlot::new);
+                let slot = self.by_str.entry(pid).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
             EvalScoreGroupBy::CustomEvalConfigId => {
                 let cfg = extract_rationale_meta_fast(&sc.rationale)
                     .custom_eval_config_id
                     .map(|c| c.into_owned());
-                let slot = self.by_str.entry(cfg).or_insert_with(AggSlot::new);
+                let slot = self.by_str.entry(cfg).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
             EvalScoreGroupBy::HourBucket => {
                 let bucket = (sc.created_ns / HOUR_NS) * HOUR_NS;
-                let slot = self.by_hour.entry(bucket).or_insert_with(AggSlot::new);
+                let slot = self.by_hour.entry(bucket).or_insert_with(|| AggSlot::with_variance(exact_variance));
                 slot.add_dense(vnum, pass_tag);
             }
         }
     }
 
     fn finalize(self) -> Vec<EvalScoreGroupAgg> {
+        let exact_variance = self.exact_variance;
         match self.group_by {
             EvalScoreGroupBy::None => vec![self.global.into_group(None, None)],
             EvalScoreGroupBy::Name
@@ -15364,7 +15433,7 @@ impl ScoreAggAccumulator {
                 for (k, slot) in self.by_non_null_str {
                     merged
                         .entry(Some(k))
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .merge(&slot);
                 }
                 merged
@@ -15839,6 +15908,7 @@ impl ScoreHotIndex {
         &self,
         filter: &EvalScoreFilter,
         group_by: EvalScoreGroupBy,
+        exact_variance: bool,
     ) -> Vec<EvalScoreGroupAgg> {
         let (cands, target_pid, target_name, target_cfg) = self.resolve_filter(filter);
         if matches!(cands, HotCandidateIter::Empty) {
@@ -15870,14 +15940,14 @@ impl ScoreHotIndex {
 
         match group_by {
             EvalScoreGroupBy::None => {
-                let mut slot = AggSlot::new();
+                let mut slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     slot.add_dense(self.value_num[idx], self.eff_pass[idx]);
                 });
                 vec![slot.into_group(None, None)]
             }
             EvalScoreGroupBy::Name => {
-                let mut slots = vec![AggSlot::new(); self.name_dict.len()];
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.name_dict.len()];
                 run_loop!(|idx: usize| {
                     let g = self.name_idx[idx] as usize;
                     slots[g].add_dense(self.value_num[idx], self.eff_pass[idx]);
@@ -15890,8 +15960,8 @@ impl ScoreHotIndex {
                     .collect()
             }
             EvalScoreGroupBy::ProjectId => {
-                let mut slots = vec![AggSlot::new(); self.project_dict.len()];
-                let mut null_slot = AggSlot::new();
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.project_dict.len()];
+                let mut null_slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     let g = self.project_id_idx[idx];
                     if g == u32::MAX {
@@ -15912,8 +15982,8 @@ impl ScoreHotIndex {
                 out
             }
             EvalScoreGroupBy::CustomEvalConfigId => {
-                let mut slots = vec![AggSlot::new(); self.config_dict.len()];
-                let mut null_slot = AggSlot::new();
+                let mut slots = vec![AggSlot::with_variance(exact_variance); self.config_dict.len()];
+                let mut null_slot = AggSlot::with_variance(exact_variance);
                 run_loop!(|idx: usize| {
                     let g = self.config_id_idx[idx];
                     if g == u32::MAX {
@@ -15939,7 +16009,7 @@ impl ScoreHotIndex {
                     let h = (self.created_ns[idx] / HOUR_NS) * HOUR_NS;
                     buckets
                         .entry(h)
-                        .or_insert_with(AggSlot::new)
+                        .or_insert_with(|| AggSlot::with_variance(exact_variance))
                         .add_dense(self.value_num[idx], self.eff_pass[idx]);
                 });
                 buckets
@@ -16449,7 +16519,7 @@ mod tests {
 
         // Compare bit-for-bit against row-oriented `query_scores_by_trace_cold`!
         let cold_scores = lsm.query_scores_by_trace_cold(&f_dashed).unwrap();
-        let mut ref_acc = ScoreAggAccumulator::new(EvalScoreGroupBy::Name);
+        let mut ref_acc = ScoreAggAccumulator::new(EvalScoreGroupBy::Name, false);
         for sc in &cold_scores {
             ref_acc.add_score(sc);
         }
@@ -16603,7 +16673,7 @@ mod tests {
             };
 
         let run_case = |sst: &SstMeta, filter: &EvalScoreFilter, gb: EvalScoreGroupBy| {
-            let mut acc = ScoreAggAccumulator::new(gb);
+            let mut acc = ScoreAggAccumulator::new(gb, false);
             aggregate_sst_from_scol(sst, filter, None, &mut acc)
         };
 
@@ -17366,6 +17436,7 @@ mod tests {
             value_num_max,
             pass_count,
             fail_count,
+            ..AggSlot::new()
         })
     }
 

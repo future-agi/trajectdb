@@ -95772,7 +95772,15 @@ fn try_eval_scores_fast_agg(
         .as_ref()
         .expect("DbInner read guard must be held for score aggregation")
         .eval_lsm
-        .aggregate_scores_filtered_until(filter, group_by, deadline)?;
+        .aggregate_scores_with_variance_until(
+            filter,
+            group_by,
+            deadline,
+            !log_entry_keeps_earlier_sql()
+                && leaves
+                    .iter()
+                    .any(|lf| matches!(lf, ScoreLeaf::StddevVal { .. })),
+        )?;
     drop(guard_opt.take());
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
@@ -95813,12 +95821,16 @@ fn try_eval_scores_fast_agg(
                 if denom == 0 {
                     JsonValue::Null
                 } else {
-                    let mean = g.value_num_sum / n as f64;
-                    let var = ((g.value_num_sum_sq / n as f64) - mean * mean).max(0.0);
-                    let adj = if sample {
-                        var * (n as f64 / (n - 1) as f64)
+                    let adj = if let Some(m2) = g.value_num_m2 {
+                        m2.max(0.0) / denom as f64
                     } else {
-                        var
+                        let mean = g.value_num_sum / n as f64;
+                        let var = ((g.value_num_sum_sq / n as f64) - mean * mean).max(0.0);
+                        if sample {
+                            var * (n as f64 / (n - 1) as f64)
+                        } else {
+                            var
+                        }
                     };
                     JsonValue::Float(if is_var { adj } else { adj.sqrt() })
                 }

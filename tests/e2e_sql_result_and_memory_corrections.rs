@@ -125,6 +125,59 @@ fn window_functions_and_asof_joins_release_intermediate_memory() {
 }
 
 #[test]
+fn score_variance_keeps_the_digits_of_large_values() {
+    let (_dir, db) = open("score_stddev");
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    for (i, v) in [100_000_001u64, 100_000_002, 100_000_003].iter().enumerate() {
+        run(
+            &db,
+            &format!(
+                "INSERT INTO scores (score_id, trace_id, name, value) VALUES ('s{i}', '{tid}', 'q', {v})"
+            ),
+        );
+    }
+    let near = |sql: &str, want: f64| {
+        let got = cell(&db, sql).as_f64().unwrap();
+        assert!((got - want).abs() < 1e-9, "{sql}: {got}, expected {want}");
+    };
+    for stage in ["memtable", "flushed"] {
+        if stage == "flushed" {
+            db.flush().unwrap();
+        }
+        near("SELECT stddevPop(value_num) FROM scores", (2.0f64 / 3.0).sqrt());
+        near("SELECT varPop(value_num) FROM scores", 2.0 / 3.0);
+        near("SELECT stddevSamp(value_num) FROM scores", 1.0);
+        near("SELECT varSamp(value_num) FROM scores", 1.0);
+        near(
+            "SELECT varSamp(value_num) AS v FROM scores GROUP BY name HAVING varSamp(value_num) > 0.5",
+            1.0,
+        );
+    }
+    for (id, v) in [("h1", "2.0e154"), ("h2", "2.2e154")] {
+        run(
+            &db,
+            &format!(
+                "INSERT INTO scores (score_id, trace_id, name, value) VALUES ('{id}', '4bf92f3577b34da6a3ce929d0e0e4799', 'huge', {v})"
+            ),
+        );
+    }
+    let huge = cell(
+        &db,
+        "SELECT stddevPop(value_num) FROM scores WHERE trace_id = '4bf92f3577b34da6a3ce929d0e0e4799' GROUP BY name",
+    )
+    .as_f64()
+    .unwrap();
+    assert!((huge / 1e153 - 1.0).abs() < 1e-9, "{huge}");
+    // One value has no sample variance; the averages next to it stay as they were.
+    assert_eq!(
+        rows(&db, "SELECT varSamp(value_num), avg(value_num) FROM scores WHERE score_id = 's0'")[0],
+        vec![JsonValue::Null, JsonValue::Float(100_000_001.0)]
+    );
+    let _entry = ApplyLevelScope::enter(3);
+    near("SELECT stddevPop(value_num) FROM scores WHERE name = 'q'", 0.0);
+}
+
+#[test]
 fn not_empty_of_a_map_is_the_negation_of_empty() {
     let (_dir, db) = open("not_empty");
     run(
