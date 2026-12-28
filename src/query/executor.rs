@@ -12840,6 +12840,480 @@ fn is_spans_check_table_name(table: &str) -> bool {
     )
 }
 
+const MAX_DIRECT_READ_SET_OPS: usize = 32;
+
+/// Iteratively dismantle nested `Statement::SetOp` nodes so dropping an oversized
+/// programmatically constructed tree uses O(1) call stack.
+fn dismantle_deep_set_op_stmt(stmt: &mut Statement) {
+    if !matches!(stmt, Statement::SetOp { .. }) {
+        return;
+    }
+    let root = std::mem::replace(stmt, Statement::ShowTables);
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if let Statement::SetOp { left, right, .. } = cur {
+            stack.push(*left);
+            stack.push(*right);
+        }
+    }
+}
+
+/// Iteratively validate that a statement's total `UNION`/`INTERSECT`/`EXCEPT` operator count
+/// (across nested `Statement::SetOp` trees, `SelectStmt::set_ops`, CTEs, and derived tables)
+/// does not exceed `max_ops`.
+fn validate_set_op_tree_budget(stmt: &Statement, max_ops: usize) -> Result<()> {
+    let mut total_ops = 0usize;
+    let mut stmt_stack: Vec<&Statement> = vec![stmt];
+    let mut sel_stack: Vec<&SelectStmt> = Vec::new();
+    while !stmt_stack.is_empty() || !sel_stack.is_empty() {
+        while let Some(cur) = stmt_stack.pop() {
+            match cur {
+                Statement::SetOp { left, right, .. } => {
+                    total_ops += 1;
+                    if total_ops > max_ops {
+                        return Err(DbError::QueryParse(format!(
+                            "excessive chained UNION/INTERSECT/EXCEPT set operations (max {max_ops})"
+                        )));
+                    }
+                    stmt_stack.push(right);
+                    stmt_stack.push(left);
+                }
+                Statement::Select(sel) => sel_stack.push(sel),
+                Statement::Explain(inner)
+                | Statement::ExplainAnalyze(inner)
+                | Statement::ExplainEstimate(inner) => stmt_stack.push(inner),
+                _ => {}
+            }
+        }
+        while let Some(sel) = sel_stack.pop() {
+            if !sel.set_ops.is_empty() {
+                total_ops = total_ops.saturating_add(sel.set_ops.len());
+                if total_ops > max_ops {
+                    return Err(DbError::QueryParse(format!(
+                        "excessive chained UNION/INTERSECT/EXCEPT set operations (max {max_ops})"
+                    )));
+                }
+                for (_, rhs) in &sel.set_ops {
+                    sel_stack.push(rhs);
+                }
+            }
+            for cte in &sel.ctes {
+                sel_stack.push(&cte.query);
+            }
+            if let TableRef::Subquery(ref sub) = sel.from {
+                sel_stack.push(sub);
+            }
+            for j in &sel.joins {
+                if let TableRef::Subquery(ref sub) = j.table {
+                    sel_stack.push(sub);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate a `Statement::SetOp` tree iteratively using an explicit heap stack so nested
+/// set-operation chains run in O(1) call stack even on small-stack workers.
+#[inline(never)]
+fn execute_set_op_iterative(
+    db: &TrajectDb,
+    root: Statement,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+) -> Result<QueryResult> {
+    type SetOpBranchTypes = (Vec<Option<SortExprType>>, HashMap<String, SortExprType>);
+    enum Frame {
+        Eval(Box<Statement>),
+        Combine {
+            op: SetOpKind,
+            order_by: Vec<OrderByItem>,
+            limit: Option<usize>,
+            offset: usize,
+            l_branch: SetOpBranchTypes,
+            r_branch: SetOpBranchTypes,
+        },
+    }
+
+    let mut work: Vec<Frame> = vec![Frame::Eval(Box::new(root))];
+    let mut results: Vec<QueryResult> = Vec::new();
+    let cleanup = |mut pending: Vec<Frame>| {
+        while let Some(frame) = pending.pop() {
+            if let Frame::Eval(mut st) = frame {
+                dismantle_deep_set_op_stmt(&mut st);
+            }
+        }
+    };
+
+    while let Some(frame) = work.pop() {
+        if let Err(err) = qctx.check() {
+            cleanup(work);
+            return Err(err);
+        }
+        match frame {
+            Frame::Eval(boxed_st) => match *boxed_st {
+                Statement::SetOp {
+                    left,
+                    op,
+                    right,
+                    order_by,
+                    limit,
+                    offset,
+                } => {
+                    let l_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                        infer_setop_branch_types(db, &left, 0)
+                    } else {
+                        (Vec::new(), HashMap::new())
+                    };
+                    let r_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                        infer_setop_branch_types(db, &right, 0)
+                    } else {
+                        (Vec::new(), HashMap::new())
+                    };
+                    work.push(Frame::Combine {
+                        op,
+                        order_by,
+                        limit,
+                        offset,
+                        l_branch,
+                        r_branch,
+                    });
+                    work.push(Frame::Eval(right));
+                    work.push(Frame::Eval(left));
+                }
+                leaf => {
+                    match execute_statement_inner(
+                        db,
+                        leaf,
+                        active_role,
+                        session_id,
+                        qctx,
+                        BindMode::Bound,
+                    ) {
+                        Ok(res) => results.push(res),
+                        Err(err) => {
+                            cleanup(work);
+                            return Err(err);
+                        }
+                    }
+                }
+            },
+            Frame::Combine {
+                op,
+                order_by,
+                limit,
+                offset,
+                l_branch,
+                r_branch,
+            } => {
+                let rres = results.pop().ok_or_else(|| {
+                    DbError::QueryExec("missing right set-operation result".into())
+                })?;
+                let lres = results.pop().ok_or_else(|| {
+                    DbError::QueryExec("missing left set-operation result".into())
+                })?;
+                let combined = finalize_set_op_combine(
+                    db,
+                    lres,
+                    op,
+                    rres,
+                    order_by,
+                    limit,
+                    offset,
+                    l_branch,
+                    r_branch,
+                    start,
+                    active_role,
+                    qctx,
+                );
+                match combined {
+                    Ok(res) => results.push(res),
+                    Err(err) => {
+                        cleanup(work);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    results
+        .pop()
+        .ok_or_else(|| DbError::QueryExec("set-operation evaluation produced no result".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_set_op_combine(
+    db: &TrajectDb,
+    lres: QueryResult,
+    op: SetOpKind,
+    rres: QueryResult,
+    order_by: Vec<OrderByItem>,
+    limit: Option<usize>,
+    offset: usize,
+    l_branch: (Vec<Option<SortExprType>>, HashMap<String, SortExprType>),
+    r_branch: (Vec<Option<SortExprType>>, HashMap<String, SortExprType>),
+    start: Instant,
+    active_role: Option<&str>,
+    qctx: &QueryExecutionContext,
+) -> Result<QueryResult> {
+    let (col_sort_types, merged_col_types, merged_sort_types) =
+        if order_by.is_empty() || join_exact_int_agg_legacy() {
+            let preview_len = if !lres.columns.is_empty() {
+                lres.columns.len()
+            } else {
+                rres.columns.len()
+            };
+            (vec![None; preview_len], HashMap::new(), HashMap::new())
+        } else {
+            let preview_cols = if !lres.columns.is_empty() {
+                &lres.columns
+            } else {
+                &rres.columns
+            };
+            let mut col_types = Vec::with_capacity(preview_cols.len());
+            let mut cmap = HashMap::new();
+            let mut smap = HashMap::new();
+            for (i, cname) in preview_cols.iter().enumerate() {
+                let static_lt = l_branch
+                    .0
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .or_else(|| {
+                        lres.columns
+                            .get(i)
+                            .and_then(|c| l_branch.1.get(&c.to_ascii_lowercase()))
+                    });
+                let static_rt = r_branch
+                    .0
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .or_else(|| {
+                        rres.columns
+                            .get(i)
+                            .and_then(|c| r_branch.1.get(&c.to_ascii_lowercase()))
+                    });
+                let either_wide =
+                    is_wide_sort_type(static_lt) || is_wide_sort_type(static_rt);
+                let lt_refined = if either_wide
+                    && matches!(static_lt, None | Some(SortExprType::WideWithUnknown))
+                {
+                    Some(infer_runtime_values_sort_type(
+                        lres.rows.iter().filter_map(|r| r.get(i)),
+                        matches!(static_lt, Some(SortExprType::WideWithUnknown)),
+                    ))
+                } else {
+                    static_lt.cloned()
+                };
+                let rt_refined = if either_wide
+                    && matches!(static_rt, None | Some(SortExprType::WideWithUnknown))
+                {
+                    Some(infer_runtime_values_sort_type(
+                        rres.rows.iter().filter_map(|r| r.get(i)),
+                        matches!(static_rt, Some(SortExprType::WideWithUnknown)),
+                    ))
+                } else {
+                    static_rt.cloned()
+                };
+                let mut merged_ty =
+                    merge_sort_expr_types(lt_refined.as_ref(), rt_refined.as_ref());
+                if either_wide
+                    && !matches!(
+                        merged_ty,
+                        Some(
+                            SortExprType::WideInt(_)
+                                | SortExprType::WideFloat
+                                | SortExprType::NonNumeric
+                        )
+                    )
+                {
+                    merged_ty = Some(match merged_ty {
+                        Some(SortExprType::Float) => SortExprType::WideFloat,
+                        _ => SortExprType::WideInt(CustomColType::Int128),
+                    });
+                }
+                if let Some(ref m) = merged_ty {
+                    if let SortExprType::WideInt(ty) = m {
+                        cmap.insert(cname.to_ascii_lowercase(), ty.clone());
+                    }
+                    smap.insert(cname.to_ascii_lowercase(), m.clone());
+                }
+                col_types.push(merged_ty);
+            }
+            (col_types, cmap, smap)
+        };
+    let merged = merge_set_op_results(lres, op, rres, start, Some(qctx))?;
+    let cols = merged.columns;
+    let mut rows = merged.rows;
+    let segments_scanned = merged.segments_scanned;
+    let segments_pruned = merged.segments_pruned;
+    if !order_by.is_empty() {
+        for ob in &order_by {
+            if let Some(ref e) = ob.expr {
+                validate_constant_regexes_in_expr(e)?;
+            }
+        }
+        let caller = resolve_caller_identity(db, active_role)?;
+        let dict_access =
+            db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+        if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) && let Some(ref scope) = dict_access
+        {
+            let ob_ctx = DictPrecheckCtx {
+                scope,
+                mode: DictPrecheckMode::SelectUpfront,
+                dialect: crate::query::lexer::SqlDialect::Standard,
+                depth: 0,
+                pending_prepared: None,
+            };
+            for ob in &order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
+                }
+            }
+        }
+        let mut eval_ctx = EvalContext {
+            dictionaries: Some(Arc::clone(db.dictionaries())),
+            caller_tenant: caller.tenant_scope,
+            is_admin: caller.is_admin,
+            is_superuser: caller.is_superuser,
+            dict_access,
+            db: Some(db.clone()),
+            active_role: active_role.map(str::to_string),
+            normalize_otel_trace_id: false,
+            extras: eval_ctx_extras_from_qctx(qctx),
+            join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+            ..EvalContext::default()
+        };
+        if !merged_col_types.is_empty() {
+            eval_ctx.bind_subscript_types_map(&merged_col_types, None);
+        }
+        if !merged_sort_types.is_empty() {
+            eval_ctx.bind_wide_sort_types_map(&merged_sort_types, None);
+        }
+        let ob_sort_types: Vec<Option<SortExprType>> = order_by
+            .iter()
+            .map(|ob| {
+                if join_exact_int_agg_legacy() {
+                    return None;
+                }
+                if let Some(ref e) = ob.expr
+                    && let Some(idx) = order_or_group_ordinal_index(e)
+                {
+                    return col_sort_types.get(idx).cloned().flatten();
+                }
+                if let Some(pos) = cols
+                    .iter()
+                    .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
+                {
+                    return col_sort_types.get(pos).cloned().flatten();
+                }
+                ob.expr
+                    .as_ref()
+                    .and_then(|e| infer_sort_expr_type(e, &eval_ctx))
+            })
+            .collect();
+        let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
+            if let Some(ref e) = ob.expr
+                && let Some(idx) = order_or_group_ordinal_index(e)
+                && let Some(v) = row.get(idx)
+            {
+                return v.clone();
+            }
+            if let Some(pos) = cols
+                .iter()
+                .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
+            {
+                return row.get(pos).cloned().unwrap_or(JsonValue::Null);
+            }
+            if let Some(ref e) = ob.expr {
+                let mut rm = BTreeMap::new();
+                for (c, v) in cols.iter().zip(row.iter()) {
+                    rm.entry(c.clone()).or_insert_with(|| v.clone());
+                }
+                return eval_expr(e, &rm, &eval_ctx);
+            }
+            JsonValue::Null
+        };
+        let mut sort_scratch = QueryScratch::new_scan(qctx);
+        let mut keyed: Vec<(Vec<JsonValue>, Vec<JsonValue>)> =
+            Vec::with_capacity(rows.len().min(4096));
+        let mut pending = 0usize;
+        for (i, r) in rows.into_iter().enumerate() {
+            let mut keys = Vec::with_capacity(order_by.len());
+            for ob in &order_by {
+                keys.push(eval_setop_ob(ob, &r));
+                if let Some(err) = eval_ctx.take_eval_error() {
+                    return Err(err);
+                }
+            }
+            let kb = keys
+                .iter()
+                .map(crate::query::spill::estimate_json_bytes)
+                .fold(24usize, usize::saturating_add);
+            pending = pending.saturating_add(kb);
+            if (i + 1).is_multiple_of(256) {
+                sort_scratch.reserve(pending)?;
+                pending = 0;
+            }
+            keyed.push((keys, r));
+        }
+        if pending > 0 {
+            sort_scratch.reserve(pending)?;
+        }
+        let ob_wide_flags: Vec<Option<bool>> = ob_sort_types
+            .iter()
+            .enumerate()
+            .map(|(k_idx, ty)| {
+                resolve_wide_flag_from_sort_type(
+                    ty.as_ref(),
+                    keyed.iter().map(|(keys, _)| &keys[k_idx]),
+                )
+            })
+            .collect();
+        keyed.sort_by(|(ka, _), (kb, _)| {
+            for (((va, vb), ob), &wide_unsigned) in
+                ka.iter().zip(kb.iter()).zip(order_by.iter()).zip(&ob_wide_flags)
+            {
+                let ord = compare_json_ordered_maybe_wide(
+                    va,
+                    vb,
+                    ob.desc,
+                    ob.nulls_first,
+                    wide_unsigned,
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+        rows = keyed.into_iter().map(|(_, r)| r).collect();
+    }
+    if offset > 0 {
+        if offset >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(0..offset);
+        }
+    }
+    if let Some(lim) = limit {
+        rows.truncate(lim);
+    }
+    Ok(QueryResult {
+        columns: cols,
+        rows,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        segments_scanned,
+        segments_pruned,
+        text_output: None,
+        extra_json: None,
+    })
+}
+
 fn execute_statement_inner_body(
     db: &TrajectDb,
     mut stmt: Statement,
@@ -12854,6 +13328,13 @@ fn execute_statement_inner_body(
     let _non_direct_stmt_guard = (!is_read_only_stmt(&stmt)
         && !matches!(stmt, Statement::ExecutePrepared { .. }))
     .then(NonDirectReadGuard::enter);
+    if !matches!(binding, BindMode::Bound)
+        && is_direct_read_context()
+        && let Err(err) = validate_set_op_tree_budget(&stmt, MAX_DIRECT_READ_SET_OPS)
+    {
+        dismantle_deep_set_op_stmt(&mut stmt);
+        return Err(err);
+    }
     let start = Instant::now();
     if matches!(
         stmt,
@@ -12953,279 +13434,8 @@ fn execute_statement_inner_body(
     }
     match stmt {
         Statement::Select(sel) => execute_select(db, sel, start, active_role, session_id, qctx),
-        Statement::SetOp {
-            left,
-            op,
-            right,
-            order_by,
-            limit,
-            offset,
-        } => {
-            let l_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
-                infer_setop_branch_types(db, &left, 0)
-            } else {
-                (Vec::new(), HashMap::new())
-            };
-            let r_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
-                infer_setop_branch_types(db, &right, 0)
-            } else {
-                (Vec::new(), HashMap::new())
-            };
-            let lres = execute_statement_inner(db, *left, active_role, session_id, qctx, BindMode::Bound)?;
-            let rres = execute_statement_inner(db, *right, active_role, session_id, qctx, BindMode::Bound)?;
-            let (col_sort_types, merged_col_types, merged_sort_types) =
-                if order_by.is_empty() || join_exact_int_agg_legacy() {
-                    let preview_len = if !lres.columns.is_empty() {
-                        lres.columns.len()
-                    } else {
-                        rres.columns.len()
-                    };
-                    (vec![None; preview_len], HashMap::new(), HashMap::new())
-                } else {
-                    let preview_cols = if !lres.columns.is_empty() {
-                        &lres.columns
-                    } else {
-                        &rres.columns
-                    };
-                    let mut col_types = Vec::with_capacity(preview_cols.len());
-                    let mut cmap = HashMap::new();
-                    let mut smap = HashMap::new();
-                    for (i, cname) in preview_cols.iter().enumerate() {
-                        let static_lt = l_branch
-                            .0
-                            .get(i)
-                            .and_then(Option::as_ref)
-                            .or_else(|| {
-                                lres.columns
-                                    .get(i)
-                                    .and_then(|c| l_branch.1.get(&c.to_ascii_lowercase()))
-                            });
-                        let static_rt = r_branch
-                            .0
-                            .get(i)
-                            .and_then(Option::as_ref)
-                            .or_else(|| {
-                                rres.columns
-                                    .get(i)
-                                    .and_then(|c| r_branch.1.get(&c.to_ascii_lowercase()))
-                            });
-                        let either_wide =
-                            is_wide_sort_type(static_lt) || is_wide_sort_type(static_rt);
-                        let lt_refined = if either_wide
-                            && matches!(static_lt, None | Some(SortExprType::WideWithUnknown))
-                        {
-                            Some(infer_runtime_values_sort_type(
-                                lres.rows.iter().filter_map(|r| r.get(i)),
-                                matches!(static_lt, Some(SortExprType::WideWithUnknown)),
-                            ))
-                        } else {
-                            static_lt.cloned()
-                        };
-                        let rt_refined = if either_wide
-                            && matches!(static_rt, None | Some(SortExprType::WideWithUnknown))
-                        {
-                            Some(infer_runtime_values_sort_type(
-                                rres.rows.iter().filter_map(|r| r.get(i)),
-                                matches!(static_rt, Some(SortExprType::WideWithUnknown)),
-                            ))
-                        } else {
-                            static_rt.cloned()
-                        };
-                        let mut merged_ty =
-                            merge_sort_expr_types(lt_refined.as_ref(), rt_refined.as_ref());
-                        if either_wide
-                            && !matches!(
-                                merged_ty,
-                                Some(
-                                    SortExprType::WideInt(_)
-                                        | SortExprType::WideFloat
-                                        | SortExprType::NonNumeric
-                                )
-                            )
-                        {
-                            merged_ty = Some(match merged_ty {
-                                Some(SortExprType::Float) => SortExprType::WideFloat,
-                                _ => SortExprType::WideInt(CustomColType::Int128),
-                            });
-                        }
-                        if let Some(ref m) = merged_ty {
-                            if let SortExprType::WideInt(ty) = m {
-                                cmap.insert(cname.to_ascii_lowercase(), ty.clone());
-                            }
-                            smap.insert(cname.to_ascii_lowercase(), m.clone());
-                        }
-                        col_types.push(merged_ty);
-                    }
-                    (col_types, cmap, smap)
-                };
-            let merged = merge_set_op_results(lres, op, rres, start, Some(qctx))?;
-            let cols = merged.columns;
-            let mut rows = merged.rows;
-            let segments_scanned = merged.segments_scanned;
-            let segments_pruned = merged.segments_pruned;
-            if !order_by.is_empty() {
-                for ob in &order_by {
-                    if let Some(ref e) = ob.expr {
-                        validate_constant_regexes_in_expr(e)?;
-                    }
-                }
-                let caller = resolve_caller_identity(db, active_role)?;
-                let dict_access =
-                    db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
-                if crate::cluster::apply_level::apply_semantics_at_least(
-                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
-                ) && let Some(ref scope) = dict_access
-                {
-                    let ob_ctx = DictPrecheckCtx {
-                        scope,
-                        mode: DictPrecheckMode::SelectUpfront,
-                        dialect: crate::query::lexer::SqlDialect::Standard,
-                        depth: 0,
-                        pending_prepared: None,
-                    };
-                    for ob in &order_by {
-                        if let Some(ref e) = ob.expr {
-                            authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
-                        }
-                    }
-                }
-                let mut eval_ctx = EvalContext {
-                    dictionaries: Some(Arc::clone(db.dictionaries())),
-                    caller_tenant: caller.tenant_scope,
-                    is_admin: caller.is_admin,
-                    is_superuser: caller.is_superuser,
-                    dict_access,
-                    db: Some(db.clone()),
-                    active_role: active_role.map(str::to_string),
-                    normalize_otel_trace_id: false,
-                    extras: eval_ctx_extras_from_qctx(qctx),
-                    join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
-                    ..EvalContext::default()
-                };
-                if !merged_col_types.is_empty() {
-                    eval_ctx.bind_subscript_types_map(&merged_col_types, None);
-                }
-                if !merged_sort_types.is_empty() {
-                    eval_ctx.bind_wide_sort_types_map(&merged_sort_types, None);
-                }
-                let ob_sort_types: Vec<Option<SortExprType>> = order_by
-                    .iter()
-                    .map(|ob| {
-                        if join_exact_int_agg_legacy() {
-                            return None;
-                        }
-                        if let Some(ref e) = ob.expr
-                            && let Some(idx) = order_or_group_ordinal_index(e)
-                        {
-                            return col_sort_types.get(idx).cloned().flatten();
-                        }
-                        if let Some(pos) = cols
-                            .iter()
-                            .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
-                        {
-                            return col_sort_types.get(pos).cloned().flatten();
-                        }
-                        ob.expr
-                            .as_ref()
-                            .and_then(|e| infer_sort_expr_type(e, &eval_ctx))
-                    })
-                    .collect();
-                let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
-                    if let Some(ref e) = ob.expr
-                        && let Some(idx) = order_or_group_ordinal_index(e)
-                        && let Some(v) = row.get(idx)
-                    {
-                        return v.clone();
-                    }
-                    if let Some(pos) = cols
-                        .iter()
-                        .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
-                    {
-                        return row.get(pos).cloned().unwrap_or(JsonValue::Null);
-                    }
-                    if let Some(ref e) = ob.expr {
-                        let mut rm = BTreeMap::new();
-                        for (c, v) in cols.iter().zip(row.iter()) {
-                            rm.entry(c.clone()).or_insert_with(|| v.clone());
-                        }
-                        return eval_expr(e, &rm, &eval_ctx);
-                    }
-                    JsonValue::Null
-                };
-                let mut sort_scratch = QueryScratch::new_scan(qctx);
-                let mut keyed: Vec<(Vec<JsonValue>, Vec<JsonValue>)> =
-                    Vec::with_capacity(rows.len().min(4096));
-                let mut pending = 0usize;
-                for (i, r) in rows.into_iter().enumerate() {
-                    let mut keys = Vec::with_capacity(order_by.len());
-                    for ob in &order_by {
-                        keys.push(eval_setop_ob(ob, &r));
-                        if let Some(err) = eval_ctx.take_eval_error() {
-                            return Err(err);
-                        }
-                    }
-                    let kb = keys
-                        .iter()
-                        .map(crate::query::spill::estimate_json_bytes)
-                        .fold(24usize, usize::saturating_add);
-                    pending = pending.saturating_add(kb);
-                    if (i + 1).is_multiple_of(256) {
-                        sort_scratch.reserve(pending)?;
-                        pending = 0;
-                    }
-                    keyed.push((keys, r));
-                }
-                if pending > 0 {
-                    sort_scratch.reserve(pending)?;
-                }
-                let ob_wide_flags: Vec<Option<bool>> = ob_sort_types
-                    .iter()
-                    .enumerate()
-                    .map(|(k_idx, ty)| {
-                        resolve_wide_flag_from_sort_type(
-                            ty.as_ref(),
-                            keyed.iter().map(|(keys, _)| &keys[k_idx]),
-                        )
-                    })
-                    .collect();
-                keyed.sort_by(|(ka, _), (kb, _)| {
-                    for (((va, vb), ob), &wide_unsigned) in
-                        ka.iter().zip(kb.iter()).zip(order_by.iter()).zip(&ob_wide_flags)
-                    {
-                        let ord = compare_json_ordered_maybe_wide(
-                            va,
-                            vb,
-                            ob.desc,
-                            ob.nulls_first,
-                            wide_unsigned,
-                        );
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    Ordering::Equal
-                });
-                rows = keyed.into_iter().map(|(_, r)| r).collect();
-            }
-            if offset > 0 {
-                if offset >= rows.len() {
-                    rows.clear();
-                } else {
-                    rows.drain(0..offset);
-                }
-            }
-            if let Some(lim) = limit {
-                rows.truncate(lim);
-            }
-            Ok(QueryResult {
-                columns: cols,
-                rows,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                segments_scanned,
-                segments_pruned,
-                text_output: None,
-                extra_json: None,
-            })
+        set_op @ Statement::SetOp { .. } => {
+            execute_set_op_iterative(db, set_op, start, active_role, session_id, qctx)
         }
         Statement::BeginTx { read_only } => {
             // A read-only request (PGwire `default_transaction_read_only = on` in autocommit)
@@ -150738,7 +150948,21 @@ fn is_read_only_stmt(s: &Statement) -> bool {
         | Statement::MineGrpo { .. }
         | Statement::RecallMemory { .. } => true,
         Statement::SetOp { left, right, .. } => {
-            is_read_only_stmt(left) && is_read_only_stmt(right)
+            let mut stack: Vec<&Statement> = vec![left, right];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Statement::SetOp { left: l, right: r, .. } => {
+                        stack.push(l);
+                        stack.push(r);
+                    }
+                    other => {
+                        if !is_read_only_stmt(other) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
         }
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
@@ -150837,7 +151061,23 @@ pub fn stmt_never_writes(s: &Statement) -> bool {
         | Statement::RehydrateTrajectory { .. }
         | Statement::Explain(_)
         | Statement::ExplainEstimate(_) => true,
-        Statement::SetOp { left, right, .. } => stmt_never_writes(left) && stmt_never_writes(right),
+        Statement::SetOp { left, right, .. } => {
+            let mut stack: Vec<&Statement> = vec![left, right];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Statement::SetOp { left: l, right: r, .. } => {
+                        stack.push(l);
+                        stack.push(r);
+                    }
+                    other => {
+                        if !stmt_never_writes(other) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
         Statement::ExplainAnalyze(inner) => stmt_never_writes(inner),
         Statement::CreateTable { .. }
         | Statement::CreateCustomTable { .. }

@@ -186,6 +186,7 @@ fn parse_query_inner(
         position_not_in: HashSet::new(),
         in_needle: false,
         read_query_mode,
+        total_set_ops: 0,
     };
     let stmt = p.parse_statement()?;
     if matches!(p.peek(), Token::Semicolon) {
@@ -475,6 +476,9 @@ struct Parser<'a> {
     /// True only when parsing top-level direct read SQL outside DML/DDL, stored views,
     /// leader trials, and replicated apply.
     read_query_mode: bool,
+    /// Cumulative count of `UNION`/`INTERSECT`/`EXCEPT` operators across all chains,
+    /// parenthesized subqueries, and CTEs within this parse.
+    total_set_ops: usize,
 }
 
 impl Parser<'_> {
@@ -3627,7 +3631,12 @@ impl Parser<'_> {
                 };
                 let Some(op) = op else { break };
                 set_ops_count += 1;
-                if set_ops_count > MAX_SET_OPS {
+                if self.read_query_mode {
+                    self.total_set_ops += 1;
+                }
+                if set_ops_count > MAX_SET_OPS
+                    || (self.read_query_mode && self.total_set_ops > MAX_SET_OPS)
+                {
                     return Err(DbError::QueryParse(
                         "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
                     ));
@@ -3977,7 +3986,12 @@ impl Parser<'_> {
             };
             let Some(op) = op else { break };
             set_ops += 1;
-            if set_ops > MAX_SET_OPS {
+            if self.read_query_mode {
+                self.total_set_ops += 1;
+            }
+            if set_ops > MAX_SET_OPS
+                || (self.read_query_mode && self.total_set_ops > MAX_SET_OPS)
+            {
                 return Err(DbError::QueryParse(
                     "excessive chained UNION/INTERSECT/EXCEPT set operations (max 32)".into(),
                 ));
@@ -9062,6 +9076,7 @@ pub(crate) fn parse_table_ref_str(raw: &str) -> Result<(TableRef, Option<String>
         position_not_in: HashSet::new(),
         in_needle: false,
         read_query_mode: false,
+        total_set_ops: 0,
     };
     let res = p.parse_table_ref_with_raw()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9093,6 +9108,7 @@ pub(crate) fn parse_expr_str(raw: &str) -> Result<Expr> {
         position_not_in: HashSet::new(),
         in_needle: false,
         read_query_mode: false,
+        total_set_ops: 0,
     };
     let expr = p.parse_expr()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -9124,6 +9140,7 @@ pub(crate) fn parse_order_by_item_str(raw: &str) -> Result<OrderByItem> {
         position_not_in: HashSet::new(),
         in_needle: false,
         read_query_mode: false,
+        total_set_ops: 0,
     };
     let item = p.parse_single_order_by_item()?;
     if !matches!(p.peek(), Token::Eof) {
@@ -11129,6 +11146,7 @@ mod first_arg_linear_and_needle_depth_tests {
             position_not_in: HashSet::new(),
             in_needle: false,
             read_query_mode: false,
+            total_set_ops: 0,
         };
         assert!(p.parse_expr().is_err());
         assert!(p
