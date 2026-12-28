@@ -524,6 +524,45 @@ fn recall_memory_as_of_refuses_a_value_that_is_not_a_timestamp() {
     run(&db, "RECALL MEMORY 'x' USER 'u' AS OF 'soon' LIMIT 5");
 }
 
+#[test]
+fn min_and_max_of_the_cost_ignore_nan() {
+    let (_dir, db) = open("nan_cost");
+    // Sorts first in the segment, so its rows fill whole words of the filter mask.
+    let trace = TraceId::from_hex("00000000000000000000000000000001").unwrap();
+    let mut spans: Vec<Span> = (0..200u64)
+        .map(|i| Span {
+            trace_id: trace,
+            model: "m1".into(),
+            cost_usd: 1.0 + 1.0 / (3.0 + i as f64),
+            ..span(i)
+        })
+        .collect();
+    spans[0].cost_usd = 1.0 / 7.0;
+    spans[1].cost_usd = 100.0 / 3.0;
+    spans[4].cost_usd = f64::NAN;
+    spans[5].cost_usd = f64::from_bits(0x7FF0_0000_0000_0001);
+    spans.extend((200..400u64).map(|i| Span {
+        model: "m2".into(),
+        cost_usd: 2.0 + 1.0 / i as f64,
+        ..span(i)
+    }));
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    let want = vec![JsonValue::Float(1.0 / 7.0), JsonValue::Float(100.0 / 3.0)];
+    for sql in [
+        "SELECT min(cost_usd), max(cost_usd) FROM spans WHERE model='m1'",
+        "SELECT min(cost_usd), max(cost_usd) FROM spans WHERE model='m1' GROUP BY model",
+        "SELECT min(cost_usd), max(cost_usd) FROM spans",
+    ] {
+        assert_eq!(rows(&db, sql)[0], want, "{sql}");
+    }
+    let _entry = ApplyLevelScope::enter(3);
+    assert_eq!(
+        rows(&db, "SELECT min(cost_usd), max(cost_usd) FROM spans")[0],
+        vec![JsonValue::Null, JsonValue::Null]
+    );
+}
+
 fn post(
     db: &TrajectDb,
     path: &str,

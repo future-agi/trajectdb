@@ -127065,6 +127065,8 @@ fn try_vectorized_span_aggregation(
     use crate::codec::columnar::DecodedStringCol;
     use crate::model::span::{SpanKind, SpanStatus};
     let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
+    // Read once here and used by the segment workers.
+    let keep_earlier_sql = log_entry_keeps_earlier_sql();
     use crate::query::simd::{
         simd_agg_f64_masked, simd_bitmask_and, simd_bitmask_popcnt, simd_min_max_f64, simd_sum_f64,
     };
@@ -129201,7 +129203,18 @@ fn try_vectorized_span_aggregation(
             && seg.zonemap.max_duration_ns <= i64::MAX as u64
             && seg.zonemap.max_input_tokens <= i64::MAX as u64
             && seg.zonemap.max_output_tokens <= i64::MAX as u64;
-        if is_metadata_only && seg.deleted_row_count() == 0 && zm_signed_safe {
+        // A segment with a NaN cost stores open bounds, which prune nothing and answer nothing.
+        let zm_cost_exact = keep_earlier_sql
+            || (seg.zonemap.min_cost_usd.is_finite() && seg.zonemap.max_cost_usd.is_finite())
+            || !leaves.iter().any(|lf| {
+                matches!(lf, LeafAggSpec::Min(NumSrc::Core(c)) | LeafAggSpec::Max(NumSrc::Core(c))
+                    if c == "cost_usd")
+            });
+        if is_metadata_only
+            && seg.deleted_row_count() == 0
+            && zm_signed_safe
+            && zm_cost_exact
+        {
             seg.verify_legacy_crc()?;
             let zm = &seg.zonemap;
             let accs = local.entry(Vec::new()).or_insert_with(&make_accs);
