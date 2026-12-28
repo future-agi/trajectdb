@@ -1208,9 +1208,8 @@ export class TrajectEdgeInstance {
     const saltBytes =
       typeof salt === "string"
         ? textEncoder.encode(salt)
-        : salt instanceof Uint8Array
-          ? salt.slice()
-          : new Uint8Array(salt);
+        // Buffer.slice() and Uint8Array(ArrayBuffer) can share the caller's storage.
+        : Uint8Array.from(salt instanceof Uint8Array ? salt : new Uint8Array(salt));
     const passPtr = this._rt._normPtr(this._rt._exports.traject_edge_alloc(passBytes.length));
     if (!passPtr && passBytes.length > 0) throw new Error("WASM OOM allocating passphrase buffer");
     let saltPtr = 0;

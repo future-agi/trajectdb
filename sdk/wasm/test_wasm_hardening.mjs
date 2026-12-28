@@ -303,6 +303,29 @@ function spanIds(db) {
 export async function runWasmHardeningTests(rt) {
   const keyHex = "01".repeat(32);
 
+  // The SDK clears its temporary copy on both success and failure.
+  for (const size of [16, 3]) {
+    const backing = Buffer.alloc(size + 4, 0x53);
+    const view = backing.subarray(2, size + 2);
+    for (const salt of [view, new Uint8Array(view), Uint8Array.from(view).buffer]) {
+      const db = rt.open();
+      try {
+        const bytes = salt instanceof ArrayBuffer ? new Uint8Array(salt) : salt;
+        const before = Array.from(bytes);
+        if (size === 16) {
+          db.setEncryptionPassphrase("sdk test passphrase", salt);
+          assert.equal(db.isEncrypted(), true);
+        } else {
+          assert.throws(() => db.setEncryptionPassphrase("sdk test passphrase", salt));
+        }
+        assert.deepEqual(Array.from(bytes), before);
+        assert.deepEqual(backing, Buffer.alloc(size + 4, 0x53));
+      } finally {
+        db.close();
+      }
+    }
+  }
+
   // 0. Verify sdk/wasm/trajectdb_wasm.mjs and docs/playground/trajectdb_wasm.mjs stay in sync
   const [sdkMjsBytes, playgroundMjsBytes, playgroundJsSource] = await Promise.all([
     readFile(path.join(repoRoot, "sdk", "wasm", "trajectdb_wasm.mjs")),
