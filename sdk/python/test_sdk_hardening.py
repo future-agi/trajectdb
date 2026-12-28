@@ -9,7 +9,9 @@ import gc
 import http.server
 import importlib.util
 import json
+import multiprocessing
 import os
+import pickle
 import shutil
 import socket
 import ssl
@@ -62,6 +64,126 @@ def _make_tdbdl1_stream(num_frames: int, *, rank: int = 0, world_size: int = 1, 
             )
         )
     return b"".join(frames)
+
+
+class _TestShmRingWriter:
+    """Minimal TDBSHM01 ring producer fixture for deterministic shared-memory tests."""
+
+    def __init__(self, path: str, *, slot_count: int = 16, slot_stride: int = 1024) -> None:
+        self.path = path
+        self.slot_count = slot_count
+        self.slot_stride = slot_stride
+        self.write_seq = 0
+        total_size = dlp.SHM_RING_HEADER_SIZE + slot_count * slot_stride
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, total_size)
+            buf = bytearray(dlp.SHM_RING_HEADER_SIZE)
+            dlp._RING_GEOM_STRUCT.pack_into(
+                buf,
+                0,
+                dlp.SHM_RING_MAGIC,
+                dlp.SHM_RING_VERSION,
+                dlp.SHM_RING_HEADER_SIZE,
+                slot_count,
+                slot_stride,
+                dlp.SHM_SLOT_HEADER_SIZE,
+                dlp.SHM_RING_FLAG_CRC32C,
+            )
+            os.pwrite(fd, buf, 0)
+        finally:
+            os.close(fd)
+
+    def push_int64_batch(
+        self,
+        values: list[int],
+        *,
+        name: str = "tokens",
+        epoch: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> int:
+        seq = self.write_seq
+        payload = struct.pack(f"<{len(values)}q", *values)
+        payload_off = dlp.SHM_SLOT_HEADER_SIZE
+        tensor_off = payload_off + dlp.SHM_BUNDLE_DESC_SIZE
+        byte_len = dlp.SHM_BUNDLE_DESC_SIZE + len(payload)
+        slot_off = dlp.SHM_RING_HEADER_SIZE + (seq % self.slot_count) * self.slot_stride
+
+        slot_buf = bytearray(payload_off + byte_len)
+        name_raw = name.encode("utf-8")[:32].ljust(32, b"\x00")
+        shape = [len(values)] + [0] * 7
+        strides = [1] + [0] * 7
+        dlp._BUNDLE_DESC_STRUCT.pack_into(
+            slot_buf,
+            payload_off,
+            name_raw,
+            dlp.KDL_INT,
+            64,
+            1,
+            1,
+            tensor_off,
+            len(payload),
+            0,
+            *shape,
+            *strides,
+        )
+        slot_buf[tensor_off : tensor_off + len(payload)] = payload
+        dlp._SLOT_HEADER_STRUCT.pack_into(
+            slot_buf,
+            0,
+            dlp.KDL_INT,
+            64,
+            1,
+            1,
+            dlp.SLOT_KIND_NAMED_BUNDLE,
+            0,
+            byte_len,
+            seq,
+            epoch,
+            rank,
+            world_size,
+            payload_off,
+            1,
+            0,
+            dlp.SHM_RING_FLAG_CRC32C,
+            *shape,
+            *strides,
+        )
+        crc = dlp.crc32c(slot_buf)
+        struct.pack_into("<I", slot_buf, 12, crc)
+
+        fd = os.open(self.path, os.O_RDWR)
+        try:
+            os.pwrite(fd, slot_buf, slot_off)
+            self.write_seq = seq + 1
+            os.pwrite(fd, struct.pack("<Q", self.write_seq), dlp._OFF_WRITE_SEQ)
+            os.pwrite(fd, struct.pack("<Q", self.write_seq), dlp._OFF_TOTAL_BATCHES_PUSHED)
+        finally:
+            os.close(fd)
+        return seq
+
+    def close_producer(self) -> None:
+        fd = os.open(self.path, os.O_RDWR)
+        try:
+            os.pwrite(fd, struct.pack("<Q", 1), dlp._OFF_PRODUCER_CLOSED)
+        finally:
+            os.close(fd)
+
+    def read_seq(self) -> int:
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            return struct.unpack("<Q", os.pread(fd, 8, dlp._OFF_READ_SEQ))[0]
+        finally:
+            os.close(fd)
+
+
+def _spawn_rlvr_worker(ds, out_queue):
+    """Top-level worker helper for cross-process spawn pickling tests."""
+    for batch in ds:
+        out_queue.put(batch)
+    out_queue.put(None)
 
 
 class PythonSdkHardeningTests(unittest.TestCase):
@@ -3528,6 +3650,472 @@ else:
                     tls_cli.close()
             finally:
                 _stop_server(tls_srv, tls_thr)
+
+    def test_replay_cassette_player_raises_on_failed_tool_call(self):
+        plan = {
+            "remaining_cassettes": [
+                {
+                    "tool_name": "fetch",
+                    "status": "ERROR",
+                    "result": "",
+                    "status_message": "TimeoutError: upstream timed out",
+                },
+                {
+                    "tool_name": "fetch",
+                    "status": "ERROR",
+                    "result": "",
+                },
+                {
+                    "tool_name": "fetch",
+                    "status": "OK",
+                    "result": '{"ok":true}',
+                },
+            ]
+        }
+        player = trajectdb.ReplayCassettePlayer(plan)
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx1:
+            player.play_tool("fetch")
+        self.assertEqual(ctx1.exception.tool_name, "fetch")
+        self.assertEqual(ctx1.exception.status, "ERROR")
+        self.assertIn("upstream timed out", str(ctx1.exception))
+
+        # Cassette with ERROR status and no status_message must still raise ReplayToolError.
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx2:
+            player.play_tool("fetch")
+        self.assertEqual(ctx2.exception.status, "ERROR")
+
+        # Subsequent retry cassette succeeds cleanly.
+        self.assertEqual(player.play_tool("fetch"), '{"ok":true}')
+
+    def test_sql_read_only_classifier_handles_cte_explain_analyze_and_atql(self):
+        for ro_sql in (
+            "SELECT 1",
+            "/* comment */ -- line\n WITH t AS (SELECT 1 AS a) SELECT a FROM t",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+            "WITH x AS (SELECT 'INSERT' AS verb) SELECT verb FROM x",
+            "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 LIMIT 5",
+            "MINE GRPO GROUPS FROM spans",
+            "RECALL MEMORY 'user pref'",
+            "HYBRID SEARCH 'agent loop'",
+            "STATS",
+            "EXPLAIN INSERT INTO t VALUES (1)",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+            "EXPLAIN ANALYZE WITH t AS (SELECT 1) SELECT * FROM t",
+            "SELECT 1; ",
+        ):
+            self.assertTrue(trajectdb._is_read_only_sql({"query": ro_sql}), f"expected read-only: {ro_sql}")
+
+        for mut_sql in (
+            "INSERT INTO t VALUES (1)",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
+            "EXPLAIN ANALYZE WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "WITH x AS (SELECT 1) UPDATE t SET a = 1",
+            "SELECT 1; INSERT INTO t VALUES (1)",
+            "ANALYZE TABLE spans",
+            "/* unterminated comment SELECT 1",
+        ):
+            self.assertFalse(trajectdb._is_read_only_sql({"query": mut_sql}), f"expected mutating: {mut_sql}")
+
+        class DropAfterReadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.close_connection = True
+
+        srv, thr, url = _start_server(DropAfterReadHandler)
+        client = trajectdb.TrajectClient(url, max_retries=0, timeout=2.0)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                client.query("EXPLAIN ANALYZE INSERT INTO t VALUES (1)")
+            with self.assertRaises(Exception) as ctx:
+                client.query("WITH x AS (SELECT 1 AS a) SELECT a FROM x")
+            self.assertNotIsInstance(ctx.exception, trajectdb.AmbiguousWriteError)
+        finally:
+            client.close()
+            _stop_server(srv, thr)
+
+    def test_shm_memoryview_derived_views_pin_slot_lease_and_close_fd_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "pin_test.shm")
+            writer = _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024)
+            expected = [101, 202, 303, 404]
+            writer.push_int64_batch(expected)
+
+            reader = dlp.ShmRingReader(ring_path)
+            batch = reader.pop_batch(timeout_s=1.0)
+            self.assertIsNotNone(batch)
+            assert batch is not None
+
+            casted = batch["tokens"].memoryview().cast("q")
+            sliced = batch["tokens"].memoryview()[:8]
+            batch.release()
+            del batch
+            gc.collect()
+
+            # Slot 0 must remain leased while derived views exist (read_seq still 0).
+            self.assertEqual(reader.stats().read_seq, 0)
+            self.assertEqual(list(casted), expected)
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
+
+            # Releasing casted leaves sliced holding the lease.
+            casted.release()
+            del casted
+            gc.collect()
+            self.assertEqual(reader.stats().read_seq, 0)
+
+            # Request close while sliced is still pinned; mapping stays alive until sliced frees.
+            reader.close()
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
+            self.assertGreaterEqual(reader._fd, 0)
+
+            # Releasing the last derived view retires slot 0 and closes both mmap and fd cleanly.
+            sliced.release()
+            del sliced
+            gc.collect()
+            self.assertEqual(writer.read_seq(), 1)
+            self.assertIsNone(reader._mm)
+            self.assertEqual(reader._fd, -1)
+
+    def test_grain_and_ray_ring_drain_preserve_batches_on_timeout_and_cache_read_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: open ring (producer pauses without closing) preserves drained batches.
+            open_ring = os.path.join(tmp, "open_ring.shm")
+            w_open = _TestShmRingWriter(open_ring, slot_count=16, slot_stride=1024)
+            for i in range(6):
+                w_open.push_int64_batch([i, i + 10, i + 20, i + 30])
+            grain = dlp.TrajectDbGrainSource(ring_path=open_ring, timeout_s=0.05)
+            self.assertEqual(len(grain), 6)
+            self.assertEqual(grain[0]["tokens"].read_flat(), (0, 10, 20, 30))
+            self.assertEqual(grain[5]["tokens"].read_flat(), (5, 15, 25, 35))
+
+            # Empty open ring still raises TimeoutError without moving read_seq.
+            empty_ring = os.path.join(tmp, "empty_ring.shm")
+            w_empty = _TestShmRingWriter(empty_ring, slot_count=4, slot_stride=1024)
+            with self.assertRaises(TimeoutError):
+                dlp.TrajectDbGrainSource(ring_path=empty_ring, timeout_s=0.03)
+            self.assertEqual(w_empty.read_seq(), 0)
+
+            # Byte cap bounds drain and leaves remaining slots unretired in the ring.
+            capped_ring = os.path.join(tmp, "capped_ring.shm")
+            w_cap = _TestShmRingWriter(capped_ring, slot_count=16, slot_stride=1024)
+            for i in range(8):
+                w_cap.push_int64_batch([i] * 8)
+            w_cap.close_producer()
+            capped_grain = dlp.TrajectDbGrainSource(
+                ring_path=capped_ring, timeout_s=0.2, max_drain_bytes=500
+            )
+            self.assertGreaterEqual(len(capped_grain), 1)
+            self.assertLess(len(capped_grain), 8)
+            self.assertEqual(w_cap.read_seq(), len(capped_grain))
+
+            # Case 2: Ray single-ring fan-out caches snapshot so repeated get_read_tasks() works.
+            closed_ring = os.path.join(tmp, "closed_ring.shm")
+            w_closed = _TestShmRingWriter(closed_ring, slot_count=16, slot_stride=1024)
+            for i in range(6):
+                w_closed.push_int64_batch([i * 100 + j for j in range(4)])
+            w_closed.close_producer()
+
+            ray_ds = dlp.TrajectDbRayDatasource(ring_paths=closed_ring, timeout_s=0.2)
+            tasks_first = ray_ds.get_read_tasks(3)
+            tasks_second = ray_ds.get_read_tasks(3)
+            self.assertEqual(sum(t.metadata["num_blocks"] for t in tasks_first), 6)
+            self.assertEqual(sum(t.metadata["num_blocks"] for t in tasks_second), 6)
+            seqs_first = sorted(b.batch_seq for t in tasks_first for b in t())
+            seqs_second = sorted(b.batch_seq for t in tasks_second for b in t())
+            self.assertEqual(seqs_first, list(range(6)))
+            self.assertEqual(seqs_second, list(range(6)))
+
+    def test_rlvr_multiring_resume_tracks_per_ring_sequence_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_a = os.path.join(tmp, "ring_a.shm")
+            ring_b = os.path.join(tmp, "ring_b.shm")
+            wa = _TestShmRingWriter(ring_a, slot_count=16, slot_stride=1024)
+            wb = _TestShmRingWriter(ring_b, slot_count=16, slot_stride=1024)
+            for i in range(10):
+                wa.push_int64_batch([1000 + i, i])
+                wb.push_int64_batch([2000 + i, i])
+            wa.close_producer()
+            wb.close_producer()
+
+            ds1 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_a, ring_b], timeout_s=0.2)
+            first_pass = []
+            for b in ds1:
+                first_pass.append(b["tokens"].read_flat()[0])
+                b.release()
+                if len(first_pass) == 13:  # all 10 of A + 3 of B
+                    break
+            self.assertEqual(first_pass, [1000 + i for i in range(10)] + [2000, 2001, 2002])
+
+            state = ds1.state_dict()
+            ds2 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_a, ring_b], timeout_s=0.2)
+            ds2.load_state_dict(state)
+            resumed = []
+            for b in ds2:
+                resumed.append(b["tokens"].read_flat()[0])
+                b.release()
+            self.assertEqual(resumed, [2000 + i for i in range(3, 10)])
+
+            # Also verify timeout on ring B followed by re-iteration does not discard ring B batches.
+            ring_c = os.path.join(tmp, "ring_c.shm")
+            ring_d = os.path.join(tmp, "ring_d.shm")
+            wc = _TestShmRingWriter(ring_c, slot_count=16, slot_stride=1024)
+            wd = _TestShmRingWriter(ring_d, slot_count=16, slot_stride=1024)
+            for i in range(5):
+                wc.push_int64_batch([3000 + i])
+            wc.close_producer()
+
+            ds3 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_c, ring_d], timeout_s=0.05)
+            seen_c = []
+            with self.assertRaises(TimeoutError):
+                for b in ds3:
+                    seen_c.append(b["tokens"].read_flat()[0])
+                    b.release()
+            self.assertEqual(seen_c, [3000 + i for i in range(5)])
+
+            for i in range(4):
+                wd.push_int64_batch([4000 + i])
+            wd.close_producer()
+            seen_d = []
+            for b in ds3:
+                seen_d.append(b["tokens"].read_flat()[0])
+                b.release()
+            self.assertEqual(seen_d, [4000 + i for i in range(4)])
+
+    def test_rlvr_dataset_and_batches_pickle_across_spawn_worker(self):
+        stream = _make_tdbdl1_stream(6, payload_ints=8)
+        ds = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, framework=None)
+
+        # Dataset itself pickles cleanly (no unpicklable _state_lock / _ssl_ctx).
+        ds_rt = pickle.loads(pickle.dumps(ds))
+        self.assertIsInstance(ds_rt, dlp.TrajectDbRlvrIterableDataset)
+
+        # Individual TdbdlFrameBatch, TdbdlTensorView, ShmTensorBatch, and ShmTensorView pickle cleanly.
+        b0, _ = dlp.decode_dlpack_stream_frame(stream)
+        b0_rt = pickle.loads(pickle.dumps(b0))
+        self.assertEqual(b0_rt["tokens"].read_flat(), b0["tokens"].read_flat())
+        self.assertEqual(b0_rt["tokens"].data_ptr % dlp.TENSOR_ALIGNMENT, 0)
+        v0_rt = pickle.loads(pickle.dumps(b0["tokens"]))
+        self.assertEqual(v0_rt.read_flat(), b0["tokens"].read_flat())
+        self.assertEqual(v0_rt.data_ptr % dlp.TENSOR_ALIGNMENT, 0)
+        b0.release()
+        b0_rt.release()
+        v0_rt.release()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "pickle_ring.shm")
+            w = _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024)
+            w.push_int64_batch([7, 8, 9, 10])
+            w.close_producer()
+            with dlp.ShmRingReader(ring_path) as r:
+                sb = r.pop_batch(timeout_s=1.0)
+                assert sb is not None
+                sb_rt = pickle.loads(pickle.dumps(sb))
+                sv_rt = pickle.loads(pickle.dumps(sb["tokens"]))
+                self.assertEqual(sb_rt["tokens"].read_flat(), (7, 8, 9, 10))
+                self.assertEqual(sv_rt.read_flat(), (7, 8, 9, 10))
+                sb.release()
+                sb_rt.release()
+                sv_rt.release()
+
+        # Real cross-process spawn worker sending framework=None batches over Queue.
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        proc = ctx.Process(target=_spawn_rlvr_worker, args=(ds, q))
+        proc.start()
+        received = []
+        try:
+            while True:
+                item = q.get(timeout=15.0)
+                if item is None:
+                    break
+                received.append((item.batch_seq, item["tokens"].read_flat(), item["tokens"].data_ptr % 64))
+                item.release()
+        finally:
+            proc.join(timeout=10.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5.0)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertEqual([r[0] for r in received], list(range(6)))
+        self.assertTrue(all(r[2] == 0 for r in received))
+        self.assertEqual(received[3][1], tuple(300 + j for j in range(8)))
+
+    def test_http_rlvr_buffers_page_before_yield_and_reconnects_on_short_read(self):
+        import base64
+
+        def make_cursor(seq: int) -> str:
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "epoch": 0,
+                    "rank": 0,
+                    "world_size": 1,
+                    "seq_cursor": seq,
+                    "groups_consumed": seq,
+                    "seed": 0,
+                    "tenant_id": "t_http",
+                    "min_policy_version": 0,
+                    "partition_fingerprint": 0,
+                }
+            ).encode("utf-8")
+            crc = dlp.crc32c_append(dlp.crc32c(b"TDBCUR01."), payload)
+            return f"TDBCUR01.{base64.b64encode(payload).decode('ascii')}.{crc:08x}"
+
+        frames = []
+        for i in range(4):
+            raw = struct.pack("<2048q", *[i * 10000 + j for j in range(2048)])
+            frames.append(
+                dlp.encode_dlpack_stream_frame(
+                    [("tokens", dlp.DLDataType(dlp.KDL_INT, 64, 1), (2048,), raw)],
+                    epoch=0,
+                    rank=0,
+                    world_size=1,
+                    batch_seq=i,
+                    flags=dlp.TDBDL1_FLAG_CRC32C | (dlp.TDBDL1_FLAG_FINAL_FRAME if i == 3 else 0),
+                    cursor_token=make_cursor(i + 1),
+                )
+            )
+        full_body = b"".join(frames)
+        handler_done = threading.Event()
+        req_cursors: list[str | None] = []
+        truncate_first = [True]
+
+        class BufferedAndReconnectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                import urllib.parse
+
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                cur = qs.get("cursor", [None])[0]
+                req_cursors.append(cur)
+                if truncate_first[0]:
+                    truncate_first[0] = False
+                    # Send 2 full frames + half of frame 2 with full Content-Length, then close.
+                    partial = frames[0] + frames[1] + frames[2][: len(frames[2]) // 2]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(full_body)))
+                    self.end_headers()
+                    self.wfile.write(partial)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                tail = frames[2] + frames[3]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("Content-Length", str(len(tail)))
+                self.end_headers()
+                self.wfile.write(tail)
+                self.wfile.flush()
+                handler_done.set()
+
+        srv, thr, url = _start_server(BufferedAndReconnectHandler)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                tenant_id="t_http",
+                max_retries=2,
+                backoff_base_secs=0.01,
+            )
+            got_seqs = []
+            for b in ds:
+                got_seqs.append(b.batch_seq)
+                if b.batch_seq == 2:
+                    # Server finished writing the entire second response BEFORE batch 2 was yielded!
+                    self.assertTrue(handler_done.wait(timeout=1.0))
+                    time.sleep(0.15)
+                b.release()
+            self.assertEqual(got_seqs, [0, 1, 2, 3])
+            self.assertEqual(len(req_cursors), 2)
+            self.assertIsNone(req_cursors[0])
+            self.assertEqual(req_cursors[1], make_cursor(2))
+        finally:
+            _stop_server(srv, thr)
+
+    def test_setup_normalizes_versioned_lib_name_and_clears_stale_native_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sdk"
+            source.mkdir()
+            fake_setup = source / "setup.py"
+            fake_setup.write_text((SDK_DIR / "setup.py").read_text(encoding="utf-8"), encoding="utf-8")
+
+            import platform as _plat
+
+            canonical = {
+                "Windows": "trajectdb.dll",
+                "Darwin": "libtrajectdb.dylib",
+            }.get(_plat.system(), "libtrajectdb.so")
+            versioned_name = {
+                "Windows": "trajectdb-1.12.0.dll",
+                "Darwin": "libtrajectdb-1.12.0.dylib",
+            }.get(_plat.system(), "libtrajectdb-1.12.0.so")
+
+            old_fixture = root / canonical
+            old_fixture.write_bytes(b"OLD_STALE_ENGINE_BINARY")
+            new_fixture = root / versioned_name
+            new_fixture.write_bytes(b"NEW_VERSIONED_ENGINE_BINARY")
+
+            build_lib = root / "build_lib"
+            fake_setuptools = types.ModuleType("setuptools")
+            fake_setuptools.Distribution = type("Distribution", (), {"has_ext_modules": lambda self: False})
+            fake_setuptools.setup = lambda **kwargs: None
+            fake_cmd = types.ModuleType("setuptools.command")
+            fake_bdist = types.ModuleType("setuptools.command.bdist_wheel")
+            fake_bdist.bdist_wheel = type("bdist_wheel", (), {"get_tag": lambda self: ("py3", "none", "any")})
+            fake_build_py = types.ModuleType("setuptools.command.build_py")
+            fake_build_py.build_py = type(
+                "build_py",
+                (),
+                {
+                    "__init__": lambda self, *a, **k: None,
+                    "run": lambda self: None,
+                    "get_outputs": lambda self, **k: [],
+                },
+            )
+            stub_mods = {
+                "setuptools": fake_setuptools,
+                "setuptools.command": fake_cmd,
+                "setuptools.command.bdist_wheel": fake_bdist,
+                "setuptools.command.build_py": fake_build_py,
+            }
+
+            def run_build_py(lib_path: Path, mod_name: str) -> None:
+                spec = importlib.util.spec_from_file_location(mod_name, fake_setup)
+                mod = importlib.util.module_from_spec(spec)
+                with patch.dict(os.environ, {"TRAJECTDB_LIB_PATH": str(lib_path)}, clear=False), patch.dict(
+                    sys.modules, stub_mods
+                ):
+                    spec.loader.exec_module(mod)
+                cmd = mod.BuildPyWithNativeMeta()
+                cmd.build_lib = str(build_lib)
+                cmd.editable_mode = False
+                cmd.run()
+
+            # Stage canonical old library first, then rebuild in the same build_lib with versioned name.
+            run_build_py(old_fixture, "test_setup_versioned_step0")
+            native_dir = build_lib / "_trajectdb_native"
+            self.assertEqual([p.name for p in native_dir.iterdir()], [canonical])
+            self.assertEqual((native_dir / canonical).read_bytes(), b"OLD_STALE_ENGINE_BINARY")
+
+            # Also plant a leftover versioned file (e.g. libtrajectdb.so.1) to ensure cleanup removes it.
+            (native_dir / f"{canonical}.1").write_bytes(b"LEFTOVER_SONAME")
+
+            run_build_py(new_fixture, "test_setup_versioned_step1")
+            self.assertEqual([p.name for p in native_dir.iterdir()], [canonical])
+            self.assertEqual((native_dir / canonical).read_bytes(), b"NEW_VERSIONED_ENGINE_BINARY")
+            meta_text = (build_lib / "_trajectdb_build_meta.py").read_text(encoding="utf-8")
+            self.assertIn(f"BUNDLED_LIB_NAME = {canonical!r}", meta_text)
 
 
 if __name__ == "__main__":

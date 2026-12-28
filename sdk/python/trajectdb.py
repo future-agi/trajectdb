@@ -186,6 +186,232 @@ _IDEMPOTENT_MUTATING_POST_PATHS = frozenset(
 )
 
 
+_READ_ONLY_SQL_START_WORDS = frozenset(
+    {
+        "SELECT",
+        "SHOW",
+        "DESCRIBE",
+        "DESC",
+        "STATS",
+        "MINE",
+        "RECALL",
+        "HYBRID",
+        "VERIFY",
+        "PROVE",
+        "DIFF",
+        "CLUSTER",
+        "DETECT",
+        "SCAN",
+        "SEARCH",
+        "DISCOVER",
+        "SIMULATE",
+        "SYNC",
+        "SLICE",
+        "REHYDRATE",
+        "CHECK",
+    }
+)
+
+_READ_ONLY_ANALYZE_TARGETS = frozenset(
+    {
+        "CACHE",
+        "VOICE",
+        "KV",
+        "COHORT",
+        "DRIFT",
+        "CORRELATION",
+        "COMPACTION",
+    }
+)
+
+
+def _tokenize_sql(sql: str) -> Optional[List[Tuple[str, str]]]:
+    """Tokenize SQL into `(kind, value)` tokens skipping comments and whitespace.
+
+    Returns `None` on unterminated comments or string literals (fail-closed as mutating).
+    """
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end < 0:
+                return None
+            i = end + 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            tokens.append(("OTHER", quote))
+            continue
+        if ch == "$":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            if j < n and sql[j] == "$":
+                tag = sql[i : j + 1]
+                end = sql.find(tag, j + 1)
+                if end < 0:
+                    return None
+                i = end + len(tag)
+                tokens.append(("OTHER", "$"))
+                continue
+            i += 1
+            tokens.append(("OTHER", "$"))
+            continue
+        if ch == "(":
+            tokens.append(("LPAREN", "("))
+            i += 1
+            continue
+        if ch == ")":
+            tokens.append(("RPAREN", ")"))
+            i += 1
+            continue
+        if ch == ";":
+            tokens.append(("SEMI", ";"))
+            i += 1
+            continue
+        if ch == ",":
+            tokens.append(("COMMA", ","))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            tokens.append(("WORD", sql[i:j].upper()))
+            i = j
+            continue
+        j = i + 1
+        while j < n and not sql[j].isspace() and sql[j] not in "();,'\"`$-/":
+            j += 1
+        tokens.append(("OTHER", sql[i:j]))
+        i = j
+    return tokens
+
+
+def _find_matching_rparen(tokens: Sequence[Tuple[str, str]], open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        kind = tokens[idx][0]
+        if kind == "LPAREN":
+            depth += 1
+        elif kind == "RPAREN":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _is_read_only_sql_stmt_tokens(tokens: Sequence[Tuple[str, str]], depth: int = 0) -> bool:
+    if not tokens or depth > 16:
+        return False
+    kind0, val0 = tokens[0]
+    if kind0 == "LPAREN":
+        close_idx = _find_matching_rparen(tokens, 0)
+        if close_idx < 0:
+            return False
+        if not _is_read_only_sql_stmt_tokens(tokens[1:close_idx], depth + 1):
+            return False
+        rest = tokens[close_idx + 1 :]
+        if not rest:
+            return True
+        if rest[0][0] == "WORD" and rest[0][1] in ("UNION", "INTERSECT", "EXCEPT"):
+            j = 1
+            if j < len(rest) and rest[j][0] == "WORD" and rest[j][1] in ("ALL", "DISTINCT"):
+                j += 1
+            return _is_read_only_sql_stmt_tokens(rest[j:], depth + 1)
+        return rest[0][0] == "WORD" and rest[0][1] in ("ORDER", "LIMIT", "OFFSET", "FETCH")
+    if kind0 != "WORD":
+        return False
+    if val0 in _READ_ONLY_SQL_START_WORDS:
+        return True
+    if val0 == "ANALYZE":
+        return (
+            len(tokens) >= 2
+            and tokens[1][0] == "WORD"
+            and tokens[1][1] in _READ_ONLY_ANALYZE_TARGETS
+        )
+    if val0 == "EXPLAIN":
+        if len(tokens) < 2:
+            return False
+        idx = 1
+        if tokens[idx][0] == "LPAREN":
+            close_idx = _find_matching_rparen(tokens, idx)
+            if close_idx < 0:
+                return False
+            has_analyze = any(
+                k == "WORD" and v == "ANALYZE" for k, v in tokens[idx + 1 : close_idx]
+            )
+            rest = tokens[close_idx + 1 :]
+            if not rest:
+                return False
+            return _is_read_only_sql_stmt_tokens(rest, depth + 1) if has_analyze else True
+        if tokens[idx][0] == "WORD" and tokens[idx][1] == "ANALYZE":
+            return _is_read_only_sql_stmt_tokens(tokens[idx + 1 :], depth + 1)
+        return True
+    if val0 == "WITH":
+        i = 1
+        n = len(tokens)
+        if i < n and tokens[i] == ("WORD", "RECURSIVE"):
+            i += 1
+        saw_cte = False
+        while i < n:
+            if tokens[i][0] not in ("WORD", "OTHER"):
+                return False
+            i += 1
+            if i < n and tokens[i][0] == "LPAREN":
+                col_end = _find_matching_rparen(tokens, i)
+                if col_end < 0:
+                    return False
+                i = col_end + 1
+            if i >= n or tokens[i] != ("WORD", "AS"):
+                return False
+            i += 1
+            if i < n and tokens[i] == ("WORD", "NOT"):
+                i += 1
+            if i < n and tokens[i] == ("WORD", "MATERIALIZED"):
+                i += 1
+            if i >= n or tokens[i][0] != "LPAREN":
+                return False
+            body_end = _find_matching_rparen(tokens, i)
+            if body_end < 0:
+                return False
+            if not _is_read_only_sql_stmt_tokens(tokens[i + 1 : body_end], depth + 1):
+                return False
+            saw_cte = True
+            i = body_end + 1
+            if i < n and tokens[i][0] == "COMMA":
+                i += 1
+                continue
+            break
+        if not saw_cte or i >= n:
+            return False
+        return _is_read_only_sql_stmt_tokens(tokens[i:], depth + 1)
+    return False
+
+
 def _is_read_only_sql(payload: Any) -> bool:
     if isinstance(payload, dict):
         sql = payload.get("query") or payload.get("sql")
@@ -195,16 +421,30 @@ def _is_read_only_sql(payload: Any) -> bool:
         return False
     if not isinstance(sql, str):
         return False
-    s = sql.lstrip()
-    while s.startswith("--") or s.startswith("/*"):
-        if s.startswith("--"):
-            nl = s.find("\n")
-            s = "" if nl < 0 else s[nl + 1 :].lstrip()
+    tokens = _tokenize_sql(sql)
+    if not tokens:
+        return False
+    stmts: List[List[Tuple[str, str]]] = []
+    cur: List[Tuple[str, str]] = []
+    paren_depth = 0
+    for tok in tokens:
+        if tok[0] == "LPAREN":
+            paren_depth += 1
+            cur.append(tok)
+        elif tok[0] == "RPAREN":
+            paren_depth = max(0, paren_depth - 1)
+            cur.append(tok)
+        elif tok[0] == "SEMI" and paren_depth == 0:
+            if cur:
+                stmts.append(cur)
+                cur = []
         else:
-            end = s.find("*/")
-            s = "" if end < 0 else s[end + 2 :].lstrip()
-    first = s.split(None, 1)[0].upper() if s else ""
-    return first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+            cur.append(tok)
+    if cur:
+        stmts.append(cur)
+    if not stmts:
+        return False
+    return all(_is_read_only_sql_stmt_tokens(stmt) for stmt in stmts)
 
 
 def _classify_post_route(path: str, payload: Any) -> Tuple[bool, bool, bool]:
@@ -4088,6 +4328,32 @@ class TrajectClient:
 _ORIG_TRAJECT_INGEST_SPAN = TrajectClient.ingest_span
 
 
+class ReplayToolError(RuntimeError):
+    """Raised by `ReplayCassettePlayer.play_tool()` when the recorded tool call failed."""
+
+    def __init__(
+        self,
+        tool_name: str,
+        *,
+        status: str = "ERROR",
+        status_message: str = "",
+        result: str = "",
+        cassette: Optional[Dict[str, Any]] = None,
+    ):
+        self.tool_name = tool_name
+        self.status = status
+        self.status_message = status_message
+        self.result = result
+        self.cassette = dict(cassette) if isinstance(cassette, dict) else {}
+        detail = status_message or result
+        msg = (
+            f"Recorded tool '{tool_name}' failed with status {status}: {detail}"
+            if detail
+            else f"Recorded tool '{tool_name}' failed with status {status}"
+        )
+        super().__init__(msg)
+
+
 class ReplayCassettePlayer:
     """Deterministic tool playback context loaded from `client.create_replay_plan(...)`."""
 
@@ -4098,9 +4364,25 @@ class ReplayCassettePlayer:
 
     def play_tool(self, tool_name: str) -> str:
         for i in range(self.cursor, len(self.cassettes)):
-            if self.cassettes[i].get("tool_name") == tool_name:
+            cassette = self.cassettes[i]
+            if cassette.get("tool_name") == tool_name:
                 self.cursor = i + 1
-                return self.cassettes[i].get("result", "")
+                status = str(cassette.get("status") or "OK").upper()
+                if status == "ERROR":
+                    status_message = str(
+                        cassette.get("status_message")
+                        or cassette.get("error_message")
+                        or cassette.get("error")
+                        or ""
+                    )
+                    raise ReplayToolError(
+                        tool_name,
+                        status=status,
+                        status_message=status_message,
+                        result=str(cassette.get("result", "")),
+                        cassette=cassette,
+                    )
+                return cassette.get("result", "")
         raise KeyError(f"No recorded cassette remaining for tool '{tool_name}'")
 
 

@@ -25,6 +25,7 @@ import datetime
 import email.utils
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import logging
@@ -753,16 +754,19 @@ class ShmRingReader:
                 return
             remaining: List[Tuple[Any, Callable[[], None]]] = []
             for wref, rel_fn in self._mv_watchers:
-                mv = wref()
-                if mv is None:
+                obj = wref()
+                if obj is None:
                     to_release.append(rel_fn)
                     continue
-                try:
-                    _ = mv.nbytes
+                if isinstance(obj, memoryview):
+                    try:
+                        _ = obj.nbytes
+                        remaining.append((wref, rel_fn))
+                    except ValueError:
+                        # `mv.release()` has already been invoked!
+                        to_release.append(rel_fn)
+                else:
                     remaining.append((wref, rel_fn))
-                except ValueError:
-                    # `mv.release()` has already been invoked!
-                    to_release.append(rel_fn)
             self._mv_watchers = remaining
         for rel_fn in to_release:
             rel_fn()
@@ -1165,8 +1169,9 @@ class ShmTensorView:
     def memoryview(self) -> memoryview:
         """Return a zero-copy Python `memoryview` directly over the `mmap` tensor payload.
 
-        Slices `memoryview(reader._mm)` directly so CPython's PEP-3118 buffer export counter
-        prevents premature `munmap`, and pins the slot lease until the returned view is released.
+        Pins the slot lease on the underlying buffer owner so derived views (`.cast()`,
+        slices, `memoryview(mv)`, and `np.frombuffer(mv, ...)`) keep the slot lease and
+        shared-memory mapping alive until every derived view is released.
         """
         if self._released or self._lease is None:
             raise BufferError("ShmTensorView has already been released")
@@ -1175,11 +1180,6 @@ class ShmTensorView:
         mm = self._reader._mm
         if mm is None:
             raise BufferError("ShmRingReader mapping is closed")
-        base_mv = memoryview(mm)
-        try:
-            mv = base_mv[self._abs_off : self._abs_off + self.nbytes]
-        finally:
-            base_mv.release()
 
         lease_ref = self._lease.acquire()
         released_flag = [False]
@@ -1194,8 +1194,14 @@ class ShmTensorView:
             if should_release:
                 lease_ref.release()
 
-        weakref.finalize(mv, _release_mv_lease)
-        self._reader._register_mv_watcher(weakref.ref(mv), _release_mv_lease)
+        arr = (ctypes.c_uint8 * self.nbytes).from_address(self._data_ptr)
+        weakref.finalize(arr, _release_mv_lease)
+        self._reader._register_mv_watcher(weakref.ref(arr), _release_mv_lease)
+        raw_mv = memoryview(arr)
+        try:
+            mv = raw_mv.cast("B")
+        finally:
+            raw_mv.release()
         return mv
 
     def read_flat(self) -> Tuple[Any, ...]:
@@ -1229,6 +1235,24 @@ class ShmTensorView:
                 self._lease.release()
                 self._lease = None
             self._reader._sweep_mv_watchers()
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if self._released or self._lease is None:
+            raise BufferError("cannot pickle a released ShmTensorView")
+        with self.memoryview() as mv:
+            data_bytes = bytes(mv)
+        return (
+            _unpickle_tdbdl_tensor_view,
+            (
+                self.name,
+                int(self.dtype.code),
+                int(self.dtype.bits),
+                int(self.dtype.lanes),
+                tuple(self.shape),
+                tuple(self.strides),
+                data_bytes,
+            ),
+        )
 
     def __del__(self) -> None:
         try:
@@ -1291,6 +1315,12 @@ class ShmTensorBatch:
         """Release all `ShmTensorView` handles in this batch (exported DLPack tensors stay pinned)."""
         for v in self._views:
             v.release()
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if any(v._released or v._lease is None for v in self._views):
+            raise BufferError("cannot pickle a released ShmTensorBatch")
+        frame_bytes = _snapshot_shm_batch_to_tdbdl1(self)
+        return (_unpickle_tdbdl_frame_batch, (frame_bytes,))
 
     def __enter__(self) -> "ShmTensorBatch":
         return self
@@ -1851,11 +1881,65 @@ class TdbdlTensorView:
             self._released = True
             self._raw_buf = None
 
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if self._released or self._raw_buf is None:
+            raise BufferError("cannot pickle a released TdbdlTensorView")
+        with self.memoryview() as mv:
+            data_bytes = bytes(mv)
+        return (
+            _unpickle_tdbdl_tensor_view,
+            (
+                self.name,
+                int(self.dtype.code),
+                int(self.dtype.bits),
+                int(self.dtype.lanes),
+                tuple(self.shape),
+                tuple(self.strides),
+                data_bytes,
+            ),
+        )
+
     def __enter__(self) -> "TdbdlTensorView":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
+
+
+def _unpickle_tdbdl_tensor_view(
+    name: str,
+    dtype_code: int,
+    dtype_bits: int,
+    dtype_lanes: int,
+    shape: Tuple[int, ...],
+    strides: Tuple[int, ...],
+    data_bytes: bytes,
+) -> TdbdlTensorView:
+    nbytes = len(data_bytes)
+    raw_buf = (ctypes.c_uint8 * (max(1, nbytes) + TENSOR_ALIGNMENT))()
+    raw_addr = ctypes.addressof(raw_buf)
+    pad = (TENSOR_ALIGNMENT - (raw_addr % TENSOR_ALIGNMENT)) % TENSOR_ALIGNMENT
+    if nbytes > 0:
+        dst_mv = memoryview(raw_buf).cast("B")
+        try:
+            dst_mv[pad : pad + nbytes] = data_bytes
+        finally:
+            dst_mv.release()
+    return TdbdlTensorView(
+        name=name,
+        raw_buf=raw_buf,
+        buf_offset=pad,
+        data_ptr=(raw_addr + pad) if nbytes > 0 else 0,
+        dtype=DLDataType(dtype_code, dtype_bits, dtype_lanes),
+        shape=shape,
+        strides=strides,
+        nbytes=nbytes,
+    )
+
+
+def _unpickle_tdbdl_frame_batch(frame_bytes: bytes) -> "TdbdlFrameBatch":
+    batch, _ = decode_dlpack_stream_frame(frame_bytes, verify_crc=False)
+    return batch
 
 
 class TdbdlFrameBatch:
@@ -1872,6 +1956,9 @@ class TdbdlFrameBatch:
         crc32c_val: int,
         cursor_token: Optional[str],
         views: Sequence[TdbdlTensorView],
+        frame_raw_buf: Optional[Any] = None,
+        frame_pad: int = 0,
+        frame_len: int = 0,
     ) -> None:
         self.batch_seq = int(batch_seq)
         self.epoch = int(epoch)
@@ -1883,6 +1970,9 @@ class TdbdlFrameBatch:
         self.is_final = bool(flags & TDBDL1_FLAG_FINAL_FRAME)
         self._views: List[TdbdlTensorView] = list(views)
         self._by_name: Dict[str, TdbdlTensorView] = {v.name: v for v in self._views}
+        self._frame_raw_buf: Optional[Any] = frame_raw_buf
+        self._frame_pad: int = int(frame_pad)
+        self._frame_len: int = int(frame_len)
 
     @property
     def tensor(self) -> TdbdlTensorView:
@@ -1908,6 +1998,32 @@ class TdbdlFrameBatch:
     def release(self) -> None:
         for v in self._views:
             v.release()
+        self._frame_raw_buf = None
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if any(v._released or v._raw_buf is None for v in self._views):
+            raise BufferError("cannot pickle a released TdbdlFrameBatch")
+        if self._frame_raw_buf is not None and self._frame_len > 0:
+            mv = memoryview(self._frame_raw_buf).cast("B")
+            try:
+                frame_bytes = bytes(mv[self._frame_pad : self._frame_pad + self._frame_len])
+            finally:
+                mv.release()
+        else:
+            tensors = []
+            for v in self._views:
+                with v.memoryview() as mv:
+                    tensors.append((v.name, v.dtype, v.shape, bytes(mv)))
+            frame_bytes = encode_dlpack_stream_frame(
+                tensors,
+                epoch=self.epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                batch_seq=self.batch_seq,
+                flags=self.flags,
+                cursor_token=self.cursor_token,
+            )
+        return (_unpickle_tdbdl_frame_batch, (frame_bytes,))
 
     def __enter__(self) -> "TdbdlFrameBatch":
         return self
@@ -2192,6 +2308,9 @@ def decode_dlpack_stream_frame(
             crc32c_val=expected_crc,
             cursor_token=cursor_token,
             views=views,
+            frame_raw_buf=raw_buf,
+            frame_pad=pad,
+            frame_len=total_len,
         )
         return (batch, total_len)
     finally:
@@ -2335,6 +2454,44 @@ def _make_tdbdl_bytes_slice_reader(
             mv.release()
 
     return _read
+
+
+DEFAULT_MAX_RING_DRAIN_BYTES = 512 * 1024 * 1024
+
+
+def _drain_shm_ring_snapshot(
+    ring_path: str,
+    *,
+    timeout_s: float,
+    verify_crc: bool,
+    max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
+) -> List[bytes]:
+    """Drain a shared-memory ring into aligned `TDBDL1` frame chunks with a byte cap.
+
+    If `pop_batch` times out after at least one batch has already been retired from the ring,
+    returns the drained batches instead of discarding them.
+    """
+    if max_drain_bytes is not None and max_drain_bytes <= 0:
+        raise ValueError(f"max_drain_bytes must be > 0 or None, got {max_drain_bytes}")
+    chunks: List[bytes] = []
+    total_bytes = 0
+    with ShmRingReader(ring_path, verify_crc=verify_crc) as reader:
+        while True:
+            if max_drain_bytes is not None and chunks and total_bytes >= max_drain_bytes:
+                break
+            try:
+                batch = reader.pop_batch(timeout_s=timeout_s)
+            except TimeoutError:
+                if chunks:
+                    break
+                raise
+            if batch is None:
+                break
+            with batch:
+                frame = _snapshot_shm_batch_to_tdbdl1(batch)
+            chunks.append(frame)
+            total_bytes += len(frame)
+    return chunks
 
 
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
@@ -2598,6 +2755,9 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self.priority_callback = priority_callback
         self.headers = dict(headers) if headers else {}
         self.client = client
+        self._client_api_key: Optional[str] = (
+            getattr(client, "api_key", None) if client is not None else None
+        )
         self.ca_cert = ca_cert
         self.client_cert = client_cert
         self.client_key = client_key
@@ -2637,9 +2797,48 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self._last_batch_seq: int = (
             max(-1, int(parsed_cur["seq_cursor"]) - 1) if parsed_cur is not None else -1
         )
+        self._ring_last_batch_seq: Dict[str, int] = {}
         self._batches_yielded: int = 0
         self._pending_priority_updates: List[Tuple[int, float]] = []
         self._state_lock = threading.Lock()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._state_lock:
+            state = dict(self.__dict__)
+        state.pop("_state_lock", None)
+        state.pop("_ssl_ctx", None)
+        client = state.get("client")
+        if client is not None:
+            if not state.get("_client_api_key"):
+                state["_client_api_key"] = getattr(client, "api_key", None)
+            if state.get("ca_cert") is None:
+                state["ca_cert"] = getattr(client, "_tls_ca_cert", None)
+            if state.get("client_cert") is None:
+                state["client_cert"] = getattr(client, "_tls_client_cert", None)
+            if state.get("client_key") is None:
+                state["client_key"] = getattr(client, "_tls_client_key", None)
+            if state.get("verify", True):
+                state["verify"] = bool(getattr(client, "_tls_verify", True))
+            state["client"] = None
+        if state.get("ssl_context") is not None:
+            state["ssl_context"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "_ring_last_batch_seq" not in self.__dict__:
+            self._ring_last_batch_seq = {}
+        if "_client_api_key" not in self.__dict__:
+            self._client_api_key = None
+        self._state_lock = threading.Lock()
+        self._ssl_ctx = _dlpack_build_ssl_context(
+            client=self.client,
+            ssl_context=self.ssl_context,
+            ca_cert=self.ca_cert,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+            verify=self.verify,
+        )
 
     def _checked_cursor(self, cursor: str, tenant_id: Optional[str]) -> Dict[str, Any]:
         parsed_cur = verify_cursor_token(cursor, signing_key=self._cursor_signing_key)
@@ -2674,6 +2873,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 self.epoch = epoch
                 self._cursor = None
                 self._last_batch_seq = -1
+                self._ring_last_batch_seq.clear()
                 self._cursor_epoch = epoch
 
     @property
@@ -2703,6 +2903,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 "tenant_id": self.tenant_id,
                 "cursor": self._cursor,
                 "last_batch_seq": self._last_batch_seq,
+                "ring_last_batch_seq": dict(self._ring_last_batch_seq),
                 "batches_yielded": self._batches_yielded,
             }
 
@@ -2734,12 +2935,18 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         last_batch_seq = int(state.get("last_batch_seq", -1))
         if parsed_cur is not None:
             last_batch_seq = max(last_batch_seq, int(parsed_cur["seq_cursor"]) - 1)
+        raw_ring_seqs = state.get("ring_last_batch_seq")
+        ring_last_batch_seq: Dict[str, int] = {}
+        if isinstance(raw_ring_seqs, dict):
+            for rk, rv in raw_ring_seqs.items():
+                ring_last_batch_seq[str(rk)] = int(rv)
         with self._state_lock:
             if self.tenant_id is None and state_tenant is not None:
                 self.tenant_id = state_tenant
             self._cursor = cursor
             self._cursor_epoch = self.epoch
             self._last_batch_seq = last_batch_seq
+            self._ring_last_batch_seq = ring_last_batch_seq
             self._batches_yielded = int(state.get("batches_yielded", 0))
 
     def update_priorities(
@@ -2794,7 +3001,9 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 }
             ).encode("utf-8")
             req_headers = {"Content-Type": "application/json", **self.headers}
-            client_api_key = getattr(self.client, "api_key", None) if self.client is not None else None
+            client_api_key = (
+                getattr(self.client, "api_key", None) if self.client is not None else None
+            ) or getattr(self, "_client_api_key", None)
             if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
                 req_headers["Authorization"] = f"Bearer {client_api_key}"
             with _dlpack_open_http(
@@ -2853,8 +3062,18 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         eff_rank = self.rank * nworkers + wid
         return (wid, nworkers, eff_rank, eff_world)
 
-    def _record_batch_progress(self, batch_seq: int, cursor_token: Optional[str]) -> None:
+    def _record_batch_progress(
+        self,
+        batch_seq: int,
+        cursor_token: Optional[str],
+        *,
+        ring_key: Optional[str] = None,
+    ) -> None:
         with self._state_lock:
+            if ring_key is not None:
+                prev = self._ring_last_batch_seq.get(ring_key, -1)
+                if batch_seq > prev:
+                    self._ring_last_batch_seq[ring_key] = batch_seq
             if batch_seq > self._last_batch_seq:
                 self._last_batch_seq = batch_seq
             if cursor_token is not None:
@@ -2905,9 +3124,24 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             return
 
         with self._state_lock:
-            resume_after = self._last_batch_seq
+            ring_resume_map = dict(self._ring_last_batch_seq)
+            legacy_resume_after = self._last_batch_seq
+
+        single_ring_mode = len(assigned_paths) == 1 and (
+            not isinstance(rp, (list, tuple)) or len(rp) == 1
+        )
+        in_worker_process = _torch_get_worker_info() is not None
 
         for resolved_path in assigned_paths:
+            ring_key = os.path.abspath(resolved_path)
+            if ring_key in ring_resume_map:
+                resume_after = ring_resume_map[ring_key]
+            elif resolved_path in ring_resume_map:
+                resume_after = ring_resume_map[resolved_path]
+            elif single_ring_mode and not ring_resume_map:
+                resume_after = legacy_resume_after
+            else:
+                resume_after = -1
             with TrajectDataLoader(
                 resolved_path,
                 timeout_s=self.timeout_s,
@@ -2918,8 +3152,13 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     if batch.batch_seq <= resume_after:
                         batch.release()
                         continue
-                    self._record_batch_progress(batch.batch_seq, None)
-                    yield _convert_batch_framework(batch, self.framework)
+                    self._record_batch_progress(batch.batch_seq, None, ring_key=ring_key)
+                    if self.framework is None and in_worker_process:
+                        with batch:
+                            frame_bytes = _snapshot_shm_batch_to_tdbdl1(batch)
+                        yield decode_dlpack_stream_frame(frame_bytes, verify_crc=False)[0]
+                    else:
+                        yield _convert_batch_framework(batch, self.framework)
 
     def _iter_tdbdl1_stream(
         self,
@@ -2995,6 +3234,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             cur = self._cursor or initial_url_cursor
             resume_after = self._last_batch_seq
 
+        short_read_retries = 0
         while True:
             q = dict(base_q)
             q.pop("cursor_token", None)
@@ -3012,10 +3252,15 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 req_headers["X-TrajectDB-Cursor"] = cur
             if self.tenant_id:
                 req_headers["X-TrajectDB-Tenant"] = self.tenant_id
-            client_api_key = getattr(self.client, "api_key", None) if self.client is not None else None
+            client_api_key = (
+                getattr(self.client, "api_key", None) if self.client is not None else None
+            ) or getattr(self, "_client_api_key", None)
             if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
                 req_headers["Authorization"] = f"Bearer {client_api_key}"
 
+            # Buffer the full bounded page before yielding so slow training steps never hold
+            # the server socket open across yields or trip the server write timeout.
+            short_read_exc: Optional[Exception] = None
             with _dlpack_open_http(
                 url,
                 method="GET",
@@ -3030,17 +3275,49 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 hdr_has_more = (resp.headers.get("X-TrajectDB-Has-More") or "").strip().lower()
                 hdr_cursor = (resp.headers.get("X-TrajectDB-Cursor") or "").strip() or None
-                prefix = _read_exact(resp, len(TDBDL1_MAGIC))
-                if not prefix:
-                    return
-                if prefix == TDBDL1_MAGIC:
-                    chained = _PrefixedStream(prefix, resp)
-                    page_resume_after = resume_after
-                    page_max_seq = resume_after
-                    saw_final = False
-                    page_batches = 0
-                    page_cursor = hdr_cursor
-                    for batch in iter_dlpack_stream_frames(chained, verify_crc=self.verify_crc):
+                try:
+                    body = resp.read()
+                except http.client.IncompleteRead as inc:
+                    body = bytes(inc.partial)
+                    short_read_exc = inc
+
+            if not body:
+                if short_read_exc is not None:
+                    if short_read_retries < self.max_retries:
+                        cap = min(
+                            self.backoff_max_secs,
+                            self.backoff_base_secs * (2 ** short_read_retries),
+                        )
+                        short_read_retries += 1
+                        delay = random.uniform(cap * 0.25, cap)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise short_read_exc
+                return
+
+            if body[: len(TDBDL1_MAGIC)] == TDBDL1_MAGIC:
+                page_resume_after = resume_after
+                page_max_seq = resume_after
+                saw_final = False
+                page_batches = 0
+                page_cursor = hdr_cursor
+                truncated_exc: Optional[Exception] = short_read_exc
+                mv = memoryview(body)
+                off = 0
+                total = len(mv)
+                try:
+                    while off < total:
+                        try:
+                            batch, consumed = decode_dlpack_stream_frame(
+                                mv[off:], verify_crc=self.verify_crc
+                            )
+                        except ValueError as exc:
+                            if "truncated TDBDL1" in str(exc):
+                                truncated_exc = exc
+                                break
+                            raise
+                        off += consumed
                         page_batches += 1
                         if batch.is_final:
                             saw_final = True
@@ -3053,70 +3330,109 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                             page_max_seq = batch.batch_seq
                         self._record_batch_progress(batch.batch_seq, batch.cursor_token)
                         yield _convert_batch_framework(batch, self.framework)
-                    has_more = (hdr_has_more == "true") or (
-                        hdr_has_more != "false" and not saw_final and page_batches > 0
+                finally:
+                    mv.release()
+
+                if truncated_exc is not None:
+                    can_reconnect = short_read_retries < self.max_retries and (
+                        page_batches == 0
+                        or (page_cursor is not None and page_cursor != cur)
                     )
-                    if not has_more:
-                        return
-                    if not page_cursor or page_cursor == cur:
-                        raise RuntimeError(
-                            "GRPO HTTP stream indicated more pages without providing a new cursor"
-                        )
-                    resume_after = page_max_seq
-                    cur = page_cursor
-                else:
-                    body = prefix + resp.read()
-                    text = body.decode("utf-8").strip()
-                    if not text:
-                        return
-                    page_resume_after = resume_after
-                    page_max_seq = resume_after
-                    json_has_more: Optional[bool] = None
-                    json_cursor: Optional[str] = hdr_cursor
-                    if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
-                        records = [json.loads(line) for line in text.splitlines() if line.strip()]
-                    else:
-                        parsed_json = json.loads(text)
-                        if isinstance(parsed_json, list):
-                            records = parsed_json
-                        elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
-                            records = parsed_json["batches"]
-                            if isinstance(parsed_json.get("has_more"), bool):
-                                json_has_more = parsed_json["has_more"]
-                            if isinstance(parsed_json.get("cursor_token"), str) and parsed_json["cursor_token"]:
-                                json_cursor = parsed_json["cursor_token"]
+                    if can_reconnect:
+                        if page_cursor is not None and page_cursor != cur:
+                            cur = page_cursor
+                            resume_after = page_max_seq
+                            short_read_retries = 0
                         else:
-                            records = [parsed_json]
-                    for i, rec in enumerate(records):
-                        seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
-                        cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
-                        if cur_tok:
-                            json_cursor = cur_tok
-                        if seq <= page_resume_after:
-                            continue
-                        if seq > page_max_seq:
-                            page_max_seq = seq
-                        self._record_batch_progress(seq, cur_tok)
-                        yield rec
-                    has_more = (
-                        json_has_more
-                        if json_has_more is not None
-                        else (hdr_has_more == "true")
+                            cap = min(
+                                self.backoff_max_secs,
+                                self.backoff_base_secs * (2 ** short_read_retries),
+                            )
+                            short_read_retries += 1
+                            delay = random.uniform(cap * 0.25, cap)
+                            if delay > 0.0:
+                                time.sleep(delay)
+                        continue
+                    raise truncated_exc
+
+                short_read_retries = 0
+                has_more = (hdr_has_more == "true") or (
+                    hdr_has_more != "false" and not saw_final and page_batches > 0
+                )
+                if not has_more:
+                    return
+                if not page_cursor or page_cursor == cur:
+                    raise RuntimeError(
+                        "GRPO HTTP stream indicated more pages without providing a new cursor"
                     )
-                    if not has_more:
-                        return
-                    if not records or not json_cursor or json_cursor == cur:
-                        raise RuntimeError(
-                            "GRPO HTTP stream indicated more pages without providing a new cursor"
+                resume_after = page_max_seq
+                cur = page_cursor
+            else:
+                if short_read_exc is not None:
+                    if short_read_retries < self.max_retries:
+                        cap = min(
+                            self.backoff_max_secs,
+                            self.backoff_base_secs * (2 ** short_read_retries),
                         )
-                    resume_after = page_max_seq
-                    cur = json_cursor
+                        short_read_retries += 1
+                        delay = random.uniform(cap * 0.25, cap)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise short_read_exc
+                short_read_retries = 0
+                text = body.decode("utf-8").strip()
+                if not text:
+                    return
+                page_resume_after = resume_after
+                page_max_seq = resume_after
+                json_has_more: Optional[bool] = None
+                json_cursor: Optional[str] = hdr_cursor
+                if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
+                    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+                else:
+                    parsed_json = json.loads(text)
+                    if isinstance(parsed_json, list):
+                        records = parsed_json
+                    elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
+                        records = parsed_json["batches"]
+                        if isinstance(parsed_json.get("has_more"), bool):
+                            json_has_more = parsed_json["has_more"]
+                        if isinstance(parsed_json.get("cursor_token"), str) and parsed_json["cursor_token"]:
+                            json_cursor = parsed_json["cursor_token"]
+                    else:
+                        records = [parsed_json]
+                for i, rec in enumerate(records):
+                    seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
+                    cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
+                    if cur_tok:
+                        json_cursor = cur_tok
+                    if seq <= page_resume_after:
+                        continue
+                    if seq > page_max_seq:
+                        page_max_seq = seq
+                    self._record_batch_progress(seq, cur_tok)
+                    yield rec
+                has_more = (
+                    json_has_more
+                    if json_has_more is not None
+                    else (hdr_has_more == "true")
+                )
+                if not has_more:
+                    return
+                if not records or not json_cursor or json_cursor == cur:
+                    raise RuntimeError(
+                        "GRPO HTTP stream indicated more pages without providing a new cursor"
+                    )
+                resume_after = page_max_seq
+                cur = json_cursor
 
     def __iter__(self) -> Iterator[Any]:
         with self._state_lock:
             if self.epoch != self._cursor_epoch:
                 self._cursor = None
                 self._last_batch_seq = -1
+                self._ring_last_batch_seq.clear()
                 self._cursor_epoch = self.epoch
         wid, nworkers, eff_rank, eff_world = self._effective_worker()
         if self.ring_path is not None:
@@ -3178,6 +3494,7 @@ class TrajectDbGrainSource:
         verify_crc: bool = True,
         timeout_s: float = 5.0,
         epoch: int = 0,
+        max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
     ) -> None:
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
@@ -3191,6 +3508,7 @@ class TrajectDbGrainSource:
         self.framework = framework
         self.verify_crc = bool(verify_crc)
         self.timeout_s = float(timeout_s)
+        self.max_drain_bytes = max_drain_bytes
         self._epoch = int(epoch)
         self._iter_index = 0
         self._last_cursor: Optional[str] = None
@@ -3211,13 +3529,12 @@ class TrajectDbGrainSource:
             self._source_desc = f"tdbdl1_file({stream_path}, {len(self._tdbdl_index)} frames)"
         elif ring_path is not None:
             # Drain ring cleanly while preserving 64-byte aligned TDBDL1 frames for safe O(1) random access.
-            chunks: List[bytes] = []
-            with TrajectDataLoader(
-                ring_path, timeout_s=self.timeout_s, verify_crc=self.verify_crc, framework=None
-            ) as loader:
-                for batch in loader:
-                    with batch:
-                        chunks.append(_snapshot_shm_batch_to_tdbdl1(batch))
+            chunks = _drain_shm_ring_snapshot(
+                ring_path,
+                timeout_s=self.timeout_s,
+                verify_crc=self.verify_crc,
+                max_drain_bytes=self.max_drain_bytes,
+            )
             self._tdbdl_buf = b"".join(chunks)
             self._tdbdl_index = _index_tdbdl1_frames(self._tdbdl_buf)
             self._source_desc = f"shm_ring({ring_path}, {len(self._tdbdl_index)} frames)"
@@ -3337,6 +3654,7 @@ class TrajectDbRayDatasource:
         max_retries: Optional[int] = None,
         backoff_base_secs: Optional[float] = None,
         backoff_max_secs: Optional[float] = None,
+        max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
     ) -> None:
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
@@ -3366,6 +3684,22 @@ class TrajectDbRayDatasource:
         self.max_retries = max_retries
         self.backoff_base_secs = backoff_base_secs
         self.backoff_max_secs = backoff_max_secs
+        self.max_drain_bytes = max_drain_bytes
+        self._ring_snapshot_lock = threading.Lock()
+        self._single_ring_snapshots: Dict[str, List[bytes]] = {}
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._ring_snapshot_lock:
+            state = dict(self.__dict__)
+            state["_single_ring_snapshots"] = dict(self._single_ring_snapshots)
+        state.pop("_ring_snapshot_lock", None)
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "_single_ring_snapshots" not in self.__dict__:
+            self._single_ring_snapshots = {}
+        self._ring_snapshot_lock = threading.Lock()
 
     def _build_bytes_read_tasks(self, buf: bytes, parallelism: int) -> List[RayReadTask]:
         index = _index_tdbdl1_frames(buf)
@@ -3472,16 +3806,17 @@ class TrajectDbRayDatasource:
                 single_ring = rp[0]
 
             if single_ring is not None:
-                chunks: List[bytes] = []
-                with TrajectDataLoader(
-                    single_ring,
-                    timeout_s=self.timeout_s,
-                    verify_crc=self.verify_crc,
-                    framework=None,
-                ) as loader:
-                    for batch in loader:
-                        with batch:
-                            chunks.append(_snapshot_shm_batch_to_tdbdl1(batch))
+                ring_key = os.path.abspath(single_ring)
+                with self._ring_snapshot_lock:
+                    chunks = self._single_ring_snapshots.get(ring_key)
+                    if chunks is None:
+                        chunks = _drain_shm_ring_snapshot(
+                            single_ring,
+                            timeout_s=self.timeout_s,
+                            verify_crc=self.verify_crc,
+                            max_drain_bytes=self.max_drain_bytes,
+                        )
+                        self._single_ring_snapshots[ring_key] = chunks
                 n = len(chunks)
                 base = n // parallelism
                 rem = n % parallelism

@@ -154,19 +154,24 @@ class BuildPyWithNativeMeta(_build_py):
         build_lib = Path(self.build_lib)
         build_lib.mkdir(parents=True, exist_ok=True)
         native_dir = build_lib / "_trajectdb_native"
-        # A previous build may have staged a binary in build/lib before the
-        # separate platform build directory was introduced. Never ship it in a pure wheel.
-        if PREBUILT is None and native_dir.is_dir():
+        # Always clear any previously staged native library files so stale builds
+        # or differently named libraries never ship beside or ahead of the new copy.
+        if native_dir.is_dir():
             for old in native_dir.iterdir():
-                if old.is_file() and old.suffix.lower() in {".so", ".dylib", ".dll"}:
+                if old.is_file() and (
+                    old.suffix.lower() in {".so", ".dylib", ".dll"}
+                    or ".so." in old.name.lower()
+                    or ".dylib." in old.name.lower()
+                ):
                     old.unlink()
 
         bundled_name: str | None = None
         if PREBUILT is not None:
             native_dir.mkdir(parents=True, exist_ok=True)
-            dst = native_dir / PREBUILT.name
+            canonical_name = _native_lib_names()[0]
+            dst = native_dir / canonical_name
             shutil.copy2(PREBUILT, dst)
-            bundled_name = PREBUILT.name
+            bundled_name = canonical_name
             self._extra_outputs.append(str(dst))
 
         meta_path = build_lib / "_trajectdb_build_meta.py"
