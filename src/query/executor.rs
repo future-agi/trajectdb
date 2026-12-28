@@ -65362,107 +65362,433 @@ fn expand_scalar_array_joins(
     Ok(expanded)
 }
 
-/// ClickHouse-compatible resolution of SELECT-list aliases referenced in `WHERE` when the column
-/// does not exist in the `FROM` source (e.g. `SELECT latest_span.5 AS is_deleted FROM (...) WHERE is_deleted = 0`).
-fn substitute_select_aliases_in_expr(
-    expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
-    depth: usize,
-) -> Expr {
-    if depth > 16 || alias_map.is_empty() {
-        return expr.clone();
+/// Default maximum AST node budget for expanding SELECT-list aliases referenced in `WHERE`.
+pub const DEFAULT_WHERE_ALIAS_MAX_NODES: usize = 4_096;
+/// Default maximum estimated AST byte budget for expanding SELECT-list aliases referenced in `WHERE`.
+pub const DEFAULT_WHERE_ALIAS_MAX_BYTES: usize = 256 * 1024;
+/// Above the evaluation depth limit, so that an expression which is too deep after the expansion is
+/// refused by that limit, and one that fits it still runs.
+const DEFAULT_WHERE_ALIAS_MAX_DEPTH: usize = 2 * MAX_EVAL_DEPTH;
+
+static WHERE_ALIAS_EXPANSION_VISITS: AtomicUsize = AtomicUsize::new(0);
+static WHERE_ALIAS_MAX_NODES_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static WHERE_ALIAS_MAX_BYTES_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Total expression nodes visited by SELECT-alias `WHERE` expansion (for diagnostics and tests).
+pub fn where_alias_expansion_visit_count() -> usize {
+    WHERE_ALIAS_EXPANSION_VISITS.load(AtomicOrdering::Relaxed)
+}
+
+/// Override the SELECT-alias `WHERE` expansion budget (`0` restores defaults).
+pub fn set_where_alias_expansion_budget_for_test(max_nodes: usize, max_bytes: usize) {
+    WHERE_ALIAS_MAX_NODES_OVERRIDE.store(max_nodes, AtomicOrdering::Relaxed);
+    WHERE_ALIAS_MAX_BYTES_OVERRIDE.store(max_bytes, AtomicOrdering::Relaxed);
+}
+
+fn effective_where_alias_budget() -> (usize, usize) {
+    let nodes = match WHERE_ALIAS_MAX_NODES_OVERRIDE.load(AtomicOrdering::Relaxed) {
+        0 => DEFAULT_WHERE_ALIAS_MAX_NODES,
+        n => n,
+    };
+    let bytes = match WHERE_ALIAS_MAX_BYTES_OVERRIDE.load(AtomicOrdering::Relaxed) {
+        0 => DEFAULT_WHERE_ALIAS_MAX_BYTES,
+        b => b,
+    };
+    (nodes, bytes)
+}
+
+/// Authoritative stored column names (core, canonical aliases, row fields, extensions, and
+/// active RLS policy columns) for the built-in `spans` source.
+fn span_authoritative_source_cols(
+    span_extensions: &[BuiltinColumnExtension],
+    rls_policies: &[RlsPolicy],
+) -> HashSet<String> {
+    let mut cols: HashSet<String> = HashSet::with_capacity(96);
+    if let Some(core) = builtin_table_core_columns("spans") {
+        for (name, _) in core {
+            cols.insert(name.to_ascii_lowercase());
+        }
     }
-    match expr {
-        Expr::Column(c) => {
-            if let Some(target) = alias_map.get(&c.to_ascii_lowercase()) {
-                substitute_select_aliases_in_expr(target, alias_map, depth + 1)
-            } else {
-                expr.clone()
+    for extra in [
+        "agent_version",
+        "generation_id",
+        "rollout_group_id",
+        "rollout_group",
+        "embodiment_id",
+        "operation_name",
+        "duration_ns",
+        "status_message",
+        "finish_reason",
+        "step_index",
+        "input_text",
+        "output_text",
+        "tool_args",
+        "tool_result",
+        "experiment_id",
+        "dataset_item_id",
+        "service_name",
+        "ttft_ms",
+        "guardrail_triggered",
+        "guardrail_policy",
+        "cache_hit",
+        "fallback_used",
+        "id",
+        "parent_id",
+        "timestamp",
+        "depth",
+        "latency",
+        "tokens",
+        "error_message",
+        "attrs_string",
+        "attrs_number",
+        "attrs_bool",
+        "attributes_extra",
+    ] {
+        cols.insert(extra.to_string());
+    }
+    for ext in span_extensions {
+        cols.insert(ext.name.to_ascii_lowercase());
+    }
+    for pol in rls_policies {
+        let col = pol.filter_column.trim();
+        if !col.is_empty() {
+            cols.insert(col.to_ascii_lowercase());
+        }
+    }
+    cols
+}
+
+fn build_where_alias_map(
+    stmt: &SelectStmt,
+    default_cols: &[String],
+    sample_row: Option<&RowMap>,
+    is_spans: bool,
+    span_extensions: &[BuiltinColumnExtension],
+    rls_policies: &[RlsPolicy],
+) -> (HashMap<String, Expr>, HashSet<String>) {
+    let mut source_cols: HashSet<String> = if is_spans {
+        span_authoritative_source_cols(span_extensions, rls_policies)
+    } else {
+        HashSet::with_capacity(default_cols.len() + sample_row.map_or(0, |r| r.len()))
+    };
+    for c in default_cols {
+        source_cols.insert(c.to_ascii_lowercase());
+    }
+    if let Some(r) = sample_row {
+        for k in r.keys() {
+            source_cols.insert(k.to_ascii_lowercase());
+        }
+    }
+    let mut alias_map: HashMap<String, Expr> = HashMap::new();
+    for p in &stmt.projections {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+        {
+            let al_low = al.to_ascii_lowercase();
+            if !source_cols.contains(&al_low)
+                && !expr_contains_agg(expr)
+                && !expr_contains_window(expr)
+            {
+                alias_map.insert(al_low, expr.clone());
             }
         }
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_select_aliases_in_expr(left, alias_map, depth + 1)),
-            op: *op,
-            right: Box::new(substitute_select_aliases_in_expr(right, alias_map, depth + 1)),
-        },
-        Expr::Not(e) => Expr::Not(Box::new(substitute_select_aliases_in_expr(
-            e,
-            alias_map,
-            depth + 1,
-        ))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases_in_expr(
-            e,
-            alias_map,
-            depth + 1,
-        ))),
-        Expr::Cast {
-            expr: e,
-            target_type,
-        } => Expr::Cast {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            target_type: target_type.clone(),
-        },
-        Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            negated: *negated,
-        },
-        Expr::InList { expr: e, list } => Expr::InList {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            list: list.clone(),
-        },
-        Expr::NotInList { expr: e, list } => Expr::NotInList {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            list: list.clone(),
-        },
-        Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            subquery: subquery.clone(),
-        },
-        Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            subquery: subquery.clone(),
-        },
-        Expr::Between {
-            expr: e,
-            low,
-            high,
-            negated,
-        } => Expr::Between {
-            expr: Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1)),
-            low: Box::new(substitute_select_aliases_in_expr(low, alias_map, depth + 1)),
-            high: Box::new(substitute_select_aliases_in_expr(high, alias_map, depth + 1)),
-            negated: *negated,
-        },
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => Expr::Case {
-            operand: operand
-                .as_ref()
-                .map(|op| Box::new(substitute_select_aliases_in_expr(op, alias_map, depth + 1))),
-            branches: branches
-                .iter()
-                .map(|(c, v)| {
-                    (
-                        substitute_select_aliases_in_expr(c, alias_map, depth + 1),
-                        substitute_select_aliases_in_expr(v, alias_map, depth + 1),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|e| Box::new(substitute_select_aliases_in_expr(e, alias_map, depth + 1))),
-        },
-        Expr::Function { name, args } => Expr::Function {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| substitute_select_aliases_in_expr(a, alias_map, depth + 1))
-                .collect(),
-        },
-        other => other.clone(),
     }
+    (alias_map, source_cols)
+}
+
+fn estimate_literal_ast_bytes(lit: &Literal) -> usize {
+    match lit {
+        Literal::Str(s) => std::mem::size_of::<Literal>().saturating_add(s.len()),
+        _ => std::mem::size_of::<Literal>(),
+    }
+}
+
+struct WhereAliasSubstState<'a> {
+    alias_map: &'a HashMap<String, Expr>,
+    source_cols: &'a HashSet<String>,
+    qctx: Option<&'a QueryExecutionContext>,
+    active: Vec<String>,
+    shadowed: HashMap<String, usize>,
+    nodes: usize,
+    bytes: usize,
+    max_nodes: usize,
+    max_bytes: usize,
+}
+
+impl<'a> WhereAliasSubstState<'a> {
+    fn check_and_charge(&mut self, extra_nodes: usize, extra_bytes: usize) -> Result<()> {
+        WHERE_ALIAS_EXPANSION_VISITS.fetch_add(1, AtomicOrdering::Relaxed);
+        if self.nodes & 63 == 0 {
+            if let Some(qc) = self.qctx {
+                qc.check()?;
+            } else {
+                check_active_query_exec_ctx()?;
+            }
+        }
+        let next_nodes = self.nodes.checked_add(extra_nodes).ok_or_else(|| {
+            DbError::InvalidArgument("SELECT alias expansion in WHERE exceeded node budget".into())
+        })?;
+        let next_bytes = self.bytes.checked_add(extra_bytes).ok_or_else(|| {
+            DbError::InvalidArgument("SELECT alias expansion in WHERE exceeded byte budget".into())
+        })?;
+        if next_nodes > self.max_nodes || next_bytes > self.max_bytes {
+            return Err(DbError::InvalidArgument(format!(
+                "SELECT alias expansion in WHERE exceeded expression budget (nodes {next_nodes}/{}, bytes {next_bytes}/{})",
+                self.max_nodes, self.max_bytes
+            )));
+        }
+        self.nodes = next_nodes;
+        self.bytes = next_bytes;
+        Ok(())
+    }
+
+    fn subst(&mut self, expr: &Expr, depth: usize) -> Result<Expr> {
+        if depth > DEFAULT_WHERE_ALIAS_MAX_DEPTH {
+            return Err(DbError::InvalidArgument(format!(
+                "SELECT alias expansion in WHERE exceeded maximum nesting depth ({DEFAULT_WHERE_ALIAS_MAX_DEPTH})"
+            )));
+        }
+        match expr {
+            Expr::Column(c) => {
+                let low = c.to_ascii_lowercase();
+                if self.shadowed.contains_key(&low) || self.source_cols.contains(&low) {
+                    self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(c.len()))?;
+                    return Ok(Expr::Column(c.clone()));
+                }
+                if let Some(target) = self.alias_map.get(&low) {
+                    if self.active.iter().any(|a| a == &low) {
+                        return Err(DbError::InvalidArgument(format!(
+                            "cyclic SELECT alias reference '{c}' in WHERE"
+                        )));
+                    }
+                    self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                    self.active.push(low);
+                    let res = self.subst(target, depth + 1);
+                    self.active.pop();
+                    res
+                } else {
+                    self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(c.len()))?;
+                    Ok(Expr::Column(c.clone()))
+                }
+            }
+            Expr::Binary { left, op, right } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                let l = self.subst(left, depth + 1)?;
+                let r = self.subst(right, depth + 1)?;
+                Ok(Expr::Binary {
+                    left: Box::new(l),
+                    op: *op,
+                    right: Box::new(r),
+                })
+            }
+            Expr::Not(e) => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                Ok(Expr::Not(Box::new(self.subst(e, depth + 1)?)))
+            }
+            Expr::UnaryNeg(e) => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                Ok(Expr::UnaryNeg(Box::new(self.subst(e, depth + 1)?)))
+            }
+            Expr::CountDistinct(e) => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                Ok(Expr::CountDistinct(Box::new(self.subst(e, depth + 1)?)))
+            }
+            Expr::Cast {
+                expr: e,
+                target_type,
+            } => {
+                self.check_and_charge(
+                    1,
+                    std::mem::size_of::<Expr>().saturating_add(target_type.len()),
+                )?;
+                Ok(Expr::Cast {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    target_type: target_type.clone(),
+                })
+            }
+            Expr::IsNull { expr: e, negated } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                Ok(Expr::IsNull {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    negated: *negated,
+                })
+            }
+            Expr::InList { expr: e, list } => {
+                let list_bytes: usize = list
+                    .iter()
+                    .map(estimate_literal_ast_bytes)
+                    .fold(std::mem::size_of::<Expr>(), usize::saturating_add);
+                self.check_and_charge(1usize.saturating_add(list.len()), list_bytes)?;
+                Ok(Expr::InList {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    list: list.clone(),
+                })
+            }
+            Expr::NotInList { expr: e, list } => {
+                let list_bytes: usize = list
+                    .iter()
+                    .map(estimate_literal_ast_bytes)
+                    .fold(std::mem::size_of::<Expr>(), usize::saturating_add);
+                self.check_and_charge(1usize.saturating_add(list.len()), list_bytes)?;
+                Ok(Expr::NotInList {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    list: list.clone(),
+                })
+            }
+            Expr::InSubquery { expr: e, subquery } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(256))?;
+                Ok(Expr::InSubquery {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    subquery: subquery.clone(),
+                })
+            }
+            Expr::NotInSubquery { expr: e, subquery } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(256))?;
+                Ok(Expr::NotInSubquery {
+                    expr: Box::new(self.subst(e, depth + 1)?),
+                    subquery: subquery.clone(),
+                })
+            }
+            Expr::Between {
+                expr: e,
+                low,
+                high,
+                negated,
+            } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                let inner = self.subst(e, depth + 1)?;
+                let lo = self.subst(low, depth + 1)?;
+                let hi = self.subst(high, depth + 1)?;
+                Ok(Expr::Between {
+                    expr: Box::new(inner),
+                    low: Box::new(lo),
+                    high: Box::new(hi),
+                    negated: *negated,
+                })
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                let new_op = match operand {
+                    Some(op) => Some(Box::new(self.subst(op, depth + 1)?)),
+                    None => None,
+                };
+                let mut new_branches = Vec::with_capacity(branches.len());
+                for (c, v) in branches {
+                    let nc = self.subst(c, depth + 1)?;
+                    let nv = self.subst(v, depth + 1)?;
+                    new_branches.push((nc, nv));
+                }
+                let new_else = match else_expr {
+                    Some(e) => Some(Box::new(self.subst(e, depth + 1)?)),
+                    None => None,
+                };
+                Ok(Expr::Case {
+                    operand: new_op,
+                    branches: new_branches,
+                    else_expr: new_else,
+                })
+            }
+            Expr::Function { name, args } => {
+                self.check_and_charge(
+                    1,
+                    std::mem::size_of::<Expr>().saturating_add(name.len()),
+                )?;
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.subst(a, depth + 1)?);
+                }
+                Ok(Expr::Function {
+                    name: name.clone(),
+                    args: new_args,
+                })
+            }
+            Expr::Lambda { params, body } => {
+                let pbytes: usize = params
+                    .iter()
+                    .map(|p| p.len().saturating_add(std::mem::size_of::<String>()))
+                    .fold(std::mem::size_of::<Expr>(), usize::saturating_add);
+                self.check_and_charge(1, pbytes)?;
+                let lows: Vec<String> = params.iter().map(|p| p.to_ascii_lowercase()).collect();
+                for lp in &lows {
+                    *self.shadowed.entry(lp.clone()).or_insert(0) += 1;
+                }
+                let res = self.subst(body, depth + 1);
+                for lp in &lows {
+                    if let Some(cnt) = self.shadowed.get_mut(lp) {
+                        *cnt -= 1;
+                        if *cnt == 0 {
+                            self.shadowed.remove(lp);
+                        }
+                    }
+                }
+                Ok(Expr::Lambda {
+                    params: params.clone(),
+                    body: Box::new(res?),
+                })
+            }
+            Expr::Literal(lit) => {
+                self.check_and_charge(1, estimate_literal_ast_bytes(lit))?;
+                Ok(expr.clone())
+            }
+            Expr::JsonExtract { column, path, .. } => {
+                self.check_and_charge(
+                    1,
+                    std::mem::size_of::<Expr>()
+                        .saturating_add(column.len())
+                        .saturating_add(path.len()),
+                )?;
+                Ok(expr.clone())
+            }
+            other => {
+                self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(64))?;
+                Ok(other.clone())
+            }
+        }
+    }
+}
+
+/// ClickHouse-compatible resolution of SELECT-list aliases referenced in `WHERE` when the column
+/// does not exist in the `FROM` source, with cycle detection, lambda-scope preservation, and
+/// pre-allocation node/byte budgeting.
+fn substitute_select_aliases_bounded(
+    expr: &Expr,
+    alias_map: &HashMap<String, Expr>,
+    source_cols: &HashSet<String>,
+    qctx: Option<&QueryExecutionContext>,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> Result<Expr> {
+    if alias_map.is_empty() {
+        return Ok(expr.clone());
+    }
+    let mut state = WhereAliasSubstState {
+        alias_map,
+        source_cols,
+        qctx,
+        active: Vec::new(),
+        shadowed: HashMap::new(),
+        nodes: 0,
+        bytes: 0,
+        max_nodes,
+        max_bytes,
+    };
+    state.subst(expr, 0)
+}
+
+fn substitute_select_aliases_bounded_default(
+    expr: &Expr,
+    alias_map: &HashMap<String, Expr>,
+    source_cols: &HashSet<String>,
+    qctx: Option<&QueryExecutionContext>,
+) -> Result<Expr> {
+    let (max_nodes, max_bytes) = effective_where_alias_budget();
+    substitute_select_aliases_bounded(expr, alias_map, source_cols, qctx, max_nodes, max_bytes)
 }
 
 fn collect_agg_subexprs_in_window(expr: &Expr, out: &mut Vec<Expr>) {
@@ -65859,25 +66185,26 @@ fn execute_stateless_span_page(
                 return Ok(true);
             }
             if let Some(w) = &stmt.where_clause {
-                let w = predicate.get_or_insert_with(|| {
-                    let mut aliases = HashMap::new();
-                    for item in &stmt.projections {
-                        if let SelectItem::Expr {
-                            expr,
-                            alias: Some(alias),
-                        } = item
-                        {
-                            let low = alias.to_ascii_lowercase();
-                            if !defaults.iter().any(|name| name.eq_ignore_ascii_case(alias))
-                                && !row.contains_key(alias)
-                                && !row.contains_key(&low)
-                            {
-                                aliases.insert(low, expr.clone());
-                            }
-                        }
+                let w = match &predicate {
+                    Some(resolved) => resolved,
+                    None => {
+                        let (aliases, source_cols) = build_where_alias_map(
+                            stmt,
+                            &defaults,
+                            Some(&row),
+                            true,
+                            extensions,
+                            policies,
+                        );
+                        let resolved = substitute_select_aliases_bounded_default(
+                            w,
+                            &aliases,
+                            &source_cols,
+                            Some(qctx),
+                        )?;
+                        predicate.insert(resolved)
                     }
-                    substitute_select_aliases_in_expr(w, &aliases, 0)
-                });
+                };
                 if !eval_bool(w, &row, ctx) {
                     return Ok(true);
                 }
@@ -65983,36 +66310,29 @@ fn finish_select_with_scratch<'a>(
 ) -> Result<QueryResult> {
     let ctx_with_bm25 = build_span_bm25_ctx_if_needed(&stmt, &source_rows, ctx);
     let ctx = ctx_with_bm25.as_ref().unwrap_or(ctx);
-    let mut where_alias_map: HashMap<String, Expr> = HashMap::new();
-    if stmt.where_clause.is_some() {
-        for p in &stmt.projections {
-            if let SelectItem::Expr {
-                expr,
-                alias: Some(al),
-            } = p
-            {
-                let al_low = al.to_ascii_lowercase();
-                let exists_in_source = default_cols
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(al))
-                    || source_rows
-                        .first()
-                        .is_some_and(|r| r.contains_key(al) || r.contains_key(&al_low));
-                if !exists_in_source
-                    && !expr_contains_agg(expr)
-                    && !expr_contains_window(expr)
-                {
-                    where_alias_map.insert(al_low, expr.clone());
-                }
-            }
-        }
-    }
+    let (where_alias_map, where_source_cols) = if stmt.where_clause.is_some() {
+        build_where_alias_map(
+            &stmt,
+            &default_cols,
+            source_rows.first(),
+            matches!(stmt.from, TableRef::Spans),
+            &[],
+            &[],
+        )
+    } else {
+        (HashMap::new(), HashSet::new())
+    };
     let mut filtered: Vec<RowMap> = match &stmt.where_clause {
         Some(w) => {
             let eff_w = if where_alias_map.is_empty() {
                 w.clone()
             } else {
-                substitute_select_aliases_in_expr(w, &where_alias_map, 0)
+                substitute_select_aliases_bounded_default(
+                    w,
+                    &where_alias_map,
+                    &where_source_cols,
+                    qctx,
+                )?
             };
             match try_filter_rows_with_expr_vm(&eff_w, source_rows) {
                 Ok(vm_filtered) => vm_filtered,
