@@ -65379,6 +65379,49 @@ fn extract_mcap_json_metrics(payload: &[u8], attrs: &mut BTreeMap<String, JsonVa
     }
 }
 
+/// Span ID of one MCAP frame inside a replicated entry: the first 8 bytes of a BLAKE3 hash over
+/// the trace ID, the hash of the uploaded file, the frame index, the tenant and the master topic.
+/// The tenant and the topic have no fixed length: the length of the tenant is hashed in front of
+/// it, and the topic comes last. Zero means "no span ID", so it becomes 1.
+fn mcap_frame_span_id(
+    trace_id: &TraceId,
+    file_hash: &[u8; 32],
+    frame_index: u32,
+    tenant: &str,
+    master_topic: &str,
+) -> SpanId {
+    let mut h = Blake3Hasher::new();
+    h.update(b"mcap-span\0");
+    h.update(&trace_id.0);
+    h.update(file_hash);
+    h.update(&frame_index.to_le_bytes());
+    h.update(&(tenant.len() as u32).to_le_bytes());
+    h.update(tenant.as_bytes());
+    h.update(master_topic.as_bytes());
+    let digest = h.finalize();
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&digest[..8]);
+    if id == [0u8; 8] {
+        id[7] = 1;
+    }
+    SpanId(id)
+}
+
+/// Start and end time of the span of one MCAP frame inside a replicated entry: the publish time of
+/// the master message, or its log time when the publish time is zero. The same upload in a later
+/// entry then leaves the frame, which keeps its span ID, at its time and in its rollup bucket.
+/// Returns zero when the log time is zero too or does not fit a span time (`i64`): ingest then uses
+/// the leader timestamp of the entry, so retention counts the age of the frame from the upload.
+fn mcap_frame_span_time_ns(publish_time_ns: u64, log_time_ns: u64) -> u64 {
+    if publish_time_ns != 0 {
+        publish_time_ns
+    } else if (1..=i64::MAX as u64).contains(&log_time_ns) {
+        log_time_ns
+    } else {
+        0
+    }
+}
+
 fn hash_str_u64(s: &str) -> u64 {
     let mut h = Blake3Hasher::new();
     h.update(b"tdb-rlvr-group-v1\0");
@@ -69037,6 +69080,12 @@ impl TrajectDb {
         }
 
         let trace_id = trace_id.unwrap_or_else(TraceId::new_random);
+        // Inside a Multi-Raft entry at level 3 and above every replica, and every later entry with the
+        // same upload, must store the same span IDs, and the same times when the file has them. Hash
+        // the uploaded file once, before the loop over the frames.
+        let mcap_file_hash: Option<[u8; 32]> =
+            crate::cluster::apply_level::mcap_derived_span_ids_active()
+                .then(|| crate::crypto::blake3::hash(mcap_bytes));
         let episode_id = format!("mcap_{}", &trace_id.to_hex()[..16]);
         let embodiment_id = if !episode.header.profile.is_empty() {
             episode.header.profile.clone()
@@ -69081,15 +69130,31 @@ impl TrajectDb {
 
             let mut sp = Span {
                 trace_id,
-                span_id: SpanId::new_random(),
+                span_id: match &mcap_file_hash {
+                    Some(file_hash) => mcap_frame_span_id(
+                        &trace_id,
+                        file_hash,
+                        synced_frame.frame_index,
+                        tenant,
+                        &master_topic,
+                    ),
+                    None => SpanId::new_random(),
+                },
                 kind: SpanKind::Custom,
                 name: format!("mcap_frame_{}", synced_frame.frame_index),
                 ..Span::default()
             };
             sp.step_index = synced_frame.frame_index;
             sp.embodiment_id = embodiment_id.clone();
-            sp.start_ns = synced_frame.master_timestamp_ns;
-            sp.end_ns = synced_frame.master_timestamp_ns;
+            sp.start_ns = if mcap_file_hash.is_some() {
+                mcap_frame_span_time_ns(
+                    synced_frame.master_timestamp_ns,
+                    synced_frame.master_log_time_ns,
+                )
+            } else {
+                synced_frame.master_timestamp_ns
+            };
+            sp.end_ns = sp.start_ns;
             sp.attributes = sf.attributes.clone();
             sp.attributes
                 .insert("episode_id".into(), JsonValue::String(episode_id.clone()));
@@ -101455,6 +101520,87 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Equal inputs give one span ID on every server, and each input changes it. The formula belongs
+    /// to `LEVEL_MCAP_DERIVED_SPAN_IDS`: replicas that apply the same entry must agree on it, so the
+    /// fixed value below may only change together with a new apply level.
+    #[test]
+    fn mcap_frame_span_id_depends_on_each_input() {
+        let trace = TraceId([7u8; 16]);
+        let file = [3u8; 32];
+        let base = mcap_frame_span_id(&trace, &file, 0, "t1", "/imu");
+        assert_eq!(base, mcap_frame_span_id(&trace, &file, 0, "t1", "/imu"));
+        assert_eq!(base.to_hex(), "fbcd00c761b8576f");
+        let ids = [
+            base,
+            mcap_frame_span_id(&TraceId([8u8; 16]), &file, 0, "t1", "/imu"),
+            mcap_frame_span_id(&trace, &[4u8; 32], 0, "t1", "/imu"),
+            mcap_frame_span_id(&trace, &file, 1, "t1", "/imu"),
+            mcap_frame_span_id(&trace, &file, 0, "t2", "/imu"),
+            mcap_frame_span_id(&trace, &file, 0, "t1", "/planner/state"),
+            // The same characters, divided differently between the tenant and the topic.
+            mcap_frame_span_id(&trace, &file, 0, "t1/i", "mu"),
+        ];
+        let distinct: HashSet<SpanId> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+        assert!(ids.iter().all(|id| !id.is_zero()), "{ids:?}");
+    }
+
+    #[test]
+    fn mcap_frame_span_time_comes_from_the_file() {
+        assert_eq!(mcap_frame_span_time_ns(20, 10), 20);
+        assert_eq!(mcap_frame_span_time_ns(20, 0), 20);
+        assert_eq!(mcap_frame_span_time_ns(0, 10), 10);
+        assert_eq!(mcap_frame_span_time_ns(0, 0), 0);
+        assert_eq!(mcap_frame_span_time_ns(0, i64::MAX as u64), i64::MAX as u64);
+        assert_eq!(mcap_frame_span_time_ns(0, u64::MAX), 0);
+    }
+
+    /// Direct uploads on a single server draw random span IDs, also for the same file, tenant and
+    /// trace ID. A frame without a publish time gets the time of the upload.
+    #[test]
+    fn direct_mcap_uploads_keep_random_span_ids() -> Result<()> {
+        use crate::ingest::mcap::{McapHeader, McapMessage, McapWriteOptions, McapWriter};
+        let mut writer = McapWriter::new(McapHeader::default(), McapWriteOptions::default());
+        let schema = writer.add_schema("telemetry_json", "jsonschema", b"{}")?;
+        let channel_id = writer.add_channel(schema, "/imu", "json", BTreeMap::new())?;
+        for seq in 0..3u32 {
+            let ts = 1_760_000_000_000_000_000 + u64::from(seq) * 10_000_000;
+            writer.write_message(&McapMessage {
+                channel_id,
+                sequence: seq,
+                log_time: ts,
+                publish_time: if seq == 0 { 0 } else { ts },
+                data: format!(r#"{{"seq":{seq}}}"#).into_bytes(),
+            })?;
+        }
+        let file = writer.finish()?;
+        let trace_id = TraceId::new_random();
+        let mut seen: HashSet<SpanId> = HashSet::new();
+        for _ in 0..2 {
+            let before_ns = now_unix_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("tdb_mcap_direct_{}", SpanId::new_random().to_hex()));
+            let db = TrajectDb::open(DbConfig::new(&dir))?;
+            db.ingest_mcap_bytes_with_trace_id(&file, "t1", None, 50_000_000, Some(trace_id))?;
+            let spans = db.get_trace_spans(&trace_id)?;
+            assert_eq!(spans.len(), 3);
+            for sp in &spans {
+                assert_eq!(sp.end_ns, sp.start_ns, "step {}", sp.step_index);
+                if sp.step_index == 0 {
+                    assert!(sp.start_ns >= before_ns, "{} < {before_ns}", sp.start_ns);
+                } else {
+                    let logged = 1_760_000_000_000_000_000 + u64::from(sp.step_index) * 10_000_000;
+                    assert_eq!(sp.start_ns, logged, "step {}", sp.step_index);
+                }
+            }
+            seen.extend(spans.iter().map(|sp| sp.span_id));
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert_eq!(seen.len(), 6, "each direct upload draws its own span IDs");
+        Ok(())
     }
 
     #[test]

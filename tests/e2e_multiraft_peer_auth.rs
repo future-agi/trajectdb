@@ -712,6 +712,94 @@ fn test_insecure_bind_reports_peer_auth_none_and_warns() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Spans are not replicated to other regions from a Multi-Raft shard, so `serve` says so on stderr
+/// when `--wan-bind` and the Multi-Raft options are both set. The server still starts all its
+/// listeners, and each option set alone starts without that warning.
+#[test]
+fn test_wan_bind_with_multi_raft_warns() {
+    const WARNING: &str = "WAN replication does not work on Multi-Raft shards";
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    for (multi_raft, wan) in [(true, true), (true, false), (false, true)] {
+        let dir = make_temp_dir("mr_wan_warning");
+        let ports = crate::ports::reserve_ports(3);
+        let [http_addr, mr_addr, wan_addr] =
+            [ports[0], ports[1], ports[2]].map(|port| format!("127.0.0.1:{port}"));
+        // The HTTP listener starts before these.
+        let mut other_listeners: Vec<&str> = Vec::new();
+        let mut args: Vec<String> = [
+            "serve",
+            "--data",
+            dir.join("d").to_str().unwrap(),
+            "--bind",
+            http_addr.as_str(),
+            "--drain-secs",
+            "0",
+            "--scrub-interval-secs",
+            "0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if multi_raft {
+            other_listeners.push(&mr_addr);
+            args.extend([
+                "--multi-raft-shard-id".to_string(),
+                "0".to_string(),
+                "--multi-raft-node-id".to_string(),
+                "1".to_string(),
+                "--multi-raft-bind".to_string(),
+                mr_addr.clone(),
+                "--multi-raft-peers".to_string(),
+                format!("1={mr_addr}"),
+            ]);
+        }
+        if wan {
+            other_listeners.push(&wan_addr);
+            args.extend([
+                "--region-id".to_string(),
+                "eu-west-1".to_string(),
+                "--wan-bind".to_string(),
+                wan_addr.clone(),
+            ]);
+        }
+        let mut child = Command::new(bin)
+            .args(&args)
+            .env_remove("TRAJECTDB_WAN_BIND")
+            .env_remove("TRAJECTDB_WAN_PEERS")
+            .env_remove("TRAJECTDB_REGION_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_SHARD_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_NODE_ID")
+            .env_remove("TRAJECTDB_MULTI_RAFT_BIND")
+            .env_remove("TRAJECTDB_MULTI_RAFT_PEERS")
+            .env_remove("TRAJECTDB_MULTI_RAFT_SHARDS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn serve");
+        let start = Instant::now();
+        let mut started = false;
+        while start.elapsed() < Duration::from_secs(30) {
+            if matches!(http_req_plain(&http_addr, "GET", "/metrics", &[], &[]), Ok((200, _)))
+                && other_listeners.iter().all(|addr| TcpStream::connect(addr).is_ok())
+            {
+                started = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().expect("collect serve output");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(started, "serve must start (multi_raft={multi_raft}, wan={wan}): {stderr}");
+        assert_eq!(
+            stderr.contains(WARNING),
+            multi_raft && wan,
+            "multi_raft={multi_raft}, wan={wan}: {stderr}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// Server TLS (`--tls-cert`/`--tls-key`) without `--tls-client-ca`, plus `--raft-peer-token`,
 /// runs the Multi-Raft listener in `tls_token` mode: TLS without client certificates, with peers
 /// authenticated by the shared token. `/raft/status` and `/metrics` report the mode, a TLS
