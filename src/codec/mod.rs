@@ -11,6 +11,7 @@ pub mod columnar;
 pub mod compress;
 #[cfg(feature = "full")]
 pub mod fsst;
+pub(crate) mod float;
 pub mod json;
 // Used only by fsst and the SQL executor, which the full build alone compiles.
 #[cfg(feature = "full")]

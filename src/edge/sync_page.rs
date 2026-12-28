@@ -525,7 +525,7 @@ impl TrajectEdgeDb {
     }
 
     #[inline(never)]
-    fn blob_raw_len(&self, h: [u8; 32]) -> usize {
+    pub(super) fn blob_raw_len(&self, h: [u8; 32]) -> usize {
         self.chunks
             .blobs
             .get(&h)

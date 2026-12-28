@@ -80,3 +80,5 @@ mod edge_sq8_range_regression;
 mod edge_trajectory_regression;
 #[path = "edge_prompt_head_regression.rs"]
 mod edge_prompt_head_regression;
+#[path = "edge_sql_regression.rs"]
+mod edge_sql_regression;

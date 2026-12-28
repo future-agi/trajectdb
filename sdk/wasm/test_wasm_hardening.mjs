@@ -364,6 +364,27 @@ export async function runWasmHardeningTests(rt) {
     "docs/playground/playground.js must request strict IndexedDB durability"
   );
 
+  // Edge SQL count on a deduplicated store keeps the handle usable: 4,500 spans share one 1 MiB
+  // text, more than the 4 GiB that a wasm32 module can address when every row gets its own copy.
+  {
+    const db = rt.open();
+    const source = rt.open();
+    source.ingestSpan({ span_id: "s", trace_id: "t", output_text: "x".repeat(1 << 20) });
+    // A sync page refers to the text by hash, which is much faster than 4,500 full ingests.
+    const page = source.buildSyncDelta(db.syncManifest());
+    source.close();
+    page.spans = Array.from({ length: 4500 }, (_, i) => ({ ...page.spans[0], span_id: `s${i}` }));
+    db.applySyncDelta(page);
+    assert.deepEqual(db.querySql("SELECT COUNT(*) AS n FROM spans").rows, [[4500]]);
+    assert.throws(
+      () => db.querySql("SELECT output_text FROM spans"),
+      (err) => err instanceof Error && !(err instanceof WebAssembly.RuntimeError)
+        && /128 MiB/.test(err.message)
+    );
+    assert.ok(db.saveBytes().length > 0);
+    db.close();
+  }
+
   // 1. Option validation: reject unknown/misspelled encryption keys, onFlushError, and
   //    enabling autoFlushOnWrite / autoFlushOnPageHide on non-WAL opens, while preserving
   //    v1.13.2 false/null compat.

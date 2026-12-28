@@ -387,7 +387,7 @@ impl JsonValue {
             JsonValue::Int(i) => Some(*i as f64),
             #[cfg(feature = "full")]
             JsonValue::UInt(u) => Some(*u as f64),
-            JsonValue::String(s) => s.parse::<f64>().ok(),
+            JsonValue::String(s) => super::float::parse_f64(s),
             _ => None,
         }
     }
@@ -1548,7 +1548,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let f = s.parse::<f64>().map_err(|_| {
+        let f = super::float::parse_f64(s).ok_or_else(|| {
             #[cfg(target_arch = "wasm32")]
             {
                 json_err("invalid JSON number")

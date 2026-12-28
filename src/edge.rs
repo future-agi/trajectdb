@@ -4648,173 +4648,176 @@ impl TrajectEdgeDb {
 
     /// Execute embedded SQL over virtual tables:
     /// `spans`, `memories`, `vectors`, `sensors`, `kv_cache`, `agent_loops`, `dedup_stats`.
+    ///
+    /// Text and attribute values that a query keeps are limited to 128 MiB in total. A query above
+    /// that fails with `ERR_PAYLOAD_TOO_LARGE`.
     pub fn query_sql(&self, sql: &str) -> Result<EdgeQueryResult> {
         let parsed = parse_edge_sql(sql)?;
         let rows = self.materialize_table(&parsed.table)?;
+        let mut budget = MAX_SQL_TEXT_BYTES;
+        let where_cols: Vec<&str> = parsed.where_clauses.iter().map(|p| p.col.as_str()).collect();
+        let matches = |row: &SqlRow| -> Result<bool> {
+            // Dropped after each row, so not charged.
+            let cells = self.sql_cells(row, &where_cols, &mut { usize::MAX })?;
+            Ok(parsed.where_clauses.iter().zip(&cells).all(|(p, val)| eval_sql_pred(val, p)))
+        };
 
-        let filtered: Vec<BTreeMap<String, JsonValue>> = rows
-            .into_iter()
-            .filter(|row| parsed.where_clauses.iter().all(|p| eval_sql_pred(row, p)))
-            .collect();
+        let is_grouped =
+            !parsed.group_by.is_empty() || parsed.select_items.iter().any(|s| s.agg.is_some());
+        let columns: Vec<String> = if parsed.select_star && !is_grouped {
+            default_table_columns(&parsed.table)
+        } else {
+            parsed.select_items.iter().map(|item| item.output_name()).collect()
+        };
+        let sources: Vec<&str> = if parsed.select_star {
+            columns.iter().map(String::as_str).collect()
+        } else {
+            parsed.select_items.iter().map(|item| item.expr.as_str()).collect()
+        };
+        let order_idx = parsed.order_by.as_ref().and_then(|(order_col, _)| {
+            columns.iter().position(|c| c.eq_ignore_ascii_case(order_col)).or_else(|| {
+                parsed.select_items.iter().position(|it| {
+                    it.raw_label.eq_ignore_ascii_case(order_col)
+                        || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
+                })
+            })
+        });
 
-        let has_agg = parsed.select_items.iter().any(|s| s.agg.is_some());
-        let is_grouped = !parsed.group_by.is_empty() || has_agg;
-        let mut group_order_vals: Option<Vec<JsonValue>> = None;
-        let (columns, mut out_rows): (Vec<String>, Vec<Vec<JsonValue>>) =
-            if is_grouped {
-                let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
-                if parsed.group_by.is_empty() {
-                    groups.insert(String::new(), (0..filtered.len()).collect());
-                } else {
-                    for (ri, row) in filtered.iter().enumerate() {
-                        let mut key = String::new();
-                        for (gi, c) in parsed.group_by.iter().enumerate() {
-                            if gi > 0 {
-                                key.push('\0');
-                            }
-                            if let Some(v) = row.get(c) {
-                                key.push_str(&v.to_canonical_string());
-                            } else {
-                                key.push_str("null");
-                            }
-                        }
-                        groups.get_or_insert_default(key).push(ri);
-                    }
-                }
-                let gkeys = groups.sorted_str_keys();
-                let cols: Vec<String> = parsed
-                    .select_items
-                    .iter()
-                    .map(|item| item.output_name())
-                    .collect();
-                let extra_order_item = if let Some((ref order_col, _)) = parsed.order_by {
-                    let in_select = cols.iter().any(|c| c.eq_ignore_ascii_case(order_col))
-                        || (!parsed.select_star
-                            && parsed.select_items.iter().any(|it| {
-                                it.raw_label.eq_ignore_ascii_case(order_col)
-                                    || (it.agg.is_none()
-                                        && it.expr.eq_ignore_ascii_case(order_col))
-                            }));
-                    if in_select {
-                        None
-                    } else if let Some(gb) = parsed
-                        .group_by
-                        .iter()
-                        .find(|c| c.eq_ignore_ascii_case(order_col))
+        // Sort key and index of each result row: into `grouped_rows`, or else into `rows`.
+        let mut order: Vec<(JsonValue, usize)> = Vec::new();
+        let mut grouped_rows: Vec<Vec<JsonValue>> = Vec::new();
+        if is_grouped {
+            let extra_order_item = match &parsed.order_by {
+                Some((order_col, _)) if order_idx.is_none() => Some(
+                    if let Some(gb) =
+                        parsed.group_by.iter().find(|c| c.eq_ignore_ascii_case(order_col))
                     {
-                        Some(SqlSelectItem {
+                        SqlSelectItem {
                             expr: gb.clone(),
                             agg: None,
                             alias: None,
                             raw_label: gb.clone(),
-                        })
+                        }
                     } else if let Some(agg_item) = parse_order_agg(order_col) {
-                        Some(agg_item)
+                        agg_item
                     } else {
                         return Err(qparse(
                             "ORDER BY must reference a selected column, alias, GROUP BY column, or aggregate",
                         ));
-                    }
-                } else {
-                    None
-                };
-                let mut rows_vec = Vec::with_capacity(gkeys.len());
-                let mut order_vec = extra_order_item
-                    .as_ref()
-                    .map(|_| Vec::with_capacity(gkeys.len()));
-                for gk in gkeys {
-                    let idxs = &groups[gk];
-                    let mut vals = Vec::with_capacity(parsed.select_items.len());
-                    for item in &parsed.select_items {
-                        vals.push(eval_select_agg(&filtered, idxs, item));
-                    }
-                    if let (Some(oi), Some(ov)) = (&extra_order_item, &mut order_vec) {
-                        ov.push(eval_select_agg(&filtered, idxs, oi));
-                    }
-                    rows_vec.push(vals);
-                }
-                group_order_vals = order_vec;
-                (cols, rows_vec)
-            } else {
-                let cols = if parsed.select_star {
-                    default_table_columns(&parsed.table)
-                } else {
-                    parsed
-                        .select_items
-                        .iter()
-                        .map(|item| item.output_name())
-                        .collect()
-                };
-                let mut rows_vec = Vec::with_capacity(filtered.len());
-                for row in &filtered {
-                    let vals: Vec<JsonValue> = if parsed.select_star {
-                        cols.iter()
-                            .map(|c| row.get(c).cloned().unwrap_or(JsonValue::Null))
-                            .collect()
-                    } else {
-                        parsed
-                            .select_items
-                            .iter()
-                            .map(|item| row.get(&item.expr).cloned().unwrap_or(JsonValue::Null))
-                            .collect()
-                    };
-                    rows_vec.push(vals);
-                }
-                (cols, rows_vec)
+                    },
+                ),
+                _ => None,
             };
+            let mut items: Vec<&SqlSelectItem> = parsed.select_items.iter().collect();
+            items.extend(&extra_order_item);
 
-        if let Some((ref order_col, desc)) = parsed.order_by {
-            let mut key_vals = group_order_vals;
-            if key_vals.is_none() {
-                let order_idx = columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(order_col))
-                    .or_else(|| {
-                        if parsed.select_star {
-                            return None;
+            // Each column once. COUNT(column) only asks whether a value is NULL, so its text is not
+            // kept, and the `*` of COUNT(*) is not a column.
+            let mut kept: Vec<&str> = Vec::new();
+            let mut counted: Vec<&str> = Vec::new();
+            let is_count = |item: &SqlSelectItem| item.agg == Some(SqlAgg::Count);
+            let needed = items.iter().filter(|item| !is_count(item)).map(|item| &item.expr);
+            for col in parsed.group_by.iter().chain(needed) {
+                if !kept.contains(&col.as_str()) {
+                    kept.push(col);
+                }
+            }
+            for item in items.iter().filter(|item| is_count(item) && item.expr != "*") {
+                if !kept.contains(&item.expr.as_str()) && !counted.contains(&item.expr.as_str()) {
+                    counted.push(&item.expr);
+                }
+            }
+            let position = |col: &str| {
+                kept.iter().chain(&counted).position(|c| *c == col).unwrap_or(usize::MAX)
+            };
+            let mut filtered: Vec<Vec<JsonValue>> = Vec::new();
+            for row in &rows {
+                if matches(row)? {
+                    let mut cells = self.sql_cells(row, &kept, &mut budget)?;
+                    for cell in self.sql_cells(row, &counted, &mut { usize::MAX })? {
+                        cells.push(match cell {
+                            JsonValue::Null => cell,
+                            _ => JsonValue::Bool(true),
+                        });
+                    }
+                    filtered.push(cells);
+                }
+            }
+
+            let mut groups: PoolMap<String, Vec<usize>> = PoolMap::default();
+            if parsed.group_by.is_empty() {
+                groups.insert(String::new(), (0..filtered.len()).collect());
+            } else {
+                for (ri, cells) in filtered.iter().enumerate() {
+                    let mut key = String::new();
+                    for (gi, col) in parsed.group_by.iter().enumerate() {
+                        if gi > 0 {
+                            key.push('\0');
                         }
-                        parsed.select_items.iter().position(|it| {
-                            it.raw_label.eq_ignore_ascii_case(order_col)
-                                || (it.agg.is_none() && it.expr.eq_ignore_ascii_case(order_col))
-                        })
-                    });
-                if let Some(idx) = order_idx {
-                    key_vals = Some(out_rows.iter().map(|r| r[idx].clone()).collect());
-                } else if !is_grouped {
-                    if parse_order_agg(order_col).is_some() {
+                        key.push_str(&cells[position(col)].to_canonical_string());
+                    }
+                    groups.get_or_insert_default(key).push(ri);
+                }
+            }
+            for gk in groups.sorted_str_keys() {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in &items {
+                    let val = eval_select_agg(&filtered, &groups[gk], item, position(&item.expr));
+                    charge_sql_text(&mut budget, &val)?;
+                    vals.push(val);
+                }
+                let key = if extra_order_item.is_some() {
+                    vals.pop()
+                } else {
+                    order_idx.map(|i| vals[i].clone())
+                };
+                order.push((key.unwrap_or(JsonValue::Null), grouped_rows.len()));
+                grouped_rows.push(vals);
+            }
+        } else {
+            let key_col = match &parsed.order_by {
+                None => None,
+                Some((order_col, _)) => match order_idx {
+                    Some(i) => Some(sources[i]),
+                    None if parse_order_agg(order_col).is_some() => {
                         return Err(qparse(
                             "aggregate ORDER BY requires GROUP BY or aggregate SELECT",
                         ));
                     }
-                    if !filtered.is_empty() {
-                        key_vals = Some(
-                            filtered
-                                .iter()
-                                .map(|r| r.get(order_col).cloned().unwrap_or(JsonValue::Null))
-                                .collect(),
-                        );
-                    }
+                    None => Some(order_col.as_str()),
+                },
+            };
+            for (i, row) in rows.iter().enumerate() {
+                if key_col.is_none() && parsed.limit.is_some_and(|lim| order.len() >= lim) {
+                    break;
                 }
-            }
-            if let Some(order_vals) = key_vals {
-                let mut paired: Vec<(usize, JsonValue, Vec<JsonValue>)> = order_vals
-                    .into_iter()
-                    .zip(out_rows)
-                    .enumerate()
-                    .map(|(i, (k, v))| (i, k, v))
-                    .collect();
-                heapsort_by(&mut paired, |a, b| {
-                    let ord = cmp_json_values(&a.1, &b.1);
-                    let ord = if desc { ord.reverse() } else { ord };
-                    ord.then_with(|| a.0.cmp(&b.0))
-                });
-                out_rows = paired.into_iter().map(|(_, _, v)| v).collect();
+                if matches(row)? {
+                    let key = self.sql_cells(row, key_col.as_slice(), &mut budget)?.pop();
+                    order.push((key.unwrap_or(JsonValue::Null), i));
+                }
             }
         }
 
-        if let Some(lim) = parsed.limit {
-            out_rows.truncate(lim);
+        if let Some((_, desc)) = parsed.order_by {
+            heapsort_by(&mut order, |a, b| {
+                let ord = cmp_json_values(&a.0, &b.0);
+                let ord = if desc { ord.reverse() } else { ord };
+                ord.then_with(|| a.1.cmp(&b.1))
+            });
         }
+        if let Some(lim) = parsed.limit {
+            order.truncate(lim);
+        }
+        // Load the selected columns last, only for the rows that are returned.
+        let mut out_rows = Vec::with_capacity(order.len());
+        for (_, i) in order {
+            out_rows.push(if is_grouped {
+                std::mem::take(&mut grouped_rows[i])
+            } else {
+                self.sql_cells(&rows[i], &sources, &mut budget)?
+            });
+        }
+        drop(sources);
 
         Ok(EdgeQueryResult {
             columns,
@@ -4822,84 +4825,113 @@ impl TrajectEdgeDb {
         })
     }
 
+    /// Values of `cols` in one table row. An unknown column is NULL. Text and attribute values are
+    /// charged to `budget`, stored text before it is loaded.
     #[inline(never)]
-    fn materialize_table(&self, table: &str) -> Result<Vec<BTreeMap<String, JsonValue>>> {
-        match table.to_ascii_lowercase().as_str() {
-            "spans" => {
-                let mut out = Vec::with_capacity(self.spans.len());
-                for s in &self.spans {
-                    let mut m = BTreeMap::new();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("span_id", &s.span_id),
-                            ("trace_id", self.strings.resolve(s.trace_id_str)),
-                            ("name", self.strings.resolve(s.name_id)),
-                            ("kind", self.strings.resolve(s.kind_id)),
-                            ("status", self.strings.resolve(s.status_id)),
-                        ],
-                    );
-                    j_str_or_null(&mut m, "parent_span_id", s.parent_span_id.as_deref());
-                    j_str_or_null(&mut m, "model", s.model_id.map(|id| self.strings.resolve(id)));
-                    j_str_or_null(
-                        &mut m,
-                        "tool_name",
-                        s.tool_name_id.map(|id| self.strings.resolve(id)),
-                    );
-                    let err_s = s.error_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "error_message", err_s.as_deref());
-                    j_ints(
-                        &mut m,
-                        &[
-                            ("timestamp_ms", s.timestamp_ms as i64),
-                            ("input_tokens", s.input_tokens as i64),
-                            ("output_tokens", s.output_tokens as i64),
-                        ],
-                    );
-                    j_f64s(&mut m, &[("latency_ms", s.latency_ms), ("cost_usd", s.cost_usd)]);
-                    let ph_s = s.prompt_head_hash.map(|h| hex_encode(&h));
-                    j_str_or_null(&mut m, "prompt_head_hash", ph_s.as_deref());
-                    let out_s = s.output_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "output_text", out_s.as_deref());
-                    for (ak, av) in self.resolve_attrs(s.attrs_blob) {
-                        m.insert(concat2("attrs.", &ak), av);
+    fn sql_cells(&self, row: &SqlRow, cols: &[&str], budget: &mut usize) -> Result<Vec<JsonValue>> {
+        let string = |s: &str| JsonValue::String(s.to_string());
+        let interned = |id: u32| string(self.strings.resolve(id));
+        let int = |v: u64| JsonValue::Int(v as i64);
+        let mut attrs: Option<BTreeMap<String, JsonValue>> = None;
+        let mut cells = Vec::with_capacity(cols.len());
+        for &col in cols {
+            // A stored text, or an attribute of the blob.
+            let mut text = None;
+            let mut attr = None;
+            let cell = match row {
+                SqlRow::Span(s) => match col {
+                    "span_id" => string(&s.span_id),
+                    "trace_id" => interned(s.trace_id_str),
+                    "name" => interned(s.name_id),
+                    "kind" => interned(s.kind_id),
+                    "status" => interned(s.status_id),
+                    "parent_span_id" => {
+                        s.parent_span_id.as_deref().map_or(JsonValue::Null, string)
                     }
-                    out.push(m);
+                    "model" => s.model_id.map_or(JsonValue::Null, interned),
+                    "tool_name" => s.tool_name_id.map_or(JsonValue::Null, interned),
+                    "timestamp_ms" => int(s.timestamp_ms),
+                    "input_tokens" => int(s.input_tokens),
+                    "output_tokens" => int(s.output_tokens),
+                    "latency_ms" => JsonValue::Float(s.latency_ms),
+                    "cost_usd" => JsonValue::Float(s.cost_usd),
+                    "prompt_head_hash" => s
+                        .prompt_head_hash
+                        .map_or(JsonValue::Null, |h| JsonValue::String(hex_encode(&h))),
+                    _ => {
+                        match col {
+                            "error_message" => text = s.error_blob,
+                            "output_text" => text = s.output_blob,
+                            _ => attr = col.strip_prefix("attrs.").map(|k| (k, s.attrs_blob)),
+                        }
+                        JsonValue::Null
+                    }
+                },
+                SqlRow::Memory(m) => match col {
+                    "id" => string(&m.id),
+                    "user_id" => interned(m.user_id_str),
+                    "content" => {
+                        text = Some(m.content_blob);
+                        // The value of an unreadable blob.
+                        string("")
+                    }
+                    "valid_from_ms" => int(m.valid_from_ms),
+                    "ingested_at_ms" => int(m.ingested_at_ms),
+                    "valid_until_ms" => m.valid_until_ms.map_or(JsonValue::Null, int),
+                    "importance" => JsonValue::Float(m.importance as f64),
+                    "active" => JsonValue::Bool(m.valid_until_ms.is_none()),
+                    _ => JsonValue::Null,
+                },
+                SqlRow::Vector(v) => {
+                    let stored = self.vector_pool.get(&v.vec_hash);
+                    match col {
+                        "id" => string(&v.id),
+                        "namespace" => interned(v.namespace_id),
+                        "dim" => int(stored.map_or(0, |sv| sv.dim as u64)),
+                        "norm" => JsonValue::Float(stored.map_or(0.0, |sv| sv.norm as f64)),
+                        _ => {
+                            if col == "text" {
+                                text = v.text_blob;
+                            } else {
+                                attr = Some((col, v.metadata_blob));
+                            }
+                            JsonValue::Null
+                        }
+                    }
                 }
-                Ok(out)
-            }
+                SqlRow::Values(m) => m.get(col).cloned().unwrap_or(JsonValue::Null),
+            };
+            let cell = if let Some(hash) = text {
+                if self.blob_raw_len(hash) > *budget {
+                    return Err(sql_text_too_large());
+                }
+                self.chunks.get_string(&hash).map_or(cell, JsonValue::String)
+            } else if let Some((key, blob)) = attr {
+                attrs
+                    .get_or_insert_with(|| self.resolve_attrs(blob))
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(JsonValue::Null)
+            } else {
+                cell
+            };
+            charge_sql_text(budget, &cell)?;
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+
+    /// Rows of a table in table order. Their columns are loaded by [`Self::sql_cells`].
+    #[inline(never)]
+    fn materialize_table(&self, table: &str) -> Result<Vec<SqlRow<'_>>> {
+        match table.to_ascii_lowercase().as_str() {
+            "spans" => Ok(self.spans.iter().map(SqlRow::Span).collect()),
             "memories" => {
                 let mkeys = self.memories.sorted_str_keys();
                 let mut out = Vec::with_capacity(mkeys.len());
                 for mk in mkeys {
                     let mem = &self.memories[mk];
-                    let mut m = BTreeMap::new();
-                    let content = self.chunks.get_string(&mem.content_blob).unwrap_or_default();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("id", &mem.id),
-                            ("user_id", self.strings.resolve(mem.user_id_str)),
-                            ("content", &content),
-                        ],
-                    );
-                    j_ints(
-                        &mut m,
-                        &[
-                            ("valid_from_ms", mem.valid_from_ms as i64),
-                            ("ingested_at_ms", mem.ingested_at_ms as i64),
-                        ],
-                    );
-                    j_set(
-                        &mut m,
-                        "valid_until_ms",
-                        mem.valid_until_ms
-                            .map(|v| JsonValue::Int(v as i64))
-                            .unwrap_or(JsonValue::Null),
-                    );
-                    j_f64(&mut m, "importance", mem.importance as f64);
-                    j_bool(&mut m, "active", mem.valid_until_ms.is_none());
-                    out.push(m);
+                    out.push(SqlRow::Memory(mem));
                 }
                 Ok(out)
             }
@@ -4907,27 +4939,7 @@ impl TrajectEdgeDb {
                 let vkeys = self.vectors.sorted_str_keys();
                 let mut out = Vec::with_capacity(vkeys.len());
                 for vk in vkeys {
-                    let vdoc = &self.vectors[vk];
-                    let mut m = BTreeMap::new();
-                    j_strs(
-                        &mut m,
-                        &[
-                            ("id", &vdoc.id),
-                            ("namespace", self.strings.resolve(vdoc.namespace_id)),
-                        ],
-                    );
-                    let (dim, norm) = self
-                        .vector_pool
-                        .get(&vdoc.vec_hash)
-                        .map_or((0, 0.0), |sv| (sv.dim, sv.norm as f64));
-                    j_int(&mut m, "dim", dim as i64);
-                    j_f64(&mut m, "norm", norm);
-                    let txt = vdoc.text_blob.and_then(|h| self.chunks.get_string(&h).ok());
-                    j_str_or_null(&mut m, "text", txt.as_deref());
-                    for (mk, mv) in self.resolve_attrs(vdoc.metadata_blob) {
-                        m.entry(mk).or_insert(mv);
-                    }
-                    out.push(m);
+                    out.push(SqlRow::Vector(&self.vectors[vk]));
                 }
                 Ok(out)
             }
@@ -4957,7 +4969,7 @@ impl TrajectEdgeDb {
                             ("max_val", sf.max_val as f64),
                         ],
                     );
-                    out.push(m);
+                    out.push(SqlRow::Values(m));
                 }
                 Ok(out)
             }
@@ -4983,7 +4995,7 @@ impl TrajectEdgeDb {
                         ("kv_cache_reuse_ratio", kv.kv_cache_reuse_ratio),
                     ],
                 );
-                Ok(vec![m])
+                Ok(vec![SqlRow::Values(m)])
             }
             "agent_loops" => {
                 let loops = self.detect_agent_loops(3);
@@ -5004,7 +5016,7 @@ impl TrajectEdgeDb {
                             ("start_index", lp.start_index as i64),
                         ],
                     );
-                    out.push(m);
+                    out.push(SqlRow::Values(m));
                 }
                 Ok(out)
             }
@@ -5027,7 +5039,7 @@ impl TrajectEdgeDb {
                     ],
                 );
                 j_f64(&mut m, "dedup_ratio", d.dedup_ratio);
-                Ok(vec![m])
+                Ok(vec![SqlRow::Values(m)])
             }
             _ => Err(DbError::QueryExec("unknown edge table".into())),
         }
@@ -11932,15 +11944,6 @@ pub(crate) fn j_set(m: &mut BTreeMap<String, JsonValue>, k: &str, v: JsonValue) 
 }
 
 #[inline(never)]
-fn j_str_or_null(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<&str>) {
-    j_set(
-        m,
-        k,
-        v.map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
-    );
-}
-
-#[inline(never)]
 fn j_opt_f64(v: &JsonValue, k: &str) -> f64 {
     v.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0)
 }
@@ -12910,6 +12913,48 @@ struct SqlPred {
     val: JsonValue,
 }
 
+/// Limit for the text and attribute values that one query keeps.
+const MAX_SQL_TEXT_BYTES: usize = 128 * 1024 * 1024;
+
+enum SqlRow<'a> {
+    Span(&'a InternalSpan),
+    Memory(&'a InternalMemory),
+    Vector(&'a InternalVectorDoc),
+    /// Tables without stored text: all columns.
+    Values(BTreeMap<String, JsonValue>),
+}
+
+#[inline(never)]
+fn sql_text_too_large() -> DbError {
+    too_large("edge SQL query keeps more than 128 MiB of text; add LIMIT or select fewer columns")
+}
+
+#[inline(never)]
+fn charge_sql_text(budget: &mut usize, cell: &JsonValue) -> Result<()> {
+    // Nested values cost far more in memory than as text: a slot for each element, and a tree node
+    // for each object.
+    let len = match cell {
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(items) => {
+            for item in items {
+                charge_sql_text(budget, item)?;
+            }
+            items.len() * 24
+        }
+        JsonValue::Object(fields) => {
+            let mut keys = 320;
+            for (key, value) in fields {
+                charge_sql_text(budget, value)?;
+                keys += key.len() + 48;
+            }
+            keys
+        }
+        _ => return Ok(()),
+    };
+    *budget = budget.checked_sub(len).ok_or_else(sql_text_too_large)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct ParsedSql {
     select_star: bool,
@@ -13233,8 +13278,8 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
                         p += 1;
                         if n.contains('.') {
                             JsonValue::Float(
-                                n.parse::<f64>()
-                                    .map_err(|_| qparse("invalid float literal"))?,
+                                crate::codec::float::parse_f64(n)
+                                    .ok_or_else(|| qparse("invalid float literal"))?,
                             )
                         } else {
                             JsonValue::Int(
@@ -13324,8 +13369,7 @@ fn parse_edge_sql(sql: &str) -> Result<ParsedSql> {
     })
 }
 
-fn eval_sql_pred(row: &BTreeMap<String, JsonValue>, pred: &SqlPred) -> bool {
-    let val = row.get(&pred.col).unwrap_or(&JsonValue::Null);
+fn eval_sql_pred(val: &JsonValue, pred: &SqlPred) -> bool {
     let cmp = || {
         if matches!(val, JsonValue::Bool(_))
             && let Some((a, b)) = crate::codec::json::bool_as_number(val, &pred.val)
@@ -13397,14 +13441,15 @@ fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> std::cmp::Ordering {
 }
 
 fn eval_select_agg(
-    filtered: &[BTreeMap<String, JsonValue>],
+    filtered: &[Vec<JsonValue>],
     idxs: &[usize],
     item: &SqlSelectItem,
+    col: usize,
 ) -> JsonValue {
     match item.agg {
         None => idxs
             .first()
-            .and_then(|&i| filtered[i].get(&item.expr))
+            .and_then(|&i| filtered[i].get(col))
             .cloned()
             .unwrap_or(JsonValue::Null),
         Some(SqlAgg::Count) => {
@@ -13413,7 +13458,7 @@ fn eval_select_agg(
             } else {
                 let c = idxs
                     .iter()
-                    .filter(|&&i| !matches!(filtered[i].get(&item.expr), None | Some(JsonValue::Null)))
+                    .filter(|&&i| !matches!(filtered[i].get(col), None | Some(JsonValue::Null)))
                     .count();
                 JsonValue::Int(c as i64)
             }
@@ -13422,7 +13467,7 @@ fn eval_select_agg(
             let mut sum = 0.0f64;
             let mut has_val = false;
             for &i in idxs {
-                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                if let Some(v) = filtered[i].get(col).and_then(JsonValue::as_f64) {
                     sum += v;
                     has_val = true;
                 }
@@ -13437,7 +13482,7 @@ fn eval_select_agg(
             let mut sum = 0.0f64;
             let mut cnt = 0u64;
             for &i in idxs {
-                if let Some(v) = filtered[i].get(&item.expr).and_then(JsonValue::as_f64) {
+                if let Some(v) = filtered[i].get(col).and_then(JsonValue::as_f64) {
                     sum += v;
                     cnt += 1;
                 }
@@ -13450,14 +13495,14 @@ fn eval_select_agg(
         }
         Some(SqlAgg::Min) => idxs
             .iter()
-            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter_map(|&i| filtered[i].get(col))
             .filter(|v| !matches!(v, JsonValue::Null))
             .min_by(|a, b| cmp_json_values(a, b))
             .cloned()
             .unwrap_or(JsonValue::Null),
         Some(SqlAgg::Max) => idxs
             .iter()
-            .filter_map(|&i| filtered[i].get(&item.expr))
+            .filter_map(|&i| filtered[i].get(col))
             .filter(|v| !matches!(v, JsonValue::Null))
             .max_by(|a, b| cmp_json_values(a, b))
             .cloned()
