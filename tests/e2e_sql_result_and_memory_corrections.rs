@@ -980,3 +980,22 @@ fn hybrid_search_shows_the_ingested_ids() {
     assert!(hits.iter().any(|r| r[0] == text("order-7781") && r[1] == text("step-1")), "{hits:?}");
     assert!(hits.iter().any(|r| r[0].as_str().unwrap().len() == 32), "{hits:?}");
 }
+
+#[test]
+fn insert_into_scores_refuses_an_unknown_source() {
+    let (_dir, db) = open("score_source");
+    let insert = |source: &str| {
+        format!(
+            "INSERT INTO scores (trace_id, name, value, source) VALUES ('4bf92f3577b34da6a3ce929d0e0e4736', 'q', 0.9, '{source}')"
+        )
+    };
+    let e = err(&db, &insert("LLM_JUGDE"));
+    assert!(e.contains("LLM_JUGDE"), "{e}");
+    assert_eq!(cell(&db, "SELECT count() FROM scores"), JsonValue::Int(0));
+    run(&db, &insert("LLM_JUDGE"));
+    run(
+        &db,
+        "INSERT INTO scores (trace_id, name, value) VALUES ('4bf92f3577b34da6a3ce929d0e0e4736', 'no_source', 0.9)",
+    );
+    assert_eq!(cell(&db, "SELECT source FROM scores WHERE name = 'q'"), text("LLM_JUDGE"));
+}

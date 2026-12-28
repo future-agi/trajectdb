@@ -12814,7 +12814,7 @@ fn eval_builtin_scores_insert_rows(
         }
         let jv = JsonValue::Object(obj);
         // Validate every row up front so a bad row N never leaves rows 1..N-1 persisted.
-        let _ = crate::model::eval::EvalScore::from_json(&jv)?;
+        let _ = crate::model::eval::EvalScore::from_json_strict(&jv)?;
         raw_rows.push(jv);
     }
     Ok(raw_rows)
@@ -13022,7 +13022,7 @@ pub(crate) fn materialize_builtin_insert_for_replication(
     let mut scores = Vec::with_capacity(raw_rows.len());
     let mut deleted_flags = Vec::with_capacity(raw_rows.len());
     for v in &raw_rows {
-        scores.push(crate::model::eval::EvalScore::from_json(v)?);
+        scores.push(crate::model::eval::EvalScore::from_json_strict(v)?);
         deleted_flags.push(crate::model::eval::is_deleted_score_json(v));
     }
     db.validate_score_json_write_scope(&raw_rows, &mut scores, active_role)?;
@@ -15968,7 +15968,9 @@ fn execute_statement_inner_body(
                             &default_score_id,
                         )?
                     } else {
-                        crate::model::eval::EvalScore::from_json(&row_json)?
+                        // Refuses an unknown `source` label, as every other write path does. A
+                        // replicated log entry keeps the loose parsing.
+                        crate::model::eval::EvalScore::from_json_strict(&row_json)?
                     };
                     raw_rows.push(row_json);
                     scores.push(score);

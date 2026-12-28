@@ -3277,7 +3277,7 @@ fn sql_insert_with_dict_get_routes_to_owner_shard_and_keeps_shard_parity() {
     assert_eq!(st, 200);
     assert_eq!(query_rows(&b), vec![vec!["beta".to_string()]]);
 
-    // 10. As today: unknown score source 'my_tool' becomes HEURISTIC.
+    // 10. An unknown score source is refused before a row reaches any shard.
     let t_src = &s1_traces[8];
     let (st, b) = sql(
         &coord,
@@ -3285,18 +3285,11 @@ fn sql_insert_with_dict_get_routes_to_owner_shard_and_keeps_shard_parity() {
             "INSERT INTO scores (trace_id, name, value, source, comment) VALUES ('{t_src}', 'q_src', 0.8, 'my_tool', dictGet('labels', 'value', 'a'))"
         ),
     );
-    assert_eq!(st, 200, "INSERT scores source 'my_tool': {b}");
-    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_src}'")), 0);
-    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_src}'")), 1);
-    let (st, b) = sql(
-        &coord,
-        &format!("SELECT source, comment FROM scores WHERE trace_id = '{t_src}' AND name = 'q_src'"),
-    );
-    assert_eq!(st, 200, "read source 'my_tool': {b}");
-    assert_eq!(
-        query_rows(&b),
-        vec![vec!["HEURISTIC".to_string(), "good".to_string()]]
-    );
+    assert_eq!(st, 400, "INSERT scores source 'my_tool': {b}");
+    assert!(b.contains("MY_TOOL"), "the refusal names the label: {b}");
+    for addr in [&a0, &a1] {
+        assert_eq!(count_sql(addr, &format!("SELECT count() FROM scores WHERE trace_id = '{t_src}'")), 0);
+    }
 
     // 11. As today: same span twice replaces -> 1 row on owner.
     let t_dup_span = &s1_traces[9];

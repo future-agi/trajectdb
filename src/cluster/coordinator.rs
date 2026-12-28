@@ -30316,7 +30316,9 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         let mut by_shard_sql: SqlInsertShardBatches =
             BTreeMap::new();
         for (row_idx, v) in rows_json.iter().enumerate() {
-            let mut sc = match EvalScore::from_json(v) {
+            // Strict like the shards, so a bad `source` fails the statement before any of its
+            // rows is written.
+            let mut sc = match EvalScore::from_json_strict(v) {
                 Ok(sc) => sc,
                 Err(e) => {
                     return HttpResponse::bytes(
