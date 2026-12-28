@@ -541,3 +541,61 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
         assert_eq!(res.rows[799][1], JsonValue::String(expected_last));
     }
 }
+
+#[test]
+fn aggregate_payload_budget_tracks_live_groups_and_limit_winners() {
+    use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::DbError;
+
+    let dir = DirGuard(temp_dir("payloads"));
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let prompt = |id| format!("input-{id:03}-{}", "p".repeat(32 * 1024));
+    let response = |id| format!("output-{id:03}-{}", "r".repeat(32 * 1024));
+    db.ingest_spans((1..=128u64).map(|id| {
+        let mut sp = Span {
+            trace_id: TraceId(u128::from(id).to_be_bytes()),
+            span_id: SpanId(id.to_be_bytes()),
+            start_ns: 1_790_000_000_000_000_000 + id,
+            end_ns: 1_790_000_000_000_000_500 + id,
+            output_text: response(id),
+            ..Span::default()
+        };
+        sp.attributes.insert("input".into(), JsonValue::String(prompt(id)));
+        sp
+    }).collect()).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        let run = |sql: &str, cancelled: bool| {
+            let qc = QueryExecutionContext::new(None, 1024 * 1024, None);
+            qc.cancel.store(cancelled, Ordering::Relaxed);
+            let result = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qc);
+            if result.is_ok() {
+                assert_eq!(qc.exec_stats.vectorized_span_aggs(), 1);
+            }
+            (result, qc.used_bytes.load(Ordering::Relaxed))
+        };
+        for sql in [
+            "SELECT trace_id, any(input) AS p FROM spans GROUP BY trace_id HAVING length(any(input)) > 0",
+            "SELECT trace_id, anyLast(output) AS o FROM spans GROUP BY trace_id ORDER BY o LIMIT 1",
+            "SELECT trace_id, any(input) AS p FROM spans GROUP BY trace_id",
+        ] {
+            let (result, used) = run(sql, false);
+            assert!(matches!(result, Err(DbError::ResourceExhausted(_))), "{sql}, flushed={flushed}: {:?}", result.as_ref().map(|r| r.rows.len()));
+            assert_eq!(used, 0, "{sql}, flushed={flushed}");
+        }
+        let sql = "SELECT trace_id, any(input), anyLast(output), anyLast(input) FROM spans GROUP BY trace_id ORDER BY trace_id LIMIT 1";
+        let (result, used) = run(sql, false);
+        let rows = result.unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1], JsonValue::String(prompt(1)));
+        assert_eq!(rows[0][2], JsonValue::String(response(1)));
+        assert_eq!(rows[0][3], rows[0][1]);
+        assert_eq!(used, 0);
+        assert!(matches!(run(sql, true).0, Err(DbError::QueryCancelled(_))));
+    }
+}

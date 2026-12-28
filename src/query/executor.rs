@@ -132851,68 +132851,115 @@ fn try_vectorized_span_aggregation(
                 }
             }));
 
-    let hydrate_payload_locs =
-        |locs: &[PayloadSampleLoc]| -> Result<HashMap<PayloadSampleLoc, (String, String)>> {
-            let mut out: HashMap<PayloadSampleLoc, (String, String)> = HashMap::new();
-            let mut by_seg: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for &loc in locs {
-                match loc {
-                    PayloadSampleLoc::Seg { seg_idx, row_idx } => {
-                        by_seg.entry(seg_idx).or_default().push(row_idx);
-                    }
-                    PayloadSampleLoc::Mem(mi) => {
-                        if let Some(sp) = memtable.get(mi) {
-                            let mut sp_c = (**sp).clone();
-                            let _ = crate::engine::hydrate_span_with_handle(
-                                &mut sp_c,
-                                merkle_handle,
-                            )?;
-                            out.insert(loc, (sp_c.input_text(), sp_c.output_text));
-                        }
-                    }
-                }
+    let mut group_scratch = QueryScratch::new_scan(qctx);
+    if has_any_payload && !group_scratch.exempt && qctx.max_memory_bytes > 0 {
+        // Take ownership of the group reservations made during accumulation.
+        for key in groups.keys() {
+            group_scratch.absorb(per_group_acc_bytes.saturating_add(group_key_bytes(key)));
+        }
+    }
+    // One entry per physical row. A field is present only when an aggregate requests it.
+    type PayloadFields = [Option<String>; 2];
+    let mut payloads = BTreeMap::<PayloadSampleLoc, PayloadFields>::new();
+    let mut payload_scratch = QueryScratch::new_scan(qctx);
+    let request = |map: &mut BTreeMap<PayloadSampleLoc, PayloadFields>,
+                   scratch: &mut QueryScratch<'_>,
+                   loc, field: PayloadTextField| -> Result<()> {
+        let fields = match map.entry(loc) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                scratch.reserve(128)?;
+                entry.insert([None, None])
             }
-            for (seg_idx, mut rids) in by_seg {
-                qctx.check()?;
-                rids.sort_unstable();
-                rids.dedup();
-                if let Some(seg) = matching_segs.get(seg_idx as usize) {
-                    for (mut sp, &ridx) in seg
-                        .read_spans_at_rows(&rids)?
-                        .into_iter()
-                        .zip(rids.iter())
-                    {
-                        qctx.check()?;
-                        let _ =
-                            crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
-                        out.insert(
-                            PayloadSampleLoc::Seg {
-                                seg_idx,
-                                row_idx: ridx,
-                            },
-                            (sp.input_text(), sp.output_text),
-                        );
-                    }
-                }
-            }
-            Ok(out)
         };
-
-    // If HAVING or ORDER BY references a payload column, hydrate 1 span per group upfront.
-    let eager_payload_map: HashMap<PayloadSampleLoc, (String, String)> =
-        if payload_needed_before_limit {
-            let mut all_locs: Vec<PayloadSampleLoc> = Vec::new();
-            for accs in groups.values() {
-                for acc in accs {
-                    if let Acc::AnyPayload(Some(loc)) = acc {
-                        all_locs.push(*loc);
-                    }
+        fields[field as usize] = Some(String::new());
+        Ok(())
+    };
+    let hydrate_payload_locs = |map: &mut BTreeMap<PayloadSampleLoc, PayloadFields>,
+                                retained: &mut QueryScratch<'_>| -> Result<()> {
+        use crate::storage::stateless_ingest::span_memory_bytes as span_bytes;
+        let mut hydrate = |fields: &mut PayloadFields, mut sp: Span, mut decoded: QueryScratch<'_>| -> Result<()> {
+            decoded.check()?;
+            let added = crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+            decoded.reserve(added)?;
+            if let Some(input) = &mut fields[0] {
+                let estimate = sp.attributes.get("input").and_then(JsonValue::as_str)
+                    .map_or_else(|| sp.input_messages_bytes(), str::len);
+                retained.reserve(estimate)?;
+                *input = sp.input_text();
+                if input.len() > estimate {
+                    retained.reserve(input.len() - estimate)?;
+                } else {
+                    retained.release_partial(estimate - input.len());
                 }
             }
-            hydrate_payload_locs(&all_locs)?
-        } else {
-            HashMap::new()
+            if let Some(output) = &mut fields[1] {
+                decoded.release_partial(sp.output_text.len());
+                retained.reserve(sp.output_text.len())?;
+                *output = sp.output_text;
+            }
+            Ok(())
         };
+        // The visitor decodes a single span at a time. Bound the number of pending
+        // row ids as well, and use the physical id so skipped rows cannot shift samples.
+        let mut ids = QueryScratch::new_scan(qctx);
+        ids.reserve(map.len().saturating_mul(std::mem::size_of::<PayloadSampleLoc>()))?;
+        let locs = map.keys().copied().collect::<Vec<_>>();
+        let mut locations = locs.into_iter().peekable();
+        while let Some(loc) = locations.next() {
+            ids.check()?;
+            match loc {
+                PayloadSampleLoc::Mem(mi) => {
+                    if let Some(sp) = memtable.get(mi) {
+                        let mut decoded = QueryScratch::new_scan(qctx);
+                        decoded.reserve(span_bytes(sp))?;
+                        hydrate(map.get_mut(&loc).unwrap(), (**sp).clone(), decoded)?;
+                    }
+                }
+                PayloadSampleLoc::Seg { seg_idx, row_idx } => {
+                    let Some(seg) = matching_segs.get(seg_idx as usize) else { continue };
+                    let mut rows = [0usize; 64];
+                    rows[0] = row_idx as usize;
+                    let mut n = 1;
+                    while n < rows.len() {
+                        let Some(&PayloadSampleLoc::Seg { seg_idx: next, row_idx }) = locations.peek() else { break };
+                        if next != seg_idx { break; }
+                        rows[n] = row_idx as usize;
+                        n += 1;
+                        locations.next();
+                    }
+                    let mut status = Ok(());
+                    seg.visit_live_span_rows(&rows[..n], |idx, sp| {
+                        if status.is_err() || seg.is_row_deleted(idx) { return; }
+                        let key = PayloadSampleLoc::Seg { seg_idx, row_idx: idx as u32 };
+                        let mut decoded = QueryScratch::new_scan(qctx);
+                        status = decoded.reserve(span_bytes(&sp)).and_then(|()| {
+                            hydrate(map.get_mut(&key).unwrap(), sp, decoded)
+                        });
+                    })?;
+                    status?;
+                }
+            }
+        }
+        Ok(())
+    };
+    let copy_field = |map: &BTreeMap<PayloadSampleLoc, PayloadFields>,
+                      scratch: &mut QueryScratch<'_>, loc, field: PayloadTextField| -> Result<JsonValue> {
+        let text = map.get(&loc).and_then(|fields| fields[field as usize].as_deref()).unwrap_or_default();
+        scratch.reserve(text.len())?;
+        Ok(JsonValue::String(text.to_owned()))
+    };
+    if payload_needed_before_limit {
+        for accs in groups.values() {
+            payload_scratch.check()?;
+            for (acc, leaf) in accs.iter().zip(&leaves) {
+                if let (Acc::AnyPayload(Some(loc)), LeafAggSpec::AnyPayload { field, .. }) = (acc, leaf) {
+                    request(&mut payloads, &mut payload_scratch, *loc, *field)?;
+                }
+            }
+        }
+        hydrate_payload_locs(&mut payloads, &mut payload_scratch)?;
+    }
 
     let columns: Vec<String> = proj_rewrites.iter().map(|(c, _)| c.clone()).collect();
     // Zero-`BTreeMap` direct finalization & pre-finalization Top-K fast path:
@@ -133127,15 +133174,22 @@ fn try_vectorized_span_aggregation(
         }));
     }
 
-    qctx.reserve_memory(
-        groups
+    let map_bytes = groups
             .len()
-            .saturating_mul(256 + columns.len().saturating_mul(64)),
-    )?;
+            .saturating_mul(256 + columns.len().saturating_mul(64));
+    if has_any_payload {
+        group_scratch.reserve(map_bytes)?;
+    } else {
+        qctx.reserve_memory(map_bytes)?;
+    }
     type DeferredPayloadEntry = (usize, PayloadTextField, PayloadSampleLoc);
-    type AggGroupOut = (RowMap, RowMap, Vec<DeferredPayloadEntry>);
-    let mut out_maps: Vec<AggGroupOut> = Vec::with_capacity(groups.len());
+    type AggGroupOut<'a> = (RowMap, RowMap, Vec<DeferredPayloadEntry>, QueryScratch<'a>);
+    let mut out_maps: Vec<AggGroupOut<'_>> = Vec::with_capacity(groups.len());
     for (gkey, mut accs) in groups {
+        let mut row_bytes = QueryScratch::new_scan(qctx);
+        if has_any_payload {
+            row_bytes.check()?;
+        }
         let mut synth = BTreeMap::new();
         for (gi, gk) in gkey.iter().enumerate() {
             synth.insert(format!("__grp_{gi}"), typed_key_to_json(gk));
@@ -133222,14 +133276,7 @@ fn try_vectorized_span_aggregation(
                 (Acc::AnyPayload(opt_loc), LeafAggSpec::AnyPayload { field, .. }) => {
                     if let Some(loc) = *opt_loc {
                         if payload_needed_before_limit {
-                            let s = eager_payload_map
-                                .get(&loc)
-                                .map(|(inp, outp)| match field {
-                                    PayloadTextField::Input => inp.clone(),
-                                    PayloadTextField::Output => outp.clone(),
-                                })
-                                .unwrap_or_default();
-                            JsonValue::String(s)
+                            copy_field(&payloads, &mut row_bytes, loc, *field)?
                         } else {
                             deferred_locs.push((ai, *field, loc));
                             JsonValue::Null
@@ -133246,16 +133293,26 @@ fn try_vectorized_span_aggregation(
         if let Some(ref hav) = having_rewrite
             && !eval_bool(hav, &synth, ctx)
         {
+            agg_finish_eval_error(ctx)?;
             continue;
         }
 
         let mut rm = BTreeMap::new();
         for (cname, rw_expr) in &proj_rewrites {
-            let val = eval_expr(rw_expr, &synth, ctx);
+            let val = if has_any_payload {
+                let value = eval_expr_temp(rw_expr, &synth, ctx);
+                agg_finish_eval_error(ctx)?;
+                row_bytes.reserve(json_value_heap_bytes(&value))?;
+                value
+            } else {
+                eval_expr(rw_expr, &synth, ctx)
+            };
             rm.insert(cname.clone(), val);
         }
-        out_maps.push((rm, synth, deferred_locs));
+        out_maps.push((rm, synth, deferred_locs, row_bytes));
     }
+    payloads.clear();
+    payload_scratch.release_partial(payload_scratch.charged_bytes());
 
     // Fast O(G) pre-computed Top-K selection (`select_nth_unstable_by`) + optional spill-to-disk
     // `ExternalMergeSorter` for huge grouped `ORDER BY` results!
@@ -133275,7 +133332,7 @@ fn try_vectorized_span_aggregation(
             .collect();
         let mut sorter = ExternalMergeSorter::new(spill_base, specs, spill_thresh)
             .with_key_ring(qctx.spill_key_ring.clone());
-        for (pa, sa, _) in out_maps {
+        for (pa, sa, _, _) in out_maps {
             let skeys: Vec<JsonValue> = order_rewrites
                 .iter()
                 .map(|(ok_rw, _, _)| match ok_rw {
@@ -133303,24 +133360,34 @@ fn try_vectorized_span_aggregation(
         }));
     }
 
-    let mut winners: Vec<AggGroupOut> = if !order_rewrites.is_empty() {
+    let mut winners: Vec<AggGroupOut<'_>> = if !order_rewrites.is_empty() {
         // Pre-compute sort keys ONCE per group (eliminates repeated BTreeMap lookups & String clones!)
-        let mut keyed: Vec<(Vec<JsonValue>, AggGroupOut)> = out_maps
-            .into_iter()
-            .map(|entry| {
-                let skeys: Vec<JsonValue> = order_rewrites
-                    .iter()
-                    .map(|(ok_rw, _, _)| match ok_rw {
-                        OrderKeyRewrite::ProjectedCol(cname) => {
-                            entry.0.get(cname).cloned().unwrap_or(JsonValue::Null)
+        let mut key_bytes = QueryScratch::new_scan(qctx);
+        let mut keyed = Vec::with_capacity(out_maps.len());
+        for entry in out_maps {
+            let mut skeys = Vec::with_capacity(order_rewrites.len());
+            for (ok_rw, _, _) in &order_rewrites {
+                let key = match ok_rw {
+                    OrderKeyRewrite::ProjectedCol(cname) => {
+                        let value = entry.0.get(cname).unwrap_or(&JsonValue::Null);
+                        if has_any_payload {
+                            key_bytes.reserve(json_value_mem_bytes(value))?;
                         }
-                        OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.1, ctx),
-                    })
-                    .collect();
-                (skeys, entry)
-            })
-            .collect();
-        let cmp_keys = |a: &(Vec<JsonValue>, AggGroupOut), b: &(Vec<JsonValue>, AggGroupOut)| {
+                        value.clone()
+                    }
+                    OrderKeyRewrite::SynthExpr(rw_expr) if has_any_payload => {
+                        let value = eval_expr_temp(rw_expr, &entry.1, ctx);
+                        agg_finish_eval_error(ctx)?;
+                        key_bytes.reserve(json_value_mem_bytes(&value))?;
+                        value
+                    }
+                    OrderKeyRewrite::SynthExpr(rw_expr) => eval_expr(rw_expr, &entry.1, ctx),
+                };
+                skeys.push(key);
+            }
+            keyed.push((skeys, entry));
+        }
+        let cmp_keys = |a: &(Vec<JsonValue>, AggGroupOut<'_>), b: &(Vec<JsonValue>, AggGroupOut<'_>)| {
             for ((va, vb), (_, desc, nf)) in a.0.iter().zip(b.0.iter()).zip(order_rewrites.iter()) {
                 let ord = compare_json_ordered(va, vb, *desc, *nf);
                 if ord != Ordering::Equal {
@@ -133369,47 +133436,46 @@ fn try_vectorized_span_aggregation(
     };
 
     if has_any_payload && !payload_needed_before_limit {
-        let mut win_locs: Vec<PayloadSampleLoc> = Vec::new();
-        for (_, _, defs) in &winners {
-            for &(_, _, loc) in defs {
-                win_locs.push(loc);
+        for (_, _, defs, _) in &winners {
+            for &(_, field, loc) in defs {
+                request(&mut payloads, &mut payload_scratch, loc, field)?;
             }
         }
-        if !win_locs.is_empty() {
-            let hydrated = hydrate_payload_locs(&win_locs)?;
-            for (rm, synth, defs) in &mut winners {
-                if defs.is_empty() {
-                    continue;
-                }
-                for &(ai, field, loc) in defs.iter() {
-                    let s = hydrated
-                        .get(&loc)
-                        .map(|(inp, outp)| match field {
-                            PayloadTextField::Input => inp.clone(),
-                            PayloadTextField::Output => outp.clone(),
-                        })
-                        .unwrap_or_default();
-                    synth.insert(format!("__agg_{ai}"), JsonValue::String(s));
-                }
-                for (cname, rw_expr) in &proj_rewrites {
-                    if payload_proj_names.contains(&cname.to_ascii_lowercase()) {
-                        let val = eval_expr(rw_expr, synth, ctx);
-                        rm.insert(cname.clone(), val);
-                    }
+        hydrate_payload_locs(&mut payloads, &mut payload_scratch)?;
+        for (rm, synth, defs, row_bytes) in &mut winners {
+            if defs.is_empty() {
+                continue;
+            }
+            for &(ai, field, loc) in defs.iter() {
+                let value = copy_field(&payloads, row_bytes, loc, field)?;
+                synth.insert(format!("__agg_{ai}"), value);
+            }
+            for (cname, rw_expr) in &proj_rewrites {
+                if payload_proj_names.contains(&cname.to_ascii_lowercase()) {
+                    let val = eval_expr_temp(rw_expr, synth, ctx);
+                    agg_finish_eval_error(ctx)?;
+                    row_bytes.reserve(json_value_heap_bytes(&val))?;
+                    rm.insert(cname.clone(), val);
                 }
             }
         }
     }
+    drop(payloads);
+    drop(payload_scratch);
 
-    let rows: Vec<Vec<JsonValue>> = winners
-        .into_iter()
-        .map(|(rm, _, _)| {
-            columns
-                .iter()
-                .map(|c| rm.get(c).cloned().unwrap_or(JsonValue::Null))
-                .collect()
-        })
-        .collect();
+    let mut result_bytes = QueryScratch::new_scan(qctx);
+    let mut rows = Vec::with_capacity(winners.len());
+    for (rm, _, _, _row_bytes) in winners {
+        let mut row = Vec::with_capacity(columns.len());
+        for c in &columns {
+            let value = rm.get(c).unwrap_or(&JsonValue::Null);
+            if has_any_payload {
+                result_bytes.reserve(json_value_mem_bytes(value))?;
+            }
+            row.push(value.clone());
+        }
+        rows.push(row);
+    }
 
     Ok(Some(QueryResult {
         columns,
