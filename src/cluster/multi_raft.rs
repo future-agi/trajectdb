@@ -139371,6 +139371,253 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Span for the list-write failure tests below.
+    fn list_write_span(trace: u8, name: &str) -> Span {
+        Span {
+            trace_id: TraceId([trace; 16]),
+            span_id: SpanId([trace; 8]),
+            name: name.into(),
+            start_ns: 1_700_000_000_000_000_000 + u64::from(trace),
+            ..Span::default()
+        }
+    }
+
+    /// Install a snapshot of `spans` at `index`, single-shot or streamed as one chunk.
+    fn install_span_snapshot(
+        group: &ShardRaftGroup,
+        streamed: bool,
+        index: u64,
+        term: u64,
+        spans: Vec<Span>,
+    ) -> Result<InstallSnapshotResp> {
+        let data = if streamed {
+            SnapshotStreamChunk {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                chunk_seq: 0,
+                total_chunks: 1,
+                applied_index: index,
+                fencing_term: term,
+                fencing_leader_id: 1,
+                spans,
+                scores: Vec::new(),
+                custom_tables_json: None,
+                custom_tables_chunk_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                active_features: BTreeMap::new(),
+                catalog_part: None,
+                lww_tombstones: Vec::new(),
+                geo_residency_policies: None,
+                shredded_keys: None,
+                refused_rollup_views: None,
+            }
+            .to_bytes()
+        } else {
+            ShardSnapshotPayload {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                applied_index: index,
+                fencing_term: term,
+                fencing_leader_id: 1,
+                spans,
+                scores: Vec::new(),
+                custom_tables_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: None,
+                dictionaries_json: None,
+                lww_tombstones: Vec::new(),
+                geo_residency_policies: None,
+            }
+            .to_bytes()
+        };
+        let req = InstallSnapshotReq {
+            term,
+            leader_id: 1,
+            last_included_index: index,
+            last_included_term: term,
+            data,
+        };
+        if streamed {
+            group.handle_install_snapshot_chunk(&req, 0, 1, true)
+        } else {
+            group.handle_install_snapshot(&req)
+        }
+    }
+
+    fn open_list_write_follower(dir: &Path) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19957".to_string())]),
+            dir.join("raft"),
+            db.clone(),
+        );
+        cfg.snapshot_threshold = 0;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        (db, group)
+    }
+
+    fn install_marker_exists(group: &ShardRaftGroup) -> bool {
+        group.persist_dir.join(INSTALL_PENDING_STATE_FILE).exists()
+    }
+
+    /// The Raft snapshot data is saved and then the write of a trace list fails. The install must
+    /// stay pending, with its marker on disk, and the same snapshot must complete it, with or
+    /// without a restart in between.
+    #[test]
+    fn snapshot_install_list_write_failure_after_raft_save_recovers_on_retry() {
+        for (streamed, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tag = format!("streamed={streamed} restart={restart}");
+            let dir = temp_dir(&format!("snap_list_write_{streamed}_{restart}"));
+            let old = list_write_span(0xA1, "old_span");
+            let new = list_write_span(0xB2, "new_span");
+
+            let (db, group) = open_list_write_follower(&dir);
+            let first = install_span_snapshot(&group, streamed, 5, 1, vec![old.clone()]).unwrap();
+            assert!(first.success, "[{tag}]");
+            assert!(group.owned_traces().contains(&old.trace_id), "[{tag}]");
+            assert!(!install_marker_exists(&group), "[{tag}]");
+
+            // `tombstone_traces.state` is written after the Raft snapshot data is saved. A folder
+            // at the name of its temporary file makes exactly that write fail.
+            let fault = group.persist_dir.join("tombstone_traces.tmp");
+            fs::create_dir(&fault).unwrap();
+            let both = vec![old.clone(), new.clone()];
+            install_span_snapshot(&group, streamed, 12, 2, both.clone())
+                .expect_err("an install must fail when a trace list cannot be written");
+            assert_eq!(
+                group.runtime.lock().unwrap().node.snapshot_index,
+                12,
+                "[{tag}] the failure must come after the Raft snapshot data is saved"
+            );
+            assert!(group.is_snapshot_install_pending(), "[{tag}]");
+            assert!(install_marker_exists(&group), "[{tag}]");
+            assert!(db.is_multi_raft_apply_halted(), "[{tag}]");
+
+            // A start completes the interrupted list first, so the fault has to be gone by then.
+            fs::remove_dir(&fault).unwrap();
+            let (db, group) = if restart {
+                drop((group, db));
+                let reopened = open_list_write_follower(&dir);
+                assert!(reopened.1.is_snapshot_install_pending(), "[{tag}]");
+                assert!(reopened.0.is_multi_raft_apply_halted(), "[{tag}]");
+                reopened
+            } else {
+                (db, group)
+            };
+
+            let retry = install_span_snapshot(&group, streamed, 12, 2, both).unwrap();
+            assert!(retry.success, "[{tag}] the same snapshot must complete the install");
+
+            let check = |db: &TrajectDb, group: &ShardRaftGroup, when: &str| {
+                assert!(!group.is_snapshot_install_pending(), "[{tag}] {when}");
+                assert!(!install_marker_exists(group), "[{tag}] {when}");
+                assert!(!db.is_multi_raft_apply_halted(), "[{tag}] {when}");
+                assert_eq!(group.runtime.lock().unwrap().node.snapshot_index, 12, "[{tag}] {when}");
+                for span in [&old, &new] {
+                    assert!(
+                        group.owned_traces().contains(&span.trace_id),
+                        "[{tag}] {when}: '{}' must be owned",
+                        span.name
+                    );
+                    assert_eq!(
+                        db.get_trace_spans(&span.trace_id).unwrap().len(),
+                        1,
+                        "[{tag}] {when}: '{}' must be stored once",
+                        span.name
+                    );
+                }
+            };
+            check(&db, &group, "after the retry");
+            drop((group, db));
+            let (db, group) = open_list_write_follower(&dir);
+            check(&db, &group, "after a reopen");
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// After an install that failed while it wrote a trace list, the leader purges a trace of that
+    /// snapshot and sends the next one. The purged trace must not stay on the replica, whichever
+    /// list failed and whether or not the replica restarted.
+    #[test]
+    fn snapshot_install_purges_trace_after_earlier_failed_list_write() {
+        for streamed in [false, true] {
+            for (fault_file, saved_index) in
+                [("owned_traces.tmp", 5u64), ("tombstone_traces.tmp", 12)]
+            {
+                for restart in [false, true] {
+                    let tag = format!("streamed={streamed} fault={fault_file} restart={restart}");
+                    let dir =
+                        temp_dir(&format!("snap_list_purge_{streamed}_{saved_index}_{restart}"));
+                    let keep = list_write_span(0x41, "keep_span");
+                    let purged = list_write_span(0x42, "purged_span");
+
+                    let (db, group) = open_list_write_follower(&dir);
+                    let first =
+                        install_span_snapshot(&group, streamed, 5, 1, vec![keep.clone()]).unwrap();
+                    assert!(first.success, "[{tag}]");
+
+                    let fault = group.persist_dir.join(fault_file);
+                    fs::create_dir(&fault).unwrap();
+                    install_span_snapshot(
+                        &group,
+                        streamed,
+                        12,
+                        2,
+                        vec![keep.clone(), purged.clone()],
+                    )
+                    .expect_err("an install must fail when a trace list cannot be written");
+                    // `owned_traces.state` is written before the import as well, so that fault
+                    // stops the install before any row or Raft data of the new snapshot is saved.
+                    assert_eq!(
+                        group.runtime.lock().unwrap().node.snapshot_index,
+                        saved_index,
+                        "[{tag}]"
+                    );
+                    assert_eq!(
+                        db.get_trace_spans(&purged.trace_id).unwrap().len(),
+                        usize::from(saved_index == 12),
+                        "[{tag}] rows imported by the failed install"
+                    );
+                    assert!(install_marker_exists(&group), "[{tag}]");
+
+                    fs::remove_dir(&fault).unwrap();
+                    let (db, group) = if restart {
+                        drop((group, db));
+                        open_list_write_follower(&dir)
+                    } else {
+                        (db, group)
+                    };
+
+                    let next =
+                        install_span_snapshot(&group, streamed, 20, 3, vec![keep.clone()]).unwrap();
+                    assert!(next.success, "[{tag}]");
+                    drop((group, db));
+
+                    let (db, group) = open_list_write_follower(&dir);
+                    assert!(!group.is_snapshot_install_pending(), "[{tag}]");
+                    assert!(!group.owned_traces().contains(&purged.trace_id), "[{tag}]");
+                    assert!(
+                        db.get_trace_spans(&purged.trace_id).unwrap().is_empty(),
+                        "[{tag}] a purged trace must not stay on the replica"
+                    );
+                    assert_eq!(db.get_trace_spans(&keep.trace_id).unwrap().len(), 1, "[{tag}]");
+                    drop((group, db));
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+
     #[test]
     fn snapshot_install_failure_then_trace_purge_preserves_unowned_local_traces() {
         let dir = temp_dir("snap_fail_purge_preserves_unowned");
