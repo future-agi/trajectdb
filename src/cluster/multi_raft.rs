@@ -20338,6 +20338,33 @@ impl ShardRaftGroup {
             (Some(false), None) => (false, principal_tenant.map(str::to_string)),
         };
 
+        // SQL mutations use the custom-table namespace and owner policy of
+        // the executed statement. Plain EXPLAIN does not execute its operand.
+        let inner = crate::query::executor::unwrap_explain_analyze(stmt);
+        let prepared = if matches!(inner, Statement::ExecutePrepared { .. }) {
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+            crate::query::executor::resolve_pre_check_statement(&self.db, inner, active_role, None)
+        } else {
+            None
+        };
+        let target = prepared.as_ref().unwrap_or(inner);
+        if let Statement::DeleteFrom { database, table, .. }
+        | Statement::UpdateTable { database, table, .. }
+        | Statement::InsertInto { database, table, .. } = target
+            && let Some(actual) = self.db.custom_tables().sql_table_name_checked(table)?
+        {
+            let database = database.as_deref().or(active_database).unwrap_or("default");
+            self.db.custom_tables().check_table_database(&actual, database)?;
+            let schema = self.db.custom_tables().describe_table(&actual)?;
+            // Explicit write grants suffice for INSERT into an unowned table.
+            if !matches!(target, Statement::InsertInto { .. })
+                || schema.owner_role.is_some()
+                || schema.tenant_scope.is_some()
+            {
+                schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref())?;
+            }
+        }
+
         let has_legacy_user_table = |name: &str| -> Result<bool> {
             let low = name.trim().to_ascii_lowercase();
             let guard = self
@@ -91708,6 +91735,78 @@ mod tests {
         assert!(db.custom_tables().resolve_table_name("t_owned_a").is_none());
         assert!(!db.is_multi_raft_apply_halted());
 
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_mutation_ownership_is_checked_before_append() {
+        use crate::query::lexer::SqlDialect;
+        let dir = temp_dir("sql_mutation_owner");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query("CREATE TABLE shared_items (id Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query("CREATE ROLE root_owner SUPERUSER API_KEY 'root_test_key'").unwrap();
+        for sql in [
+            "CREATE ROLE writer_a WRITE API_KEY 'a_test_key'",
+            "CREATE ROLE writer_b WRITE API_KEY 'b_test_key'",
+            "GRANT WRITE ON * TO writer_a",
+            "GRANT WRITE ON * TO writer_b",
+            "CREATE POLICY scope_a ON spans FOR writer_a USING (tenant_id = 'a')",
+            "CREATE POLICY scope_b ON spans FOR writer_b USING (tenant_id = 'b')",
+        ] {
+            db.query_as_role(sql, Some("root_owner")).unwrap();
+        }
+        db.query_as_role(
+            "CREATE TABLE owned_items (id Int64, n Int64) ENGINE = MergeTree ORDER BY id",
+            Some("writer_a"),
+        ).unwrap();
+        db.query_as_role(
+            "PREPARE delete_item AS DELETE FROM owned_items WHERE id = 1",
+            Some("writer_b"),
+        ).unwrap();
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0, 1, "127.0.0.1:0", HashMap::new(), dir.join("raft"), db.clone(),
+        )).unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+        group.apply_committed().unwrap();
+        let before = group.status().unwrap().log_len;
+        for sql in [
+            "DELETE FROM owned_items WHERE id = 1",
+            "UPDATE default.owned_items SET n = 2 WHERE id = 1",
+            "INSERT INTO owned_items (id, n) VALUES (1, 9)",
+            "EXPLAIN ANALYZE DELETE FROM owned_items WHERE id = 1",
+            "EXECUTE delete_item",
+        ] {
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            for cmd in [
+                MultiRaftCmd::execute_ddl(0, sql.into(), Some("writer_b".into())),
+                admin_http_post("b_test_key", "/api/v1/query", &body),
+            ] {
+                let err = group.propose_cmd_local(cmd, None).unwrap_err();
+                assert!(
+                    matches!(&err, DbError::PermissionDenied(m) if m.contains("object access denied")),
+                    "{sql}: {err:?}"
+                );
+                assert_eq!(group.status().unwrap().log_len, before);
+            }
+        }
+        let stmt = crate::query::parser::parse_query("DELETE FROM owned_items WHERE id = 1").unwrap();
+        let check = |role, admin, scope| {
+            group.pre_check_leader_sql_objects(
+                &stmt, Some(role), Some(admin), Some(scope), None, SqlDialect::Standard,
+            )
+        };
+        assert!(matches!(check("writer_a", false, "b"), Err(DbError::PermissionDenied(_))));
+        check("writer_a", false, "a").unwrap();
+        check("root_owner", true, "b").unwrap();
+        let insert = crate::query::parser::parse_query(
+            "INSERT INTO shared_items (id) VALUES (1)",
+        ).unwrap();
+        group.pre_check_leader_sql_objects(
+            &insert, Some("writer_b"), Some(false), Some("b"), None, SqlDialect::Standard,
+        ).unwrap();
+        assert!(!db.is_multi_raft_apply_halted());
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
