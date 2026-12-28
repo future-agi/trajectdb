@@ -303,6 +303,22 @@ impl<'a> PartListBudget<'a> {
             self.bytes -= sub;
         }
     }
+
+    fn release_all(&mut self) {
+        self.release(self.bytes);
+    }
+
+    /// Take over `bytes` that are reserved on the same query already.
+    fn adopt(&mut self, bytes: usize) {
+        if self.active {
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+
+    /// Leave everything reserved for the rest of the query and return how much that is.
+    fn keep(mut self) -> usize {
+        std::mem::take(&mut self.bytes)
+    }
 }
 
 impl Drop for PartListBudget<'_> {
@@ -444,9 +460,7 @@ impl Prefilter {
         if let Some(w) = &stmt.where_clause {
             let alias = stmt.from_alias.as_deref();
             for term in split_and_conjuncts_vec(&where_with_defaults(w, ctx)) {
-                let mut cols = Vec::new();
-                collect_col_refs_deep_expr(&term, &mut cols);
-                if cols.iter().all(|c| prefilter_reads_col(c, alias)) {
+                if reads_only_span_cols(&term, alias) {
                     terms.push(term);
                 }
             }
@@ -479,10 +493,32 @@ impl Prefilter {
     }
 }
 
-/// Whether the prefilter reads the `WHERE` column `col` as the row check does. The prefilter
-/// looks only at the last part of a dotted name, so it would compare the field `name` inside a
-/// tool result (`tool_result.name`) with the name of the span. Only a plain column, also behind
-/// the table name or alias, and an entry of an attribute map are safe.
+/// Whether the parts of a file that a direct read checks before its rows (the prefilter and the
+/// file's zone map and Bloom filters) read every column of `term` as the row check does.
+fn reads_only_span_cols(term: &Expr, alias: Option<&str>) -> bool {
+    let mut cols = Vec::new();
+    collect_col_refs_deep_expr(term, &mut cols);
+    cols.iter().all(|c| prefilter_reads_col(c, alias))
+}
+
+/// Whether an error of `WHERE` ends a direct read also on a row that is read only to count vector
+/// widths: a limit of the query or a missing permission.
+fn ends_direct_read(error: &DbError) -> bool {
+    matches!(
+        error,
+        DbError::QueryExec(_)
+            | DbError::QueryCancelled(_)
+            | DbError::Timeout(_)
+            | DbError::ResourceExhausted(_)
+            | DbError::PermissionDenied(_)
+    )
+}
+
+/// Whether the prefilter reads the `WHERE` column `col` as the row check does. The prefilter and
+/// the hints that skip whole files look only at the last part of a dotted name, so they would
+/// compare the field `name` inside a tool result (`tool_result.name`) with the name of the span.
+/// Only a plain column, also behind the table name or alias, and an entry of an attribute map
+/// are safe.
 fn prefilter_reads_col(col: &str, alias: Option<&str>) -> bool {
     let low = col.to_ascii_lowercase();
     if !low.contains('.') {
@@ -613,6 +649,8 @@ pub(super) struct Snapshot {
     parts: Vec<Vec<Position>>,
     /// Contiguous ranges in `parts` batched by the newest part's row group (or 256 if in memory).
     part_batches: Vec<std::ops::Range<usize>>,
+    /// What `capture` reserved. `query` takes it over and gives it back if it fails.
+    charged: usize,
 }
 
 #[derive(Clone)]
@@ -682,23 +720,20 @@ fn retain(
     heap: &mut BinaryHeap<Hit>,
     hit: Hit,
     k: usize,
-    qctx: &QueryExecutionContext,
-    charged: &mut usize,
+    mem: &mut PartListBudget<'_>,
 ) -> Result<()> {
     if heap.len() < k {
         // Includes a slot for growth and the later ID/position lookup.
-        let delta = 2 * std::mem::size_of::<Hit>() + 128 + hit.raw_bytes();
-        qctx.reserve_memory(delta)?;
-        *charged = charged.saturating_add(delta);
+        mem.reserve(2 * std::mem::size_of::<Hit>() + 128 + hit.raw_bytes())?;
         heap.push(hit);
     } else if let Some(mut worst) = heap.peek_mut()
         && hit < *worst
     {
         let add = hit.raw_bytes().saturating_sub(worst.raw_bytes());
         let sub = worst.raw_bytes().saturating_sub(hit.raw_bytes());
-        qctx.reserve_memory(add)?;
-        qctx.release_memory(sub);
-        *charged = charged.saturating_add(add).saturating_sub(sub);
+        mem.qctx.check()?;
+        mem.reserve(add)?;
+        mem.release(sub);
         *worst = hit;
     }
     Ok(())
@@ -819,7 +854,6 @@ struct LegWindow {
     /// A span with a value in this leg is not in the window. Until this is set, the window
     /// holds every span of the leg.
     truncated: bool,
-    charged: usize,
 }
 
 impl LegWindow {
@@ -829,7 +863,6 @@ impl LegWindow {
             best: std::collections::BTreeMap::new(),
             values: HashMap::new(),
             truncated: false,
-            charged: 0,
         }
     }
 
@@ -840,7 +873,7 @@ impl LegWindow {
         value: f64,
         pos: Position,
         other: Option<f64>,
-        qctx: &QueryExecutionContext,
+        mem: &mut PartListBudget<'_>,
     ) -> Result<()> {
         let key = LegKey { value, id };
         if let Some(&held) = self.values.get(&id) {
@@ -870,8 +903,7 @@ impl LegWindow {
             self.best.remove(&worst);
             self.values.remove(&worst.id);
         } else {
-            qctx.reserve_memory(RRF_WINDOW_ENTRY_BYTES)?;
-            self.charged += RRF_WINDOW_ENTRY_BYTES;
+            mem.reserve(RRF_WINDOW_ENTRY_BYTES)?;
         }
         self.best.insert(key, WindowEntry { pos, other });
         self.values.insert(id, value);
@@ -898,7 +930,6 @@ struct LegCount {
     threshold: Option<LegKey>,
     /// The best key of each span outside this leg's window that has a row before `threshold`.
     ahead: HashMap<Id, f64>,
-    charged: usize,
 }
 
 impl LegCount {
@@ -919,7 +950,6 @@ impl LegCount {
             need,
             threshold,
             ahead: HashMap::new(),
-            charged: 0,
         }
     }
 
@@ -931,7 +961,7 @@ impl LegCount {
         id: Id,
         value: f64,
         window: &LegWindow,
-        qctx: &QueryExecutionContext,
+        mem: &mut PartListBudget<'_>,
     ) -> Result<bool> {
         if matches!(self.need.get(&id), Some(None)) {
             return Ok(false);
@@ -947,8 +977,7 @@ impl LegCount {
                 }
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                qctx.reserve_memory(RRF_COUNT_ENTRY_BYTES)?;
-                self.charged += RRF_COUNT_ENTRY_BYTES;
+                mem.reserve(RRF_COUNT_ENTRY_BYTES)?;
                 slot.insert(value);
             }
         }
@@ -998,7 +1027,7 @@ impl LegCount {
 /// the heavier leg's top `k`, so only spans in a window can be in the top `k`. Each of those
 /// needs its exact rank in both legs. When a span is outside one leg's window and that leg has
 /// spans beyond its window, a second read of the same rows counts the distinct spans ranked
-/// ahead of it in that leg. Before it returns, [`RrfWindows::finish`] checks that the k-th score
+/// ahead of it in that leg. Before it returns, [`RrfWindows::fuse`] checks that the k-th score
 /// is above the outside bound.
 ///
 /// Memory: the two windows, plus one entry per distinct span ranked between a window's last
@@ -1007,7 +1036,7 @@ impl LegCount {
 /// ranks near the end of the other leg, so the entries cover most of that leg. Counting rows
 /// instead of distinct spans would need only the windows, but a span stored in several rows
 /// would then count more than once.
-struct RrfWindows {
+struct RrfWindows<'a> {
     k: usize,
     rrf_k: f64,
     bm25_weight: f64,
@@ -1018,11 +1047,19 @@ struct RrfWindows {
     count: Option<(LegCount, LegCount)>,
     /// Cleared when the second read finds a leg value the first read did not see.
     consistent: bool,
+    /// Pays for the windows and the second read. Given back when the windows are dropped.
+    mem: PartListBudget<'a>,
 }
 
-impl RrfWindows {
+impl<'a> RrfWindows<'a> {
     /// `None` when [`rrf_window`] gives no window.
-    fn new(k: usize, rrf_k: f64, bm25_weight: f64, vec_weight: f64) -> Option<Self> {
+    fn new(
+        k: usize,
+        rrf_k: f64,
+        bm25_weight: f64,
+        vec_weight: f64,
+        qctx: &'a QueryExecutionContext,
+    ) -> Option<Self> {
         let window = rrf_window(k, rrf_k, bm25_weight, vec_weight)?;
         Some(Self {
             k,
@@ -1033,6 +1070,7 @@ impl RrfWindows {
             vector: LegWindow::new(window),
             count: None,
             consistent: true,
+            mem: PartListBudget::new(qctx, true),
         })
     }
 
@@ -1043,14 +1081,13 @@ impl RrfWindows {
         pos: Position,
         bm25: Option<f64>,
         dist: Option<f64>,
-        qctx: &QueryExecutionContext,
     ) -> Result<()> {
         let (b, v) = leg_values(bm25, dist);
         if let Some(v) = v {
-            self.vector.offer(id, v, pos, b, qctx)?;
+            self.vector.offer(id, v, pos, b, &mut self.mem)?;
         }
         if let Some(b) = b {
-            self.bm25.offer(id, b, pos, v, qctx)?;
+            self.bm25.offer(id, b, pos, v, &mut self.mem)?;
         }
         Ok(())
     }
@@ -1065,12 +1102,11 @@ impl RrfWindows {
         outside(&self.bm25, &self.vector) || outside(&self.vector, &self.bm25)
     }
 
-    fn start_count(&mut self, qctx: &QueryExecutionContext) -> Result<()> {
-        let mut bm25 = LegCount::new(&self.bm25, &self.vector);
-        let mut vector = LegCount::new(&self.vector, &self.bm25);
-        bm25.charged = bm25.need.len().saturating_mul(RRF_NEED_ENTRY_BYTES);
-        vector.charged = vector.need.len().saturating_mul(RRF_NEED_ENTRY_BYTES);
-        qctx.reserve_memory(bm25.charged.saturating_add(vector.charged))?;
+    fn start_count(&mut self) -> Result<()> {
+        let bm25 = LegCount::new(&self.bm25, &self.vector);
+        let vector = LegCount::new(&self.vector, &self.bm25);
+        let lookups = bm25.need.len().saturating_add(vector.need.len());
+        self.mem.reserve(lookups.saturating_mul(RRF_NEED_ENTRY_BYTES))?;
         self.count = Some((bm25, vector));
         Ok(())
     }
@@ -1081,7 +1117,6 @@ impl RrfWindows {
         id: Id,
         bm25: Option<f64>,
         dist: Option<f64>,
-        qctx: &QueryExecutionContext,
     ) -> Result<()> {
         if !self.consistent {
             return Ok(());
@@ -1091,37 +1126,20 @@ impl RrfWindows {
             return Ok(());
         };
         if let Some(b) = b
-            && !bm25_count.record(id, b, &self.bm25, qctx)?
+            && !bm25_count.record(id, b, &self.bm25, &mut self.mem)?
         {
             self.consistent = false;
         }
         if let Some(v) = v
-            && !vector_count.record(id, v, &self.vector, qctx)?
+            && !vector_count.record(id, v, &self.vector, &mut self.mem)?
         {
             self.consistent = false;
         }
         Ok(())
     }
 
-    fn charged(&self) -> usize {
-        let counted = self
-            .count
-            .as_ref()
-            .map_or(0, |(b, v)| b.charged.saturating_add(v.charged));
-        self.bm25
-            .charged
-            .saturating_add(self.vector.charged)
-            .saturating_add(counted)
-    }
-
     /// The top `k` as (position, RRF score, BM25 score), in [`fuse_hybrid_rrf`] order, or `None`
-    /// when the windows cannot show the result is exact. Releases every charge either way.
-    fn finish(self, qctx: &QueryExecutionContext) -> Option<Ranked> {
-        let ranked = self.fuse();
-        qctx.release_memory(self.charged());
-        ranked
-    }
-
+    /// when the windows cannot show the result is exact.
     fn fuse(&self) -> Option<Ranked> {
         if !self.consistent {
             return None;
@@ -1188,9 +1206,8 @@ impl Snapshot {
     ) -> Result<Self> {
         let segments = guard.columnar.segments.clone();
         let (mem, mem_lww) = guard.span_memtable.snapshot_all_with_lww_flag();
-        qctx.reserve_memory(
-            (mem.len() + segments.len()).saturating_mul(std::mem::size_of::<usize>()),
-        )?;
+        let mut held = PartListBudget::new(qctx, true);
+        held.reserve((mem.len() + segments.len()).saturating_mul(std::mem::size_of::<usize>()))?;
         let lww = mem_lww || guard.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
         let use_durable_lww_tombs = guard.use_durable_lww_tombstones();
         let lww_tombstones = if use_durable_lww_tombs && lww && !guard.lww_tombstones.is_empty() {
@@ -1252,6 +1269,7 @@ impl Snapshot {
         } else {
             None
         };
+        held.adopt(eval_lsm_snap.as_ref().map_or(0, |snap| snap.charged()));
         Ok(Self {
             segments,
             mem,
@@ -1266,6 +1284,7 @@ impl Snapshot {
             write_order: guard.columnar.write_order(),
             parts: Vec::new(),
             part_batches: Vec::new(),
+            charged: held.keep(),
         })
     }
 
@@ -1729,7 +1748,7 @@ impl Snapshot {
         metric: VectorDistanceOp,
         qvec: &[f32],
         k: usize,
-        qctx: &QueryExecutionContext,
+        mem: &mut PartListBudget<'_>,
     ) -> Result<Option<HashSet<Id>>> {
         use crate::storage::vector::DistanceMetric;
         let Some(ivf) = &self.ivf else {
@@ -1748,7 +1767,7 @@ impl Snapshot {
             return Ok(None);
         }
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
-        qctx.reserve_memory(count.saturating_mul(128))?;
+        mem.reserve(count.saturating_mul(128))?;
         let (hits, _) = ivf.search_with_prefilter_stats_budgeted(
             qvec,
             count,
@@ -1756,7 +1775,7 @@ impl Snapshot {
             None,
             None,
             4,
-            Some(qctx),
+            Some(mem.qctx),
         )?;
         if hits.len() < k {
             return Ok(None);
@@ -1796,10 +1815,25 @@ impl Snapshot {
         );
         let charge_parts = !crate::cluster::apply_level::skip_eval_budget_active();
         let mut parts_mem = PartListBudget::new(qctx, charge_parts);
+        // What stays reserved when the read succeeds. A read that fails gives all of it back.
+        let mut held = PartListBudget::new(qctx, true);
+        held.adopt(std::mem::take(&mut self.charged));
         let k = stmt.offset.saturating_add(stmt.limit.unwrap()).max(1);
         let metric = spec.vector_metric.unwrap();
         let qvec = spec.query_vector.as_deref().unwrap();
         let mut hints = PushdownHints::default();
+        let add_hints = |expr: &Expr, hints: &mut PushdownHints| {
+            if !self.direct {
+                // An entry skips the same files as before.
+                crate::query::planner::extract_pushdown_hints(expr, hints);
+                return;
+            }
+            for term in split_and_conjuncts_vec(expr) {
+                if reads_only_span_cols(&term, stmt.from_alias.as_deref()) {
+                    crate::query::planner::extract_pushdown_hints(&term, hints);
+                }
+            }
+        };
         if let Some(w) = &stmt.where_clause {
             match super::reduced_where_for_plan_hints(
                 w,
@@ -1810,14 +1844,14 @@ impl Snapshot {
                 Some(Some(rw)) => {
                     let folded = crate::query::planner::fold_constant_expr(rw);
                     if matches!(folded, Expr::Literal(Literal::Bool(false))) {
-                        crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                        add_hints(w, &mut hints);
                     } else {
-                        crate::query::planner::extract_pushdown_hints(&folded, &mut hints);
+                        add_hints(&folded, &mut hints);
                     }
                 }
                 Some(None) => {}
                 None => {
-                    crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                    add_hints(w, &mut hints);
                 }
             }
         }
@@ -1879,7 +1913,7 @@ impl Snapshot {
                         }
                     }
                 } else {
-                    qctx.reserve_memory(
+                    held.reserve(
                         256 + key.tenant_scope.len()
                             + key.raw_span_id.as_ref().map_or(0, String::len),
                     )?;
@@ -1985,6 +2019,14 @@ impl Snapshot {
         } else {
             HashMap::new()
         };
+        // The linked text is charged as `collect_linked_searchable_text_from_snapshot` keeps it.
+        held.adopt(
+            linked_map
+                .values()
+                .flat_map(|(texts, _)| texts)
+                .map(|text| text.len().saturating_add(64))
+                .sum(),
+        );
         let nulls_first = stmt.order_by.first().is_some_and(|ob| ob.nulls_first == Some(true));
         let accumulate = |p: &ParsedBm25Query, acc: &mut ExactBm25PartitionAccum, sp: &Span| {
             if let Some(col) = &column {
@@ -2009,15 +2051,17 @@ impl Snapshot {
                     return Ok(());
                 }
                 let bytes = crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?;
-                qctx.reserve_memory(bytes)?;
+                let mut row_mem = PartListBudget::new(qctx, true);
+                qctx.check()?;
+                row_mem.reserve(bytes)?;
                 let visible = if policies.is_empty() {
                     true
                 } else {
                     let row = filtered_row(&mut sp);
                     let row_bytes = estimate_rowmap_bytes(&row);
-                    qctx.reserve_memory(row_bytes)?;
+                    row_mem.reserve(row_bytes)?;
                     let ok = row_satisfies_rls(&row, policies);
-                    qctx.release_memory(row_bytes);
+                    row_mem.release(row_bytes);
                     ok
                 };
                 if visible {
@@ -2042,11 +2086,8 @@ impl Snapshot {
                     } else {
                         retained
                     };
-                    if charge > 0 {
-                        qctx.reserve_memory(charge)?;
-                    }
+                    held.reserve(charge)?;
                 }
-                qctx.release_memory(bytes);
                 Ok(())
             })?;
         }
@@ -2111,11 +2152,19 @@ impl Snapshot {
             } else {
                 true
             };
-            if let Some(error) = ctx.take_eval_error() {
-                return Err(error);
-            }
-            if distance_last && pass {
+            let error = ctx.take_eval_error();
+            if distance_last && (pass || error.is_some()) {
                 dist = distance(&*sp);
+            }
+            if let Some(error) = error {
+                // A row without a distance is read only to count vector widths. In a direct read
+                // it is left out when `WHERE` fails on it. A limit of the query or a missing
+                // permission still ends the read, and so does a failure on a row that ranks.
+                let only_counted = parsed.is_none() && dist.is_none() && !nulls_first;
+                if distance_last && only_counted && !ends_direct_read(&error) {
+                    return Ok(None);
+                }
+                return Err(error);
             }
             if pass
                 && record_width_stats.get()
@@ -2164,40 +2213,37 @@ impl Snapshot {
                 .is_some_and(expr_contains_volatile_function)
             && full_legs_may_exceed_budget(self.stored_rows(), qctx)
             && let Some(mut fusion) =
-                RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
+                RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight, qctx)
         {
             let first = self.scan(filtered_scan, qctx, |pos, mut sp| {
                 let id = (sp.trace_id, sp.span_id);
                 if let Some((score, dist)) = eval_row(pos, &mut sp)? {
-                    fusion.observe(id, pos, score, dist, qctx)?;
+                    fusion.observe(id, pos, score, dist)?;
                 }
                 Ok(())
             })?;
-            if check_vector_widths
-                && qctx.vector_width_report.is_none()
-                && let Err(err) = check_or_report_vector_widths(
+            if check_vector_widths && qctx.vector_width_report.is_none() {
+                check_or_report_vector_widths(
                     qvec.len(),
                     visible_matched_width.get(),
                     &visible_mismatched_widths.borrow(),
                     qctx,
-                )
-            {
-                qctx.release_memory(fusion.charged());
-                return Err(err);
+                )?;
             }
             if fusion.needs_count() {
                 record_width_stats.set(false);
-                fusion.start_count(qctx)?;
+                fusion.start_count()?;
                 self.scan(filtered_scan, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
                     if let Some((score, dist)) = eval_row(pos, &mut sp)? {
-                        fusion.count(id, score, dist, qctx)?;
+                        fusion.count(id, score, dist)?;
                     }
                     Ok(())
                 })?;
                 record_width_stats.set(check_vector_widths);
             }
-            windowed = fusion.finish(qctx).map(|ranked| (ranked, first));
+            windowed = fusion.fuse().map(|ranked| (ranked, first));
+            drop(fusion);
             if windowed.is_some() {
                 qctx.exec_stats.note_rrf_window_answer();
             } else {
@@ -2219,8 +2265,8 @@ impl Snapshot {
             };
             let mut vectors = BinaryHeap::new();
             let mut lexical = BinaryHeap::new();
-            let mut vectors_charged = 0usize;
-            let mut lexical_charged = 0usize;
+            let mut vectors_mem = PartListBudget::new(qctx, true);
+            let mut lexical_mem = PartListBudget::new(qctx, true);
             // A direct read asks the index about the files it covers. The answer counts only when
             // `k` rows the index named pass every check: then a covered row it did not name is
             // farther away than all of them, as far as the index ranks right. Rows of the
@@ -2282,7 +2328,7 @@ impl Snapshot {
                                         span_first: false,
                                         raw_span_id: None,
                                     };
-                                    retain(&mut vectors, hit, cap, qctx, &mut vectors_charged)?;
+                                    retain(&mut vectors, hit, cap, &mut vectors_mem)?;
                                 }
                                 Ok(())
                             })
@@ -2299,8 +2345,7 @@ impl Snapshot {
                         Err(DbError::ResourceExhausted(_)) if was_exact => false,
                         Err(error) => return Err(error),
                     };
-                    qctx.release_memory(vectors_charged);
-                    vectors_charged = 0;
+                    vectors_mem.release_all();
                     vectors.clear();
                     visible_matched_width.set(0);
                     visible_mismatched_rows.set(0);
@@ -2317,7 +2362,7 @@ impl Snapshot {
                 && policies.is_empty()
                 && stmt.order_by.len() == 1
             {
-                self.indexed_candidates(metric, qvec, k, qctx)?
+                self.indexed_candidates(metric, qvec, k, &mut held)?
             } else {
                 None
             };
@@ -2354,8 +2399,7 @@ impl Snapshot {
                                 },
                             },
                             cap,
-                            qctx,
-                            &mut vectors_charged,
+                            &mut vectors_mem,
                         )?;
                     }
                     if let Some(score) = score {
@@ -2369,8 +2413,7 @@ impl Snapshot {
                                 raw_span_id: None,
                             },
                             cap,
-                            qctx,
-                            &mut lexical_charged,
+                            &mut lexical_mem,
                         )?;
                     }
                     Ok(())
@@ -2382,8 +2425,7 @@ impl Snapshot {
                     }
                     break scanned;
                 }
-                qctx.release_memory(vectors_charged);
-                vectors_charged = 0;
+                vectors_mem.release_all();
                 vectors.clear();
                 visible_matched_width.set(0);
                 visible_mismatched_rows.set(0);
@@ -2395,7 +2437,8 @@ impl Snapshot {
             let mut ranked = Vec::new();
             if parsed.is_some() {
                 let fuse_bytes = (vectors.len() + lexical.len()).saturating_mul(192);
-                qctx.reserve_memory(fuse_bytes)?;
+                let mut fuse_mem = PartListBudget::new(qctx, true);
+                fuse_mem.reserve(fuse_bytes)?;
                 let positions: HashMap<_, _> = vectors
                     .iter()
                     .chain(lexical.iter())
@@ -2424,10 +2467,10 @@ impl Snapshot {
                 let retained_bytes = ranked
                     .len()
                     .saturating_mul(std::mem::size_of::<(Position, Option<f64>, Option<f64>)>());
-                let total_charged = vectors_charged
-                    .saturating_add(lexical_charged)
-                    .saturating_add(fuse_bytes);
-                qctx.release_memory(total_charged.saturating_sub(retained_bytes));
+                fuse_mem.adopt(vectors_mem.keep());
+                fuse_mem.adopt(lexical_mem.keep());
+                fuse_mem.release(fuse_mem.bytes.saturating_sub(retained_bytes));
+                held.adopt(fuse_mem.keep());
             } else {
                 ranked.extend(
                     vectors
@@ -2435,6 +2478,7 @@ impl Snapshot {
                         .into_iter()
                         .map(|h| (h.pos, None, None)),
                 );
+                held.adopt(vectors_mem.keep());
             }
             (ranked, scanned)
         };
@@ -2484,9 +2528,9 @@ impl Snapshot {
                 .embedding
                 .as_ref()
                 .map_or(0, |e| e.len() * std::mem::size_of::<JsonValue>());
-            qctx.reserve_memory(added.saturating_add(emb_bytes))?;
+            held.reserve(added.saturating_add(emb_bytes))?;
             let row = row_for(&sp);
-            qctx.reserve_memory(estimate_rowmap_bytes(&row).saturating_mul(2))?;
+            held.reserve(estimate_rowmap_bytes(&row).saturating_mul(2))?;
             if let Some(score) = score {
                 let id = (
                     sp.display_trace_id().into_owned(),
@@ -2515,6 +2559,7 @@ impl Snapshot {
         if let Some(error) = ctx.take_eval_error() {
             return Err(error);
         }
+        held.keep();
         Ok(QueryResult {
             columns,
             rows: projected.into_iter().map(|(v, _, _)| v).collect(),
@@ -2596,21 +2641,22 @@ mod rrf_window_tests {
         budget: usize,
     ) -> Option<Fused> {
         let qctx = QueryExecutionContext::new(None, budget, None);
-        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv)?;
+        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv, &qctx)?;
         for (i, r) in rows.iter().enumerate() {
             fusion
-                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &qctx)
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from))
                 .unwrap();
         }
         if fusion.needs_count() {
-            fusion.start_count(&qctx).unwrap();
+            fusion.start_count().unwrap();
             for r in rows {
                 fusion
-                    .count(r.id, r.bm25, r.dist.map(f64::from), &qctx)
+                    .count(r.id, r.bm25, r.dist.map(f64::from))
                     .unwrap();
             }
         }
-        let ranked = fusion.finish(&qctx);
+        let ranked = fusion.fuse();
+        drop(fusion);
         assert_eq!(
             qctx.used_bytes.load(AtomicOrdering::Relaxed),
             0,
@@ -2841,20 +2887,20 @@ mod rrf_window_tests {
         );
 
         let qctx = QueryExecutionContext::new(None, 256 << 20, None);
-        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv).unwrap();
+        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv, &qctx).unwrap();
         for (i, r) in rows.iter().enumerate() {
             fusion
-                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &qctx)
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from))
                 .unwrap();
         }
         assert!(fusion.needs_count());
-        fusion.start_count(&qctx).unwrap();
+        fusion.start_count().unwrap();
         for r in &rows {
             fusion
-                .count(r.id, r.bm25, r.dist.map(f64::from), &qctx)
+                .count(r.id, r.bm25, r.dist.map(f64::from))
                 .unwrap();
         }
-        let charged = fusion.charged();
+        let charged = fusion.mem.bytes;
         assert_eq!(
             charged,
             2 * w * RRF_WINDOW_ENTRY_BYTES
@@ -2866,7 +2912,8 @@ mod rrf_window_tests {
             charged < n as usize * RRF_FULL_ROW_BYTES,
             "still below fusing the full legs"
         );
-        assert!(fusion.finish(&qctx).is_some(), "windows answer");
+        assert!(fusion.fuse().is_some(), "windows answer");
+        drop(fusion);
         assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(
             windowed(&rows, k, rrf_k, wb, wv, 256 << 20),
@@ -2905,38 +2952,55 @@ mod rrf_window_tests {
 
         // Budget too small for the two 81-entry windows (~41 KiB) fails during `observe`.
         let tight_observe = QueryExecutionContext::new(None, 4 << 10, None);
-        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0).unwrap();
+        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0, &tight_observe).unwrap();
         let observe_err = rows
             .iter()
             .enumerate()
             .try_for_each(|(i, r)| {
-                fusion.observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &tight_observe)
+                fusion.observe(r.id, (0, i), r.bm25, r.dist.map(f64::from))
             })
             .expect_err("tight budget must reject window allocation");
         assert!(
             observe_err.to_string().contains("max_query_memory_bytes"),
             "{observe_err}"
         );
+        drop(fusion);
+        assert_eq!(tight_observe.used_bytes.load(AtomicOrdering::Relaxed), 0);
 
         // Budget that fits both windows (~41 KiB) plus `need` (~10 KiB) but is smaller than the
         // unrelated-leg `ahead` count map (~190 KiB) must fail cleanly during `count`.
         let tight_count = QueryExecutionContext::new(None, 64 << 10, None);
-        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0).unwrap();
+        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0, &tight_count).unwrap();
         for (i, r) in rows.iter().enumerate() {
             fusion
-                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &tight_count)
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from))
                 .unwrap();
         }
         assert!(fusion.needs_count());
-        fusion.start_count(&tight_count).unwrap();
+        fusion.start_count().unwrap();
         let count_err = rows
             .iter()
-            .try_for_each(|r| fusion.count(r.id, r.bm25, r.dist.map(f64::from), &tight_count))
+            .try_for_each(|r| fusion.count(r.id, r.bm25, r.dist.map(f64::from)))
             .expect_err("tight budget must reject unbounded count-map growth");
         assert!(
             count_err.to_string().contains("max_query_memory_bytes"),
             "{count_err}"
         );
+        drop(fusion);
+        assert_eq!(tight_count.used_bytes.load(AtomicOrdering::Relaxed), 0);
+
+        // The lookups of the second read do not fit.
+        let tight_start = QueryExecutionContext::new(None, 42 << 10, None);
+        let mut fusion = RrfWindows::new(10, 60.0, 1.0, 1.0, &tight_start).unwrap();
+        for (i, r) in rows.iter().enumerate() {
+            fusion
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from))
+                .unwrap();
+        }
+        let start_err = fusion.start_count().expect_err("the lookups need about 10 KiB");
+        assert!(matches!(start_err, DbError::ResourceExhausted(_)), "{start_err}");
+        drop(fusion);
+        assert_eq!(tight_start.used_bytes.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]
@@ -4630,6 +4694,324 @@ mod rrf_window_tests {
         assert_eq!(qr.rows[0][0].as_str(), Some("part_000"));
         assert_eq!(qr.rows[0][1].as_str(), Some("OK"));
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn select_stmt(sql: &str) -> SelectStmt {
+        match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        }
+    }
+
+    /// Runs `sql` on this route with `budget` bytes, `before` of them in use already. Returns the
+    /// answer and what is reserved afterwards.
+    fn run_with_budget(
+        db: &crate::engine::TrajectDb,
+        sql: &str,
+        budget: usize,
+        before: usize,
+    ) -> (Result<QueryResult>, usize) {
+        let stmt = select_stmt(sql);
+        let spec = plan(&stmt).expect("this route answers");
+        let qctx = QueryExecutionContext::new(None, budget, None);
+        qctx.reserve_memory(before).unwrap();
+        let captured = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx)
+        };
+        let res = captured.and_then(|mut snap| {
+            let mut ctx = EvalContext::default();
+            snap.query(&stmt, &spec, &mut ctx, &[], &[], &qctx, Instant::now())
+        });
+        (res, qctx.used_bytes.load(AtomicOrdering::Relaxed))
+    }
+
+    fn open_for_budget_test(name: &str) -> (crate::engine::TrajectDb, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tdb_{name}_{}", SpanId::new_random().to_hex()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_sketch_embeddings = false;
+        (crate::engine::TrajectDb::open(cfg).unwrap(), dir)
+    }
+
+    fn vector_span(i: usize, name: &str, due: &str, embedding: Vec<f32>) -> Span {
+        let start_ns = 1_700_000_000_000_000_000 + i as u64 * 1_000;
+        Span {
+            trace_id: TraceId((i as u128 + 1).to_be_bytes()),
+            span_id: SpanId((i as u64 + 1).to_be_bytes()),
+            name: name.into(),
+            output_text: format!("needle note {}", "word ".repeat(i % 7)),
+            attributes: [("due".to_string(), JsonValue::String(due.into()))]
+                .into_iter()
+                .collect(),
+            embedding: Some(embedding),
+            start_ns,
+            end_ns: start_ns + 500,
+            ..Span::default()
+        }
+    }
+
+    /// A direct read leaves out a row without a distance when `WHERE` fails on it. The same
+    /// failure on a row with a distance, or on a row that ranks without one, ends the read.
+    #[test]
+    fn direct_where_error_ends_the_read_only_on_a_row_that_ranks() {
+        let filter = "WHERE CAST(attributes->'due' AS Date) >= '2026-01-01'";
+        let nearest = format!(
+            "SELECT name FROM spans {filter} ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0])"
+        );
+        let good = || vector_span(0, "good", "2026-06-01", vec![1.0, 0.0, 0.0]);
+        let used = |res: &Result<QueryResult>, used: usize, what: &str| {
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "{what}: expected the CAST error, got {res:?}"
+            );
+            assert_eq!(used, 0, "{what}: memory given back");
+        };
+        for (what, embedding, has_distance) in [
+            ("zero vector", vec![0.0f32, 0.0, 0.0], false),
+            ("other width", vec![1.0, 0.0], false),
+            ("same width", vec![0.0, 1.0, 0.0], true),
+        ] {
+            let (db, dir) = open_for_budget_test("where_err");
+            db.ingest_span(good()).unwrap();
+            db.ingest_span(vector_span(1, "bad_due", "n/a", embedding)).unwrap();
+            for place in ["memtable", "file"] {
+                let what = format!("{what}, {place}");
+                let (res, left) = run_with_budget(&db, &format!("{nearest} LIMIT 5"), 1 << 20, 0);
+                if has_distance {
+                    used(&res, left, &what);
+                } else {
+                    let rows = res.unwrap_or_else(|e| panic!("{what}: {e}")).rows;
+                    assert_eq!(rows, vec![vec![JsonValue::String("good".into())]], "{what}");
+                    assert_eq!(
+                        query_string_col(&db, &format!("{nearest} LIMIT 5")),
+                        ["good"],
+                        "{what}"
+                    );
+                }
+                // `NULLS FIRST` ranks the row, and `RRF` can rank it by its text.
+                let (res, left) =
+                    run_with_budget(&db, &format!("{nearest} ASC NULLS FIRST LIMIT 5"), 1 << 20, 0);
+                used(&res, left, &format!("{what}, NULLS FIRST"));
+                let rrf = format!(
+                    "SELECT name FROM spans {filter} ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0])) DESC LIMIT 5"
+                );
+                let (res, left) = run_with_budget(&db, &rrf, 1 << 20, 0);
+                used(&res, left, &format!("{what}, RRF"));
+                db.flush().unwrap();
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        for ends in [
+            DbError::QueryExec(String::new()),
+            DbError::QueryCancelled(String::new()),
+            DbError::Timeout(String::new()),
+            DbError::ResourceExhausted(String::new()),
+            DbError::PermissionDenied(String::new()),
+        ] {
+            assert!(ends_direct_read(&ends), "{ends:?}");
+        }
+        assert!(!ends_direct_read(&DbError::InvalidArgument(String::new())));
+    }
+
+    /// Tries every budget from nothing to enough, so that each reservation of the read is the one
+    /// that fails in turn. Whatever fails, only what was in use before stays reserved.
+    fn assert_every_budget_error_gives_memory_back(
+        db: &crate::engine::TrajectDb,
+        sql: &str,
+        step: usize,
+    ) {
+        const BEFORE: usize = 1_000;
+        let mut failed = HashSet::new();
+        let mut answered = 0;
+        for budget in (BEFORE..).step_by(step) {
+            let (res, left) = run_with_budget(db, sql, budget, BEFORE);
+            match res {
+                Ok(res) => {
+                    assert!(!res.rows.is_empty(), "{sql}: {budget} bytes");
+                    answered += 1;
+                    // `RRF` changes from windows to the full legs with more memory.
+                    if answered == 200 {
+                        break;
+                    }
+                }
+                Err(DbError::ResourceExhausted(_)) => {
+                    assert_eq!(left, BEFORE, "{sql}: {budget} bytes");
+                    failed.insert(budget);
+                }
+                Err(e) => panic!("{sql}: {budget} bytes: {e}"),
+            }
+        }
+        assert!(failed.len() > 20, "{sql}: only {} budgets failed", failed.len());
+    }
+
+    #[test]
+    fn every_budget_error_gives_the_memory_back() {
+        const NEAR: &str = "cosineDistance(embedding, [1.0, 0.0, 0.0])";
+        let (db, dir) = open_for_budget_test("budget_err");
+        for i in 0..60usize {
+            // The two legs rank the spans in different orders, so `RRF` windows need both reads.
+            let angle = ((i * 37) % 60) as f32 * 0.02;
+            let sp = vector_span(i, &format!("sp_{i}"), "2026-06-01", vec![angle.cos(), angle.sin(), 0.0]);
+            db.ingest_span(sp).unwrap();
+            if i == 40 {
+                db.flush().unwrap();
+            }
+        }
+        // Linked text is charged when the snapshot is taken and again when it is read.
+        for i in 0..4usize {
+            db.put_voice_turn(crate::multimodal::voice::VoiceTurn {
+                turn_id: format!("turn_{i}"),
+                session_id: "session".into(),
+                trace_id: TraceId((i as u128 + 1).to_be_bytes()),
+                span_id: Some(SpanId((i as u64 + 1).to_be_bytes())),
+                spoken_text: "needle spoken words ".repeat(20),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let filter = "WHERE CAST(attributes->'due' AS Date) >= '2026-01-01'";
+        let volatile = "WHERE now() > '2020-01-01' AND name != 'x'";
+        let rrf = format!("ORDER BY RRF(BM25('needle'), {NEAR}) DESC LIMIT 3");
+        for (sql, step) in [
+            (format!("SELECT name FROM spans ORDER BY {NEAR} LIMIT 20"), 64),
+            (format!("SELECT name FROM spans {filter} ORDER BY {NEAR} LIMIT 20"), 64),
+            (format!("SELECT name FROM spans ORDER BY {NEAR} ASC NULLS FIRST LIMIT 20"), 64),
+            (format!("SELECT name FROM spans ORDER BY {NEAR}, span_id LIMIT 20"), 64),
+            // Windows below half of the memory, the full legs above it.
+            (format!("SELECT name FROM spans {rrf}"), 256),
+            (format!("SELECT name FROM spans {filter} {rrf}"), 256),
+            // Never windows, so the budget of the fusion itself is one of those that fail.
+            (format!("SELECT name FROM spans {volatile} {rrf}"), 256),
+        ] {
+            assert_every_budget_error_gives_memory_back(&db, &sql, step);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_budget_error_with_several_span_versions_gives_the_memory_back() {
+        let (db, dir) = open_for_budget_test("budget_err_parts");
+        let part = |i: usize, rest: &str| {
+            parse_span_json(&format!(
+                r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"{:016x}","start_ns":{},{rest}}}"#,
+                i + 1,
+                1_760_000_000_000_000_000u64 + i as u64 * 1_000,
+            ))
+        };
+        for i in 0..20usize {
+            db.ingest_span(part(i, &format!(r#""name":"p{i}","embedding":[1.0,{:.3},0.0]"#, i as f32 * 0.02)))
+                .unwrap();
+        }
+        db.flush().unwrap();
+        for i in 0..20usize {
+            db.ingest_span(part(i, r#""output_text":"needle later part","status":"OK""#)).unwrap();
+        }
+        const NEAR: &str = "cosineDistance(embedding, [1.0, 0.0, 0.0])";
+        for order in [
+            format!("{NEAR} LIMIT 5"),
+            format!("RRF(BM25('needle'), {NEAR}) DESC LIMIT 5"),
+        ] {
+            let sql = format!("SELECT name, status FROM spans ORDER BY {order}");
+            assert_every_budget_error_gives_memory_back(&db, &sql, 128);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Errors other than the budget: `WHERE` fails on a row after the index named it and other
+    /// rows were kept, on a row of the exact read, and no row has the width of the query vector.
+    #[test]
+    fn other_errors_give_the_memory_back() {
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+        let (db, dir) = open_for_budget_test("other_err");
+        let mut items = Vec::new();
+        for i in 0..600usize {
+            let angle = i as f32 * 0.001;
+            let due = if i == 5 { "n/a" } else { "2026-06-01" };
+            let sp = vector_span(i, &format!("sp_{i}"), due, vec![angle.cos(), angle.sin(), 0.0]);
+            items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: sp.embedding.clone().unwrap(),
+                tenant_id: String::new(),
+            });
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+        let read = |filter: &str, order: &str| format!("SELECT name FROM spans {filter} ORDER BY {order}");
+        let filter = "WHERE CAST(attributes->'due' AS Date) >= '2026-01-01'";
+        let near = "cosineDistance(embedding, [1.0, 0.0, 0.0])";
+        let wide = "cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])";
+        let queries = [
+            read(filter, &format!("{near} LIMIT 10")),
+            read(filter, &format!("RRF(BM25('needle'), {near}) DESC LIMIT 3")),
+            read("", &format!("{wide} LIMIT 10")),
+            read("", &format!("RRF(BM25('needle'), {wide}) DESC LIMIT 3")),
+        ];
+        for indexed in [false, true] {
+            if indexed {
+                let cfg = IvfBuildConfig {
+                    dim: 3,
+                    nlist: 4,
+                    ..IvfBuildConfig::default()
+                };
+                db.build_ivf_vector_index(&items, &cfg).unwrap();
+                // Without the bad row the index answers this filter, so with it the error comes
+                // from a row that the index named.
+                let stmt = select_stmt(&queries[0].replace("WHERE", "WHERE name != 'sp_5' AND"));
+                let qctx = QueryExecutionContext::new(None, 64 << 20, None);
+                crate::query::executor::execute_statement_with_ctx(
+                    &db,
+                    crate::query::ast::Statement::Select(stmt),
+                    None,
+                    "",
+                    &qctx,
+                )
+                .unwrap();
+                assert_eq!(qctx.exec_stats.vector_index_answers(), 1);
+            }
+            for sql in &queries {
+                // The second budget is small enough for `RRF` to keep windows.
+                for budget in [64 << 20, 400 << 10] {
+                    for before in [0, 1_000] {
+                        let (res, left) = run_with_budget(&db, sql, budget, before);
+                        let what = format!("{sql}: {budget} bytes, indexed: {indexed}");
+                        assert!(matches!(res, Err(DbError::InvalidArgument(_))), "{what}: {res:?}");
+                        assert_eq!(left, before, "{what}");
+                    }
+                }
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A filter on a field inside a payload does not skip a file because no span has the value as
+    /// its own name. An entry keeps skipping the file at every apply level.
+    #[test]
+    fn payload_field_hints_skip_files_only_in_entries() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let (db, dir) = open_for_budget_test("payload_hint");
+        for i in 0..4usize {
+            let mut sp = vector_span(i, &format!("run_{i}"), "", vec![1.0, i as f32 * 0.1, 0.0]);
+            sp.tool_result = format!(r#"{{"model":"{}"}}"#, if i % 2 == 0 { "calc" } else { "search" });
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+        let read = "SELECT name FROM spans WHERE tool_result.model = 'calc' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0]) LIMIT 4";
+        assert_eq!(query_string_col(&db, read), ["run_0", "run_2"]);
+        for level in 1..=3u32 {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 200 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                let rows = run_with_budget(&db, read, 1 << 20, 0).0.unwrap().rows;
+                assert!(rows.is_empty(), "level {level}: {rows:?}");
+            });
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

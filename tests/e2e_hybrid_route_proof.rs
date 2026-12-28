@@ -777,3 +777,77 @@ fn index_search_over_the_memory_budget_falls_back_to_the_exact_read() {
     db.ingest_span(ranked_span(2_000, "newer", &[])).unwrap();
     check("", ["row_0", "row_1", "row_2", "row_3"]);
 }
+
+/// No span has the searched value as its own name, model or user, so the file's zone map and
+/// Bloom filters would rule the file out if they took the payload field for the span's column.
+#[test]
+fn payload_field_filter_finds_flushed_rows_when_no_span_column_has_the_value() {
+    let g = DirGuard(temp_dir("payload_field_only"));
+    let db = open_plain(&g.0);
+    // Two of three spans match. Enough of them for the index to be asked.
+    let spans: Vec<Span> = (0..900usize)
+        .map(|i| {
+            let mut sp = ranked_span(i, &format!("run_{i}"), &[("org_id", text("acme"))]);
+            let tool = if i % 3 == 0 { "search" } else { "calc" };
+            sp.tool_result = format!(r#"{{"name":"{tool}","model":"{tool}"}}"#);
+            sp.tool_args = format!(r#"{{"user_id":"{tool}"}}"#);
+            sp.output_text = "shared words".into();
+            sp
+        })
+        .collect();
+    assert!(spans.iter().all(|sp| sp.name != "calc"));
+    let nearest: Vec<String> = [1, 2, 4, 5, 7].map(|i| format!("run_{i}")).to_vec();
+    let all: std::collections::BTreeSet<String> = (0..900usize)
+        .filter(|i| i % 3 != 0)
+        .map(|i| format!("run_{i}"))
+        .collect();
+    let filters = [
+        "FROM spans WHERE tool_result.name = 'calc'",
+        "FROM spans WHERE 'calc' = tool_result.name",
+        "FROM spans AS s WHERE s.tool_result.name = 'calc'",
+        "FROM spans WHERE tool_result.name LIKE 'calc%'",
+        "FROM spans WHERE tool_result.name IN ('calc') AND org_id = 'acme'",
+        "FROM spans WHERE tool_result.name = 'calc' OR tool_result.model = 'calc'",
+        "FROM spans WHERE tool_result.model = 'calc'",
+        "FROM spans WHERE tool_args.user_id = 'calc'",
+    ];
+    let check = |place: &str, index_answers: u64| {
+        for filter in filters {
+            let sql = format!("SELECT name {filter} {NEAREST} 5");
+            assert_eq!(top_ids(&db, &sql, None), (nearest.clone(), index_answers), "{place}: {sql}");
+            let sql = format!("SELECT name {filter} {NEAREST} 1000");
+            let (rows, _) = top_ids(&db, &sql, None);
+            assert_eq!(rows.len(), all.len(), "{place}: {sql}");
+            assert_eq!(rows.into_iter().collect::<std::collections::BTreeSet<_>>(), all, "{place}: {sql}");
+            let sql = format!(
+                "SELECT name {filter} ORDER BY RRF(BM25('shared'), COSINE_DISTANCE(embedding, [1, 0, 0, 0])) DESC LIMIT 1000"
+            );
+            assert_eq!(top_ids(&db, &sql, None).0.len(), all.len(), "{place}: {sql}");
+        }
+        // The span's own column still rules the file out.
+        for filter in ["name = 'calc'", "spans.model = 'calc'"] {
+            let sql = format!("SELECT name FROM spans WHERE {filter} {NEAREST} 5");
+            assert_eq!(top_ids(&db, &sql, None), (Vec::new(), 0), "{place}: {sql}");
+        }
+    };
+    db.ingest_spans(spans.clone()).unwrap();
+    check("memtable", 0);
+    db.flush().unwrap();
+    check("file", 0);
+    let items: Vec<IvfVectorItem> = spans
+        .iter()
+        .map(|sp| IvfVectorItem {
+            trace_id: sp.trace_id,
+            span_id: sp.span_id,
+            vector: sp.embedding.clone().unwrap(),
+            tenant_id: String::new(),
+        })
+        .collect();
+    let cfg = IvfBuildConfig {
+        dim: 4,
+        nlist: 8,
+        ..IvfBuildConfig::default()
+    };
+    db.build_ivf_vector_index(&items, &cfg).unwrap();
+    check("indexed file", 1);
+}
