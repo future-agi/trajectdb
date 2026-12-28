@@ -1,4 +1,5 @@
 //! Resolve external reads at admission. Existing log entries keep their original meaning.
+use super::pending_catalog::{parse_as_applied, PendingCatalog, ViewBody};
 use super::*;
 use crate::cluster::geo_replication::{
     collect_referenced_tables_from_select, collect_tables_from_expr,
@@ -133,6 +134,9 @@ struct Sources<'a> {
     level: u32,
     prepared: HashMap<String, Option<(String, SqlDialect)>>,
     external: Option<HashSet<String>>,
+    catalog: PendingCatalog,
+    /// The statement is a `down` entry, which runs only after a failed migration.
+    down: bool,
 }
 
 impl<'a> Sources<'a> {
@@ -143,6 +147,8 @@ impl<'a> Sources<'a> {
             level,
             prepared: HashMap::new(),
             external: None,
+            catalog: PendingCatalog::default(),
+            down: false,
         }
     }
 
@@ -171,10 +177,16 @@ impl<'a> Sources<'a> {
 
     fn reads_lake(&mut self, stmt: &Statement, dialect: SqlDialect, depth: usize) -> Result<bool> {
         if depth > TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
-            return Err(refuse());
+            return Err(DbError::InvalidArgument(
+                "cannot resolve nested prepared statement".into(),
+            ));
         }
-        let stmt = unwrap_explain_stmt(stmt);
         let mut names = match stmt {
+            Statement::ExplainAnalyze(inner) => {
+                return self.reads_lake(inner, dialect, depth);
+            }
+            // Plain EXPLAIN only plans, so nothing it names is read, created or dropped.
+            Statement::Explain(_) => return Ok(false),
             Statement::PrepareStmt { name, sql_template } => {
                 // A template is logged verbatim. A direct URI cannot be safely
                 // materialized before its parameters are supplied.
@@ -213,8 +225,7 @@ impl<'a> Sources<'a> {
                     // Missing/stale templates are handled by the existing prepared-entry gate.
                     return Ok(false);
                 };
-                let text = crate::security::bind_prepared_params(&template, params)
-                    .map_err(|_| refuse())?;
+                let text = crate::security::bind_prepared_params(&template, params)?;
                 let d = if self.level
                     < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
                 {
@@ -222,7 +233,7 @@ impl<'a> Sources<'a> {
                 } else {
                     template_dialect
                 };
-                let bound = parse_query_with_dialect(&text, d).map_err(|_| refuse())?;
+                let bound = parse_as_applied(&text, d)?;
                 return self.reads_lake(&bound, d, depth + 1);
             }
             Statement::CreateExternalTable { name, .. } => {
@@ -231,14 +242,18 @@ impl<'a> Sources<'a> {
                 self.external.get_or_insert_default().insert(name);
                 return Ok(false);
             }
-            Statement::CreateView { query_sql, .. }
-            | Statement::CreateMaterializedView { query_sql, .. } => {
-                let (view, _) =
-                    executor::parse_view_sql_with_dialect(query_sql).map_err(|_| refuse())?;
-                source_names(&view)
+            // Creating a live view stores its text and reads nothing. The body counts
+            // for the later statements that read the view.
+            Statement::CreateView { .. } => BTreeSet::new(),
+            Statement::CreateMaterializedView { query_sql, .. } => {
+                source_names(&ViewBody::new(query_sql, dialect).parse()?)
             }
             Statement::RefreshMaterializedView { name } => {
-                BTreeSet::from([name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase()])
+                let mut names = BTreeSet::new();
+                for body in self.catalog.refreshed_bodies(self.db, name, self.down)? {
+                    names.extend(source_names(&body.parse()?));
+                }
+                names
             }
             _ => source_names(stmt),
         };
@@ -250,17 +265,11 @@ impl<'a> Sources<'a> {
             if self.is_external(&name)? {
                 return Ok(true);
             }
-            let view = self.db.migration_catalog_stored_view(&name)?;
-            if let Some(view) = view {
-                let sql = view
-                    .query_sql
-                    .strip_prefix(crate::engine::LIVE_VIEW_PREFIX)
-                    .unwrap_or(&view.query_sql);
-                let (parsed, _) =
-                    executor::parse_view_sql_with_dialect(sql).map_err(|_| refuse())?;
-                names.extend(source_names(&parsed));
+            for body in self.catalog.live_bodies(self.db, &name, self.down)? {
+                names.extend(source_names(&body.parse()?));
             }
         }
+        self.catalog.note(self.db, stmt, dialect, self.down)?;
         Ok(false)
     }
 }
@@ -582,10 +591,19 @@ pub(super) fn http(
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>> {
     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
-    let texts = replicated_http_write_sql_texts_with_dialect(db, req, level)?;
+    let texts: Vec<(String, SqlDialect, bool)> = if is_migration_path(&req.path) {
+        let (texts, dialect) = replicated_http_write_sql_texts_tagged(db, req, level)?;
+        texts.into_iter().map(|(sql, down)| (sql, dialect, down)).collect()
+    } else {
+        replicated_http_write_sql_texts_with_dialect(db, req, level)?
+            .into_iter()
+            .map(|(sql, dialect)| (sql, dialect, false))
+            .collect()
+    };
     let role = principal.resolved_role.as_deref();
     let mut sources = Sources::new(db, role, level);
-    for (sql, dialect) in &texts {
+    for (sql, dialect, down) in &texts {
+        sources.down = *down;
         let _legacy = (*dialect == SqlDialect::ClickHouse)
             .then(crate::query::lexer::LegacyClickHouseEscapes::enter);
         let stmt = match parse_query_with_dialect(sql, *dialect) {
@@ -697,6 +715,168 @@ mod tests {
                 .unwrap()
                 .is_none()
             );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const LAKE: &str = "SELECT id FROM parquet('missing.parquet')";
+
+    fn open_db(label: &str) -> (PathBuf, TrajectDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_{label}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        (dir, db)
+    }
+
+    fn post(path: &str, headers: &[(&str, &str)], body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn migration(statements: &[&str], down: &[&str]) -> HttpRequest {
+        let list = |sqls: &[&str]| {
+            JsonValue::Array(sqls.iter().map(|s| JsonValue::String((*s).into())).collect())
+        };
+        let body = BTreeMap::from([
+            ("version".to_string(), JsonValue::String("m".into())),
+            ("statements".to_string(), list(statements)),
+            ("down".to_string(), list(down)),
+        ]);
+        post(
+            "/api/v1/admin/migrations/record",
+            &[],
+            &JsonValue::Object(body).to_canonical_string(),
+        )
+    }
+
+    /// Admission result of `req` for a superuser. `Ok(true)` when a source was frozen.
+    fn admit(db: &TrajectDb, req: &HttpRequest, level: u32) -> Result<bool> {
+        let principal = crate::engine::AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        http(db, req, &principal, level, deadline).map(|body| body.is_some())
+    }
+
+    fn assert_refused(result: Result<bool>, label: &str) {
+        assert!(
+            matches!(&result, Err(DbError::InvalidArgument(m)) if m == REFUSAL),
+            "{label}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn live_view_over_lake_source_is_created_and_counts_when_read() {
+        let (dir, db) = open_db("lake_views");
+        db.query("CREATE VIEW moving AS SELECT 1 AS id").unwrap();
+        db.query("CREATE MATERIALIZED VIEW stored_rows AS SELECT id FROM moving").unwrap();
+        db.query(&format!("CREATE OR REPLACE VIEW moving AS {LAKE}")).unwrap();
+        let create = format!("CREATE VIEW v AS {LAKE}");
+        let qualified = format!("CREATE VIEW default.v AS {LAKE}");
+        let replace = format!("CREATE OR REPLACE VIEW v AS {LAKE}");
+        let prepare = format!("PREPARE p AS {create}");
+        let snapshot = format!("CREATE MATERIALIZED VIEW m AS {LAKE}");
+        let keep = format!("CREATE VIEW IF NOT EXISTS v AS {LAKE}");
+        let local = "CREATE OR REPLACE VIEW v AS SELECT 1 AS id";
+        let read = "DELETE FROM dst WHERE id IN (SELECT id FROM v)";
+        let explain = format!("EXPLAIN {read}");
+        let analyze = format!("EXPLAIN ANALYZE {read}");
+        for level in 1..=3 {
+            let accepted: [&[&str]; 8] = [
+                &[&create],
+                &[&prepare, "EXECUTE p"],
+                &[&create, "CREATE VIEW w AS SELECT id FROM v"],
+                &[&create, local, read],
+                &[&create, "DROP VIEW v", "DELETE FROM dst WHERE id IN (SELECT 1)"],
+                &[&create, &explain],
+                &[local, &keep, read],
+                &["DELETE FROM dst WHERE id IN (SELECT id FROM stored_rows)"],
+            ];
+            for statements in accepted {
+                let result = admit(&db, &migration(statements, &[]), level);
+                assert!(matches!(result, Ok(false)), "{level} {statements:?}: {result:?}");
+            }
+            let refused: [&[&str]; 10] = [
+                &[&create, read],
+                &[&qualified, read],
+                &[&create, "DELETE FROM dst WHERE id IN (SELECT id FROM default.V)"],
+                &[&create, "CREATE VIEW w AS SELECT id FROM v", "DELETE FROM dst WHERE id IN (SELECT id FROM w)"],
+                &[local, &replace, read],
+                &[&create, "DROP VIEW v", &create, read],
+                &[&prepare, "EXECUTE p", &analyze],
+                &[&create, "CREATE MATERIALIZED VIEW m AS SELECT id FROM v"],
+                &[&snapshot],
+                &["REFRESH MATERIALIZED VIEW stored_rows"],
+            ];
+            for statements in refused {
+                let label = format!("{level} {statements:?}");
+                assert_refused(admit(&db, &migration(statements, &[]), level), &label);
+            }
+            // A failure between the two definitions leaves the first one for `down`.
+            assert_refused(
+                admit(&db, &migration(&[&create, local], &[read]), level),
+                &format!("{level} down"),
+            );
+            assert!(matches!(admit(&db, &migration(&[local], &[read]), level), Ok(false)));
+            assert!(ddl(&db, &create, None, level, Instant::now()).unwrap().is_none());
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_body_is_parsed_in_the_dialect_of_its_request() {
+        let (dir, db) = open_db("lake_view_dialect");
+        let ch = [("x-trajectdb-sql-dialect", "clickhouse")];
+        let query = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([(
+                "query".to_string(),
+                JsonValue::String(sql.into()),
+            )]))
+            .to_canonical_string()
+        };
+        let local = r"SELECT id, 'it\'s ok' AS tag FROM pub_tbl";
+        // The backslash keeps the literal open only in ClickHouse, which then reads the
+        // lake source. The Standard dialect reads `pub_tbl` and sees a literal there.
+        let mixed = r#"SELECT 'a\' AS t, id FROM pub_tbl WHERE t <> ' AS y, id FROM parquet("missing.parquet") --'"#;
+        for level in 1..=3 {
+            for kind in ["VIEW", "MATERIALIZED VIEW"] {
+                let sql = format!("CREATE {kind} v AS {local}");
+                for req in [post("/", &[], &sql), post("/api/v1/query", &ch, &query(&sql))] {
+                    let result = admit(&db, &req, level);
+                    assert!(matches!(result, Ok(false)), "{level} {kind}: {result:?}");
+                }
+            }
+            let standard = |sql: &str| admit(&db, &post("/api/v1/query", &[], &query(sql)), level);
+            let sql = format!("CREATE MATERIALIZED VIEW v AS {mixed}");
+            assert_refused(admit(&db, &post("/", &[], &sql), level), &sql);
+            let result = standard(&sql);
+            assert!(matches!(result, Ok(false)), "{level}: {result:?}");
+            let marked = format!("CREATE MATERIALIZED VIEW v AS /*__CH__*/{mixed}");
+            assert_refused(standard(&marked), &marked);
+            // The stored body runs in ClickHouse, where this literal never ends.
+            let result = standard(r"CREATE MATERIALIZED VIEW v AS /*__CH__*/SELECT 'a\' AS t");
+            assert!(matches!(result, Err(DbError::QueryParse(_))), "{level}: {result:?}");
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);

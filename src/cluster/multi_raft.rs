@@ -63,6 +63,7 @@ use crate::server::http::{
 mod lake_admission;
 #[cfg(test)]
 mod listener_tests;
+mod pending_catalog;
 mod snapshot_rows;
 
 const SNAPSHOT_FORMAT_TAG: &str = "trajectdb_multi_raft_snap_v1";
