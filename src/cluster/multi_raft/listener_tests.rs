@@ -416,3 +416,71 @@ fn a_write_whose_tls_connection_was_refused_goes_to_the_next_replica() {
         server.join().unwrap();
     }
 }
+
+/// A request found the queue of the consensus workers without room.
+#[test]
+fn a_full_consensus_queue_answers_that_nothing_was_processed() {
+    let dir = temp_dir("listener_full_queue");
+    let node = MultiRaftClusterNode::spawn(node_cfg(&dir)).unwrap();
+    // Nobody receives from these queues.
+    let (consensus_tx, _consensus) = std::sync::mpsc::sync_channel(0);
+    let (propose_tx, _propose) = std::sync::mpsc::sync_channel(0);
+    let limits = admission::Limits {
+        readers: 1,
+        waiting: 1,
+        per_address: 1,
+        budget: Duration::from_secs(5),
+        min_age: Duration::from_secs(1),
+        ready: admission::http_head_complete,
+        refusal: Vec::new(),
+    };
+    let admission = Arc::new(admission::Admission::default());
+    let mut joins = Vec::new();
+    let served = node.clone();
+    let readers = admission.readers(limits, &mut joins, move |socket, permit| {
+        served.handle_connection(socket, permit, None, &consensus_tx, &propose_tx);
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    peer.write_all(b"GET /raft/status HTTP/1.1\r\n\r\n").unwrap();
+    let (socket, remote) = listener.accept().unwrap();
+    readers.submit(socket, remote.ip());
+
+    let reply = read_reply(&mut peer);
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(reply.contains(r#""processed":false"#), "{reply}");
+    assert_eq!(admission.counts().refused, 1);
+    drop(readers);
+    for join in joins {
+        join.join().unwrap();
+    }
+    node.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_reader_can_queue_a_request_while_all_consensus_workers_are_busy() {
+    let dir = temp_dir("listener_busy_workers");
+    let mut cfg = node_cfg(&dir);
+    cfg.workers = 2;
+    let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let group = node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+    // The two workers stop at this lock.
+    let held = group.runtime.lock().unwrap();
+    let request = b"GET /raft/group/0/status HTTP/1.1\r\nConnection: close\r\n\r\n";
+    let mut peers: Vec<_> = (0..8).map(|_| connect(&node, request)).collect();
+    wait_until("every reader holds a request", || node.admission_counts().reading == 8);
+    // Give the last reader time to hand its request over.
+    thread::sleep(Duration::from_millis(300));
+    drop(held);
+    for peer in &mut peers {
+        let reply = read_reply(peer);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    assert_eq!(node.admission_counts().refused, 0);
+    node.stop();
+    drop((group, db));
+    let _ = fs::remove_dir_all(&dir);
+}

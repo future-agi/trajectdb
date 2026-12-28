@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +38,11 @@ const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
 /// A frame whose sender was checked is dropped when nothing more arrives for this long.
 const FRAME_STALL: Duration = Duration::from_millis(1500);
+/// Complete frames that may wait for a worker, for each of the two worker pools.
+const MAX_QUEUED_FRAMES: usize = 64;
+/// A forwarded proposal that waited longer is not started. Its sender stops waiting after 4 s
+/// and tries again, so the commit could come too late and the command would be proposed twice.
+const MAX_PROPOSAL_WAIT: Duration = Duration::from_secs(1);
 const LEADER_NOOP_CMD: &[u8] = br#"{"op":"noop"}"#;
 
 const MSG_REQUEST_VOTE_REQ: u8 = 1;
@@ -674,8 +680,8 @@ impl NetworkedRaftNode {
         // Only verified, fully decoded frames enter the dispatch queues. Keep
         // blocking client proposals separate from votes and replication.
         let mut joins = Vec::new();
-        let (consensus, rpc_rx) = std::sync::mpsc::sync_channel(4);
-        let (proposals, proposal_rx) = std::sync::mpsc::sync_channel(2);
+        let (consensus, rpc_rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_FRAMES);
+        let (proposals, proposal_rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_FRAMES);
         for (workers, receiver) in [(8, rpc_rx), (2, proposal_rx)] {
             let rx = Arc::new(Mutex::new(receiver));
             for _ in 0..workers {
@@ -686,9 +692,9 @@ impl NetworkedRaftNode {
                         let Ok(queue) = rx.lock() else { break };
                         queue.recv()
                     };
-                    let Ok((stream, request)) = item else { break };
+                    let Ok((stream, request, queued)) = item else { break };
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        me.handle_incoming_rpc(stream, request);
+                        me.handle_incoming_rpc(stream, request, queued);
                     }));
                 }));
             }
@@ -726,14 +732,19 @@ impl NetworkedRaftNode {
                 if !permit.complete() {
                     return;
                 }
-                let target = if matches!(request, Inbound::Propose(_)) {
-                    &proposals
-                } else {
-                    &consensus
-                };
+                let is_proposal = matches!(request, Inbound::Propose(_));
+                let target = if is_proposal { &proposals } else { &consensus };
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-                if target.try_send((stream, request)).is_err() {
-                    permit.reject();
+                if let Err(
+                    TrySendError::Full((mut stream, ..))
+                    | TrySendError::Disconnected((mut stream, ..)),
+                ) = target.try_send((stream, request, Instant::now()))
+                {
+                    permit.refuse();
+                    // The other frames have no reply for this. Their sender repeats them.
+                    if is_proposal {
+                        refuse_proposal(&mut stream, "Raft proposal queue is full");
+                    }
                 }
             },
         );
@@ -1309,8 +1320,11 @@ impl NetworkedRaftNode {
         }
     }
 
-    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, request: Inbound) {
+    fn handle_incoming_rpc(&self, mut stream: MaybeTlsStream, request: Inbound, queued: Instant) {
         match request {
+            Inbound::Propose(_) if queued.elapsed() > MAX_PROPOSAL_WAIT => {
+                refuse_proposal(&mut stream, "Raft proposal waited too long for a worker");
+            }
             Inbound::Vote(req) => {
                 let resp = {
                     let Ok(mut rt) = self.runtime.lock() else {
@@ -1639,6 +1653,12 @@ struct ClientProposeResp {
     error: Option<String>,
 }
 
+/// Tell the sender of a forwarded proposal that it was not started. The sender tries again.
+fn refuse_proposal(stream: &mut MaybeTlsStream, reason: &str) {
+    let resp = ClientProposeResp { committed: false, index: 0, error: Some(reason.into()) };
+    let _ = write_frame(stream, MSG_CLIENT_PROPOSE_RESP, &encode_client_propose_resp(&resp));
+}
+
 fn encode_request_vote_req(r: &RequestVoteReq) -> Vec<u8> {
     let mut b = Vec::with_capacity(32);
     b.extend_from_slice(&r.term.to_le_bytes());
@@ -1927,6 +1947,74 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{:?}", node.admission_counts());
             thread::sleep(Duration::from_millis(5));
         }
+        node.stop();
+    }
+
+    fn read_propose_reply(stream: &mut MaybeTlsStream) -> ClientProposeResp {
+        let (kind, reply) = read_frame(stream).expect("every sender gets a reply");
+        assert_eq!(kind, MSG_CLIENT_PROPOSE_RESP);
+        decode_client_propose_resp(&reply).unwrap()
+    }
+
+    #[test]
+    fn forwarded_proposals_beyond_the_queue_get_a_reply() {
+        let mut cfg = RaftNetConfig::new(
+            1, "127.0.0.1:0", HashMap::from([(2, "127.0.0.1:1".to_string())]),
+        );
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        // The two proposal workers stop at this lock.
+        let held = node.runtime.lock().unwrap();
+        let senders: Vec<_> = (0..MAX_QUEUED_FRAMES + 16)
+            .map(|_| {
+                let socket = TcpStream::connect(&node.addr).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut stream = MaybeTlsStream::Plain(socket);
+                write_frame(&mut stream, MSG_CLIENT_PROPOSE_REQ, LEADER_NOOP_CMD).unwrap();
+                stream
+            })
+            .collect();
+        let start = Instant::now();
+        while node.admission_counts().refused < 14 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", node.admission_counts());
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+        let mut full = 0;
+        for mut sender in senders {
+            let reply = read_propose_reply(&mut sender);
+            assert!(!reply.committed);
+            full += usize::from(reply.error.is_some_and(|e| e.contains("queue is full")));
+        }
+        // The workers may have taken their two proposals only after the queue was full.
+        assert!((14..=16).contains(&full), "{full}");
+        node.stop();
+    }
+
+    #[test]
+    fn a_forwarded_proposal_that_waited_too_long_is_not_started() {
+        let node =
+            NetworkedRaftNode::spawn(RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new())).unwrap();
+        let start = Instant::now();
+        while !node.has_fresh_quorum() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no leader");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let propose = |queued: Instant| {
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let request = Inbound::Propose(LEADER_NOOP_CMD.to_vec());
+            node.handle_incoming_rpc(MaybeTlsStream::Plain(socket), request, queued);
+            read_propose_reply(&mut MaybeTlsStream::Plain(peer))
+        };
+        let before = node.status().unwrap().commit_index;
+        let late = Instant::now().checked_sub(MAX_PROPOSAL_WAIT * 2).unwrap();
+        let reply = propose(late);
+        assert!(!reply.committed && reply.error.is_some());
+        assert_eq!(node.status().unwrap().commit_index, before);
+        assert!(propose(Instant::now()).committed);
+        assert_eq!(node.status().unwrap().commit_index, before + 1);
         node.stop();
     }
 

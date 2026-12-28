@@ -29019,8 +29019,10 @@ impl MultiRaftClusterNode {
         });
 
         let worker_count = cfg.workers.clamp(2, 64);
+        let reader_count = (worker_count * 2).clamp(8, 64);
+        // A reader waits for the reply to the one request it handed over, so all of them fit.
         let (consensus_tx, consensus_rx) =
-            std::sync::mpsc::sync_channel::<ConsensusRequest>(worker_count);
+            std::sync::mpsc::sync_channel::<ConsensusRequest>(reader_count);
         let consensus_rx = Arc::new(Mutex::new(consensus_rx));
         let (propose_tx, propose_rx) =
             std::sync::mpsc::sync_channel::<(MaybeTlsStream, HttpRequest)>(propose_queue_capacity);
@@ -29050,7 +29052,7 @@ impl MultiRaftClusterNode {
         let me = shared.clone();
         let tls = cfg.tls_server.clone();
         let limits = admission::Limits {
-            readers: (worker_count * 2).clamp(8, 64),
+            readers: reader_count,
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,
             budget: cfg.admission_budget,
@@ -29929,6 +29931,7 @@ impl MultiRaftClusterNode {
                     )),
                 };
                 if let Some((mut t, resp)) = refused {
+                    permit.refuse();
                     let _ = write_http_response(&mut t, resp, false, None);
                 }
                 return;
@@ -29937,8 +29940,24 @@ impl MultiRaftClusterNode {
                 k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("keep-alive")
             }) && req_seq + 1 < 512;
             let (reply, response) = std::sync::mpsc::sync_channel(1);
-            if consensus_tx.try_send((parsed.req, reply)).is_err() {
-                return permit.reject();
+            if let Err(e) = consensus_tx.try_send((parsed.req, reply)) {
+                // As for a proposal, no worker saw the request, so it was not processed.
+                let resp = match e {
+                    std::sync::mpsc::TrySendError::Full(_) => {
+                        propose_not_processed_response_classed(
+                            PROPOSE_OVERLOADED_REASON,
+                            "consensus worker pool saturated; retry",
+                            PROPOSE_OVERLOADED_RETRY_AFTER_MS,
+                            Some(ProposeRefusalClass::Unavailable),
+                        )
+                    }
+                    std::sync::mpsc::TrySendError::Disconnected(_) => {
+                        propose_not_processed_response("draining", "consensus worker pool stopped", 0)
+                    }
+                };
+                permit.refuse();
+                let _ = write_http_response(reader.get_mut(), resp, false, None);
+                return;
             }
             let Ok(resp) = response.recv() else { return };
             if write_http_response(reader.get_mut(), resp, wants_keep_alive, None).is_err()

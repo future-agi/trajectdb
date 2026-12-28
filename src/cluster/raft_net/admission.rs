@@ -63,7 +63,8 @@ pub struct AdmissionCounts {
     pub reading: usize,
     /// Accepted and waiting for a reader.
     pub waiting: usize,
-    /// Turned away because a connection limit was reached.
+    /// Turned away because a connection limit was reached, or answered that the queue for the
+    /// complete requests is full.
     pub refused: u64,
     /// Unfinished or idle, and stopped so that a waiting connection could be read.
     pub reclaimed: u64,
@@ -336,6 +337,13 @@ impl Permit {
             } else {
                 Outcome::Denied
             });
+        }
+    }
+
+    /// The request is complete, but the pool that serves it has no room.
+    pub(crate) fn refuse(&self) {
+        if self.slot(|slot| slot.stopped = true).is_some() {
+            self.owner.count(Outcome::Refused);
         }
     }
 
