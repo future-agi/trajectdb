@@ -14866,6 +14866,10 @@ impl TrajectDb {
         {
             set_lww_dedup_needed_durable(&db);
         }
+        if mounted_new {
+            // The new spans can name the owner of signals that are here already.
+            self.training_refill().look_again = true;
+        }
         let state_changed = mounted_new
             || (pending_before && !db.columnar.has_pending_cold())
             || (deferred_before && !db.columnar.has_deferred_gdpr_purges());
@@ -14887,6 +14891,7 @@ impl TrajectDb {
             db.merkle.attach_remote_store(effective.clone(), &prefix);
             let catalog = crate::storage::compactor::ManifestCatalog::new(effective.clone(), &prefix);
             if let Some(manifest) = catalog.load_latest()? {
+                self.mark_training_refill_full();
                 db.eval_lsm
                     .mount_remote_ssts(&manifest.eval_ssts, effective.clone())?;
             }
@@ -16784,6 +16789,7 @@ impl TrajectDb {
                         .inner
                         .write()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    self.mark_training_refill_full();
                     cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
@@ -17125,6 +17131,7 @@ impl TrajectDb {
                 // `mount_remote_ssts` FIRST before mutating any other field so any error aborts cleanly
                 // with zero split-brain; for read-only replicas `staged_ro_eval_lsm` swaps infallibly!
                 if eval_ssts_changed && staged_ro_eval_lsm.is_none() {
+                    self.mark_training_refill_full();
                     db.eval_lsm
                         .mount_remote_ssts(&manifest.eval_ssts, store.clone())?;
                 }
@@ -17132,6 +17139,7 @@ impl TrajectDb {
                 // The new role catalog and CLI overlay must agree before either
                 // is installed. Publish the combined cache only once below.
                 if let Some(staged) = staged_ro_eval_lsm {
+                    self.mark_training_refill_full();
                     cli_roles::prune_reader_ephemeral_oidc_roles(&mut db.ephemeral_roles, &staged);
                     let cli = self.plan_reader_roles(&db, &staged);
                     let latch_exists = self.storage_root.join("cli_auth_latched").exists();
@@ -17176,6 +17184,10 @@ impl TrajectDb {
                 else {
                     unreachable!("can_swap_remote_segments verified under the same write lock");
                 };
+                if mounted_new {
+                    // The new spans can name the owner of signals that are here already.
+                    self.training_refill().look_again = true;
+                }
                 if let Some(cp) = manifest.raft_checkpoint {
                     db.columnar.set_manifest_has_raft_checkpoint(true);
                     if self.read_only
@@ -105007,6 +105019,53 @@ mod tests {
             assert!(!live.in_memory("lab", erased));
             assert_eq!(live.training_stores.read().unwrap()["lab"].spans_unchecked, 0);
             live.close();
+        }
+
+        #[test]
+        fn live_grpo_mounted_store_fills_memory_again() {
+            use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let open = |name: &str| {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_live_grpo_{name}_{}",
+                    TraceId::new_random().to_hex()
+                ));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.object_store_primary = true;
+                Live { db: TrajectDb::open(cfg).unwrap(), dir }
+            };
+            let publish = |db: &Live, tid: TraceId, token: u32, reward: f64| {
+                db.ingest_spans(vec![span(tid, "lab")]).unwrap();
+                db.run("lab", tid, token, reward);
+                db.flush().unwrap();
+            };
+            let writer = open("mount_writer");
+            writer.attach_cold_object_store(store.clone()).unwrap();
+            let [a, b, c, late] = traces();
+            publish(&writer, a, 1, 0.0);
+            publish(&writer, b, 2, 1.0);
+
+            // This server has the spans itself and gets the signals with the store.
+            let other = open("mount_other");
+            other.ingest_spans(vec![span(a, "lab"), span(b, "lab")]).unwrap();
+            assert!(other.rows("lab").is_empty());
+            other.attach_cold_object_store(store.clone()).unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2]], "after the store is attached");
+            publish(&writer, c, 3, 2.0);
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2], vec![3]], "after a refresh");
+
+            // The signal comes first, and a later refresh brings only the span that owns it.
+            writer.run("lab", late, 4, 3.0);
+            writer.flush().unwrap();
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab").len(), 3, "nobody owns the new signal yet");
+            writer.ingest_spans(vec![span(late, "lab")]).unwrap();
+            writer.flush().unwrap();
+            other.refresh_object_store_manifest().unwrap();
+            assert_eq!(other.rows("lab"), [vec![1], vec![2], vec![3], vec![4]]);
+            writer.close();
+            other.close();
         }
 
         #[test]
