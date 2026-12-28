@@ -51,7 +51,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 try:
     __version__: str = importlib.metadata.version("trajectdb")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "1.13.2"
+    __version__ = "1.14.0"
 
 logger = logging.getLogger("trajectdb")
 

@@ -4,16 +4,25 @@ All notable changes to TrajectDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-29
+
 ### Added
 
+- **Deterministic replicated MCAP span IDs:** Multi-Raft apply level 3 now assigns and replicates MCAP span IDs deterministically across nodes, preserving consistent replay and failover behavior.
 - **Rule-based retention (`RetentionPolicy.rules`):** Added `RetentionRule` and public `RetentionPolicy.rules` field so trace-scoped overrides apply consistently across entire traces.
 
 ### Changed
 
+- **Rolling upgrades and rollback safety:** Upgrade paths preserve v1.13.2 compatibility across mixed-version clusters and rollback scenarios.
+- **MCAP retention:** At apply level 3, MCAP frames with an unusable publish time use message log time for timestamping and retention age, with leader entry time as a fallback. Align region retention rules across the cluster before upgrading so replicas evaluate the same policy.
 - **`GET /api/v1/traces/{id}` (`tree`, `spans`, `replay`) RLS:** Non-superuser requests on main or named branches now evaluate caller row-level security policies instead of returning unfiltered spans.
 - **Bounded Iceberg refresh deduplication (`ICEBERG_SEEN_CACHE_CAP`):** Compaction respects plain `FROM spans` incremental schedule watermarks so flushed segments are never merged back across a pruned watermark, and unprunable incremental schedules fail closed (`ResourceExhausted`) at 65,536 tracked fingerprints instead of evicting FIFO.
-
 - **Timed object-store publication enabled by default (`1,000 ms`):** `trajectdb serve --object-store-primary` now defaults `--object-store-publish-interval-ms` / `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS` to `1000` (previously `0` / off). Helm exposes the same setting via `objectStore.publishIntervalMs` (default `1000`). Set `0` to restore size-triggered/manual flush cadence. Because each timed flush checkpoints and rotates a local WAL segment into `wal_archive/`, writes at or above once per second reach the default `4,096`-segment archive cap after roughly `68` minutes (vs. hours to days previously); object-store-primary flushes write no `pitr_base/`, so `RESTORE PITR` fails closed after pruning and WAL-shipping followers that fall behind must re-seed from a snapshot.
+
+### Improved
+
+- **Security and enterprise controls:** Hardened row-level security, authentication, authorization, and enterprise deployment paths.
+- **Reliability across integrations:** Improved query and SQL behavior, storage and vector workflows, SDKs, and Helm deployment defaults and validation.
 
 ## [1.12.0] - 2026-12-14 — Hello world
 
