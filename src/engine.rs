@@ -1995,6 +1995,7 @@ struct PendingStatelessPurge {
 }
 
 mod prepared;
+pub(crate) use prepared::PreparedChange;
 
 pub(crate) struct DbInner {
     pub config: DbConfig,
@@ -35883,7 +35884,10 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = self.prepared_stmt_key(role, name);
-        db.prepared_stmts.store(key, sql_template, sql_dialect, pg_dialect)
+        // Only a Multi-Raft entry has an apply level here. A migration on a single server also
+        // runs in replicated-apply mode, but nothing checked its templates before.
+        let limited = !crate::cluster::apply_level::in_scoped_apply_level();
+        db.prepared_stmts.store(key, sql_template, sql_dialect, pg_dialect, limited)
     }
 
     pub(crate) fn get_prepared_statement(
@@ -36112,9 +36116,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        for entry in db.prepared_stmts.entries.values_mut() {
-            entry.stale_after_snapshot = true;
-        }
+        db.prepared_stmts.mark_stale_after_snapshot();
         Ok(())
     }
 

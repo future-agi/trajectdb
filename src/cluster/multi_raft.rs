@@ -4079,8 +4079,19 @@ struct CollectedPreparedStatements {
     first_missing: Option<String>,
     /// `true` if any `EXECUTE` statement was encountered (pins `pre_check_apply_level`).
     saw_execute: bool,
+    /// Templates that the write stores or drops when it runs, in statement order
+    /// (`ShardRaftGroup::check_prepared_admission`).
+    changes: Vec<crate::engine::PreparedChange>,
 }
 
+impl CollectedPreparedStatements {
+    fn stores_templates(&self) -> bool {
+        self.changes.iter().any(|(_, sql)| sql.is_some())
+    }
+}
+
+/// Definitions a leader stamped into a committed entry. They are stored without a limit check,
+/// like every other template of the log.
 fn apply_stamped_prepared_statements(
     db: &TrajectDb,
     role: Option<&str>,
@@ -20845,6 +20856,21 @@ impl ShardRaftGroup {
         )))
     }
 
+    /// Refuse a write whose templates would pass the prepared statement limits, before it enters
+    /// the log. Every replica stores the templates of a committed entry without a limit check: a
+    /// refusal there would halt the shard, and replicas differ in what they still hold from
+    /// before a snapshot. A node that is not the leader answers `NotLeader` at the append.
+    fn check_prepared_admission(
+        &self,
+        role: Option<&str>,
+        collected: &CollectedPreparedStatements,
+    ) -> Result<()> {
+        if collected.stores_templates() && self.leader_ready_for_catalog_check()? {
+            self.db.check_prepared_capacity(role, &collected.changes)?;
+        }
+        Ok(())
+    }
+
     /// Wait up to `timeout` until this leader has applied every entry it appended that may
     /// change its catalog (`last_catalog_change_index`), including the entries of earlier terms,
     /// so a pre-check reads the catalog that the checked write will meet at apply. A node that is
@@ -22946,9 +22972,12 @@ impl ShardRaftGroup {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
                     crate::query::parser::parse_query(sql)?
                 };
-                if let crate::query::ast::Statement::PrepareStmt { name, sql_template } = &stmt {
-                    self.db.check_prepared_capacity(caller_role.as_deref(), name, sql_template)?;
-                }
+                note_prepared_change(
+                    &stmt,
+                    crate::query::lexer::SqlDialect::Standard,
+                    None,
+                    Some(&mut collected_prepared),
+                );
                 file_dict_create = matches!(
                     stmt,
                     crate::query::ast::Statement::CreateDictionary {
@@ -23013,6 +23042,7 @@ impl ShardRaftGroup {
                             .map(LocalProposeStep::Done);
                     }
                 }
+                self.check_prepared_admission(caller_role.as_deref(), &collected_prepared)?;
                 if let Some(role) = caller_role.as_deref()
                     && let Some(vals) = self.db.oidc_role_values_if_oidc_scoped(role)?
                 {
@@ -23898,6 +23928,14 @@ impl ShardRaftGroup {
                         &auth_req,
                         verified.resolved_role.as_deref(),
                     );
+                }
+                if let Err(err) = self.check_prepared_admission(
+                    crate::server::routes::http_write_prepared_stmt_role(
+                        &self.db, &auth_req, &verified,
+                    ),
+                    &collected_prepared,
+                ) {
+                    deferred_http_write_precheck_err = Some(err);
                 }
                 if crate::server::routes::is_edge_push_or_dictionary_rows(&auth_req)
                     && self.leader_ready_for_catalog_check()?
@@ -25232,6 +25270,14 @@ impl ShardRaftGroup {
                 pre_check_final_migration_sql(
                     &self.db, &req_copy, role_copy.as_deref(), stamp_level, &collected_prepared,
                 )?;
+                self.check_prepared_admission(
+                    crate::server::routes::http_write_prepared_stmt_role(
+                        &self.db,
+                        &req_copy,
+                        &principal_copy,
+                    ),
+                    &collected_prepared,
+                )?;
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
@@ -25840,6 +25886,14 @@ impl ShardRaftGroup {
             } else {
                 None
             };
+            // The limits were checked against the templates applied in the term of the catalog
+            // wait. Another leader may have stored more since then.
+            if collected_prepared.stores_templates() && catalog_wait_term != Some(cur_term) {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                    self.shard_id, rt.last_catalog_change_index
+                )));
+            }
             let prepared_statements = if stamp_level
                 >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
             {
@@ -38879,6 +38933,32 @@ fn unwrap_explain_analyze_stmt(
     }
 }
 
+/// Record what a `PREPARE` or `DEALLOCATE` that runs does to the stored templates, for the later
+/// statements of the same write and for the limits that the leader checks.
+fn note_prepared_change(
+    stmt: &crate::query::ast::Statement,
+    dialect: crate::query::lexer::SqlDialect,
+    pending: Option<&mut HashMap<String, Option<(String, crate::query::lexer::SqlDialect)>>>,
+    collector: Option<&mut CollectedPreparedStatements>,
+) {
+    let (name, sql) = match unwrap_explain_analyze_stmt(stmt) {
+        Some(crate::query::ast::Statement::PrepareStmt { name, sql_template }) => {
+            (name.to_ascii_lowercase(), Some(sql_template))
+        }
+        // Apply removes only the statement literally named `name` (never clearing all).
+        Some(crate::query::ast::Statement::DeallocatePrepared { name }) => {
+            (name.to_ascii_lowercase(), None)
+        }
+        _ => return,
+    };
+    if let Some(pending) = pending {
+        pending.insert(name.clone(), sql.map(|sql| (sql.clone(), dialect)));
+    }
+    if let Some(collector) = collector {
+        collector.changes.push((name, sql.cloned()));
+    }
+}
+
 /// Leader pre-check for nested `POSITION`/`SUBSTRING`/`SUBSTR` calls and level-3 prepared
 /// statement collection in a replicated SQL text:
 /// - Fast path: non-`COPY` texts with `<= 12` raw word occurrences of
@@ -38892,7 +38972,8 @@ fn unwrap_explain_analyze_stmt(
 ///   `pre_check_apply_level`.
 /// - Unwraps `EXPLAIN`, `EXPLAIN ANALYZE`, and `EXPLAIN ESTIMATE` around `EXECUTE` on both the
 ///   initial statement and each chained hop, following chained `EXECUTE` up to
-///   `TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH` and refusing deeper chains below level 3.
+///   `TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH` and refusing deeper chains: below level 3 as
+///   not verified, and from level 3 on when the chain runs outside a migration `down` entry.
 /// - Looks up prepared statements strictly under `apply_role` (the exact role replicated apply
 ///   uses) and, at level >= `LEVEL_PREPARED_TEXT_IN_ENTRY`, collects each map entry read (excluding
 ///   entries satisfied from `pending_prepared`) and records missing or post-snapshot stale names
@@ -39003,6 +39084,13 @@ fn pre_check_sql_nested_first_arg(
                         effective_level
                     )));
                 }
+                if will_execute && !is_down {
+                    // Replicas would run what lies behind this point, and nothing has checked it.
+                    return Err(DbError::InvalidArgument(format!(
+                        "prepared EXECUTE nesting depth limit ({}) exceeded",
+                        TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH
+                    )));
+                }
                 needs_pin = true;
                 break;
             }
@@ -39082,24 +39170,16 @@ fn pre_check_sql_nested_first_arg(
                     continue;
                 }
             } else if will_execute
-                && let Some(pending) = pending_prepared.as_deref_mut()
                 && (sql_starts_with_kw(unwrapped_bound, "PREPARE")
                     || sql_starts_with_kw(unwrapped_bound, "DEALLOCATE"))
                 && let Ok(ref stmt) = parse_stmt_for_exec(trimmed_bound, apply_dialect)
-                && let Some(inner) = unwrap_explain_analyze_stmt(stmt)
             {
-                match inner {
-                    crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
-                        pending.insert(
-                            name.to_ascii_lowercase(),
-                            Some((sql_template.clone(), apply_dialect)),
-                        );
-                    }
-                    crate::query::ast::Statement::DeallocatePrepared { name } => {
-                        pending.insert(name.to_ascii_lowercase(), None);
-                    }
-                    _ => {}
-                }
+                note_prepared_change(
+                    stmt,
+                    apply_dialect,
+                    pending_prepared.as_deref_mut(),
+                    collector.as_deref_mut(),
+                );
             }
             break;
         }
@@ -39170,30 +39250,14 @@ fn pre_check_http_write_nested_first_arg(
             needs_pin = true;
         }
         let unwrapped = strip_leading_explain_wrappers(text);
-        if texts_with_dialect.len() > 1
-            && (sql_starts_with_kw(unwrapped, "PREPARE")
-                || sql_starts_with_kw(unwrapped, "DEALLOCATE"))
+        if sql_starts_with_kw(unwrapped, "PREPARE") || sql_starts_with_kw(unwrapped, "DEALLOCATE")
         {
             let parsed_p = {
                 let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
                 crate::query::parser::parse_query_with_dialect(text, *dialect)
             };
-            if let Ok(ref stmt) = parsed_p
-                && let Some(inner) = unwrap_explain_analyze_stmt(stmt)
-            {
-                match inner {
-                    crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
-                        pending_prepared.insert(
-                            name.to_ascii_lowercase(),
-                            Some((sql_template.clone(), *dialect)),
-                        );
-                    }
-                    crate::query::ast::Statement::DeallocatePrepared { name } => {
-                        // Apply removes only the statement literally named `name` (never clearing all).
-                        pending_prepared.insert(name.to_ascii_lowercase(), None);
-                    }
-                    _ => {}
-                }
+            if let Ok(ref stmt) = parsed_p {
+                note_prepared_change(stmt, *dialect, Some(&mut pending_prepared), Some(collector));
             }
         }
     }
@@ -184960,25 +185024,257 @@ mod shared_refusal_tests {
         }
     }
 
+    /// Entries that a leader of an earlier release committed can pass the limits. Every kind of
+    /// entry that stores a template applies at every level, or the shard would stop there.
     #[test]
-    fn prepared_registry_stamped_templates_use_the_same_capacity() {
-        let dir = sr_temp_dir("prepared_capacity");
-        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+    fn prepared_registry_committed_entries_apply_above_the_limits() {
+        let dir = sr_temp_dir("prepared_committed");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
         for i in 0..512 {
             db.prepare_statement(&format!("p{i}"), "SELECT 1").unwrap();
         }
-        let stamped = BTreeMap::from([("next".to_owned(), Some(StampedPreparedStatement {
-            sql_template: "SELECT 2".to_owned(),
+        let raft_dir = dir.join("raft");
+        let cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        let admin = crate::engine::AuthenticatedPrincipal {
+            actor: "sr_admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let mut index = group.last_applied_index();
+        let mut apply = |command: Vec<u8>| {
+            index += 1;
+            let entry = RaftLogEntry { index, term: 1, command };
+            let outcome = group.apply_single_entry(&entry, true).expect("the shard must not halt");
+            assert!(outcome.apply_error.is_none(), "{:?}", outcome.apply_error);
+            outcome.http_response
+        };
+        for level in 1..=3u32 {
+            let ddl = MultiRaftCmd::execute_ddl(0, format!("PREPARE ddl{level} AS SELECT 1"), None);
+            apply(ddl.to_log_bytes(level));
+            for (route, path, body) in [
+                ("query", "/api/v1/query", format!(r#"{{"query":"PREPARE query{level} AS SELECT 1"}}"#)),
+                ("ch", "/", format!("PREPARE ch{level} AS SELECT 1")),
+                ("mig", "/api/v1/admin/migrations/record", format!(
+                    r#"{{"version":"v{level}","statements":["PREPARE mig{level} AS SELECT 1"]}}"#
+                )),
+            ] {
+                let write = MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(ReplicatedPrincipal::from_principal(&admin)),
+                };
+                let (status, reply) = apply(write.to_log_bytes(level)).expect("an HTTP reply");
+                assert_eq!(status, 200, "{route}: {}", String::from_utf8_lossy(&reply));
+            }
+            for name in ["ddl", "query", "ch", "mig"] {
+                let name = format!("{name}{level}");
+                assert!(db.get_prepared_statement(None, &name).unwrap().is_some(), "{name}");
+            }
+        }
+        // A level 3 EXECUTE carries the templates it uses.
+        let stamped = StampedPreparedStatement {
+            sql_template: "CREATE TABLE made (id Int64) ENGINE = MergeTree ORDER BY id".into(),
             sql_dialect: crate::query::lexer::SqlDialect::Standard,
             pg_dialect: false,
-        }))]);
-        assert!(matches!(apply_stamped_prepared_statements(&db, None, &stamped), Err(DbError::ResourceExhausted(_))));
-        assert!(db.get_prepared_statement(None, "next").unwrap().is_none());
-        db.deallocate_prepared("p0").unwrap();
-        apply_stamped_prepared_statements(&db, None, &stamped).unwrap();
-        assert_eq!(db.get_prepared_statement(None, "next").unwrap().as_deref(), Some("SELECT 2"));
+        };
+        let execute = MultiRaftCmd::execute_ddl(0, "EXECUTE maker".into(), None);
+        apply(execute.to_log_bytes_issued(3, None, LogEnvelopeFlags {
+            prepared_statements: Some(BTreeMap::from([("maker".to_owned(), Some(stamped))])),
+            ..LogEnvelopeFlags::default()
+        }));
+        assert!(db.get_prepared_statement(None, "maker").unwrap().is_some());
+        assert!(db.custom_tables().table_exists_in_database("made", "default").unwrap());
+        // A statement outside the log still meets the limits.
+        assert!(matches!(
+            db.prepare_statement("direct", "SELECT 1"),
+            Err(DbError::ResourceExhausted(_))
+        ));
+        drop(group);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The leader refuses a template above the limits on every route, before the log, and the
+    /// shard keeps applying writes.
+    #[test]
+    fn prepared_registry_leader_refuses_every_route_before_the_log() {
+        let cluster = SrCluster::spawn_with_options(
+            "prep_admission", [None, None, None], None, 60_000, None, false, 2_000,
+        );
+        cluster.wait_settled(Duration::from_secs(10));
+        let http = |path: &str, body: String| {
+            let wait = Duration::from_secs(20);
+            cluster.try_propose_http("POST", path, "", body.as_bytes(), sr_admin_headers(), wait)
+        };
+        let query = |sql: &str| http("/api/v1/query", format!(r#"{{"query":"{sql}"}}"#));
+        let migrate = |version: &str, sqls: Vec<String>| {
+            let sqls = JsonValue::Array(sqls.into_iter().map(JsonValue::String).collect());
+            let body = format!(r#"{{"version":"{version}","statements":{}}}"#, sqls.to_canonical_string());
+            http("/api/v1/admin/migrations/record", body)
+        };
+        let ddl = |sql: &str, role: Option<&str>| {
+            cluster.router.propose_ddl_quorum(
+                0, sql.into(), role.map(str::to_owned), Duration::from_secs(20),
+            )
+        };
+        let last_log_index = || {
+            let group = cluster.group(cluster.leader_idx());
+            let rt = group.runtime.lock().unwrap();
+            (rt.node.current_term, rt.node.log.last().map(|entry| entry.index))
+        };
+        let refuse = |route: &str, outcome: Result<ProposeReceipt>, before: (u64, Option<u64>)| {
+            assert!(
+                matches!(&outcome, Err(DbError::ResourceExhausted(m)) if m.contains("DEALLOCATE")),
+                "{route}: {outcome:?}"
+            );
+            // A new leader adds an entry of its own.
+            let now = last_log_index();
+            assert!(now == before || now.0 != before.0, "{route} reached the log");
+        };
+
+        // A migration counts all of its statements.
+        let prepare = |n: usize| format!("PREPARE p{n} AS SELECT {n}");
+        let before = last_log_index();
+        refuse("migration of 513", migrate("large", (0..513).map(prepare).collect()), before);
+        let filled = migrate("fits", (0..512).map(prepare).collect()).unwrap();
+        assert_eq!(filled.http_status, Some(200));
+        cluster.wait_all_applied(filled.index, Duration::from_secs(20));
+        // ClickHouse requests of a superuser use the scope without a role. An earlier release
+        // could also store a template that stores another one when it runs.
+        for node in 0..3 {
+            let db = cluster.db(node);
+            db.prepare_statement_as_role("p0", "PREPARE made AS SELECT 1", Some("admin_super")).unwrap();
+            for n in 0..512 {
+                let sql = match n {
+                    20..=27 => format!("EXECUTE p{}", n + 1),
+                    28 => "PREPARE deep AS SELECT 1".to_owned(),
+                    _ => "SELECT 1".to_owned(),
+                };
+                db.prepare_statement(&format!("p{n}"), &sql).unwrap();
+            }
+        }
+
+        let extra = "PREPARE extra AS SELECT 1";
+        let swap = |first: &str, more: &[&str]| {
+            std::iter::once(first).chain(more.iter().copied()).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let before = last_log_index();
+        refuse("query", query(extra), before);
+        refuse("ClickHouse", http("/", extra.into()), before);
+        refuse("MCP", http("/mcp", format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{extra}"}}}}}}"#
+        )), before);
+        refuse("nested EXECUTE", query("EXECUTE p0"), before);
+        refuse("DDL", ddl(extra, Some("admin_super")), before);
+        refuse("DDL without a role", ddl(extra, None), before);
+        refuse("nested DDL", ddl("EXECUTE p0", Some("admin_super")), before);
+        refuse("migration", migrate("one_more", swap("DEALLOCATE p1", &[extra, "PREPARE b AS SELECT 1"])), before);
+
+        // The leader follows eight steps and refuses what it cannot see behind them.
+        let deep = http("/", "EXECUTE p20".into());
+        assert!(matches!(&deep, Err(DbError::InvalidArgument(m)) if m.contains("nesting")), "{deep:?}");
+
+        // Replacements and freed slots still go through, and no replica has stopped.
+        for outcome in [
+            query("PREPARE P5 AS SELECT 55"),
+            migrate("swap", swap("DEALLOCATE p1", &[extra])),
+            query("DEALLOCATE p2"),
+            query("EXECUTE p0"),
+            http("/", "DEALLOCATE p1".into()),
+            http("/", extra.into()),
+        ] {
+            let receipt = outcome.unwrap();
+            assert_eq!(receipt.http_status, Some(200));
+            cluster.wait_all_applied(receipt.index, Duration::from_secs(20));
+        }
+        for node in 0..3 {
+            let stored = |role, name| cluster.db(node).get_prepared_statement(role, name).unwrap();
+            assert_eq!(stored(Some("admin_super"), "p5").as_deref(), Some("SELECT 55"));
+            assert_eq!(stored(Some("admin_super"), "made").as_deref(), Some("SELECT 1"));
+            assert!(stored(Some("admin_super"), "extra").is_some());
+            assert!(stored(None, "extra").is_some());
+            assert!(stored(None, "deep").is_none());
+            assert!(stored(Some("admin_super"), "p1").is_none());
+        }
+    }
+
+    /// A follower that installed a snapshot keeps its earlier templates. They take no room from
+    /// the templates that the leader commits afterwards, nor when that follower leads.
+    #[test]
+    fn prepared_registry_follower_applies_templates_after_a_snapshot() {
+        for level in [2, 3] {
+            let cluster = SrCluster::spawn_with_options(
+                "prep_after_snapshot", [None, None, None], Some(level), 60_000, None, false, 2_000,
+            );
+            cluster.wait_settled(Duration::from_secs(10));
+            let role = Some("admin_super");
+            for node in 0..3 {
+                for n in 0..512 {
+                    cluster.db(node)
+                        .prepare_statement_as_role(&format!("p{n}"), "SELECT 1", role)
+                        .unwrap();
+                }
+            }
+            // The snapshot covers two DEALLOCATE entries that this follower never sees.
+            let lagging = cluster.followers()[0];
+            let group = cluster.group(lagging);
+            group
+                .finish_stream_snapshot_catalog(
+                    StreamCatalogImport::default(),
+                    false,
+                    group.last_applied_index(),
+                )
+                .unwrap();
+            for node in (0..3).filter(|&node| node != lagging) {
+                for name in ["p0", "p1", "p2"] {
+                    cluster.db(node).deallocate_prepared_as_role(name, role).unwrap();
+                }
+            }
+            let run = |sql: &str| {
+                let receipt = cluster.propose_sql_http(sql, sr_admin_headers());
+                assert_eq!(receipt.http_status, Some(200), "level {level}: {sql}");
+                cluster.wait_all_applied(receipt.index, Duration::from_secs(20));
+            };
+            run("CREATE TABLE after_snap (id Int64) ENGINE = MergeTree ORDER BY id");
+            run("PREPARE q0 AS SELECT 2");
+            run("PREPARE q1 AS INSERT INTO after_snap (id) VALUES (7)");
+            run("EXECUTE q1");
+            let ddl = cluster
+                .router
+                .propose_ddl_quorum(
+                    0,
+                    "PREPARE q2 AS SELECT 3".into(),
+                    role.map(str::to_owned),
+                    Duration::from_secs(20),
+                )
+                .unwrap();
+            cluster.wait_all_applied(ddl.index, Duration::from_secs(20));
+            for node in 0..3 {
+                let db = cluster.db(node);
+                for name in ["q0", "q1", "q2"] {
+                    assert!(db.get_prepared_statement(role, name).unwrap().is_some());
+                }
+                assert_eq!(sr_query_count(db, "SELECT count() FROM after_snap WHERE id = 7"), 1);
+            }
+            let db = cluster.db(lagging);
+            assert!(db.get_prepared_statement_entry(role, "p0").unwrap().unwrap().stale_after_snapshot);
+            let next = [("next".to_owned(), Some("SELECT 1".to_owned()))];
+            db.check_prepared_capacity(role, &next).unwrap();
+            let leader = cluster.db(cluster.leader_idx());
+            assert!(leader.check_prepared_capacity(role, &next).is_err());
+        }
     }
 
     #[test]
