@@ -585,6 +585,10 @@ def _extract_lww_fields(row: Dict[str, Any]) -> Tuple[Optional[int], Optional[in
     return ver, peerdb_ver, is_del, peerdb_del
 
 
+# Scope columns of a span that are also written to its attributes.
+SPAN_SCOPE_KEYS = ("project_id", "org_id", "workspace_id")
+
+
 def map_clickhouse_span(row: Dict[str, Any]) -> Dict[str, Any]:
     """Map a FutureAGI ClickHouse `spans`/`tracer_observation_span` row into TrajectDB JSON."""
     span_id = canonical_hex_id(row.get("span_id") or row.get("id"), 16)
@@ -733,11 +737,26 @@ def map_clickhouse_span(row: Dict[str, Any]) -> Dict[str, Any]:
     if parent_span_id:
         out["parent_span_id"] = parent_span_id
 
-    for src_col, dst_key in promoted_fields:
+    # A scope column with all zeros was never set, so it counts only when no other source column has a value.
+    unset = lambda field: field[1] in SPAN_SCOPE_KEYS and _is_nil_or_zero_hex(row.get(field[0]))
+    for src_col, dst_key in sorted(promoted_fields, key=unset):
         val = row.get(src_col)
         if val is not None and val != "":
             out.setdefault(dst_key, val)
             attributes.setdefault(dst_key, val)
+
+    # A scope column of the row takes precedence over a key of the same name in the maps, whose value is
+    # kept under another name. Such a key still fills a scope column that is missing, empty or all
+    # zeros, which is how a UUID column that was never set reads.
+    for scope_key in SPAN_SCOPE_KEYS:
+        column, nested = out.get(scope_key), attributes.get(scope_key)
+        if _is_nil_or_zero_hex(column) or (type(nested) is type(column) and nested == column):
+            continue
+        nested_key = f"nested_{scope_key}"
+        while nested_key in attributes:
+            nested_key = f"nested_{nested_key}"
+        attributes[nested_key] = nested
+        attributes[scope_key] = column
 
     # Preserve ClickHouse ReplacingMergeTree & PeerDB LWW versioning / soft-delete metadata!
     ver, peerdb_ver, is_del, peerdb_del = _extract_lww_fields(row)
