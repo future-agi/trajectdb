@@ -166,7 +166,11 @@ type Client struct {
 // repeats, Rows is nil, so a lookup by name can never return one column's value for another;
 // read Values instead. JSON numbers decode as json.Number in both fields so 64-bit timestamps,
 // Int64, and UInt64 values round-trip without float64 precision loss.
+// Text and Detail carry optional rendered and structured command output.
+// Numbers nested in Detail are also decoded as json.Number.
 type QueryResponse struct {
+	Text     string           `json:"text,omitempty"`
+	Detail   any              `json:"detail,omitempty"`
 	Columns  []string         `json:"columns"`
 	Rows     []map[string]any `json:"rows"`
 	Values   [][]any          `json:"-"`
@@ -199,15 +203,20 @@ func unmarshalJSONLossless(data []byte, dst any) error {
 // UnmarshalJSON decodes both row shapes that `/api/v1/query` sends (see QueryResponse).
 func (q *QueryResponse) UnmarshalJSON(data []byte) error {
 	var wire struct {
+		Text     string            `json:"text"`
+		Detail   any               `json:"detail"`
 		Columns  []string          `json:"columns"`
 		Rows     []json.RawMessage `json:"rows"`
 		RowCount int               `json:"row_count"`
 		Elapsed  float64           `json:"elapsed_ms"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := unmarshalJSONLossless(data, &wire); err != nil {
 		return err
 	}
-	out := QueryResponse{Columns: wire.Columns, RowCount: wire.RowCount, Elapsed: wire.Elapsed}
+	out := QueryResponse{
+		Columns: wire.Columns, RowCount: wire.RowCount, Elapsed: wire.Elapsed,
+		Text: wire.Text, Detail: wire.Detail,
+	}
 	dup := hasDuplicateLabel(wire.Columns)
 	if wire.Rows != nil {
 		out.Values = make([][]any, 0, len(wire.Rows))
@@ -442,6 +451,7 @@ func NewBatchSpanProcessor(client *Client, cfg BatchSpanProcessorConfig) *BatchS
 	if maxBatch <= 0 {
 		maxBatch = 256
 	}
+	maxBatch = min(maxBatch, 10_000)
 	interval := cfg.FlushInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -697,6 +707,22 @@ func (p *BatchSpanProcessor) decodeSpanForDrop(raw json.RawMessage, fallback map
 		return m
 	}
 	return fallback
+}
+
+const maxSpanBatchBytes = 96 * 1024 * 1024
+
+func spanBatchFits(items []json.RawMessage, limit int) bool {
+	remaining := limit - len(`{"spans":[]}`)
+	for i, item := range items {
+		if i != 0 {
+			remaining-- // comma
+		}
+		if len(item) > remaining {
+			return false
+		}
+		remaining -= len(item)
+	}
+	return true
 }
 
 func buildRawSpansBatchPayload(items []json.RawMessage) []byte {
@@ -1189,9 +1215,32 @@ func (p *BatchSpanProcessor) drainAllRemaining() []json.RawMessage {
 	}
 }
 
+// Each half has a different body and needs its own receipt. Keep both
+// ahead of newer items, including any siblings of an earlier split.
+func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error) {
+	if retainedAt.IsZero() {
+		retainedAt = time.Now()
+	}
+	mid := len(items) / 2
+	p.pendingBatches = append([]*pendingBatchState{
+		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+	}, p.pendingBatches...)
+}
+
 // exportBatch returns (keepDraining, outagePaused).
 func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
 	if len(items) == 0 {
+		return true, false
+	}
+	if !spanBatchFits(items, maxSpanBatchBytes) {
+		err := errors.New("trajectdb span batch exceeds the HTTP request size limit")
+		if len(items) > 1 {
+			p.splitBatch(items, retainedAt, err)
+		} else {
+			p.failedSpans.Add(1)
+			p.notifyExportErrorRaw(items, err)
+		}
 		return true, false
 	}
 	if idempKey == "" {
@@ -1215,6 +1264,11 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		}
 	}
 	if err != nil {
+		var httpErr *HTTPError
+		if len(items) > 1 && errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
+			p.splitBatch(items, retainedAt, err)
+			return true, false
+		}
 		if allowRequeue && p.client.maxRetries > 0 && !p.isClosed() && ctx.Err() == nil && p.rootCtx.Err() == nil && isRetryableOutageErr(err) {
 			now := time.Now()
 			if retainedAt.IsZero() {
@@ -1225,22 +1279,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 					timeoutHits++
 				}
 				if timeoutHits >= 2 && len(items) > 1 {
-					mid := len(items) / 2
-					left := &pendingBatchState{
-						items:       append([]json.RawMessage(nil), items[:mid]...),
-						idempKey:    NewTraceID(),
-						retainedAt:  retainedAt,
-						lastErr:     err,
-						timeoutHits: 0,
-					}
-					right := &pendingBatchState{
-						items:       append([]json.RawMessage(nil), items[mid:]...),
-						idempKey:    NewTraceID(),
-						retainedAt:  retainedAt,
-						lastErr:     err,
-						timeoutHits: 0,
-					}
-					p.pendingBatches = append([]*pendingBatchState{left, right}, p.pendingBatches...)
+					p.splitBatch(items, retainedAt, err)
 				} else {
 					pb := &pendingBatchState{
 						items:       items,
@@ -1368,6 +1407,9 @@ func (p *BatchSpanProcessor) run() {
 			if !ok || paused {
 				return false
 			}
+			if ok, paused := flushPending(allowRequeue, respectErrBackpressure); !ok || paused {
+				return false
+			}
 		}
 	}
 
@@ -1418,6 +1460,9 @@ func (p *BatchSpanProcessor) run() {
 						break
 					}
 					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false); !keepGoing {
+						break
+					}
+					if ok, _ := flushPending(false, false); !ok {
 						break
 					}
 				}
@@ -1760,6 +1805,9 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if reqErr != nil {
 			lastErr = reqErr
+			if sent && !mutating && errors.Is(reqErr, context.DeadlineExceeded) {
+				return nil, reqErr
+			}
 			if sent && mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
@@ -1776,6 +1824,9 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 		if readErr != nil {
 			lastErr = readErr
+			if !mutating && errors.Is(readErr, context.DeadlineExceeded) {
+				return nil, readErr
+			}
 			if mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
@@ -1808,6 +1859,12 @@ func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path strin
 		}
 
 		isRetryableStatus := resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504
+		if !mutating && (resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusTooManyRequests) {
+			switch strings.ToLower(strings.TrimSpace(resp.Header.Get("X-TrajectDB-Error-Class"))) {
+			case "timeout", "resource_exhausted":
+				isRetryableStatus = false
+			}
+		}
 		if isRetryableStatus && canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
 			if c.sleepBackoff(ctx, attempt, retryAfter) {
 				continue
@@ -1886,6 +1943,9 @@ func (c *Client) IngestSpan(ctx context.Context, span map[string]any) (map[strin
 }
 
 func (c *Client) IngestSpans(ctx context.Context, spans []map[string]any) (map[string]any, error) {
+	if spans == nil {
+		spans = []map[string]any{}
+	}
 	b, err := json.Marshal(map[string]any{"spans": spans})
 	if err != nil {
 		return nil, err

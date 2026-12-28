@@ -1639,3 +1639,133 @@ func TestExportParquetStdoutPipeHelper(t *testing.T) {
 		t.Fatalf("ExportParquet(/dev/stdout): %v", err)
 	}
 }
+
+func TestReadTimeoutAndBudgetResponses(t *testing.T) {
+	for _, mode := range []string{"headers", "body", "timeout", "resource_exhausted", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if calls.Add(1) == 1 {
+					switch mode {
+					case "headers", "body":
+						if mode == "body" {
+							w.WriteHeader(http.StatusOK)
+							w.(http.Flusher).Flush()
+						}
+						<-r.Context().Done()
+					case "timeout":
+						w.Header().Set("X-TrajectDB-Error-Class", mode)
+						w.WriteHeader(http.StatusGatewayTimeout)
+					case "resource_exhausted":
+						w.Header().Set("X-TrajectDB-Error-Class", mode)
+						w.WriteHeader(http.StatusTooManyRequests)
+					case "unavailable":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+					return
+				}
+				_, _ = io.WriteString(w, "{}")
+			}))
+			defer srv.Close()
+			c, err := NewClient(ClientConfig{BaseURL: srv.URL, Timeout: 150 * time.Millisecond, MaxRetries: 2, BackoffBase: time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_, err = c.Query(context.Background(), "SELECT 1")
+			if mode == "unavailable" {
+				if err != nil || calls.Load() != 2 {
+					t.Fatalf("expected one successful retry, calls=%d err=%v", calls.Load(), err)
+				}
+			} else if err == nil || calls.Load() != 1 {
+				t.Fatalf("expected one failed request, calls=%d err=%v", calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestBatchSizeAndServerLimits(t *testing.T) {
+	var mu sync.Mutex
+	var names []string
+	keys := make(map[string]bool)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if string(raw) == `{"spans":null}` {
+			t.Error("nil spans must be an empty array")
+		}
+		var body struct {
+			Spans []map[string]any
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" || keys[key] {
+			t.Errorf("missing or repeated key on a distinct payload")
+		}
+		keys[key] = true
+		if len(body.Spans) > 2 {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		for _, span := range body.Spans {
+			names = append(names, span["name"].(string))
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL, BatchExport: true, BatchSize: 20000, BatchFlushInterval: time.Minute, DisableRetries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.IngestSpans(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	p := c.BatchProcessor
+	if p.maxBatchSize != 10000 {
+		t.Errorf("batch size = %d", p.maxBatchSize)
+	}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		if !p.Enqueue(map[string]any{"name": name}) {
+			t.Fatal("unexpected drop")
+		}
+	}
+	if err := p.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(names, "") != "abcde" || p.ExportedSpans() != 5 || p.FailedSpans() != 0 {
+		t.Fatalf("got %v, exported %d, failed %d", names, p.ExportedSpans(), p.FailedSpans())
+	}
+}
+
+func TestSpanBatchEncodedLimit(t *testing.T) {
+	items := []json.RawMessage{json.RawMessage(`{"name":"α"}`), json.RawMessage(`{"name":"b"}`)}
+	size := len(buildRawSpansBatchPayload(items))
+	if !spanBatchFits(items, size) || spanBatchFits(items, size-1) {
+		t.Fatal("batch size must include the envelope, separator and UTF-8 bytes")
+	}
+}
+
+func TestQueryResponsePreservesAdditionalOutput(t *testing.T) {
+	var q QueryResponse
+	if err := json.Unmarshal([]byte(`{"text":"tree","detail":{"id":9007199254740993}}`), &q); err != nil {
+		t.Fatal(err)
+	}
+	if q.Text != "tree" || q.Detail.(map[string]any)["id"] != json.Number("9007199254740993") {
+		t.Fatalf("query output: %+v", q)
+	}
+	if err := json.Unmarshal([]byte("{}"), &q); err != nil || q.Detail != nil || q.Text != "" {
+		t.Fatalf("stale query output: %+v, err=%v", q, err)
+	}
+}
