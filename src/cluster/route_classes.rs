@@ -168,6 +168,7 @@ const RL_FLIGHT_GROUP_SCORING_REASON: &str = "GRPO advantages and DPO pairs comp
      node that holds every trace; mode SFT is scored per trace and is still served";
 const SCENARIO_MINING_REASON: &str = "scenario mining ranks matches across every episode, so \
      per-shard results cannot be combined into the single-node answer";
+const PER_SAMPLE_REASON: &str = "each shard's priority tree holds the rollouts that shard ingested plus the priorities posted to every shard, so one shard's sample is not a sample of the whole buffer; sample on each shard node's own listener";
 const NODE_STREAM_REASON: &str = "this stream and its cursor belong to one node; connect to each \
      shard node's own listener";
 const BRANCH_DIFF_REASON: &str = "each shard keeps a branch over the rows it holds, so one \
@@ -374,9 +375,9 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
         "training" => match (method, tail_ref.as_slice()) {
             // Exports a shared-memory ring on each node's own host.
             ("POST", ["dlpack", "export"]) => rule(NodeLocalAdmin, Write),
-            // Priorities are kept on every shard, so one shard samples the whole buffer.
+            // Priorities are posted to every shard, but each shard samples only its local ingested rollouts.
             ("POST", ["per", "priorities"]) => rule(Reference, Write),
-            ("POST", ["per", "sample"]) => rule(Reference, Read),
+            ("POST", ["per", "sample"]) => refused(PER_SAMPLE_REASON),
             ("GET" | "POST", ["grpo", "stream"]) => refused(NODE_STREAM_REASON),
             ("GET", ["stream", "stats"]) => rule(NodeLocalAdmin, Read),
             _ => None,
@@ -760,7 +761,7 @@ mod tests {
             ("GET", "/api/v1/training/grpo/stream", "refused", Read),
             ("POST", "/api/v1/training/grpo/stream", "refused", Read),
             ("POST", "/api/v1/training/per/priorities", "reference", Write),
-            ("POST", "/api/v1/training/per/sample", "reference", Read),
+            ("POST", "/api/v1/training/per/sample", "refused", Read),
             ("GET", "/api/v1/training/stream/stats", "node_local_admin", Read),
             ("POST", "/api/v1/admin/backup", "node_local_admin", Write),
             ("POST", "/api/v1/admin/migrations/rollback", "reference", Write),
