@@ -680,6 +680,44 @@ fn scan_finishes_after_its_deadline_and_entries_ignore_local_cancel() {
 }
 
 #[test]
+fn level_three_visible_delete_ignores_local_cancel_with_duplicates_and_tombstones() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+    use crate::query::executor::{EvalContext, QueryExecutionContext};
+
+    let (dir, db) = open_test_db("level3_visible_cancel");
+    seed_lww_optimize_spans(&db, &dir);
+    let (entered, release) = db.maintenance_hook("span_delete_visible_selection");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client = cancel.clone();
+    let worker = db.clone();
+    let delete = std::thread::spawn(move || {
+        let stmt =
+            crate::query::parser::parse_query("DELETE FROM spans WHERE name <> 'never'").unwrap();
+        let crate::query::ast::Statement::DeleteFrom { where_clause, .. } = stmt else {
+            panic!("expected a span delete");
+        };
+        let ctx = QueryExecutionContext::new(Some(100), 64 * 1024 * 1024, Some(client));
+        let _level = ApplyLevelScope::enter(3);
+        with_raft_apply_entry_for_test(1, 7, || {
+            worker.delete_spans_where_with_ctx_and_qctx(
+                where_clause.as_ref(),
+                &[],
+                &EvalContext::default(),
+                Some(&ctx),
+            )
+        })
+    });
+    entered.recv_timeout(Duration::from_secs(5)).expect("level-3 delete should enter visible selection");
+    cancel.store(true, Ordering::Release);
+    release.send(()).expect("release visible selection");
+    delete.join().expect("join level-3 delete").expect("replicated visible delete must ignore local cancellation");
+    assert_eq!(span_count(&db, "SELECT count() FROM spans"), 0);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn explain_analyze_kill_runs_in_read_only_transaction() {
     let (dir, db) = open_test_db("control_tx");
     db.query("BEGIN READ ONLY").unwrap();

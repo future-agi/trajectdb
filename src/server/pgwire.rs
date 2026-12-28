@@ -2824,8 +2824,6 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     if !oids.contains(&0) {
         return;
     }
-    let access = PgCatalogAccess::resolve(db, role);
-    let mut cols = HashMap::new();
     let mut target_tables = from_join_table_tokens(&tokens);
     // Also capture the target table for `UPDATE [ONLY] <table> ...` and
     // `ALTER TABLE [IF EXISTS] <table> (DELETE|UPDATE) WHERE ...` so DML parameter
@@ -2843,8 +2841,12 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
             target_tables.push(t.to_ascii_lowercase());
         }
     }
+    let access = (!target_tables.is_empty()).then(|| PgCatalogAccess::resolve(db, role));
+    let mut cols = HashMap::new();
     for tbl in target_tables {
-        if let Some(schema) = resolve_table_pg_columns(db, &tbl, &access, false) {
+        if let Some(access) = access.as_ref()
+            && let Some(schema) = resolve_table_pg_columns(db, &tbl, access, false)
+        {
             for (name, ty) in schema {
                 let oid = ty.oid;
                 let name = name.to_ascii_lowercase();
@@ -2913,7 +2915,8 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     }
     if kw(0, "INSERT")
         && kw(1, "INTO")
-        && let Some(schema) = resolve_table_pg_columns(db, tok(2), &access, false)
+        && let Some(access) = access.as_ref()
+        && let Some(schema) = resolve_table_pg_columns(db, tok(2), access, false)
     {
         let mut order = Vec::new();
         let mut j = 3;
@@ -4783,7 +4786,7 @@ fn portal_safe_to_eager_describe(sql: &str) -> bool {
     if !stmt_returns_rows(&up) {
         return false;
     }
-    if pg_starts_with_kw(&up, "EXECUTE").is_some() {
+    if pg_starts_with_kw(&up, "EXECUTE").is_some() || pg_starts_with_kw(&up, "KILL").is_some() {
         return false;
     }
     if is_pg_write_statement(&up) || is_pg_explain_analyze(&up) {
@@ -16611,6 +16614,32 @@ fn sql_text_joins_tables(sql: &str) -> bool {
         })
         .is_some_and(|after_from| find_top_level_sql_keyword(after_from, "JOIN").is_some());
     outer_join || extract_from_join_tables(sql).len() > 1
+}
+
+#[cfg(test)]
+#[test]
+fn process_control_extended_parse_and_describe_never_executes_or_waits() {
+    assert!(!portal_safe_to_eager_describe(
+        "KILL QUERY WHERE query_id = $1"
+    ));
+    assert!(!portal_safe_to_eager_describe(
+        "KILL QUERY WHERE query_id = 'q-1'"
+    ));
+
+    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    let _guard = db.inner.write().unwrap();
+    let mut oids = [0u32];
+    infer_pg_param_oids_from_sql(
+        &db,
+        "KILL QUERY WHERE query_id = $1",
+        Some("ops_admin"),
+        &mut oids,
+    );
+    assert_eq!(oids, [OID_TEXT]);
+    drop(_guard);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

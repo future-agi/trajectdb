@@ -474,7 +474,22 @@ fn authenticate_http_request_with_policy_oidc_and_audit(
     let needs_read_only_browser_sql_check = match crate::server::http::check_cross_site_request_with_policy(
         req,
         db.requires_auth_for_http(req)
-            .map_err(|e| HttpResponse::error_json(503, &e.to_string()).with_header("Retry-After", "1"))?,
+            .map_err(|e| {
+                if is_clickhouse_sql {
+                    let qid = resolve_clickhouse_query_id(req);
+                    let fmt = resolve_clickhouse_default_format(req);
+                    clickhouse_http_error(
+                        503,
+                        crate::server::clickhouse_tcp::CH_ERR_UNKNOWN_EXCEPTION,
+                        &e.to_string(),
+                        &qid,
+                        canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                    )
+                    .with_header("Retry-After", "1")
+                } else {
+                    HttpResponse::error_json(503, &e.to_string()).with_header("Retry-After", "1")
+                }
+            })?,
         is_health_or_metrics_probe,
         is_public_ui,
         policy,
