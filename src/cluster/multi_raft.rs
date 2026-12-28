@@ -12411,6 +12411,15 @@ impl ShardRaftGroup {
             effective_kr,
         )?
         .unwrap_or_default();
+        if !owned_traces.is_empty() && !persist_dir.join("owned_traces.state").try_exists()? {
+            // Seed the whole legacy set before the next incremental append creates this file.
+            persist_owned_traces(
+                &persist_dir.join("owned_traces.state"),
+                cfg.shard_id,
+                &owned_traces,
+                effective_kr,
+            )?;
+        }
         let old_scope_size = tombstone_traces.len();
         tombstone_traces.extend(owned_traces.iter().copied());
         if tombstone_traces.len() != old_scope_size {
@@ -16894,7 +16903,7 @@ impl ShardRaftGroup {
         };
         if pending_through != 0 {
             let applied = load_applied_index(&self.persist_dir.join("applied_index.state"))?;
-            ownership::recover(&self.persist_dir, self.shard_id, self.key_ring.as_ref(), applied)?;
+            changes = ownership::retry(self, applied)?;
         }
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
@@ -16970,6 +16979,7 @@ impl ShardRaftGroup {
                         max_fence_bump = Some((entry.index, bt));
                     }
                     changes.record(
+                        entry.index,
                         outcome.added_traces,
                         outcome.removed_trace,
                         outcome.touched_keyed,
@@ -17005,7 +17015,7 @@ impl ShardRaftGroup {
 
         if last_idx > 0 {
             let encrypted = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
-            let staged = {
+            let mut staged = {
                 let rt = self.runtime.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 changes.stage(&rt, encrypted)
             };

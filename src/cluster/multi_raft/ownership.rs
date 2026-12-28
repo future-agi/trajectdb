@@ -6,8 +6,22 @@ const TRACES: &str = "owned_traces.state";
 const TOMBS: &str = "tombstone_traces.state";
 const KEYS: &str = "owned_keys.state";
 
+// Some writes are idempotent on retry (for example an already-created catalog object).
+// Their second execution need not touch any keys. Keep the original local effects indexed
+// by successful entry so a shorter replay can publish just its own prefix.
+#[derive(Default)]
+struct Effects {
+    added: HashSet<TraceId>,
+    removed: Option<TraceId>,
+    keys: HashSet<String>,
+}
+
+type History = BTreeMap<u64, Effects>;
+
 #[derive(Default)]
 pub(super) struct Changes {
+    history: History,
+    restoring_keys: bool,
     membership: HashMap<TraceId, bool>,
     tombstones: HashSet<TraceId>,
     keys: HashSet<String>,
@@ -16,18 +30,31 @@ pub(super) struct Changes {
 impl Changes {
     pub(super) fn record(
         &mut self,
+        index: u64,
         added: Vec<TraceId>,
         removed: Option<TraceId>,
         keys: Vec<String>,
     ) {
-        for tid in added {
+        if added.is_empty()
+            && removed.is_none()
+            && keys.is_empty()
+            && !self.history.contains_key(&index)
+        {
+            return;
+        }
+        let effects = self.history.entry(index).or_default();
+        self.restoring_keys |= !effects.keys.is_empty();
+        effects.added.extend(added);
+        effects.removed = effects.removed.or(removed);
+        effects.keys.extend(keys);
+        for &tid in &effects.added {
             self.membership.insert(tid, true);
             self.tombstones.insert(tid);
         }
-        if let Some(tid) = removed {
+        if let Some(tid) = effects.removed {
             self.membership.insert(tid, false);
         }
-        self.keys.extend(keys);
+        self.keys.extend(effects.keys.iter().cloned());
     }
 
     pub(super) fn stage(mut self, rt: &ShardRaftRuntime, encrypted: bool) -> Staged {
@@ -36,7 +63,15 @@ impl Changes {
         self.tombstones
             .retain(|id| !rt.tombstone_traces.contains(id));
         self.keys.retain(|key| !rt.owned_keys.contains(key));
-        let mut staged = Staged::default();
+        let mut staged = Staged {
+            history: self.history,
+            ..Staged::default()
+        };
+        if self.restoring_keys && !self.keys.is_empty() {
+            let mut keys = rt.owned_keys.clone();
+            keys.extend(self.keys.iter().cloned());
+            staged.restore_keys = Some(keys);
+        }
         for (tid, present) in self.membership {
             if present {
                 staged.add.push(tid);
@@ -64,6 +99,8 @@ impl Changes {
 
 #[derive(Default)]
 pub(super) struct Staged {
+    history: History,
+    restore_keys: Option<HashSet<String>>,
     add: Vec<TraceId>,
     remove: Vec<TraceId>,
     tombs: Vec<TraceId>,
@@ -93,7 +130,7 @@ impl Staged {
     }
 
     pub(super) fn persist(
-        &self,
+        &mut self,
         group: &ShardRaftGroup,
         index: u64,
         pending_through: u64,
@@ -107,7 +144,7 @@ impl Staged {
         }
 
         // The log remains intact for replay. Save only the append offsets and previous
-        // sealed envelopes that a rename could replace. Never copy plaintext IDs here.
+        // sealed envelopes that a rename could replace, together with entry-local effects.
         let mut undo = Undo::new(index, index.max(pending_through));
         if !self.tombs.is_empty() {
             undo.capture(dir, TOMBS, self.sealed_tombs.is_some())?;
@@ -118,7 +155,11 @@ impl Staged {
         if !self.keys.is_empty() {
             undo.capture(dir, KEYS, kr.is_some_and(|k| k.has_master_key()))?;
         }
+        undo.history = std::mem::take(&mut self.history);
         undo.save(dir, shard, kr)?;
+        if let Some(keys) = &self.restore_keys {
+            group.db.replace_raft_shard_keys(shard, keys)?;
+        }
 
         // Record historical scope before an owned trace can disappear, even when the
         // same successful prefix both creates and removes the trace.
@@ -141,12 +182,13 @@ impl Staged {
 }
 
 /// Restore the previous watermark's ownership if a prefix stopped between sidecar
-/// writes. An empty journal keeps compaction fenced while the Raft log is replayed.
+/// writes. The retained outcomes fence compaction while the Raft log is replayed.
 /// Every recovery step is idempotent, including a second crash during recovery.
 struct Undo {
     index: u64,
     through: u64,
     files: Vec<(String, Previous)>,
+    history: History,
 }
 
 enum Previous {
@@ -161,6 +203,7 @@ impl Undo {
             index,
             through,
             files: Vec::new(),
+            history: History::new(),
         }
     }
 
@@ -211,11 +254,25 @@ impl Undo {
             }
             text.push('\n');
         }
+        for (index, effects) in &self.history {
+            for id in &effects.added {
+                text.push_str(&format!("@{index} +{}\n", id.to_hex()));
+            }
+            if let Some(id) = effects.removed {
+                text.push_str(&format!("@{index} -{}\n", id.to_hex()));
+            }
+            for value in &effects.keys {
+                let json = JsonValue::String(value.clone()).to_canonical_string();
+                text.push_str(&format!("@{index} k{json}\n"));
+            }
+        }
         let mut bytes = text.into_bytes();
         let crc = crate::crypto::crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         if let Some(key) = kr.filter(|k| k.has_master_key()) {
-            bytes = key.encrypt(format!("raft:ownership_undo:{shard}").as_bytes(), &bytes)?;
+            let sealed = key.encrypt(format!("raft:ownership_undo:{shard}").as_bytes(), &bytes);
+            crate::crypto::aead::zeroize_bytes(&mut bytes);
+            bytes = sealed?;
         }
         atomic_write_file(&dir.join(PENDING), &bytes)
     }
@@ -256,6 +313,31 @@ impl Undo {
         }
         for line in lines {
             let (name, value) = line.split_once(' ').ok_or_else(corrupt)?;
+            if let Some(index) = name.strip_prefix('@') {
+                let index: u64 = index.parse().map_err(|_| corrupt())?;
+                if index == 0 || index > undo.through {
+                    return Err(corrupt());
+                }
+                let effects = undo.history.entry(index).or_default();
+                if let Some(json) = value.strip_prefix('k') {
+                    let parsed = json::parse(json)?;
+                    effects
+                        .keys
+                        .insert(parsed.as_str().ok_or_else(corrupt)?.to_owned());
+                } else {
+                    let hex = value.strip_prefix(['+', '-']).ok_or_else(corrupt)?;
+                    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(corrupt());
+                    }
+                    let tid = TraceId::from_hex(hex)?;
+                    if value.starts_with('+') {
+                        effects.added.insert(tid);
+                    } else if effects.removed.replace(tid).is_some() {
+                        return Err(corrupt());
+                    }
+                }
+                continue;
+            }
             if !matches!(name, TOMBS | TRACES | KEYS) || undo.files.iter().any(|(n, _)| n == name) {
                 return Err(corrupt());
             }
@@ -281,7 +363,7 @@ fn corrupt() -> DbError {
 }
 
 pub(super) fn recover(dir: &Path, shard: u32, kr: Option<&KeyRing>, applied: u64) -> Result<u64> {
-    let Some(undo) = Undo::load(dir, shard, kr)? else {
+    let Some(mut undo) = Undo::load(dir, shard, kr)? else {
         return Ok(0);
     };
     if applied >= undo.through || dir.join(INSTALL_PENDING_STATE_FILE).try_exists()? {
@@ -290,7 +372,7 @@ pub(super) fn recover(dir: &Path, shard: u32, kr: Option<&KeyRing>, applied: u64
         return Ok(0);
     }
     if applied < undo.index {
-        for (name, file) in undo.files {
+        for (name, file) in std::mem::take(&mut undo.files) {
             let path = dir.join(name);
             match file {
                 Previous::Missing => match fs::remove_file(&path) {
@@ -311,7 +393,10 @@ pub(super) fn recover(dir: &Path, shard: u32, kr: Option<&KeyRing>, applied: u64
         }
         crate::storage::kernel_io::sync_dir(dir)?;
     }
-    keep_boundary(dir, shard, kr, undo.through)?;
+    undo.files.clear();
+    undo.index = 0;
+    undo.history.retain(|index, _| *index > applied);
+    undo.save(dir, shard, kr)?;
     Ok(undo.through)
 }
 
@@ -321,7 +406,24 @@ pub(super) fn keep_boundary(
     kr: Option<&KeyRing>,
     through: u64,
 ) -> Result<()> {
-    Undo::new(0, through).save(dir, shard, kr)
+    let undo = Undo::load(dir, shard, kr)?.ok_or_else(corrupt)?;
+    if undo.through != through || !undo.files.is_empty() {
+        return Err(corrupt());
+    }
+    undo.save(dir, shard, kr)
+}
+
+pub(super) fn retry(group: &ShardRaftGroup, applied: u64) -> Result<Changes> {
+    let dir = &group.persist_dir;
+    let kr = group.key_ring.as_ref();
+    recover(dir, group.shard_id, kr, applied)?;
+    let history = Undo::load(dir, group.shard_id, kr)?
+        .map(|u| u.history)
+        .unwrap_or_default();
+    Ok(Changes {
+        history,
+        ..Changes::default()
+    })
 }
 
 pub(super) fn clear(dir: &Path) -> Result<()> {
@@ -446,6 +548,42 @@ mod tests {
         assert_eq!(recover(&dir, 8, None, 9)?, 10);
         assert_eq!(recover(&dir, 8, None, 10)?, 0);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_redo_retains_effects_when_an_idempotent_retry_touches_nothing() -> Result<()> {
+        for key in [None, Some(KeyRing::new(1, [7; 32]))] {
+            let dir = temp_dir("ownership_redo");
+            let kr = key.as_ref();
+            let trace = TraceId::new_random();
+            let id = "7:identifier\nwith\nnewlines".to_string();
+            let mut first = Changes::default();
+            first.record(8, vec![trace], None, vec![id.clone()]);
+            first.record(9, vec![], Some(trace), vec![]);
+            let mut undo = Undo::new(9, 9);
+            undo.history = first.history;
+            undo.save(&dir, 3, kr)?;
+            let bytes = fs::read(dir.join(PENDING))?;
+            if kr.is_some() {
+                assert!(is_aead_envelope(&bytes));
+                assert!(!bytes.windows(10).any(|part| part == b"identifier"));
+            }
+            recover(&dir, 3, kr, 7)?;
+            let mut next = Changes {
+                history: Undo::load(&dir, 3, kr)?.unwrap().history,
+                ..Changes::default()
+            };
+            next.record(8, vec![], None, vec![]);
+            assert_eq!(next.membership.get(&trace), Some(&true));
+            assert!(next.keys.contains(&id));
+            next.record(9, vec![], None, vec![]);
+            assert_eq!(next.membership.get(&trace), Some(&false));
+            assert!(next.tombstones.contains(&trace));
+            assert_eq!(recover(&dir, 3, kr, 8)?, 9);
+            assert_eq!(Undo::load(&dir, 3, kr)?.unwrap().history.len(), 1);
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
