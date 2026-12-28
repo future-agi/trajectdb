@@ -52938,10 +52938,26 @@ fn filter_identical_replay_spans_with_lsn(
                 } else if ver == e.max_ver {
                     e.max_ver_has_tombstone |= del;
                     if !del {
-                        if let Some(prev) = e.max_ver_span.as_ref()
-                            && !spans_logically_equal(
-                                prev,
-                                sp,
+                        if let Some(prev) = e.max_ver_span.as_ref() {
+                            let prev_stripped = (!replicated_cost_mode
+                                && crate::cluster::geo_replication::stored_span_stamp(prev)
+                                    .is_some_and(|st| st.lsn == 0))
+                            .then(|| {
+                                let mut c = prev.clone();
+                                crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                                c
+                            });
+                            let sp_stripped = (!replicated_cost_mode
+                                && crate::cluster::geo_replication::stored_span_stamp(sp)
+                                    .is_some_and(|st| st.lsn == 0))
+                            .then(|| {
+                                let mut c = sp.clone();
+                                crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                                c
+                            });
+                            if !spans_logically_equal(
+                                prev_stripped.as_ref().unwrap_or(prev),
+                                sp_stripped.as_ref().unwrap_or(sp),
                                 merkle,
                                 SpanWriteSource::StoredRow,
                                 flags,
@@ -52952,8 +52968,9 @@ fn filter_identical_replay_spans_with_lsn(
                                 },
                             )
                             .unwrap_or(false)
-                        {
-                            e.max_ver_all_identical = false;
+                            {
+                                e.max_ver_all_identical = false;
+                            }
                         }
                         e.max_ver_span = Some(sp.clone());
                     }
@@ -53026,9 +53043,25 @@ fn filter_identical_replay_spans_with_lsn(
             let is_identical_pre_wm = pre_wm_eqver_live.is_some_and(|ex| {
                 ex.max_ver_all_identical
                     && ex.max_ver_span.as_ref().is_some_and(|ex_sp| {
+                        let ex_stripped = (!replicated_cost_mode
+                            && crate::cluster::geo_replication::stored_span_stamp(ex_sp)
+                                .is_some_and(|st| st.lsn == 0))
+                        .then(|| {
+                            let mut c = ex_sp.clone();
+                            crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                            c
+                        });
+                        let sp_stripped = (!replicated_cost_mode
+                            && crate::cluster::geo_replication::stored_span_stamp(&sp)
+                                .is_some_and(|st| st.lsn == 0))
+                        .then(|| {
+                            let mut c = sp.clone();
+                            crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut c);
+                            c
+                        });
                         spans_logically_equal(
-                            ex_sp,
-                            &sp,
+                            ex_stripped.as_ref().unwrap_or(ex_sp),
+                            sp_stripped.as_ref().unwrap_or(&sp),
                             merkle,
                             SpanWriteSource::StoredRow,
                             flags,
@@ -85621,6 +85654,170 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+
+        // (c) Versioned partial span stored before enabling a second region, v1.12 view records,
+        //     flush, enable second region (stamps repeat with LSN 0), repeat the exact same part,
+        //     then reopen WITHOUT flushing: open-time replay must keep no retraction, unchanged
+        //     quantile p50, and a readable HLL rollup.
+        {
+            use crate::cluster::geo_replication::{
+                stored_span_stamp, GeoResidencyPolicy, GeoResidencyRegistry, RegionId,
+                WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+            };
+
+            let dir_part = std::env::temp_dir().join(format!(
+                "tdb_preupgrade_mv_hll_wan_part_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_part);
+            let tid_p = TraceId::new_random();
+            let ps1 = SpanId::new_random();
+            let ps2 = SpanId::new_random();
+            let ps3 = SpanId::new_random();
+            let parse_part = |sid: SpanId, user: &str, cost: f64| {
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","model":"gpt-4o","user_id":"{user}","cost_usd":{cost},"start_ns":1770000000000000000,"attributes":{{"tenant_id":"acme"}},"_version":7}}"#,
+                    tid_p.to_hex(),
+                    sid.to_hex(),
+                );
+                Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap()
+            };
+            let part1 = parse_part(ps1, "u1", 10.0);
+            let part2 = parse_part(ps2, "u2", 100.0);
+            let part3 = parse_part(ps3, "u3", 200.0);
+            assert!(
+                should_stamp_unjoined_local_part(&part1),
+                "test part must qualify for local-region LSN-0 stamping once WAN is enabled"
+            );
+
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir_part)).unwrap();
+                db.mv_catalog
+                    .create_mv(
+                        MaterializedViewDef::new(
+                            "mv_preupgrade_part",
+                            MvSourceTable::Spans,
+                            None,
+                            vec![MvGroupKey::Column("model".into())],
+                            None,
+                            vec![
+                                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                                MvAggregateSpec::new("min_cost", MvAggregateFunc::Min, "cost_usd"),
+                                MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost_usd"),
+                                MvAggregateSpec::new(
+                                    "p50_cost",
+                                    MvAggregateFunc::Quantile(0.5),
+                                    "cost_usd",
+                                ),
+                            ],
+                        ),
+                        false,
+                    )
+                    .unwrap();
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_hll_part".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })
+                .unwrap();
+
+                db.ingest_spans(vec![part1.clone(), part2.clone(), part3.clone()])
+                    .unwrap();
+                assert_eq!(
+                    db.mv_catalog
+                        .downgrade_seen_records_to_pre_upgrade("mv_preupgrade_part")
+                        .unwrap(),
+                    3
+                );
+                db.flush().unwrap();
+                assert_eq!(
+                    db.rollup_engine.downgrade_hll_seen_records_to_pre_upgrade(
+                        "",
+                        "rv_hll_part",
+                        &[part1.clone(), part2, part3],
+                    ),
+                    3
+                );
+                db.rollup_engine
+                    .save_snapshot(&db.rollup_snapshot_path(), None)
+                    .unwrap();
+            }
+
+            {
+                let us = RegionId::new("us-east-1").unwrap();
+                let eu = RegionId::new("eu-west-1").unwrap();
+                let reg = Arc::new(GeoResidencyRegistry::new());
+                reg.upsert_policy(
+                    GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()])
+                        .unwrap(),
+                )
+                .unwrap();
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&dir_part)).unwrap());
+                let mesh = Arc::new(
+                    WanReplicationMesh::start(
+                        "127.0.0.1:0",
+                        Arc::clone(&db),
+                        reg,
+                        WanStreamConfig::new(us.clone()),
+                        WanAuthConfig::default(),
+                    )
+                    .unwrap(),
+                );
+                mesh.add_peer(eu, "127.0.0.1:9", WanAuthConfig::default())
+                    .unwrap();
+                db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+
+                db.ingest_spans(vec![part1.clone()]).unwrap();
+                let stamped = db
+                    .get_trace_spans(&tid_p)
+                    .unwrap()
+                    .into_iter()
+                    .find(|sp| sp.span_id == ps1)
+                    .and_then(|sp| stored_span_stamp(&sp))
+                    .expect("repeat local part under WAN must carry local LSN-0 stamp");
+                assert_eq!(stamped.region_id, us);
+                assert_eq!(stamped.lsn, 0);
+
+                // Drop without flush (crash before checkpoint).
+                drop(mesh);
+                drop(db);
+            }
+
+            let db = TrajectDb::open(DbConfig::new(&dir_part)).unwrap();
+            assert!(
+                !db.mv_catalog.mv_has_retraction("mv_preupgrade_part"),
+                "crash replay of LSN-0 stamped identical part must not set has_retraction"
+            );
+            let mv_rows = db.mv_catalog.query_mv_rows("mv_preupgrade_part").unwrap();
+            assert_eq!(mv_rows.len(), 1);
+            assert_eq!(mv_rows[0].values["cnt"].as_u64(), Some(3));
+            let p50 = mv_rows[0].values["p50_cost"].as_f64().unwrap();
+            assert!(
+                (90.0..=115.0).contains(&p50),
+                "p50 must remain ~100.0 after crash replay of LSN-0 stamped part, got {p50}"
+            );
+            let hll_qr = db
+                .rollup_engine
+                .query_rollup("rv_hll_part", "", None, &[])
+                .expect("crash replay of LSN-0 stamped part must keep HLL rollup readable");
+            assert_eq!(hll_qr.rows.len(), 1);
+            assert_eq!(hll_qr.rows[0].count("count"), Some(3));
+            assert!((hll_qr.rows[0].sum("sum_cost_usd").unwrap() - 310.0).abs() < 1e-9);
+            assert_eq!(hll_qr.rows[0].uniq("uniq_user_id"), Some(3));
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir_part);
+        }
     }
 
     #[test]
