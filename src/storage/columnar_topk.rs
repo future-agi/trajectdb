@@ -1484,6 +1484,61 @@ fn spread_probe_indices(num_segs: usize) -> Vec<usize> {
     }
 }
 
+/// Charge `bytes` of an optional fast path to the query. `Ok(false)` means that
+/// `max_query_memory_bytes` has no room for them; the caller then drops everything it holds and
+/// leaves the query to the ordinary `GROUP BY`, which still has the whole limit. Every other error
+/// (cancel, deadline) is passed on.
+#[inline]
+fn try_charge(mem: &mut CtMemGuard, bytes: usize) -> Result<bool> {
+    match mem.reserve(bytes) {
+        Ok(()) => Ok(true),
+        Err(DbError::ResourceExhausted(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Rows or merged entries between two calls of [`ChargedStrCounts::sync`]. A whole tile is too
+/// long: several workers fill one map each, and a tile holds up to 32,768 distinct strings.
+const STR_COUNTS_SYNC_EVERY: usize = 1024;
+
+/// String counts together with the query memory charged for them.
+struct ChargedStrCounts {
+    map: FlatArenaStrMap<u32>,
+    mem: CtMemGuard,
+    charged: usize,
+}
+
+impl ChargedStrCounts {
+    /// The first [`Self::sync`] charges the initial capacity.
+    fn with_capacity(est_entries: usize, est_arena_bytes: usize) -> Self {
+        Self {
+            map: FlatArenaStrMap::with_capacity(est_entries, est_arena_bytes),
+            mem: CtMemGuard::current(),
+            charged: 0,
+        }
+    }
+
+    /// Charge what the map has grown by since the last call; see [`try_charge`] for `Ok(false)`.
+    #[inline]
+    fn sync(&mut self) -> Result<bool> {
+        let held = slot_bytes(&self.map.slots).saturating_add(self.map.arena.capacity());
+        if held > self.charged {
+            if !try_charge(&mut self.mem, held - self.charged)? {
+                return Ok(false);
+            }
+            self.charged = held;
+        }
+        Ok(true)
+    }
+}
+
+#[inline]
+fn slot_bytes(slots: &Vec<ArenaStrSlot<u32>>) -> usize {
+    slots
+        .capacity()
+        .saturating_mul(std::mem::size_of::<ArenaStrSlot<u32>>())
+}
+
 struct OwnedFallbackSegCounts {
     seg_idx: usize,
     arena: Vec<u8>,
@@ -1491,6 +1546,8 @@ struct OwnedFallbackSegCounts {
     counts: Vec<u32>,
     null_count: u64,
     base_max_skipped: u32,
+    /// Query memory charged for `arena`, `ranges` and `counts`, released together with them.
+    _mem: CtMemGuard,
 }
 
 impl OwnedFallbackSegCounts {
@@ -1771,6 +1828,7 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
     let want_null = matches!(dict_pred, DictEntryPred::All);
     let col_id = schema.columns[col_idx].col_id;
 
+    let mut fb_mem = CtMemGuard::current();
     let mut fb_maps: Vec<CtFastHashMap<Vec<u8>, u64>> = Vec::with_capacity(fb_count);
     let mut fb_null_total: u64 = 0;
 
@@ -1894,8 +1952,12 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
         let next_tb_ref = &next_t_b;
         let pb_overflow = AtomicBool::new(false);
         let pb_ov_ref = &pb_overflow;
-        let pb_maps: Vec<FlatArenaStrMap<u32>> = run_ct_workers(tile_workers, |_| {
-            let mut local = FlatArenaStrMap::<u32>::with_capacity(256, 4096);
+        let pb_maps: Vec<ChargedStrCounts> = run_ct_workers(tile_workers, |_| {
+            let mut local = ChargedStrCounts::with_capacity(256, 4096);
+            if !local.sync()? {
+                pb_ov_ref.store(true, AtomicOrdering::Relaxed);
+                return Ok(local);
+            }
             let mut cursor = CtTileStrCursor::new_empty();
             loop {
                 if pb_ov_ref.load(AtomicOrdering::Relaxed) {
@@ -1909,6 +1971,10 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
                 let end = (start + CT_TILE_ROWS).min(rc);
                 cursor.reset_for_tile(view_ref, t, start);
                 for row in start..end {
+                    if row.is_multiple_of(STR_COUNTS_SYNC_EVERY) && !local.sync()? {
+                        pb_ov_ref.store(true, AtomicOrdering::Relaxed);
+                        return Ok(local);
+                    }
                     let Some(b) = cursor.bytes_at(row)? else {
                         continue;
                     };
@@ -1931,13 +1997,16 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
                     if !cms_hit && !bloom_hit {
                         continue;
                     }
-                    if let Some(slot) = local.get_or_insert_with(b, h, || 0u32) {
+                    if let Some(slot) = local.map.get_or_insert_with(b, h, || 0u32) {
                         *slot = slot.saturating_add(1);
                     } else {
                         pb_ov_ref.store(true, AtomicOrdering::Relaxed);
                         break;
                     }
                 }
+            }
+            if !local.sync()? {
+                pb_ov_ref.store(true, AtomicOrdering::Relaxed);
             }
             Ok(local)
         })?;
@@ -1947,14 +2016,17 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
 
         let mut merged_fb: CtFastHashMap<Vec<u8>, u64> =
             HashMap::with_capacity_and_hasher(256, CtBuildHasher::default());
-        for lm in &pb_maps {
-            for (k, _, &cnt) in lm.iter() {
+        for lm in pb_maps {
+            for (k, _, &cnt) in lm.map.iter() {
                 if cnt == 0 {
                     continue;
                 }
                 if let Some(v) = merged_fb.get_mut(k) {
                     *v = v.saturating_add(cnt as u64);
                 } else {
+                    if !try_charge(&mut fb_mem, k.len().saturating_add(64))? {
+                        return Ok(None);
+                    }
                     merged_fb.insert(k.to_vec(), cnt as u64);
                 }
             }
@@ -1971,11 +2043,12 @@ fn exact_topk_pigeonhole_fdbp_first_with_cms_fallback(
         for (k, &cnt) in fm {
             if cnt >= tau && !fdbp_cand_set.contains(k.as_slice()) && extra_seen.insert(k.clone()) {
                 extra_fb_keys.push(k.clone());
+                // Checked for every key, so that the copies stay few.
+                if extra_fb_keys.len() > 8_192 {
+                    return Ok(None);
+                }
             }
         }
-    }
-    if extra_fb_keys.len() > 8_192 {
-        return Ok(None);
     }
 
     let mut extra_fb_totals: Vec<u64> = vec![0u64; extra_fb_keys.len()];
@@ -2498,6 +2571,10 @@ fn exact_topk_pigeonhole_mixed_hdrs(
 /// strings (`base_max_skipped == 0`, zero re-scan ever!). Otherwise retains ONLY heavy strings
 /// (`cnt >= FB_HEAVY_THRESH = 4`) and records exact `base_max_skipped <= 3` so peak RAM stays
 /// tightly bounded even on 30+ huge `STR_TILED_ZSTD` segments!
+///
+/// Every map of the scan is charged to `max_query_memory_bytes` while it grows. When the limit has
+/// no room, the scan stops and returns `Ok(None)` with all of its charges released; it never
+/// returns partial counts.
 #[allow(clippy::too_many_arguments)]
 fn scan_fallback_seg_str_counts(
     seg: &CtsegMeta,
@@ -2511,6 +2588,9 @@ fn scan_fallback_seg_str_counts(
     block_cache: Option<&CtBlockCache>,
 ) -> Result<Option<OwnedFallbackSegCounts>> {
     const FB_HEAVY_THRESH: u32 = 4;
+    // Bytes per string of the sort buffer, and of the `ranges` and `counts` that stay.
+    const SORT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, u32, u32)>();
+    const KEPT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, u32)>() + std::mem::size_of::<u32>();
     let rc = seg.row_count as usize;
     if rc > u32::MAX as usize {
         return Ok(None);
@@ -2529,6 +2609,7 @@ fn scan_fallback_seg_str_counts(
             counts: Vec::new(),
             null_count: if want_null { rc as u64 } else { 0 },
             base_max_skipped: 0,
+            _mem: CtMemGuard::current(),
         }));
     };
 
@@ -2547,18 +2628,29 @@ fn scan_fallback_seg_str_counts(
         1
     };
     let mut null_count = 0u64;
-    let map = if tile_workers >= 2 {
+    let mut counted = if tile_workers >= 2 {
         let next_t = AtomicUsize::new(0);
         let next_t_ref = &next_t;
         let view_ref = &view;
         let abort = AtomicBool::new(false);
         let abort_ref = &abort;
-        let parts: Vec<(FlatArenaStrMap<u32>, u64)> = run_ct_workers(tile_workers, |_| {
-            let mut lmap = FlatArenaStrMap::<u32>::with_capacity(
+        let parts: Vec<(ChargedStrCounts, u64)> = run_ct_workers(tile_workers, |_| {
+            // Inside a pool worker these tasks run one after another and the first one takes every
+            // tile, so a task that finds no tile left does not set up a map of the usual size.
+            if abort_ref.load(AtomicOrdering::Relaxed)
+                || next_t_ref.load(AtomicOrdering::Relaxed) >= num_tiles
+            {
+                return Ok((ChargedStrCounts::with_capacity(0, 0), 0));
+            }
+            let mut lmap = ChargedStrCounts::with_capacity(
                 (rc / (tile_workers * 8)).clamp(64, 32_768),
                 (rc * 4 / tile_workers).clamp(4096, 2 * 1024 * 1024),
             );
             let mut lnull = 0u64;
+            if !lmap.sync()? {
+                abort_ref.store(true, AtomicOrdering::Relaxed);
+                return Ok((lmap, lnull));
+            }
             let mut cursor = CtTileStrCursor::new_empty();
             loop {
                 if abort_ref.load(AtomicOrdering::Relaxed) {
@@ -2572,6 +2664,10 @@ fn scan_fallback_seg_str_counts(
                 let end = (start + CT_TILE_ROWS).min(rc);
                 cursor.reset_for_tile(view_ref, t, start);
                 for row in start..end {
+                    if row.is_multiple_of(STR_COUNTS_SYNC_EVERY) && !lmap.sync()? {
+                        abort_ref.store(true, AtomicOrdering::Relaxed);
+                        return Ok((lmap, lnull));
+                    }
                     match cursor.bytes_at(row)? {
                         None => {
                             if want_null {
@@ -2583,7 +2679,7 @@ fn scan_fallback_seg_str_counts(
                                 continue;
                             }
                             let h = ct_hash_bytes(b);
-                            let Some(slot) = lmap.get_or_insert_with(b, h, || 0u32) else {
+                            let Some(slot) = lmap.map.get_or_insert_with(b, h, || 0u32) else {
                                 abort_ref.store(true, AtomicOrdering::Relaxed);
                                 return Ok((lmap, lnull));
                             };
@@ -2591,6 +2687,9 @@ fn scan_fallback_seg_str_counts(
                         }
                     }
                 }
+            }
+            if !lmap.sync()? {
+                abort_ref.store(true, AtomicOrdering::Relaxed);
             }
             Ok((lmap, lnull))
         })?;
@@ -2600,11 +2699,15 @@ fn scan_fallback_seg_str_counts(
         let mut iter = parts.into_iter();
         let (mut merged, n0) = iter.next().unwrap();
         null_count = n0;
+        // Each part is dropped, and its charge released, as soon as it is merged.
         for (pm, pn) in iter {
             null_count = null_count.saturating_add(pn);
-            for (b, h, &c) in pm.iter() {
+            for (i, (b, h, &c)) in pm.map.iter().enumerate() {
+                if i.is_multiple_of(STR_COUNTS_SYNC_EVERY) && !merged.sync()? {
+                    return Ok(None);
+                }
                 if c > 0 {
-                    let Some(slot) = merged.get_or_insert_with(b, h, || 0u32) else {
+                    let Some(slot) = merged.map.get_or_insert_with(b, h, || 0u32) else {
                         return Ok(None);
                     };
                     *slot = slot.saturating_add(c);
@@ -2613,7 +2716,7 @@ fn scan_fallback_seg_str_counts(
         }
         merged
     } else {
-        let mut map = FlatArenaStrMap::<u32>::with_capacity(
+        let mut all = ChargedStrCounts::with_capacity(
             (rc / 8).clamp(64, 65_536),
             (rc * 8).clamp(4096, 4 * 1024 * 1024),
         );
@@ -2623,6 +2726,9 @@ fn scan_fallback_seg_str_counts(
             let end = (start + CT_TILE_ROWS).min(rc);
             cursor.reset_for_tile(&view, t, start);
             for row in start..end {
+                if row.is_multiple_of(STR_COUNTS_SYNC_EVERY) && !all.sync()? {
+                    return Ok(None);
+                }
                 match cursor.bytes_at(row)? {
                     None => {
                         if want_null {
@@ -2634,7 +2740,7 @@ fn scan_fallback_seg_str_counts(
                             continue;
                         }
                         let h = ct_hash_bytes(b);
-                        let Some(slot) = map.get_or_insert_with(b, h, || 0u32) else {
+                        let Some(slot) = all.map.get_or_insert_with(b, h, || 0u32) else {
                             return Ok(None);
                         };
                         *slot = slot.saturating_add(1);
@@ -2642,21 +2748,33 @@ fn scan_fallback_seg_str_counts(
                 }
             }
         }
-        map
+        all
     };
+    if !counted.sync()? {
+        return Ok(None);
+    }
+    let ChargedStrCounts { map, mut mem, .. } = counted;
+    let map_slot_bytes = slot_bytes(&map.slots);
 
     let arena_len = map.arena.len();
     let prev_retained = retained_bytes_counter.fetch_add(arena_len, AtomicOrdering::Relaxed);
     let keep_all = prev_retained.saturating_add(arena_len) <= retain_budget_bytes;
 
     if keep_all {
-        let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(map.len);
+        let n = map.len;
+        if !try_charge(&mut mem, n.saturating_mul(SORT_ENTRY_BYTES + KEPT_ENTRY_BYTES))? {
+            retained_bytes_counter.fetch_sub(arena_len, AtomicOrdering::Relaxed);
+            return Ok(None);
+        }
+        let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(n);
         for s in &map.slots {
             if s.off != u32::MAX && s.val > 0 {
                 entries.push((s.off, s.len, s.val));
             }
         }
         let arena = map.arena;
+        drop(map.slots);
+        mem.release(map_slot_bytes);
         entries.sort_unstable_by(|a, b| {
             let sa = &arena[a.0 as usize..(a.0 + a.1) as usize];
             let sb = &arena[b.0 as usize..(b.0 + b.1) as usize];
@@ -2668,6 +2786,7 @@ fn scan_fallback_seg_str_counts(
             ranges.push((off, len));
             counts.push(cnt);
         }
+        mem.release(n.saturating_mul(SORT_ENTRY_BYTES));
         Ok(Some(OwnedFallbackSegCounts {
             seg_idx,
             arena,
@@ -2675,28 +2794,44 @@ fn scan_fallback_seg_str_counts(
             counts,
             null_count,
             base_max_skipped: 0,
+            _mem: mem,
         }))
     } else {
         // Release the full reservation and retain ONLY heavy strings (`cnt >= FB_HEAVY_THRESH`).
         retained_bytes_counter.fetch_sub(arena_len, AtomicOrdering::Relaxed);
-        let mut heavy: Vec<(u32, u32, u32)> = Vec::new();
+        let mut heavy_len = 0usize;
+        let mut total_heavy_bytes = 0usize;
         let mut base_max_skipped = 0u32;
         for s in &map.slots {
             if s.off != u32::MAX && s.val > 0 {
                 if s.val >= FB_HEAVY_THRESH {
-                    heavy.push((s.off, s.len, s.val));
+                    heavy_len += 1;
+                    total_heavy_bytes += s.len as usize;
                 } else if s.val > base_max_skipped {
                     base_max_skipped = s.val;
                 }
             }
         }
+        let heavy_need = heavy_len
+            .saturating_mul(SORT_ENTRY_BYTES + KEPT_ENTRY_BYTES)
+            .saturating_add(total_heavy_bytes);
+        if !try_charge(&mut mem, heavy_need)? {
+            return Ok(None);
+        }
+        let mut heavy: Vec<(u32, u32, u32)> = Vec::with_capacity(heavy_len);
+        for s in &map.slots {
+            if s.off != u32::MAX && s.val >= FB_HEAVY_THRESH {
+                heavy.push((s.off, s.len, s.val));
+            }
+        }
         let old_arena = map.arena;
+        drop(map.slots);
+        mem.release(map_slot_bytes);
         heavy.sort_unstable_by(|a, b| {
             let sa = &old_arena[a.0 as usize..(a.0 + a.1) as usize];
             let sb = &old_arena[b.0 as usize..(b.0 + b.1) as usize];
             sa.cmp(sb)
         });
-        let total_heavy_bytes: usize = heavy.iter().map(|e| e.1 as usize).sum();
         let mut compact_arena = Vec::with_capacity(total_heavy_bytes);
         let mut ranges = Vec::with_capacity(heavy.len());
         let mut counts = Vec::with_capacity(heavy.len());
@@ -2706,6 +2841,9 @@ fn scan_fallback_seg_str_counts(
             ranges.push((new_off, len));
             counts.push(cnt);
         }
+        let old_arena_bytes = old_arena.capacity();
+        drop(old_arena);
+        mem.release(old_arena_bytes.saturating_add(heavy_len.saturating_mul(SORT_ENTRY_BYTES)));
         retained_bytes_counter.fetch_add(compact_arena.len(), AtomicOrdering::Relaxed);
         Ok(Some(OwnedFallbackSegCounts {
             seg_idx,
@@ -2714,6 +2852,7 @@ fn scan_fallback_seg_str_counts(
             counts,
             null_count,
             base_max_skipped,
+            _mem: mem,
         }))
     }
 }
@@ -11172,6 +11311,208 @@ mod tests {
             fpr * 100.0
         );
         assert!(fpr < 0.01, "expected FPR < 1%, got {:.4}%", fpr * 100.0);
+    }
+
+    /// Store with one segment of table `t (id Int64, url String)` that holds `urls`. More than
+    /// 95% of them must differ, so that the segment has no dictionary and Top-K counts it with
+    /// the fallback scan.
+    fn fallback_url_segment(tag: &str, urls: Vec<String>) -> (PathBuf, CustomTableStore) {
+        let dir = temp_test_dir(tag);
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("url", CustomColType::String),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        let n = urls.len();
+        store
+            .ingest_columnar_segment_no_wal(
+                "t",
+                n,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..n as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "url".into(),
+                        BulkColumnInput::Str {
+                            values: urls,
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        {
+            let state = store.tables.get("t").unwrap();
+            assert_eq!(state.segments.len(), 1);
+            let hdr = super::read_dict_str_fdbp_header_only(
+                &state.segments[0],
+                &state.schema,
+                state.schema.columns[1].col_id,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(hdr.is_none(), "the segment must not have a dictionary");
+        }
+        (dir, store)
+    }
+
+    /// Run the fallback scan of that segment for the urls of `dict_pred` under a query limit of
+    /// `max_memory_bytes` and pass its result, with the bytes charged while it is alive, to
+    /// `check`. Nothing may stay charged after the result is dropped.
+    fn scan_fallback_under_limit(
+        store: &CustomTableStore,
+        dict_pred: &DictEntryPred<'_>,
+        max_memory_bytes: usize,
+        retain_budget_bytes: usize,
+        check: impl FnOnce(Option<&OwnedFallbackSegCounts>, usize),
+    ) {
+        let used = Arc::new(AtomicUsize::new(0));
+        let _scope = enter_ct_query_budget(Some(CtQueryBudget::new(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            max_memory_bytes,
+            Arc::clone(&used),
+        )));
+        let state = store.tables.get("t").unwrap();
+        let counts = scan_fallback_seg_str_counts(
+            &state.segments[0],
+            0,
+            1,
+            &state.schema,
+            dict_pred,
+            &AtomicUsize::new(0),
+            retain_budget_bytes,
+            None,
+            None,
+        )
+        .unwrap();
+        check(counts.as_ref(), used.load(AtomicOrdering::Relaxed));
+        drop(counts);
+        assert_eq!(used.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    /// Bytes that a finished scan keeps: its strings plus 12 bytes for each of them.
+    fn kept_bytes(counts: &OwnedFallbackSegCounts) -> usize {
+        counts.arena.capacity() + counts.ranges.len() * 12
+    }
+
+    /// Five tiles. The first 1,000 rows of each tile hold the same 1,000 urls; all other rows
+    /// hold a url of their own.
+    fn five_tiles_of_urls() -> Vec<String> {
+        (0..5 * CT_TILE_ROWS)
+            .map(|row| match row % CT_TILE_ROWS {
+                r if r < 1_000 => format!("shared-{r:08}"),
+                _ => format!("unique-{row:08}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn topk_fallback_scan_stops_at_query_budget() {
+        const MIB: usize = 1024 * 1024;
+        let urls: Vec<String> = (0..40_000)
+            .map(|i| format!("https://tail.example.org/items/{i:069}"))
+            .collect();
+        assert_eq!(urls[0].len(), 100);
+        let (dir, store) = fallback_url_segment("fallback_scan_limit", urls);
+
+        // 4 MB of strings do not fit in 1 MiB.
+        let all = DictEntryPred::All;
+        scan_fallback_under_limit(&store, &all, MIB, 128 * MIB, |counts, used| {
+            assert!(counts.is_none());
+            assert_eq!(used, 0);
+        });
+        scan_fallback_under_limit(&store, &all, 64 * MIB, 128 * MIB, |counts, used| {
+            let counts = counts.expect("64 MiB are enough");
+            assert_eq!(counts.ranges.len(), 40_000);
+            assert_eq!(counts.base_max_skipped, 0);
+            assert!(counts.counts.iter().all(|&c| c == 1));
+            assert_eq!(used, kept_bytes(counts));
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topk_fallback_scan_with_several_workers_charges_merged_counts() {
+        const MIB: usize = 1024 * 1024;
+        let (dir, store) = fallback_url_segment("fallback_scan_workers", five_tiles_of_urls());
+
+        let all = DictEntryPred::All;
+        with_ct_worker_cap_for_test(4, || {
+            scan_fallback_under_limit(&store, &all, 4 * MIB, 128 * MIB, |counts, used| {
+                assert!(counts.is_none());
+                assert_eq!(used, 0);
+            });
+            scan_fallback_under_limit(&store, &all, 64 * MIB, 128 * MIB, |counts, used| {
+                let counts = counts.expect("64 MiB are enough");
+                assert_eq!(counts.ranges.len(), 1_000 + 5 * (CT_TILE_ROWS - 1_000));
+                assert_eq!(counts.base_max_skipped, 0);
+                let shared = counts.find_code(b"shared-00000007").unwrap();
+                assert_eq!(counts.counts[shared], 5);
+                let total: u64 = counts.counts.iter().map(|&c| u64::from(c)).sum();
+                assert_eq!(total, 5 * CT_TILE_ROWS as u64);
+                assert_eq!(used, kept_bytes(counts));
+            });
+            // A retain budget of 64 bytes keeps only the urls with a count of at least 4.
+            scan_fallback_under_limit(&store, &all, 64 * MIB, 64, |counts, used| {
+                let counts = counts.expect("64 MiB are enough");
+                assert_eq!(counts.ranges.len(), 1_000);
+                assert_eq!(counts.base_max_skipped, 1);
+                assert!(counts.counts.iter().all(|&c| c == 5));
+                assert_eq!(used, kept_bytes(counts));
+            });
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topk_fallback_scan_inside_pool_worker_charges_one_map() {
+        use crate::query::morsel::{ScopedWorkerPool, is_in_scoped_pool_worker};
+
+        const MIB: usize = 1024 * 1024;
+        let (dir, store) = fallback_url_segment("fallback_scan_pool", five_tiles_of_urls());
+        let shared_only = CompiledLike::compile("shared-%", false, false);
+        let pred = DictEntryPred::SingleLike(&shared_only);
+
+        // The barrier gives one of the two tasks to this thread and the other one to the pool
+        // worker, where the four tasks of the scan run one after another.
+        let both_started = std::sync::Barrier::new(2);
+        let scans = AtomicUsize::new(0);
+        ScopedWorkerPool::new(1).run_scoped(2, |_| {
+            both_started.wait();
+            if !is_in_scoped_pool_worker() {
+                return;
+            }
+            with_ct_worker_cap_for_test(4, || {
+                // A map for a quarter of the rows starts with 16,384 slots of 24 bytes and
+                // 163,840 bytes for strings. 1 MiB has room for one of them, not for two.
+                scan_fallback_under_limit(&store, &pred, MIB, 128 * MIB, |counts, used| {
+                    let counts = counts.expect("one map fits in 1 MiB");
+                    assert_eq!(counts.ranges.len(), 1_000);
+                    assert_eq!(counts.base_max_skipped, 0);
+                    assert!(counts.counts.iter().all(|&c| c == 5));
+                    assert_eq!(used, kept_bytes(counts));
+                });
+            });
+            scans.fetch_add(1, AtomicOrdering::Relaxed);
+        });
+        assert_eq!(scans.load(AtomicOrdering::Relaxed), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Parity test for (Mixed `DICT_STR_FDBP` + non-dict `STR_TILED_ZSTD`

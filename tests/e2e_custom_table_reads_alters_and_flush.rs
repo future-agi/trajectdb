@@ -1142,3 +1142,132 @@ fn topk_float_order_in_replicated_apply_keeps_old_result() {
     // The same query run directly breaks the tie by `id`.
     assert_eq!(ids(&db, sql), vec![JsonValue::Int(1)]);
 }
+
+const TOP_10_URLS: &str =
+    "SELECT url, count(*) AS c FROM t GROUP BY url ORDER BY c DESC, url LIMIT 10";
+
+/// Table `t (id Int64, url String)` with one segment per entry of `segments`, closed again so
+/// that a test can open it with its own memory limit.
+fn url_segments(label: &str, segments: Vec<Vec<String>>) -> TestDir {
+    use trajectdb::storage::custom_tables::BulkColumnInput;
+
+    let dir = TestDir::new(label);
+    let db = dir.open();
+    db.query("CREATE TABLE t (id Int64, url String) ENGINE = MergeTree ORDER BY id")
+        .expect("create table");
+    let n_segments = segments.len();
+    for urls in segments {
+        let n = urls.len();
+        let columns = vec![
+            (
+                "id".to_string(),
+                BulkColumnInput::Int64 {
+                    values: (0..n as i64).collect(),
+                    null_bm: None,
+                },
+            ),
+            (
+                "url".to_string(),
+                BulkColumnInput::Str {
+                    values: urls,
+                    null_bm: None,
+                },
+            ),
+        ];
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal("t", n, columns)
+            .expect("load segment");
+    }
+    let n_files = fs::read_dir(dir.path().join("custom_tables").join("t"))
+        .expect("read table directory")
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "ctseg"))
+        .count();
+    assert_eq!(n_files, n_segments, "one file per segment");
+    drop(db);
+    dir
+}
+
+/// The Top-K query must fail with `ResourceExhausted` under `low` bytes, and return `expected`
+/// from the columnar Top-K engine under `high` bytes.
+fn assert_top_urls_obey_query_memory(
+    dir: &TestDir,
+    low: usize,
+    high: usize,
+    expected: &[Vec<JsonValue>],
+) {
+    use trajectdb::storage::custom_tables::columnar_accel_hits;
+
+    {
+        let db = dir.open_with_query_memory(low);
+        let result = db.query(TOP_10_URLS);
+        assert!(
+            matches!(result, Err(trajectdb::DbError::ResourceExhausted(_))),
+            "{low} bytes: {:?}",
+            result.map(|r| r.rows)
+        );
+    }
+    let db = dir.open_with_query_memory(high);
+    let hits_before = columnar_accel_hits();
+    let rows = db.query(TOP_10_URLS).expect("query within the limit").rows;
+    assert!(columnar_accel_hits() > hits_before, "Top-K engine must run");
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn topk_mixed_segments_obey_max_query_memory() {
+    // Three small segments with 12 urls, 10 to 120 rows each, and a large one in which every url
+    // is different.
+    let hot: Vec<String> = (0..12usize)
+        .flat_map(|i| vec![format!("https://hot.example.org/{i:02}"); 10 * (i + 1)])
+        .collect();
+    let tail: Vec<String> = (0..40_000)
+        .map(|i| format!("https://tail.example.org/items/{i:069}"))
+        .collect();
+    assert_eq!(tail[0].len(), 100);
+    let segments = vec![hot.clone(), hot.clone(), hot, tail];
+
+    let mut counts = std::collections::BTreeMap::<&str, i64>::new();
+    for url in segments.iter().flatten() {
+        *counts.entry(url.as_str()).or_insert(0) += 1;
+    }
+    let mut top: Vec<(&str, i64)> = counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let expected: Vec<Vec<JsonValue>> = top
+        .iter()
+        .take(10)
+        .map(|&(url, c)| vec![JsonValue::String(url.to_string()), JsonValue::Int(c)])
+        .collect();
+    assert_eq!(expected[0][1], JsonValue::Int(360));
+    assert_eq!(expected[9][1], JsonValue::Int(90));
+
+    let dir = url_segments("topk_mixed_memory", segments);
+    assert_top_urls_obey_query_memory(&dir, 1024 * 1024, 64 * 1024 * 1024, &expected);
+}
+
+#[test]
+fn topk_count_min_pass_b_obeys_max_query_memory() {
+    // Four dictionary segments send the query to the count-min variant. The large segment has
+    // about 32 different urls per sketch counter, above the heavy limit of 80 / 5 = 16, so its
+    // second pass has to count nearly all of them.
+    let hot: Vec<String> = (0..20usize)
+        .flat_map(|i| vec![format!("https://hot.example.org/{i:02}"); 20])
+        .collect();
+    let tail: Vec<String> = (0..262_144)
+        .map(|i| format!("https://tail.example.org/items/{i:09}"))
+        .collect();
+    assert_eq!(tail[0].len(), 40);
+    let dir = url_segments(
+        "topk_count_min_memory",
+        vec![hot.clone(), hot.clone(), hot.clone(), hot, tail],
+    );
+    let expected: Vec<Vec<JsonValue>> = (0..10)
+        .map(|i| {
+            vec![
+                JsonValue::String(format!("https://hot.example.org/{i:02}")),
+                JsonValue::Int(80),
+            ]
+        })
+        .collect();
+    assert_top_urls_obey_query_memory(&dir, 4 * 1024 * 1024, 256 * 1024 * 1024, &expected);
+}
