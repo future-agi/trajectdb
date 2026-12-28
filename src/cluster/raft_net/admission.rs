@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::crypto::tls::MaybeTlsStream;
+
 /// Sockets that may wait for a reader, over all addresses.
 pub(crate) const MAX_WAITING: usize = 256;
 /// Default cap on the connections of one address. One coordinator has 32 workers by default,
@@ -20,13 +22,15 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: usize = 192;
 const MAX_KNOWN: usize = 1024;
 /// How often waiting sockets are checked for new bytes.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-/// Refused sockets that may discard their request at the same time.
+/// Closed connections that may discard the rest of their request at the same time.
 const MAX_CLOSING: usize = 64;
 /// Covers the largest request a listener accepts (96 MiB) and its headers.
 const CLOSING_BYTES: usize = 97 * 1024 * 1024;
 const CLOSING_TIME: Duration = Duration::from_secs(30);
 /// A peer that has read the reply closes, so a silent socket is not kept for the whole time.
 const CLOSING_SILENCE: Duration = Duration::from_secs(2);
+/// The same for a socket whose reading side was ended, where the peer's close is not visible.
+const CUT_SILENCE: Duration = Duration::from_millis(500);
 
 pub(crate) struct Limits {
     pub(crate) readers: usize,
@@ -126,6 +130,8 @@ struct Slot {
     /// Its reader was told to finish. The slot stays until that thread returns, so that one
     /// waiting socket does not stop several readers.
     stopped: bool,
+    /// The listener ended the reading side of the socket.
+    cut: bool,
 }
 
 impl Slot {
@@ -133,6 +139,7 @@ impl Slot {
     // then still tell the peer that nothing was processed.
     fn stop(&mut self) {
         self.stopped = true;
+        self.cut = true;
         let _ = self.socket.shutdown(if cfg!(unix) { Shutdown::Read } else { Shutdown::Both });
     }
 }
@@ -231,6 +238,7 @@ pub(crate) struct Permit {
     id: u64,
     budget: Duration,
     pub(crate) deadline: Instant,
+    closing: mpsc::SyncSender<Closing>,
 }
 
 impl Drop for Permit {
@@ -330,6 +338,23 @@ impl Permit {
             });
         }
     }
+
+    /// Close a connection that was answered before its whole request was read, so that the peer
+    /// can finish writing and read the reply. The reader is free for the next connection.
+    pub(crate) fn close(self, stream: MaybeTlsStream) {
+        let socket = match &stream {
+            MaybeTlsStream::Plain(socket) => socket.try_clone(),
+            MaybeTlsStream::TlsServer(guard) => guard.0.sock.try_clone(),
+            MaybeTlsStream::TlsClient(_) | MaybeTlsStream::Closed => return,
+        };
+        // Dropping a TLS stream sends the end of the session. What the peer still sends is
+        // dropped without decrypting it.
+        drop(stream);
+        let slot = self.owner.state.lock().ok().and_then(|mut state| state.slots.remove(&self.id));
+        if let (Ok(socket), Some(slot)) = (socket, slot) {
+            let _ = self.closing.try_send(Closing::new(socket, Vec::new(), slot.cut));
+        }
+    }
 }
 
 pub(crate) struct Readers {
@@ -366,20 +391,21 @@ impl Admission {
     ) -> Readers {
         let limits = Arc::new(limits);
         let read = Arc::new(read);
+        let (closing, queue) = mpsc::sync_channel(MAX_CLOSING);
+        joins.push(thread::spawn(move || run_closing(&queue)));
         for _ in 0..limits.readers {
             let admission = self.clone();
             let limits = limits.clone();
             let read = read.clone();
+            let closing = closing.clone();
             joins.push(thread::spawn(move || {
-                while let Some((socket, permit)) = admission.next(&limits) {
+                while let Some((socket, permit)) = admission.next(&limits, &closing) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         read(socket, permit);
                     }));
                 }
             }));
         }
-        let (closing, queue) = mpsc::sync_channel(MAX_CLOSING);
-        joins.push(thread::spawn(move || run_closing(&queue)));
         Readers {
             admission: self.clone(),
             limits,
@@ -388,7 +414,11 @@ impl Admission {
     }
 
     /// Wait for the next socket. `None` once the listener has stopped.
-    fn next(self: &Arc<Self>, limits: &Limits) -> Option<(TcpStream, Permit)> {
+    fn next(
+        self: &Arc<Self>,
+        limits: &Limits,
+        closing: &mpsc::SyncSender<Closing>,
+    ) -> Option<(TcpStream, Permit)> {
         let mut state = self.state.lock().ok()?;
         loop {
             if state.closed {
@@ -413,6 +443,7 @@ impl Admission {
                 phase: Phase::Reading,
                 verified: false,
                 stopped: false,
+                cut: false,
             };
             state.slots.insert(id, slot);
             // One wake-up can stand for several sockets.
@@ -424,6 +455,7 @@ impl Admission {
                 id,
                 budget: limits.budget,
                 deadline,
+                closing: closing.clone(),
             };
             return Some((socket, permit));
         }
@@ -521,7 +553,8 @@ impl Readers {
 
     fn turn_away(&self, socket: TcpStream) {
         if !self.limits.refusal.is_empty() {
-            let _ = self.closing.try_send(Closing::new(socket, self.limits.refusal.clone()));
+            let closing = Closing::new(socket, self.limits.refusal.clone(), false);
+            let _ = self.closing.try_send(closing);
         }
     }
 }
@@ -565,38 +598,47 @@ pub(crate) fn http_head_complete(bytes: &[u8]) -> bool {
 /// peer still writes its request, so the rest of the request is read and dropped first.
 struct Closing {
     socket: TcpStream,
+    /// Not written yet. Empty when the reader has already answered.
     reply: Vec<u8>,
+    /// The reading side was ended, so a read without data is not the end of the request.
+    cut: bool,
     left: usize,
     until: Instant,
+    silence: Duration,
     silent_until: Instant,
 }
 
 impl Closing {
-    fn new(socket: TcpStream, reply: Vec<u8>) -> Self {
+    fn new(socket: TcpStream, reply: Vec<u8>, cut: bool) -> Self {
         let now = Instant::now();
+        let silence = if cut { CUT_SILENCE } else { CLOSING_SILENCE };
         Self {
             socket,
             reply,
+            cut,
             left: CLOSING_BYTES,
             until: now + CLOSING_TIME,
-            silent_until: now + CLOSING_SILENCE,
+            silence,
+            silent_until: now + silence,
         }
     }
 
     fn start(&mut self) -> bool {
-        // Nothing was written to this socket before, so its send buffer has room for the reply.
+        // A refused socket was not written to before, so its send buffer has room for the reply.
+        // With both sides ended, Linux would answer more request bytes with a reset.
         self.socket.set_nonblocking(true).is_ok()
             && self.socket.write_all(&self.reply).is_ok()
-            && self.socket.shutdown(Shutdown::Write).is_ok()
+            && (self.cut || self.socket.shutdown(Shutdown::Write).is_ok())
     }
 
     /// Drop what arrived. Returns `false` when the socket can be closed.
     fn discard(&mut self, scratch: &mut [u8], now: Instant) -> bool {
         for _ in 0..64 {
             match self.socket.read(scratch) {
+                Ok(0) if self.cut => break,
                 Ok(0) => return false,
                 Ok(n) => {
-                    self.silent_until = now + CLOSING_SILENCE;
+                    self.silent_until = now + self.silence;
                     self.left = self.left.saturating_sub(n);
                     if self.left == 0 {
                         return false;
@@ -644,7 +686,7 @@ mod tests {
     /// A listener without an accept loop: `connect` submits sockets under a chosen address and
     /// `until` runs the ticks. A peer sends a four-byte word first. `peer` passes the access check
     /// and has a four-byte body. `idle` and `work` pass it and then wait between two requests or
-    /// in dispatch, until the socket is closed.
+    /// in dispatch, until the socket is closed. `long` passes it and has a body without an end.
     struct Rig {
         admission: Arc<Admission>,
         readers: Readers,
@@ -690,6 +732,14 @@ mod tests {
                             assert!(permit.verified() && permit.complete());
                             let _ = socket.read(&mut rest);
                             !permit.stopped()
+                        }
+                        b"long" => {
+                            assert!(permit.verified());
+                            let read = std::io::copy(&mut socket, &mut std::io::sink());
+                            let stopped = read.is_ok() && permit.stopped();
+                            let replied = socket.write_all(b"late").is_ok();
+                            permit.close(MaybeTlsStream::Plain(socket));
+                            stopped && replied
                         }
                         _ => {
                             permit.reject();
@@ -869,6 +919,26 @@ mod tests {
         }
         drop(work);
         assert_eq!(rig.finished(), (*b"work", true));
+        rig.stop();
+    }
+
+    /// Elsewhere the system does not accept more bytes once the reading side has ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_request_gets_its_reply_while_the_peer_still_writes() {
+        let rig = Rig::new(|_| ());
+        let mut peer = rig.connect("192.0.2.1", b"long");
+        rig.until("the body is read", |_| rig.slots(|s| s.verified) == 1);
+        {
+            let mut state = rig.admission.state.lock().unwrap();
+            state.slots.values_mut().for_each(|slot| slot.deadline = Instant::now());
+        }
+        rig.readers.tick();
+        // Larger than the socket buffers.
+        peer.write_all(&vec![0; 32 * 1024 * 1024]).unwrap();
+        assert_eq!(reply(&mut peer), "late");
+        assert_eq!(rig.finished(), (*b"long", true));
+        assert_eq!(rig.admission.counts().timed_out, 1);
         rig.stop();
     }
 

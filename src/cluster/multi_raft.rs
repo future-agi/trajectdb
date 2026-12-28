@@ -3259,6 +3259,13 @@ fn admission_refusal_bytes() -> Vec<u8> {
     bytes
 }
 
+/// Answer a connection whose request may not have been read to its end, and close it in a way
+/// that lets the peer read the reply.
+fn reply_and_close(permit: admission::Permit, mut transport: MaybeTlsStream, reply: HttpResponse) {
+    let _ = write_http_response(&mut transport, reply, false, None);
+    permit.close(transport);
+}
+
 /// Live status snapshot for a single shard Raft group hosted on a node.
 #[derive(Debug, Clone)]
 pub struct ShardGroupStatus {
@@ -29741,25 +29748,15 @@ impl MultiRaftClusterNode {
             None => MaybeTlsStream::Plain(stream),
         };
         if tls_s.is_some_and(|t| t.require_client_auth) && self.manager.all_groups().is_empty() {
-            let mut reject_reader = BufReader::with_capacity(4096, transport);
-            let _ = read_http_request_checked(
-                &mut reject_reader,
-                Duration::from_millis(250),
-                false,
-                |_| Err((503, String::new())),
-            );
-            let _ = write_http_response(
-                reject_reader.get_mut(),
+            return reply_and_close(
+                permit,
+                transport,
                 propose_not_processed_response(
                     "unavailable",
                     "no Multi-Raft shard group is attached yet",
                     50,
                 ),
-                false,
-                None,
             );
-            let _ = reject_reader.get_mut().flush();
-            return;
         }
         // Enforce cryptographic mTLS peer identity binding: any CA-signed cert whose
         // SAN/CN is NOT bound to a configured peer node ID / hostname / explicit allowlist is rejected,
@@ -29771,25 +29768,15 @@ impl MultiRaftClusterNode {
                     Some(peer)
                 }
                 None => {
-                    // Consume at most the request headers before replying and closing.
-                    let mut reject_reader = BufReader::with_capacity(4096, transport);
-                    let _ = read_http_request_checked(
-                        &mut reject_reader,
-                        Duration::from_millis(250),
-                        false,
-                        |_| Err((403, String::new())),
-                    );
-                    let _ = write_http_response(
-                        reject_reader.get_mut(),
+                    permit.reject();
+                    return reply_and_close(
+                        permit,
+                        transport,
                         HttpResponse::error_json(
                             403,
                             "forbidden: client TLS certificate identity is not bound to any configured Multi-Raft peer",
                         ),
-                        false,
-                        None,
                     );
-                    let _ = reject_reader.get_mut().flush();
-                    return permit.reject();
                 }
             }
         } else {
@@ -29844,7 +29831,7 @@ impl MultiRaftClusterNode {
                     };
                     if let Some(reply) = reply {
                         permit.reject();
-                        let _ = write_http_response(reader.get_mut(), reply, false, None);
+                        reply_and_close(permit, reader.into_inner(), reply);
                     }
                     return;
                 }

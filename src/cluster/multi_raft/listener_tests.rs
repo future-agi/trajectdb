@@ -273,6 +273,57 @@ fn a_slow_append_is_read_to_its_end_after_the_access_check() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The reply to a proposal that is larger than the socket buffers, so its sender still writes
+/// when the listener answers.
+fn reply_to_large_proposal(node: &MultiRaftClusterNode, client: &MultiRaftTransport) -> (u16, String) {
+    let (status, reply) = client
+        .send_http_request(
+            node.addr(),
+            "POST",
+            "/raft/group/0/propose",
+            &vec![b' '; 32 * 1024 * 1024],
+            Duration::from_secs(20),
+        )
+        .expect("the reply is readable");
+    (status, String::from_utf8(reply).unwrap())
+}
+
+#[test]
+fn a_denied_sender_can_read_the_reply_while_it_still_writes() {
+    let dir = temp_dir("listener_denied_plain");
+    let node = MultiRaftClusterNode::spawn(node_cfg(&dir).with_peer_auth_token(TOKEN)).unwrap();
+    let client = MultiRaftTransport::plain().with_peer_auth_token(Some("other".into()));
+    let (status, reply) = reply_to_large_proposal(&node, &client);
+    assert_eq!(status, 401, "{reply}");
+    node.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_denied_sender_can_read_the_reply_over_mutual_tls() {
+    let (server, client) = mtls_pair();
+    let client = MultiRaftTransport::new(Some(client), "localhost")
+        .with_peer_auth_token(Some("other".into()));
+    for (allowed, denied) in [("another-peer", 403), ("localhost", 401)] {
+        let dir = temp_dir(&format!("listener_denied_tls_{denied}"));
+        let mut cfg = node_cfg(&dir).with_peer_auth_token(TOKEN);
+        cfg.tls_server = Some(server.clone());
+        cfg.allowed_peer_identities = vec![allowed.into()];
+        let node = MultiRaftClusterNode::spawn(cfg).unwrap();
+        let (status, reply) = reply_to_large_proposal(&node, &client);
+        assert_eq!(status, 503, "no shard is attached: {reply}");
+        assert!(reply.contains(r#""processed":false"#), "{reply}");
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        node.add_shard(0, HashMap::new(), db.clone(), None).unwrap();
+        let (status, reply) = reply_to_large_proposal(&node, &client);
+        assert_eq!(status, denied, "{reply}");
+        node.stop();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn a_connection_over_the_address_cap_gets_a_retryable_refusal() {
     let dir = temp_dir("listener_address_cap");
@@ -281,17 +332,8 @@ fn a_connection_over_the_address_cap_gets_a_retryable_refusal() {
     let node = MultiRaftClusterNode::spawn(cfg).unwrap();
     let held = [connect(&node, b"GET "), connect(&node, b"GET ")];
     wait_until("the address is at its cap", || node.admission_counts().reading == 2);
-    // Larger than the socket buffers, so the sender still writes when the refusal arrives.
-    let (status, reply) = MultiRaftTransport::plain()
-        .send_http_request(
-            node.addr(),
-            "POST",
-            "/raft/group/0/propose",
-            &vec![b' '; 32 * 1024 * 1024],
-            Duration::from_secs(20),
-        )
-        .expect("the refusal is readable");
-    let reply = parse_json_bytes(&reply).unwrap();
+    let (status, reply) = reply_to_large_proposal(&node, &MultiRaftTransport::plain());
+    let reply = parse_json_bytes(reply.as_bytes()).unwrap();
     assert_eq!(status, 503, "{reply:?}");
     assert!(
         matches!(
