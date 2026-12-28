@@ -7330,6 +7330,9 @@ fn build_phase2_lane1_plan_from_exact_bk(
 /// heavy non-empty/NULL string (or falls back on `< K` Lane-0 groups). Skips all segments with
 /// `SkipAll { skip_null_str: true }`, skips all empty strings, and skips 128-row blocks outside
 /// `[min_code..=max_code]` in O(1)!
+///
+/// Adds rows only from segments whose integer keys are stored as integers. All other segments have
+/// their complete Lane 1 rows from the row-by-row branch of Pass 1, so each row enters Lane 1 once.
 #[allow(clippy::too_many_arguments)]
 fn scan_multi_int_str_lane1_phase2(
     active_segs: &[&CtsegMeta],
@@ -7449,6 +7452,15 @@ fn scan_multi_int_str_lane1_phase2(
                 ok_ref.store(false, AtomicOrdering::Relaxed);
                 break;
             };
+            // Exact opposite of the integer half of `fast_int_dict_spec` in Pass 1: a key block
+            // that is not stored as integers (such as a time column loaded as text) sent its
+            // segment through the row-by-row branch, which already put every non-empty and NULL
+            // string row into Lane 1.
+            if !views[iv0_pos].is_int_col()
+                || iv1_pos.is_some_and(|p| !views[p].is_int_col())
+            {
+                continue;
+            }
             let has_empty0 = ctx.empty_counts[si] > 0;
             let band0 = if ctx.int_specs[0].2 {
                 let col0 = &schema.columns[ctx.int_specs[0].1];
@@ -10644,6 +10656,9 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                     let bkeys_ref = ps.bound_keys.as_slice();
                     let iidxs_ref = ps.int_idxs.as_slice();
                     let s0_bk_idx = ps.s0_bk_idx;
+                    // Row-by-row branch: ignores `seg_l1_filter` and fills Lane 1 completely for
+                    // this segment. `scan_multi_int_str_lane1_phase2` relies on it and adds no
+                    // rows from such a segment.
                     run_tile_rows_sels_or_window(
                         t,
                         CT_TILE_ROWS,
@@ -11712,6 +11727,9 @@ pub(super) fn execute_multi_seg_multi_int_empty_str_radix_v2(
                             }
                         }
 
+                        // Row-by-row branch: ignores `seg_l1_filter` and fills Lane 1 completely
+                        // for this segment. `scan_multi_int_str_lane1_phase2` relies on it and
+                        // adds no rows from such a segment.
                         run_tile_rows_sels_or_window(
                             t,
                             CT_TILE_ROWS,
@@ -14015,6 +14033,247 @@ mod tests {
         if let Err(e) = result {
             std::panic::resume_unwind(e);
         }
+    }
+
+    /// Six flushed segments of 3,000 rows. Rows 0..2400 have an empty phrase, uid 1..=12 and
+    /// minute 20..=22; `tail(seg, r)` gives uid, minute and phrase of the rows after them, and
+    /// `time(seg, minute)` the stored value of `t`.
+    fn two_phase_time_key_db(
+        tag: &str,
+        time: impl Fn(usize, i64) -> JsonValue,
+        tail: impl Fn(usize, usize) -> (i64, i64, String),
+    ) -> (PathBuf, crate::TrajectDb) {
+        let dir = shape_d_v2_temp_dir(tag);
+        // Without the query cache, so that a repeated query scans the table again.
+        let mut cfg = crate::DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = crate::TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE hits (uid Int64, t DateTime, phrase String) \
+             ENGINE = MergeTree ORDER BY uid",
+        )
+        .unwrap();
+        for seg in 0..6usize {
+            let rows: Vec<CustomRow> = (0..3_000usize)
+                .map(|r| {
+                    let (uid, minute, phrase) = if r < 2_400 {
+                        ((r % 12) as i64 + 1, 20 + ((r / 12) % 3) as i64, String::new())
+                    } else {
+                        tail(seg, r)
+                    };
+                    let mut row = CustomRow::new();
+                    row.insert("uid".into(), JsonValue::Int(uid));
+                    row.insert("t".into(), time(seg, minute));
+                    row.insert("phrase".into(), JsonValue::String(phrase));
+                    row
+                })
+                .collect();
+            db.custom_tables().insert_rows("hits", rows).unwrap();
+            db.custom_tables().flush_table("hits").unwrap();
+        }
+        (dir, db)
+    }
+
+    fn two_phase_text_time(_seg: usize, minute: i64) -> JsonValue {
+        JsonValue::String(format!("2024-01-01 10:{minute:02}:00"))
+    }
+
+    /// Check that `hits` qualifies for the two-phase plan with the expected storage of `t` in
+    /// each segment, then compare `sql` with `expected` on the flat scan (16 workers for six
+    /// segments) and on the per-segment scan (4 workers).
+    fn assert_two_phase_time_key_rows(
+        db: &crate::TrajectDb,
+        text_time_segs: &[bool; 6],
+        group_keys: &[CustomGroupKey],
+        order_by: Vec<CtAggOrderKey>,
+        sql: &str,
+        expected: &[Vec<JsonValue>],
+    ) {
+        {
+            let state = db.custom_tables().tables.get("hits").unwrap();
+            let schema = &state.schema;
+            let segs: Vec<&CtsegMeta> = state.segments.iter().collect();
+            assert_eq!(segs.len(), 6);
+            assert!(state.memtable.is_empty());
+            let dict_header = |seg: &CtsegMeta, col: usize| {
+                let col_id = schema.columns[col].col_id;
+                read_dict_str_fdbp_header_only(seg, schema, col_id, None, None).unwrap()
+            };
+            for (seg, &text_time) in segs.iter().zip(text_time_segs) {
+                let phrase = dict_header(seg, 2).expect("phrase must be stored as a dictionary");
+                assert!(phrase.lex_sorted && phrase.dict_counts.is_some());
+                assert_eq!(
+                    dict_header(seg, 1).is_some(),
+                    text_time,
+                    "storage of t in segment {}",
+                    seg.seg_id
+                );
+            }
+            let col_idx_by_low: CtFastHashMap<String, usize> = schema
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.name.to_ascii_lowercase(), i))
+                .collect();
+            let ctx = try_prepare_multi_int_str_two_phase_ctx(
+                &segs,
+                schema,
+                &compile_ct_pred_plan(schema, &[]).unwrap(),
+                group_keys,
+                &col_idx_by_low,
+                (group_keys.len() - 1) as u8,
+                Some(&CtAggTopK { limit: 10, order_by }),
+                total_active_rows(&segs),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(ctx.is_some(), "the two-phase plan must apply to {sql}");
+        }
+        for workers in [16usize, 4] {
+            let hits_before = columnar_accel_hits();
+            let got = with_ct_worker_cap_for_test(workers, || db.query(sql).unwrap().rows);
+            assert!(columnar_accel_hits() > hits_before, "{workers} workers: {sql}");
+            assert_eq!(got, expected, "{workers} workers: {sql}");
+        }
+    }
+
+    fn two_phase_uid_minute_phrase_keys() -> [CustomGroupKey; 3] {
+        [
+            CustomGroupKey::Column("uid".into()),
+            CustomGroupKey::ExtractMinute("t".into()),
+            CustomGroupKey::Column("phrase".into()),
+        ]
+    }
+
+    /// `ORDER BY COUNT(*) DESC`, then the given group keys ascending.
+    fn two_phase_order_by(key_idxs: &[usize]) -> Vec<CtAggOrderKey> {
+        std::iter::once(CtAggOrderKey { is_group_key: false, index: 0, desc: true })
+            .chain(key_idxs.iter().map(|&index| CtAggOrderKey {
+                is_group_key: true,
+                index,
+                desc: false,
+            }))
+            .collect()
+    }
+
+    fn two_phase_row(uid: i64, minute: i64, phrase: &str, count: i64) -> Vec<JsonValue> {
+        vec![
+            JsonValue::Int(uid),
+            JsonValue::Int(minute),
+            JsonValue::String(phrase.into()),
+            JsonValue::Int(count),
+        ]
+    }
+
+    /// Tail of the text-time tables: 250 rows of uid 42 with phrase `x` over minutes 10..=19,
+    /// then 350 rows with a phrase of their own.
+    fn two_phase_x_tail(seg: usize, r: usize) -> (i64, i64, String) {
+        if r < 2_650 {
+            (42, 10 + (r % 10) as i64, "x".into())
+        } else {
+            (500 + (r % 100) as i64, 30, format!("tail-{seg}-{r}"))
+        }
+    }
+
+    #[test]
+    fn two_phase_text_datetime_minute_group_is_not_counted_twice() {
+        let (dir, db) =
+            two_phase_time_key_db("two_phase_text_time", two_phase_text_time, two_phase_x_tail);
+        // Per segment and uid: 200 empty-phrase rows, 67 in minutes 20 and 21 and 66 in minute 22.
+        let expected: Vec<Vec<JsonValue>> = (1..=5i64)
+            .flat_map(|uid| [two_phase_row(uid, 20, "", 402), two_phase_row(uid, 21, "", 402)])
+            .collect();
+        assert_two_phase_time_key_rows(
+            &db,
+            &[true; 6],
+            &two_phase_uid_minute_phrase_keys(),
+            two_phase_order_by(&[0, 1]),
+            "SELECT uid, toMinute(t) AS m, phrase, COUNT(*) AS c FROM hits \
+             GROUP BY uid, m, phrase ORDER BY c DESC, uid, m LIMIT 10",
+            &expected,
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_phase_mixed_text_and_integer_time_segments_match() {
+        let (dir, db) = two_phase_time_key_db(
+            "two_phase_mixed_time",
+            |seg, minute| {
+                if seg < 3 {
+                    two_phase_text_time(seg, minute)
+                } else {
+                    // 2024-01-01 10:00:00 UTC in seconds, plus the minute.
+                    JsonValue::Int(1_704_103_200 + 60 * minute)
+                }
+            },
+            |seg, r| {
+                if (2_650..2_750).contains(&r) {
+                    (77, 15, "y".into())
+                } else {
+                    two_phase_x_tail(seg, r)
+                }
+            },
+        );
+        let mut expected = vec![two_phase_row(77, 15, "y", 600)];
+        expected.extend(
+            (1..=5i64)
+                .flat_map(|uid| [two_phase_row(uid, 20, "", 402), two_phase_row(uid, 21, "", 402)])
+                .take(9),
+        );
+        assert_two_phase_time_key_rows(
+            &db,
+            &[true, true, true, false, false, false],
+            &two_phase_uid_minute_phrase_keys(),
+            two_phase_order_by(&[0, 1]),
+            "SELECT uid, toMinute(t) AS m, phrase, COUNT(*) AS c FROM hits \
+             GROUP BY uid, m, phrase ORDER BY c DESC, uid, m LIMIT 10",
+            &expected,
+        );
+        let over_copy = db
+            .query(
+                "WITH h AS (SELECT * FROM hits) \
+                 SELECT uid, toMinute(t) AS m, phrase, COUNT(*) AS c FROM h \
+                 GROUP BY uid, m, phrase ORDER BY c DESC, uid, m LIMIT 10",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(over_copy, expected);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_phase_minute_and_text_only_group_by() {
+        let (dir, db) = two_phase_time_key_db(
+            "two_phase_one_int_key",
+            two_phase_text_time,
+            two_phase_x_tail,
+        );
+        // 12 uids with 402, 402 and 396 empty-phrase rows, then `x` with 25 rows per minute and
+        // segment.
+        let row = |minute: i64, phrase: &str, count: i64| {
+            vec![
+                JsonValue::Int(minute),
+                JsonValue::String(phrase.into()),
+                JsonValue::Int(count),
+            ]
+        };
+        let mut expected = vec![row(20, "", 4_824), row(21, "", 4_824), row(22, "", 4_752)];
+        expected.extend((10..=16i64).map(|minute| row(minute, "x", 150)));
+        assert_two_phase_time_key_rows(
+            &db,
+            &[true; 6],
+            &two_phase_uid_minute_phrase_keys()[1..],
+            two_phase_order_by(&[0]),
+            "SELECT toMinute(t) AS m, phrase, COUNT(*) AS c FROM hits \
+             GROUP BY m, phrase ORDER BY c DESC, m LIMIT 10",
+            &expected,
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
