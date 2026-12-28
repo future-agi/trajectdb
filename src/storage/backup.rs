@@ -61,6 +61,10 @@ pub struct DataDirLock {
     #[cfg_attr(not(unix), allow(dead_code))]
     lock_file: File,
     canonical_lock_path: PathBuf,
+    /// The process that took the lock. A forked child shares the open lock file with its parent
+    /// and must not unlock it.
+    #[cfg(unix)]
+    owner_pid: u32,
 }
 
 /// `FILE_SHARE_READ`: other handles may read the lock file (for the PID line in the error
@@ -158,6 +162,8 @@ impl DataDirLock {
         Ok(Self {
             lock_file: f,
             canonical_lock_path: canon,
+            #[cfg(unix)]
+            owner_pid: std::process::id(),
         })
     }
 }
@@ -167,6 +173,14 @@ impl Drop for DataDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            if std::process::id() != self.owner_pid {
+                // Forked child: only close the descriptor. The parent still owns the lock, and
+                // the mutex may have been held by another thread at fork time.
+                if let Ok(mut held) = active_data_dir_locks().try_lock() {
+                    held.remove(&self.canonical_lock_path);
+                }
+                return;
+            }
             // SAFETY: `self.lock_file` holds an open file descriptor until `Drop` finishes;
             // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
@@ -2620,6 +2634,23 @@ fn collect_files_recursive(
 mod tests {
     use super::*;
     use crate::model::ids::SpanId;
+
+    #[cfg(unix)]
+    #[test]
+    fn forked_child_drop_keeps_the_data_dir_lock_of_its_parent() {
+        let dir = std::env::temp_dir()
+            .join(format!("tdb_lock_owner_{}", SpanId::new_random().to_hex()));
+        let mut lock = DataDirLock::acquire(&dir).unwrap();
+        // The descriptor copy stands for the parent, and the changed pid for the child.
+        let parent = lock.lock_file.try_clone().unwrap();
+        lock.owner_pid = lock.owner_pid.wrapping_add(1);
+        drop(lock);
+        let other = File::open(dir.join(DATA_DIR_LOCK_FILE)).unwrap();
+        assert!(try_flock_exclusive(&other).is_err());
+        drop(parent);
+        try_flock_exclusive(&other).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// The printed discard command quotes paths for the shell of the platform it runs on.
     #[test]

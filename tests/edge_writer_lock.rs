@@ -279,3 +279,64 @@ fn writer_lock_released_after_process_kill() {
     let next = TrajectEdgeDb::open_persistent(&path).expect("no stale lock after kill");
     assert_eq!(next.sync_manifest().span_ids, ["first"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn forked_child_closing_the_handle_keeps_the_owner_lock() {
+    unsafe extern "C" {
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn _exit(code: i32) -> !;
+    }
+    const CHILD_DIR: &str = "EDGE_WRITER_LOCK_FORK_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = PathBuf::from(dir);
+        let mut owner = TrajectEdgeDb::open_persistent(dir.join("demo.tedge")).expect("child open");
+        record(&mut owner, "first");
+        // SAFETY: the fork child only drops the inherited handle and exits; the parent waits for it.
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                drop(owner);
+                _exit(0);
+            }
+            assert!(pid > 0, "fork");
+            let mut status = -1;
+            assert_eq!(waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0, "the fork child must exit cleanly");
+        }
+        fs::write(dir.join("ready"), b"ready").expect("signal parent");
+        std::thread::sleep(Duration::from_secs(60));
+        drop(owner);
+        return;
+    }
+
+    let dir = TestDir::new("fork");
+    let path = dir.0.join("demo.tedge");
+    let ready = dir.0.join("ready");
+    let exact = match module_path!().split_once("::") {
+        Some((_, mod_path)) => {
+            format!("{mod_path}::forked_child_closing_the_handle_keeps_the_owner_lock")
+        }
+        None => "forked_child_closing_the_handle_keeps_the_owner_lock".to_string(),
+    };
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", &exact])
+        .env(CHILD_DIR, &dir.0)
+        .spawn()
+        .expect("start writer");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() && Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let attempted = ready.exists().then(|| TrajectEdgeDb::open_persistent(&path));
+    let killed = child.kill();
+    child.wait().expect("reap writer");
+    killed.expect("kill live writer");
+    assert_busy_with(
+        attempted.expect("child never announced its lock"),
+        "is already open by another process (its lock file is held)",
+    );
+    let next = TrajectEdgeDb::open_persistent(&path).expect("no stale lock after kill");
+    assert_eq!(next.sync_manifest().span_ids, ["first"]);
+}

@@ -15,6 +15,9 @@ static WRITERS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::defau
 pub(super) struct WriterLock {
     pub(super) path: PathBuf,
     _file: File,
+    /// The process that took the lock. After `fork` the child holds a copy of this value and a
+    /// descriptor that shares the lock, but the lock still belongs to the parent.
+    owner_pid: u32,
 }
 
 impl WriterLock {
@@ -58,12 +61,24 @@ impl WriterLock {
             )));
         }
         held.insert(path.clone());
-        Ok(Self { path, _file: file })
+        Ok(Self {
+            path,
+            _file: file,
+            owner_pid: std::process::id(),
+        })
     }
 }
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
+        if std::process::id() != self.owner_pid {
+            // Forked child: an unlock here would release the lock of the parent, so only close
+            // the descriptor. Another thread may have held the mutex at fork time; do not wait.
+            if let Ok(mut held) = WRITERS.try_lock() {
+                held.remove(&self.path);
+            }
+            return;
+        }
         if let Ok(mut held) = WRITERS.lock() {
             // Release the OS lock explicitly before making the path re-acquirable:
             // closing the fd alone leaves flock held if a concurrent fork() child
@@ -208,6 +223,26 @@ mod tests {
             Ok(_) => panic!("a second writer for '{}' must be refused", path.display()),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn owner_close_releases_the_lock_while_a_descriptor_copy_is_open() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("edge_writer_lock_copy_{}_{stamp}", std::process::id()));
+        fs::create_dir(&dir).expect("create test directory");
+        let path = dir.join("demo.tedge");
+        let owner = WriterLock::acquire(&path).expect("first writer");
+        // A child between fork and execve holds such a copy of the descriptor.
+        let copy = owner._file.try_clone().expect("copy descriptor");
+        drop(owner);
+        let next = WriterLock::acquire(&path).expect("released by its owner");
+        drop(next);
+        drop(copy);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
