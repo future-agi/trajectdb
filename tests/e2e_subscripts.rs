@@ -6708,7 +6708,6 @@ fn right_side_spans_join_defaulted_attr_map_uses_stored_raw_key() {
     }
 }
 
-
 #[test]
 fn tool_args_json_path_unheld_ext_col_does_not_alias_added_column() {
     use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
@@ -7480,9 +7479,12 @@ fn right_side_spans_raw_map_preserves_left_attrs_and_column_aliases() {
         let direct_upd = rows(&db, "SELECT val FROM dst WHERE id = 1");
 
         // Level-3 apply DML parity between unflushed and flushed stores:
-        // - subscript `s.attrs_string['region']` reads stored 'us' on both stores,
-        // - dotted `s.attrs_string.region` agrees identically across both stores.
-        let (l3_sub_upd, l3_dot_upd, l3_del_rem) = {
+        // - reading the preserved aliased `s.attrs_string` map via `toString(s.attrs_string)`
+        //   and `arrayElement(s.attrs_string, 'region')` returns stored `{"region":"us"}` and
+        //   `'us'` on both stores,
+        // - dotted `s.attrs_string.region` evaluates to NULL on both stores inside a cluster
+        //   apply scope (where `allow_added_col_fallback` is disabled).
+        let (l3_map_upd, l3_elem_upd, l3_dot_upd, l3_del_rem) = {
             let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
             db.query("UPDATE dst SET val = 'reset' WHERE id = 1")
                 .unwrap();
@@ -7490,10 +7492,20 @@ fn right_side_spans_raw_map_preserves_left_attrs_and_column_aliases() {
                 "UPDATE dst SET val = (SELECT toString(s.attrs_string) FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL) WHERE id = 1"
             ))
             .unwrap();
-            let sub_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
+            let map_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
 
+            db.query("UPDATE dst SET val = 'reset' WHERE id = 1")
+                .unwrap();
             db.query(&format!(
-                "UPDATE dst SET val = coalesce((SELECT s.attrs_string.region FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL), 'none') WHERE id = 1"
+                "UPDATE dst SET val = (SELECT arrayElement(s.attrs_string, 'region') FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL) WHERE id = 1"
+            ))
+            .unwrap();
+            let elem_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
+
+            db.query("UPDATE dst SET val = 'reset' WHERE id = 1")
+                .unwrap();
+            db.query(&format!(
+                "UPDATE dst SET val = (SELECT s.attrs_string.region FROM ev_plain INNER JOIN spans AS s({alias_list}) ON s.t_id = ev_plain.trace_id WHERE ev_plain.label = 'b_stored' AND s.attrs_string IS NOT NULL) WHERE id = 1"
             ))
             .unwrap();
             let dot_u = rows(&db, "SELECT val FROM dst WHERE id = 1");
@@ -7503,16 +7515,16 @@ fn right_side_spans_raw_map_preserves_left_attrs_and_column_aliases() {
             ))
             .unwrap();
             let r = rows(&db, "SELECT label FROM ev_plain ORDER BY label");
-            (sub_u, dot_u, r)
+            (map_u, elem_u, dot_u, r)
         };
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
-        (sel_res, direct_upd, l3_sub_upd, l3_dot_upd, l3_del_rem)
+        (sel_res, direct_upd, l3_map_upd, l3_elem_upd, l3_dot_upd, l3_del_rem)
     };
 
-    let (sel_mem, dupd_mem, l3_sub_mem, l3_dot_mem, rem_mem) = run_col_aliases(false);
-    let (sel_fl, dupd_fl, l3_sub_fl, l3_dot_fl, rem_fl) = run_col_aliases(true);
+    let (sel_mem, dupd_mem, l3_map_mem, l3_elem_mem, l3_dot_mem, rem_mem) = run_col_aliases(false);
+    let (sel_fl, dupd_fl, l3_map_fl, l3_elem_fl, l3_dot_fl, rem_fl) = run_col_aliases(true);
     assert_eq!(sel_mem, sel_fl, "column-alias JOIN SELECT parity");
     assert_eq!(
         sel_fl,
@@ -7524,9 +7536,12 @@ fn right_side_spans_raw_map_preserves_left_attrs_and_column_aliases() {
     );
     assert_eq!(dupd_mem, vec![vec![string("us")]], "standalone UPDATE column-alias JOIN unflushed");
     assert_eq!(dupd_fl, vec![vec![string("us")]], "standalone UPDATE column-alias JOIN flushed");
-    assert_eq!(l3_sub_mem, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN unflushed");
-    assert_eq!(l3_sub_fl, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN flushed");
-    assert_eq!(l3_dot_mem, l3_dot_fl, "level-3 UPDATE dotted column-alias JOIN parity");
+    assert_eq!(l3_map_mem, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN unflushed");
+    assert_eq!(l3_map_fl, vec![vec![string(r#"{"region":"us"}"#)]], "level-3 UPDATE map column-alias JOIN flushed");
+    assert_eq!(l3_elem_mem, vec![vec![string("us")]], "level-3 UPDATE arrayElement column-alias JOIN unflushed");
+    assert_eq!(l3_elem_fl, vec![vec![string("us")]], "level-3 UPDATE arrayElement column-alias JOIN flushed");
+    assert_eq!(l3_dot_mem, vec![vec![JsonValue::Null]], "level-3 UPDATE dotted column-alias JOIN unflushed");
+    assert_eq!(l3_dot_fl, vec![vec![JsonValue::Null]], "level-3 UPDATE dotted column-alias JOIN flushed");
     assert_eq!(
         rem_mem,
         vec![vec![string("a_missing")], vec![string("c_unmatched")]],
