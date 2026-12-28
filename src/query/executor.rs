@@ -46447,11 +46447,12 @@ fn try_collect_selective_outer_int_keys(
     let total_seen = std::sync::atomic::AtomicUsize::new(0);
     let raw_cap = max_keys.saturating_mul(8).max(max_keys);
     let overflowed = AtomicBool::new(false);
-    let streamed = db.custom_tables().scan_segment_tiles_for_join(
+    let streamed = db.custom_tables().scan_segment_tiles_for_join_until(
         actual_tbl,
         *apply_final,
         &preds,
         &[cdef.name.as_str()],
+        &overflowed,
         |batch| {
             if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(());
@@ -46657,11 +46658,12 @@ fn try_collect_selective_outer_join_int_keys(
         let total_seen = std::sync::atomic::AtomicUsize::new(0);
         let raw_cap = limit_keys.saturating_mul(8).max(limit_keys);
         let overflowed = AtomicBool::new(false);
-        let streamed = db.custom_tables().scan_segment_tiles_for_join(
+        let streamed = db.custom_tables().scan_segment_tiles_for_join_until(
             actual,
             apply_final,
             preds,
             &[col_name],
+            &overflowed,
             |batch| {
                 if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(());
@@ -153994,6 +153996,90 @@ mod tests {
         assert_eq!(marked("adopted"), vec![1], "an entry at the adopting level");
         mark("direct");
         assert_eq!(marked("direct"), vec![1], "a direct UPDATE");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both outer-key probes give up once they pass their row cap, and no worker reads another
+    /// segment after that. Counted in column blocks requested from the block cache.
+    #[test]
+    fn outer_key_probes_stop_reading_segments_past_their_row_cap() {
+        let dir = test_temp_dir("outer_key_probe_stop");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for sql in [
+            "CREATE TABLE fact (k Int64, f Int64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE dim (k Int64, f Int64) ENGINE = MergeTree ORDER BY k",
+            "INSERT INTO dim VALUES (0,1),(1,2),(2,3),(3,4)",
+        ] {
+            db.query(sql).unwrap();
+        }
+        db.custom_tables().flush_table("dim").unwrap();
+        for _ in 0..60 {
+            db.query("INSERT INTO fact VALUES (0,1),(1,2),(2,3),(3,4)").unwrap();
+            db.custom_tables().flush_table("fact").unwrap();
+        }
+        let caller = resolve_caller_identity(&db, None).unwrap();
+        // Keys found and column blocks requested by one probe run. A cap of 1 key allows 8 rows,
+        // so the third segment of 4 rows passes it.
+        let probe = |sql: &str, key: &str, join: bool, workers: usize, max_keys: usize| {
+            let stmt = tra267_select(sql);
+            let outer = build_outer_scope_info(&db, &stmt, &CteMap::new());
+            let conjs = split_and_conjuncts_vec(stmt.where_clause.as_ref().unwrap());
+            let requests = || {
+                let (hits, misses, _, _) = db.custom_tables().block_cache_stats();
+                hits + misses
+            };
+            let before = requests();
+            let keys = crate::storage::custom_tables::with_ct_worker_cap_for_test(workers, || {
+                if join {
+                    try_collect_selective_outer_join_int_keys(
+                        &db,
+                        key,
+                        &conjs,
+                        &outer,
+                        None,
+                        &caller,
+                        None,
+                        max_keys,
+                    )
+                } else {
+                    try_collect_selective_outer_int_keys(
+                        &db,
+                        key,
+                        &conjs,
+                        &outer,
+                        None,
+                        &caller,
+                        None,
+                        max_keys,
+                    )
+                }
+            })
+            .unwrap();
+            (keys, requests() - before)
+        };
+        for (sql, key, join) in [
+            ("SELECT k FROM fact WHERE f >= 1", "k", false),
+            (
+                "SELECT fact.k FROM fact INNER JOIN dim ON fact.k = dim.k \
+                 WHERE fact.k = dim.k AND dim.f >= 1",
+                "fact.k",
+                true,
+            ),
+        ] {
+            for workers in [1, 2] {
+                let (keys, full) = probe(sql, key, join, workers, 1_000);
+                assert_eq!(keys, Some(vec![0, 1, 2, 3]), "{sql}: below the cap");
+                let (keys, capped) = probe(sql, key, join, workers, 1);
+                assert_eq!(keys, None, "{sql}: past the cap");
+                assert!(
+                    capped * 2 < full,
+                    "{sql}, {workers} workers: {capped} of {full} block requests after the cap"
+                );
+            }
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

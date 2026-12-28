@@ -1532,3 +1532,57 @@ mod truncated_time_filters {
         assert_eq!(hints.min_start_ns, Some(JUNE_1));
     }
 }
+
+// For tests/e2e_sql_edge_cases.rs; uses its helpers `run` and `rows` and its imports.
+//
+// This test guards the result when the probe gives up. It passes on the base as well, because
+// the early stop changes only how much is read. The tests that fail on the base are unit tests
+// inside the patch: the worker count and the row cap can only be pinned from inside the crate.
+
+/// More rows match the outer filter than the key probe of a correlated subquery may collect
+/// (400,000), so the probe stops early on every worker. The statement must neither fail with a
+/// stop signal nor lose rows, also those that are not flushed yet.
+#[test]
+fn correlated_subquery_is_exact_when_the_outer_key_probe_gives_up() {
+    use trajectdb::storage::custom_tables::BulkColumnInput;
+    const SEGMENTS: i64 = 12;
+    const ROWS: i64 = 40_000;
+    let dir = std::env::temp_dir().join(format!("probe-stop-{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.max_query_memory_bytes = 4 << 30;
+    let db = TrajectDb::open(cfg).unwrap();
+    run(&db, "CREATE TABLE o (k Int64, f Int64, v Int64) ENGINE = MergeTree() ORDER BY k");
+    run(&db, "CREATE TABLE i (k Int64, v Int64) ENGINE = MergeTree() ORDER BY k");
+    run(&db, "INSERT INTO i VALUES (0,90),(0,110),(1,100),(2,100),(3,100)");
+    let column = |seg: i64, value: fn(i64) -> i64| BulkColumnInput::Int64 {
+        values: (seg * ROWS..(seg + 1) * ROWS).map(value).collect(),
+        null_bm: None,
+    };
+    for seg in 0..SEGMENTS {
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "o",
+                ROWS as usize,
+                vec![
+                    ("k".into(), column(seg, |n| n % 5)),
+                    ("f".into(), column(seg, |n| n % 7)),
+                    ("v".into(), column(seg, |n| n % 201)),
+                ],
+            )
+            .unwrap();
+    }
+    // Not flushed: one row above the average of its key, one below.
+    run(&db, "INSERT INTO o VALUES (1,0,500),(2,0,1)");
+    // Every key of `i` has the average 100. Key 4 has no row in `i`, so it never matches.
+    let expected = (0..SEGMENTS * ROWS).filter(|n| n % 5 != 4 && n % 201 > 100).count() as i64 + 1;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM o WHERE o.f >= 0 AND o.v > (SELECT avg(i.v) FROM i WHERE i.k = o.k)"
+        ),
+        vec![vec![Int(expected)]]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
