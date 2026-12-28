@@ -20633,6 +20633,27 @@ impl ShardRaftGroup {
         .map(|_| ())
     }
 
+    /// Whether apply answers this `CREATE DICTIONARY IF NOT EXISTS` with the dictionary that
+    /// exists. It does so before it looks at the source.
+    fn keeps_existing_dictionary(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        active_database: Option<&str>,
+    ) -> Result<bool> {
+        let crate::query::ast::Statement::CreateDictionary {
+            name, or_replace: false, if_not_exists: true, ..
+        } = stmt
+        else {
+            return Ok(false);
+        };
+        let Some(bare) = resolve_default_dict_name(name, active_database.unwrap_or("default"))
+        else {
+            return Ok(false);
+        };
+        Ok(self.leader_ready_for_catalog_check()?
+            && self.db.dictionaries().get_dictionary(bare)?.is_some())
+    }
+
     /// Pre-check object ownership and target existence/access at a snapshotted `apply_level`,
     /// returning `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran (including via
     /// `EXPLAIN*` or `EXECUTE <prepared>`). `request` is the HTTP request that carries the
@@ -21050,6 +21071,7 @@ impl ShardRaftGroup {
             } => {
                 if self.effective_apply_level()
                     >= crate::cluster::apply_level::LEVEL_DICTIONARY_LOOKUP_ERRORS
+                    && !self.keeps_existing_dictionary(target, active_database)?
                 {
                     return Err(DbError::InvalidArgument(
                         "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
@@ -22353,7 +22375,7 @@ impl ShardRaftGroup {
                         source: crate::query::ast::ClickHouseDictSourceSpec::JsonFile(_),
                         ..
                     }
-                );
+                ) && !self.keeps_existing_dictionary(&stmt, None)?;
                 let _ = pre_check_replicated_kms_stmt(&stmt, kms_level)?;
                 if matches!(stmt, crate::query::ast::Statement::ExecutePrepared { .. }) {
                     if kms_level
@@ -96555,6 +96577,79 @@ mod tests {
                 assert!(!db.has_geo_residency_policy("acme").unwrap(), "level {level}");
             }
             drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// `CREATE DICTIONARY IF NOT EXISTS` keeps an existing dictionary whatever source it names, so
+    /// it commits in every form. A file source of a new dictionary is refused before the append.
+    #[test]
+    fn file_source_of_an_existing_dictionary_is_accepted_across_levels() {
+        use crate::storage::dictionaries::DictionarySource;
+
+        let token = "existing-dictionary-admin";
+        let create = |clause: &str, source: &str| {
+            format!(
+                "CREATE {clause} (k String, v String DEFAULT '') PRIMARY KEY k SOURCE({source}) LAYOUT(HASHED()) LIFETIME(0)"
+            )
+        };
+        let file = "FILE(PATH 'absent.json' FORMAT 'JSONEachRow')";
+        let kept = create("DICTIONARY IF NOT EXISTS kept", file);
+        let added = create("DICTIONARY IF NOT EXISTS added", file);
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("existing_dictionary_l{level}"));
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            for db in &dbs {
+                db.query(&create("DICTIONARY kept", "INLINE()")).unwrap();
+                db.prepare_statement_as_role("p_kept", &kept, None).unwrap();
+                db.prepare_statement_as_role("p_added", &added, None).unwrap();
+            }
+            let commands = |sql: &str| {
+                let quoted = JsonValue::String(sql.into()).to_canonical_string();
+                [
+                    MultiRaftCmd::execute_ddl(0, sql.into(), None),
+                    admin_http_post(token, "/api/v1/query", &format!(r#"{{"query":{quoted}}}"#)),
+                ]
+            };
+            let qualified = create("DICTIONARY IF NOT EXISTS default.kept", file);
+            for sql in [kept.as_str(), &qualified, "EXECUTE p_kept", "EXPLAIN ANALYZE EXECUTE p_kept"] {
+                for cmd in commands(sql) {
+                    sync_three_replicas(&leader, &f1, &f2);
+                    let (idx, term, spans) = leader
+                        .propose_cmd_local(cmd, None)
+                        .unwrap_or_else(|e| panic!("{sql} at level {level}: {e:?}"))
+                        .unwrap();
+                    sync_three_replicas(&leader, &f1, &f2);
+                    let receipt = leader
+                        .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                        .unwrap_or_else(|e| panic!("{sql} at level {level}: {e:?}"));
+                    assert!(
+                        receipt.http_status.is_none_or(|s| s == 200),
+                        "{sql} at level {level}: {receipt:?}"
+                    );
+                }
+            }
+            for db in &dbs {
+                assert!(!db.is_multi_raft_apply_halted(), "level {level}");
+                let def = db.dictionaries().get_dictionary("kept").unwrap().unwrap();
+                assert_eq!(def.source, DictionarySource::Inline, "level {level}");
+            }
+            // Below level 2 the leader leaves a file source to apply.
+            if level >= 2 {
+                let replaced = create("OR REPLACE DICTIONARY kept", file);
+                let before = leader.runtime.lock().unwrap().node.last_log_index();
+                for sql in [added.as_str(), &replaced, "EXECUTE p_added"] {
+                    for cmd in commands(sql) {
+                        let err = leader.propose_cmd_local(cmd, None).map(|r| r.is_ok()).unwrap_err();
+                        assert!(
+                            matches!(&err, DbError::InvalidArgument(m) if m.contains("FILE dictionary source")),
+                            "{sql} at level {level}: {err:?}"
+                        );
+                    }
+                }
+                assert_eq!(leader.runtime.lock().unwrap().node.last_log_index(), before);
+            }
+            drop((leader, f1, f2, dbs));
             let _ = fs::remove_dir_all(dir);
         }
     }
