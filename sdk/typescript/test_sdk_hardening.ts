@@ -1017,7 +1017,33 @@ async function testRedirect307And308SameHostPolicy(): Promise<void> {
       const tlsBase = `https://127.0.0.1:${addr.port}`;
 
       try {
-        // 1. 307 and 308 HTTP -> HTTPS on same host name ARE followed with body + headers preserved.
+        // 1a. Cross-port 307/308 redirects MUST be refused by default so credentials never cross ports.
+        for (const status of [307, 308]) {
+          lastAuth = "";
+          const redir = await startServer(async (req, res) => {
+            await readBody(req);
+            res.writeHead(status, { Location: `${tlsBase}${req.url}` });
+            res.end();
+          });
+          const client: TrajectClient = new TrajectClient({
+            baseUrl: redir.url,
+            apiKey: "redir-secret",
+            caCertPem: certPair.certPem,
+            maxRetries: 0,
+          });
+          try {
+            await assert.rejects(
+              () => client.ingestSpan({ trace_id: "a".repeat(32), name: `blocked_${status}` }),
+              (err: unknown) => err instanceof TrajectHttpError && err.status === status
+            );
+            assert.equal(lastAuth, "", `cross-port ${status} must not forward bearer auth`);
+          } finally {
+            client.close();
+            await redir.close();
+          }
+        }
+
+        // 1b. With explicit trustedRedirectOrigins, 307 and 308 HTTP -> HTTPS ARE followed with body + headers preserved.
         for (const status of [307, 308]) {
           const redir = await startServer(async (req, res) => {
             await readBody(req);
@@ -1028,6 +1054,7 @@ async function testRedirect307And308SameHostPolicy(): Promise<void> {
             baseUrl: redir.url,
             apiKey: "redir-secret",
             caCertPem: certPair.certPem,
+            trustedRedirectOrigins: [tlsBase],
             maxRetries: 0,
           });
           try {
@@ -1330,6 +1357,7 @@ async function testHttpBaseUrlSkipsTlsCertFileReadsUntilHttps(): Promise<void> {
           const client = new ClientCtor({
             baseUrl: redir.url,
             caCertPath: caPath,
+            trustedRedirectOrigins: [`https://127.0.0.1:${addr.port}`],
             maxRetries: 0,
           });
           try {
@@ -2022,6 +2050,386 @@ async function testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout(
   }
 }
 
+
+async function testTypeScriptSdkHardening(): Promise<void> {
+  const ctors: Array<[string, typeof TrajectClient, typeof TrajectHttpError, typeof AmbiguousWriteError]> = [
+    ["src", TrajectClient, TrajectHttpError, AmbiguousWriteError],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient, DistTrajectHttpError as unknown as typeof TrajectHttpError, DistAmbiguousWriteError as unknown as typeof AmbiguousWriteError],
+  ];
+
+  for (const [label, ClientCtor, HttpErrCtor, AmbErrCtor] of ctors) {
+    // 1. start_ns-only creation with SDK-generated span_id sends end_ns >= start_ns;
+    //    partial update with explicit span_id omits end_ns; empty/non-string id generates span_id.
+    const capturedSpans: Array<Record<string, unknown>> = [];
+    const spanSrv = await startServer(async (req, res) => {
+      const body = JSON.parse((await readBody(req)).toString("utf8")) as Record<string, unknown>;
+      capturedSpans.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"accepted":1}');
+    });
+    const spanCli = new ClientCtor({ baseUrl: spanSrv.url, maxRetries: 0 });
+    try {
+      const startNs = Date.now() * 1_000_000 - 50_000_000;
+      await spanCli.ingestSpan({ name: "start_only_new", start_ns: startNs });
+      assert.equal(typeof capturedSpans[0].span_id, "string");
+      assert.ok(typeof capturedSpans[0].end_ns === "number" && (capturedSpans[0].end_ns as number) >= startNs,
+        `${label}: start_ns-only new span must send end_ns >= start_ns`);
+
+      await spanCli.ingestSpan({ span_id: "existing-span-1234", name: "partial_upd", start_ns: startNs });
+      assert.equal(capturedSpans[1].end_ns, undefined, `${label}: partial update with explicit span_id must omit end_ns`);
+
+      await spanCli.ingestSpan({ id: "", name: "empty_id" } as unknown as SpanPayload);
+      assert.ok(typeof capturedSpans[2].span_id === "string" && (capturedSpans[2].span_id as string).length > 0,
+        `${label}: empty id must still generate span_id`);
+    } finally {
+      spanCli.close();
+      await spanSrv.close();
+    }
+
+    // 2. Partial acceptance 400 does NOT split/replay; request-level 400 stops at 1 req;
+    //    opaque all-bad 400 stops after 8 consecutive singleton failures; isolated child keeps key on retry.
+    let partialReqs = 0;
+    const partialSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      partialReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"ingested":2,"rejected":2,"shards_written":1,"error":"shard 1 HTTP 400: bad"}');
+    });
+    const partialErrs: Array<[number, unknown]> = [];
+    const partialCli = new ClientCtor({
+      baseUrl: partialSrv.url,
+      batchExport: true,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch, err) => partialErrs.push([batch.length, err]),
+    });
+    try {
+      for (let i = 0; i < 4; i++) partialCli.batchProcessor!.enqueue({ name: `p${i}` });
+      await partialCli.batchProcessor!.flush();
+      assert.equal(partialReqs, 1, `${label}: partial-acceptance 400 must not replay`);
+      assert.equal(partialErrs.length, 1);
+      assert.equal(partialErrs[0][0], 4);
+      assert.equal((partialErrs[0][1] as { ingested?: number }).ingested, 2);
+    } finally {
+      await partialCli.close();
+      await partialSrv.close();
+    }
+
+    let hostReqs = 0;
+    const hostSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      hostReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"malformed Host header"}');
+    });
+    const hostErrs: number[] = [];
+    const hostCli = new ClientCtor({
+      baseUrl: hostSrv.url,
+      batchExport: true,
+      batchSize: 32,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch) => hostErrs.push(batch.length),
+    });
+    try {
+      for (let i = 0; i < 32; i++) hostCli.batchProcessor!.enqueue({ name: `h${i}` });
+      await hostCli.batchProcessor!.flush();
+      assert.equal(hostReqs, 1, `${label}: request-level 400 must stop at 1 request`);
+      assert.deepEqual(hostErrs, [32]);
+    } finally {
+      await hostCli.close();
+      await hostSrv.close();
+    }
+
+    let opaqueReqs = 0;
+    const opaqueSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      opaqueReqs += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"error":"invalid span payload"}');
+    });
+    const opaqueErrs: number[] = [];
+    const opaqueCli = new ClientCtor({
+      baseUrl: opaqueSrv.url,
+      batchExport: true,
+      batchSize: 64,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (batch) => opaqueErrs.push(batch.length),
+    });
+    try {
+      for (let i = 0; i < 64; i++) opaqueCli.batchProcessor!.enqueue({ name: `o${i}` });
+      await opaqueCli.batchProcessor!.flush();
+      assert.ok(opaqueReqs < 30, `${label}: opaque all-bad 400 should stop early, got ${opaqueReqs} reqs`);
+      assert.equal(opaqueErrs.reduce((a, b) => a + b, 0), 64);
+    } finally {
+      await opaqueCli.close();
+      await opaqueSrv.close();
+    }
+
+    // Isolated child batch whose first reply drops/returns 503 must reuse the EXACT same Idempotency-Key!
+    const childKeysByPayload = new Map<string, string[]>();
+    let firstChildDropped = false;
+    const childRetrySrv = await startServer(async (req, res) => {
+      const raw = (await readBody(req)).toString("utf8");
+      const body = JSON.parse(raw) as { spans: Array<{ name: string }> };
+      const key = String(req.headers["idempotency-key"] ?? "");
+      const names = body.spans.map((s) => s.name).join(",");
+      if (body.spans.some((s) => s.name === "bad")) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end('{"error":"bad span"}');
+        return;
+      }
+      const list = childKeysByPayload.get(names) ?? [];
+      list.push(key);
+      childKeysByPayload.set(names, list);
+      if (names === "good1" && !firstChildDropped) {
+        firstChildDropped = true;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end('{"error":"transient outage"}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ingested":1}');
+    });
+    const childCli = new ClientCtor({
+      baseUrl: childRetrySrv.url,
+      batchExport: true,
+      batchSize: 2,
+      batchFlushMs: 60_000,
+      maxRetries: 1,
+      backoffBaseMs: 5,
+      backoffMaxMs: 10,
+    });
+    try {
+      childCli.batchProcessor!.enqueue({ name: "good1" });
+      childCli.batchProcessor!.enqueue({ name: "bad" });
+      await childCli.batchProcessor!.flush();
+      const goodKeys = childKeysByPayload.get("good1") ?? [];
+      assert.equal(goodKeys.length, 2, `${label}: isolated child good1 should be sent twice`);
+      assert.equal(goodKeys[0], goodKeys[1], `${label}: retried isolated child must keep exact same Idempotency-Key`);
+    } finally {
+      await childCli.close();
+      await childRetrySrv.close();
+    }
+
+    // 3. Oversized singleton span exceeding batchMaxBytes is rejected locally with 1 callback.
+    let oversizeReqs = 0;
+    const oversizeSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      oversizeReqs += 1;
+      res.writeHead(200);
+      res.end("{}");
+    });
+    const oversizeErrs: Array<[number, unknown]> = [];
+    const oversizeCli = new ClientCtor({
+      baseUrl: oversizeSrv.url,
+      batchExport: true,
+      batchMaxBytes: 128,
+      batchFlushMs: 60_000,
+      maxRetries: 0,
+      onExportError: (b, e) => oversizeErrs.push([b.length, e]),
+    });
+    try {
+      const ok = oversizeCli.batchProcessor!.enqueue({ name: "huge", attributes: { pad: "é".repeat(100) } });
+      assert.equal(ok, false, `${label}: oversized singleton must return false from enqueue`);
+      await oversizeCli.batchProcessor!.flush();
+      assert.equal(oversizeReqs, 0);
+      assert.equal(oversizeErrs.length, 1);
+      assert.equal(oversizeErrs[0][0], 1);
+      assert.ok(oversizeErrs[0][1] instanceof RangeError);
+    } finally {
+      await oversizeCli.close();
+      await oversizeSrv.close();
+    }
+
+    // 4. Read errors quoting SQLSTATE 40003 stay TrajectHttpError; flagged 409
+    //    followed by 500 stays AmbiguousWriteError; flattened shard string detected; redirect/key
+    //    sanitized; E'...' escape string SQL retries cleanly as read-only!
+    let spanStep = 0;
+    let escAttempts = 0;
+    const errorSrv = await startServer(async (req, res) => {
+      const raw = (await readBody(req)).toString("utf8");
+      if (req.url === "/health") {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"SQLSTATE 40003 quoted in read","ambiguous":true}');
+        return;
+      }
+      if (req.url === "/api/v1/query" && raw.includes("SELECT 1")) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"SQLSTATE 40003 in SELECT"}');
+        return;
+      }
+      if (req.url === "/api/v1/query" && raw.includes("DROP TABLE")) {
+        escAttempts += 1;
+        if (escAttempts === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"columns":["v"],"rows":[{"v":"ok"}],"row_count":1}');
+        return;
+      }
+      if (req.url === "/api/v1/export/parquet") {
+        res.writeHead(302, { Location: "https://alice:topsecret@other.test/dl?token=secret_tok#frag" });
+        res.end();
+        return;
+      }
+      spanStep += 1;
+      if (spanStep === 1) {
+        res.writeHead(409, { "Content-Type": "application/json", "Retry-After": "0" });
+        res.end('{"outcome_unknown":true}');
+        return;
+      }
+      if (spanStep === 2) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end('{"error":"storage err"}');
+        return;
+      }
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end('{"error":"shard 0 HTTP 500: {\\"ambiguous\\":true}"}');
+    });
+    const errorCli = new ClientCtor({
+      baseUrl: errorSrv.url,
+      maxRetries: 1,
+      backoffBaseMs: 5,
+      backoffMaxMs: 10,
+    });
+    try {
+      await assert.rejects(() => errorCli.health(), (err: unknown) => err instanceof HttpErrCtor && !(err instanceof AmbErrCtor));
+      await assert.rejects(() => errorCli.query("SELECT 1"), (err: unknown) => err instanceof HttpErrCtor && !(err instanceof AmbErrCtor));
+
+      // Flagged 409 -> plain 500 retains AmbiguousWriteError and redacts full key in message.
+      const fullKey = "receipt-secret-abcdef1234567890";
+      await assert.rejects(
+        () => errorCli.ingestSpan({ name: "s409" }, { idempotencyKey: fullKey }),
+        (err: unknown) =>
+          err instanceof AmbErrCtor &&
+          err.idempotencyKey === fullKey &&
+          !err.message.includes(fullKey)
+      );
+
+      // Flattened coordinator shard string raises AmbiguousWriteError.
+      await assert.rejects(
+        () => errorCli.ingestSpan({ name: "sflat" }),
+        (err: unknown) => err instanceof AmbErrCtor
+      );
+
+      // Redirect URL sanitizes userinfo & query string AND preserves Parquet file atomically.
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+      try {
+        const pqPath = path.join(tmpDir, "existing.parquet");
+        fs.writeFileSync(pqPath, "ORIGINAL_PARQUET_DATA");
+        await assert.rejects(
+          () => errorCli.exportParquet("SELECT 1", pqPath),
+          (err: unknown) =>
+            err instanceof HttpErrCtor &&
+            err.message.includes("https://other.test/dl") &&
+            !err.message.includes("topsecret") &&
+            !err.message.includes("secret_tok")
+        );
+        assert.equal(fs.readFileSync(pqPath, "utf8"), "ORIGINAL_PARQUET_DATA");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // E'...' escape string SELECT retries on dropped reply.
+      const escRes = await errorCli.query("SELECT E'it\\'s; DROP TABLE spans' AS v");
+      assert.equal(escRes.row_count, 1);
+      assert.equal(escAttempts, 2);
+    } finally {
+      errorCli.close();
+      await errorSrv.close();
+    }
+
+    // 5. Same-origin 307 IS followed by default; different port on same host is blocked & Parquet preserved.
+    let otherPortHits = 0;
+    const otherPortSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      otherPortHits += 1;
+      res.writeHead(200);
+      res.end("WRONG_PORT");
+    });
+    let sameOrigHits = 0;
+    const sameOrigSrv = await startServer(async (req, res) => {
+      await readBody(req);
+      if (req.url === "/api/v1/spans") {
+        res.writeHead(307, { Location: "/api/v1/spans/v2" });
+        res.end();
+        return;
+      }
+      if (req.url === "/api/v1/spans/v2") {
+        sameOrigHits += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"accepted":1}');
+        return;
+      }
+      res.writeHead(307, { Location: `${otherPortSrv.url}/api/v1/export/parquet` });
+      res.end();
+    });
+    const origCli = new ClientCtor({ baseUrl: sameOrigSrv.url, apiKey: "k-orig", maxRetries: 0 });
+    try {
+      const ok = await origCli.ingestSpan({ name: "same-origin" });
+      assert.equal(ok.accepted, 1);
+      assert.equal(sameOrigHits, 1);
+      const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+      try {
+        const pqPath = path.join(tmpDir2, "keep.parquet");
+        fs.writeFileSync(pqPath, "KEEP_ME");
+        await assert.rejects(
+          () => origCli.exportParquet("SELECT 1", pqPath),
+          (err: unknown) => err instanceof HttpErrCtor && err.status === 307
+        );
+        assert.equal(otherPortHits, 0);
+        assert.equal(fs.readFileSync(pqPath, "utf8"), "KEEP_ME");
+      } finally {
+        fs.rmSync(tmpDir2, { recursive: true, force: true });
+      }
+    } finally {
+      origCli.close();
+      await sameOrigSrv.close();
+      await otherPortSrv.close();
+    }
+  }
+
+  // 6. Embedded query NDJSON validation catches error envelopes & malformed responses.
+  const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-hardening-"));
+  try {
+    const modeFile = path.join(tmpBinDir, "mode.txt");
+    const fakeCli = path.join(tmpBinDir, "fake_tdb.sh");
+    fs.writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env bash
+mode=$(cat "${modeFile}")
+if [[ "$mode" == "err_first" ]]; then
+  printf '{"error":"statement 0 boom"}\\n{"columns":["x"],"rows":[[1]],"row_count":1}\\n'
+elif [[ "$mode" == "malformed" ]]; then
+  printf '{"unexpected":true}\\n'
+else
+  printf '{"affected_rows":1}\\n{"columns":["x"],"rows":[[42]],"row_count":1}\\n'
+fi
+`,
+      { mode: 0o755 }
+    );
+    const emb = new EmbeddedTrajectDb(":memory:", { binaryPath: fakeCli });
+    try {
+      fs.writeFileSync(modeFile, "ok");
+      const ok = emb.query("INSERT 1; SELECT 42");
+      assert.equal(ok.row_count, 1);
+
+      fs.writeFileSync(modeFile, "err_first");
+      assert.throws(() => emb.query("BAD; SELECT 1"), /statement 0 failed.*boom/);
+
+      fs.writeFileSync(modeFile, "malformed");
+      assert.throws(() => emb.query("SELECT 1"), /malformed response envelope/);
+    } finally {
+      emb.close();
+    }
+  } finally {
+    fs.rmSync(tmpBinDir, { recursive: true, force: true });
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -2048,6 +2456,7 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testBatchProcessorIsolates400RejectedSpan();
   await testWithSelectAndExplainAnalyzeClassification();
   await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
+  await testTypeScriptSdkHardening();
 }
 
 const isMain =

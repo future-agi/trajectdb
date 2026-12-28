@@ -179,6 +179,31 @@ function tokenizeSql(sql) {
             i = end + 2;
             continue;
         }
+        if ((ch === "E" || ch === "e") && i + 1 < n && sql[i + 1] === "'") {
+            // PostgreSQL E'...' / e'...' escape string literal (matches src/query/lexer.rs).
+            i += 2;
+            let closed = false;
+            while (i < n) {
+                if (sql[i] === "\\" && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] === "'") {
+                    if (i + 1 < n && sql[i + 1] === "'") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed)
+                return null;
+            tokens.push({ kind: "OTHER", value: "'" });
+            continue;
+        }
         if (ch === "'" || ch === '"' || ch === "`") {
             const quote = ch;
             i += 1;
@@ -811,12 +836,53 @@ export function newTraceId() {
 export function newSpanId() {
     return crypto.randomBytes(8).toString("hex");
 }
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]+/g;
+const FLATTENED_AMBIGUOUS_RE = /"(?:ambiguous|outcome_unknown)"\s*:\s*true\b/;
+function sanitizeErrorText(text, maxLen = 256) {
+    if (!text)
+        return "";
+    const cleaned = text.replace(CTRL_CHAR_RE, " ").trim();
+    if (cleaned.length > maxLen) {
+        return `${cleaned.slice(0, maxLen)}... [truncated]`;
+    }
+    return cleaned;
+}
+function sanitizeUrlForError(rawUrl) {
+    const cleaned = (rawUrl || "").replace(CTRL_CHAR_RE, "").trim();
+    if (!cleaned)
+        return "";
+    try {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
+            const u = new URL(cleaned);
+            const host = u.hostname.includes(":") && !u.hostname.startsWith("[") ? `[${u.hostname}]` : u.hostname;
+            const portPart = u.port ? `:${u.port}` : "";
+            return sanitizeErrorText(`${u.protocol}//${host}${portPart}${u.pathname}`, 256);
+        }
+    }
+    catch {
+        // Fall through to strip query/fragment.
+    }
+    const stripped = cleaned.split("?")[0].split("#")[0];
+    return sanitizeErrorText(stripped, 256);
+}
+function redactIdempotencyKeyForError(key) {
+    if (!key)
+        return "";
+    const clean = key.replace(CTRL_CHAR_RE, "");
+    if (clean.length <= 8) {
+        return `<${clean.length} chars>`;
+    }
+    return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+}
 export class TrajectHttpError extends Error {
     status;
     body;
     path;
+    ingested;
+    shardsWritten;
+    idempotencyKey;
     constructor(status, body, path) {
-        super(`TrajectDB HTTP ${status} on ${path}: ${body}`);
+        super(`TrajectDB HTTP ${status} on ${sanitizeUrlForError(path)}: ${sanitizeErrorText(body)}`);
         this.status = status;
         this.body = body;
         this.path = path;
@@ -844,12 +910,15 @@ export class AmbiguousWriteError extends Error {
 const DEFAULT_MAX_BATCH_AGE_MS = 15 * 60_000;
 const DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024;
 const BATCH_ENVELOPE_OVERHEAD = 12;
+function strIndicatesAmbiguousWrite(text) {
+    return text.includes("SQLSTATE 40003") || FLATTENED_AMBIGUOUS_RE.test(text);
+}
 function jsonIndicatesAmbiguousWrite(val, depth = 0) {
     if (depth > 6 || val === null || val === undefined) {
         return false;
     }
     if (typeof val === "string") {
-        return val.includes("SQLSTATE 40003");
+        return strIndicatesAmbiguousWrite(val);
     }
     if (Array.isArray(val)) {
         for (const item of val) {
@@ -876,11 +945,12 @@ function responseIndicatesAmbiguousWrite(data) {
     if (!data || data.length === 0) {
         return false;
     }
-    if (data.includes("SQLSTATE 40003")) {
+    const text = data.toString("utf8");
+    if (strIndicatesAmbiguousWrite(text)) {
         return true;
     }
     try {
-        const parsed = JSON.parse(data.toString("utf8"));
+        const parsed = JSON.parse(text);
         return jsonIndicatesAmbiguousWrite(parsed);
     }
     catch {
@@ -940,7 +1010,20 @@ function normalizeHostnameForCompare(host) {
     const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
     return clean.toLowerCase();
 }
-function resolveAllowedRedirect(currentUrl, status, locationHeader) {
+function normalizedOriginKey(u) {
+    const proto = u.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:") {
+        return undefined;
+    }
+    const host = normalizeHostnameForCompare(u.hostname);
+    if (host.length === 0) {
+        return undefined;
+    }
+    const port = u.port || (proto === "https:" ? "443" : "80");
+    const fmtHost = host.includes(":") ? `[${host}]` : host;
+    return `${proto}//${fmtHost}:${port}`;
+}
+function resolveAllowedRedirect(currentUrl, status, locationHeader, trustedOrigins) {
     if (status !== 307 && status !== 308) {
         return undefined;
     }
@@ -962,18 +1045,21 @@ function resolveAllowedRedirect(currentUrl, status, locationHeader) {
     if (nextUrl.username || nextUrl.password) {
         return undefined;
     }
-    if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+    const curOrigin = normalizedOriginKey(currentUrl);
+    const nextOrigin = normalizedOriginKey(nextUrl);
+    if (!curOrigin || !nextOrigin) {
         return undefined;
     }
     if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
         return undefined;
     }
-    const curHost = normalizeHostnameForCompare(currentUrl.hostname);
-    const nextHost = normalizeHostnameForCompare(nextUrl.hostname);
-    if (curHost.length === 0 || curHost !== nextHost) {
-        return undefined;
+    if (curOrigin === nextOrigin) {
+        return nextUrl;
     }
-    return nextUrl;
+    if (trustedOrigins && trustedOrigins.has(nextOrigin)) {
+        return nextUrl;
+    }
+    return undefined;
 }
 function resolveParquetTargetPath(outPath) {
     try {
@@ -1288,6 +1374,11 @@ export class BatchSpanProcessor {
             return false;
         }
         const byteLength = Buffer.byteLength(frozenJson, "utf8");
+        if (BATCH_ENVELOPE_OVERHEAD + byteLength > this.maxBatchBytes) {
+            this.failedSpans += 1;
+            this.notifyExportError([span], new RangeError(`TrajectDB span payload (${BATCH_ENVELOPE_OVERHEAD + byteLength} bytes) exceeds maxBatchBytes (${this.maxBatchBytes})`));
+            return false;
+        }
         this.queue.push({ json: frozenJson, byteLength, hasBigInt });
         this.queuedBytes += byteLength;
         this.enqueuedCount += 1;
@@ -1373,36 +1464,53 @@ export class BatchSpanProcessor {
                     const nowMs = Date.now();
                     const batchRetainedAtMs = retainedAtMs ?? nowMs;
                     if (err instanceof TrajectHttpError &&
-                        err.status === 413 &&
-                        items.length > 1 &&
-                        !this.aborted &&
-                        !controller.signal.aborted) {
-                        const mid = Math.floor(items.length / 2);
-                        const left = items.slice(0, mid);
-                        const right = items.slice(mid);
-                        this.pendingBatches.unshift({
-                            items: left,
-                            idempotencyKey: crypto.randomUUID(),
-                            retainedAtMs: batchRetainedAtMs,
-                            lastErr: err,
-                        }, {
-                            items: right,
-                            idempotencyKey: crypto.randomUUID(),
-                            retainedAtMs: batchRetainedAtMs,
-                            lastErr: err,
-                        });
-                        continue;
-                    }
-                    if (err instanceof TrajectHttpError &&
-                        (err.status === 400 || err.status === 422) &&
-                        items.length > 1 &&
-                        !this.aborted &&
-                        !controller.signal.aborted) {
-                        const isolatedOutage = await this.isolateRejectedBatch(items, err, controller.signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs);
-                        if (isolatedOutage || controller.signal.aborted || this.aborted) {
-                            break;
+                        (err.status === 400 || err.status === 413 || err.status === 422)) {
+                        const outcome = BatchSpanProcessor.classifyBatch4xx(err.body, err.status);
+                        if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
+                            err.ingested = outcome.ingested;
+                            err.shardsWritten = outcome.shardsWritten;
+                            err.idempotencyKey = idempotencyKey;
+                            this.failedSpans += items.length;
+                            this.markFinished(items.length);
+                            this.notifyExportErrorRaw(items, err);
+                            continue;
                         }
-                        continue;
+                        if (outcome.isRequestLevel) {
+                            this.failedSpans += items.length;
+                            this.markFinished(items.length);
+                            this.notifyExportErrorRaw(items, err);
+                            continue;
+                        }
+                        if (err.status === 413 &&
+                            items.length > 1 &&
+                            !this.aborted &&
+                            !controller.signal.aborted) {
+                            const mid = Math.floor(items.length / 2);
+                            const left = items.slice(0, mid);
+                            const right = items.slice(mid);
+                            this.pendingBatches.unshift({
+                                items: left,
+                                idempotencyKey: crypto.randomUUID(),
+                                retainedAtMs: batchRetainedAtMs,
+                                lastErr: err,
+                            }, {
+                                items: right,
+                                idempotencyKey: crypto.randomUUID(),
+                                retainedAtMs: batchRetainedAtMs,
+                                lastErr: err,
+                            });
+                            continue;
+                        }
+                        if ((err.status === 400 || err.status === 422) &&
+                            items.length > 1 &&
+                            !this.aborted &&
+                            !controller.signal.aborted) {
+                            const isolatedOutage = await this.isolateRejectedBatch(items, err, controller.signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs);
+                            if (isolatedOutage || controller.signal.aborted || this.aborted) {
+                                break;
+                            }
+                            continue;
+                        }
                     }
                     if (allowRequeue &&
                         this.client._maxRetries > 0 &&
@@ -1448,15 +1556,80 @@ export class BatchSpanProcessor {
         this.activeDrain = tracked;
         return tracked;
     }
+    static classifyBatch4xx(body, status) {
+        let ingested = 0;
+        let shardsWritten = 0;
+        let parsedObj;
+        if (body) {
+            try {
+                const parsed = JSON.parse(body);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    parsedObj = parsed;
+                    if (typeof parsedObj.ingested === "number" && Number.isInteger(parsedObj.ingested) && parsedObj.ingested > 0) {
+                        ingested = parsedObj.ingested;
+                    }
+                    if (typeof parsedObj.shards_written === "number" &&
+                        Number.isInteger(parsedObj.shards_written) &&
+                        parsedObj.shards_written > 0) {
+                        shardsWritten = parsedObj.shards_written;
+                    }
+                }
+            }
+            catch {
+                // Non-JSON error body.
+            }
+        }
+        if (status === 413) {
+            return { ingested, shardsWritten, isRequestLevel: false };
+        }
+        let errText = "";
+        if (parsedObj) {
+            const raw = parsedObj.error ?? parsedObj.message ?? "";
+            if (typeof raw === "string")
+                errText = raw.toLowerCase();
+        }
+        else {
+            errText = (body || "").toLowerCase();
+        }
+        const markers = [
+            "malformed host",
+            "host header",
+            "invalid host",
+            "missing host",
+            "malformed request",
+            "invalid request line",
+            "unsupported media type",
+            "invalid content-type",
+            "missing content-type",
+            "invalid authorization",
+            "unauthorized",
+            "forbidden",
+            "unknown route",
+            "method not allowed",
+        ];
+        const isRequestLevel = markers.some((m) => errText.includes(m));
+        return { ingested, shardsWritten, isRequestLevel };
+    }
     async isolateRejectedBatch(items, initialErr, signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs) {
+        const makeChunk = (chunkItems) => ({
+            items: chunkItems,
+            rawBody: `{"spans":[${chunkItems.map((item) => item.json).join(",")}]}`,
+            idempotencyKey: crypto.randomUUID(),
+            retainedAtMs: batchRetainedAtMs,
+        });
         const mid = Math.floor(items.length / 2);
-        const stack = [items.slice(mid), items.slice(0, mid)];
+        const stack = [makeChunk(items.slice(mid)), makeChunk(items.slice(0, mid))];
         const isolatedFailed = [];
         let lastErr = initialErr;
         let outagePaused = false;
+        let acceptedSpans = 0;
+        let consecutiveSingleRejects = 0;
+        let requestsSent = 0;
+        const maxConsecutiveSingleRejects = 8;
+        const maxSplitRequests = Math.max(64, items.length * 2);
         while (stack.length > 0) {
             const chunk = stack.pop();
-            if (chunk.length === 0)
+            if (chunk.items.length === 0)
                 continue;
             if (this.aborted || signal.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
                 const remaining = [chunk];
@@ -1465,16 +1638,16 @@ export class BatchSpanProcessor {
                 }
                 if (allowRequeue && !this.closed && !this.aborted && !signal.aborted) {
                     const requeued = remaining.map((rChunk) => ({
-                        items: rChunk,
-                        idempotencyKey: crypto.randomUUID(),
-                        retainedAtMs: batchRetainedAtMs,
+                        items: rChunk.items,
+                        idempotencyKey: rChunk.idempotencyKey,
+                        retainedAtMs: rChunk.retainedAtMs,
                         lastErr,
                     }));
                     this.pendingBatches.unshift(...requeued);
                 }
                 else {
                     for (const rChunk of remaining) {
-                        isolatedFailed.push(...rChunk);
+                        isolatedFailed.push(...rChunk.items);
                     }
                 }
                 outagePaused = true;
@@ -1483,26 +1656,62 @@ export class BatchSpanProcessor {
             const remainingMs = enforceRequestTimeout && deadlineMs !== undefined
                 ? Math.max(20, deadlineMs - Date.now())
                 : undefined;
+            requestsSent += 1;
             try {
-                const rawBody = `{"spans":[${chunk.map((item) => item.json).join(",")}]}`;
-                await this.client._ingestSpansRawInternal(rawBody, {
-                    idempotencyKey: crypto.randomUUID(),
+                await this.client._ingestSpansRawInternal(chunk.rawBody, {
+                    idempotencyKey: chunk.idempotencyKey,
                     signal,
                     timeoutMs: remainingMs,
                 });
-                this.exportedSpans += chunk.length;
-                this.markFinished(chunk.length);
+                this.exportedSpans += chunk.items.length;
+                acceptedSpans += chunk.items.length;
+                consecutiveSingleRejects = 0;
+                this.markFinished(chunk.items.length);
             }
             catch (subErr) {
                 if (subErr instanceof TrajectHttpError &&
                     (subErr.status === 400 || subErr.status === 422 || subErr.status === 413)) {
                     lastErr = subErr;
-                    if (chunk.length > 1 && !this.aborted && !signal.aborted) {
-                        const subMid = Math.floor(chunk.length / 2);
-                        stack.push(chunk.slice(subMid), chunk.slice(0, subMid));
+                    const outcome = BatchSpanProcessor.classifyBatch4xx(subErr.body, subErr.status);
+                    if (outcome.ingested > 0 || outcome.shardsWritten > 0) {
+                        subErr.ingested = outcome.ingested;
+                        subErr.shardsWritten = outcome.shardsWritten;
+                        subErr.idempotencyKey = chunk.idempotencyKey;
+                        isolatedFailed.push(...chunk.items);
+                        continue;
+                    }
+                    if (outcome.isRequestLevel) {
+                        isolatedFailed.push(...chunk.items);
+                        while (stack.length > 0) {
+                            isolatedFailed.push(...stack.pop().items);
+                        }
+                        break;
+                    }
+                    if (chunk.items.length === 1) {
+                        consecutiveSingleRejects += 1;
+                        isolatedFailed.push(...chunk.items);
+                        if ((acceptedSpans === 0 && consecutiveSingleRejects >= maxConsecutiveSingleRejects) ||
+                            requestsSent >= maxSplitRequests) {
+                            while (stack.length > 0) {
+                                isolatedFailed.push(...stack.pop().items);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    if (requestsSent >= maxSplitRequests) {
+                        isolatedFailed.push(...chunk.items);
+                        while (stack.length > 0) {
+                            isolatedFailed.push(...stack.pop().items);
+                        }
+                        break;
+                    }
+                    if (!this.aborted && !signal.aborted) {
+                        const subMid = Math.floor(chunk.items.length / 2);
+                        stack.push(makeChunk(chunk.items.slice(subMid)), makeChunk(chunk.items.slice(0, subMid)));
                     }
                     else {
-                        isolatedFailed.push(...chunk);
+                        isolatedFailed.push(...chunk.items);
                     }
                     continue;
                 }
@@ -1513,15 +1722,16 @@ export class BatchSpanProcessor {
                     !this.aborted &&
                     !signal.aborted &&
                     isRetryableOutageError(subErr) &&
-                    nowMs - batchRetainedAtMs < this.maxBatchAgeMs) {
+                    nowMs - chunk.retainedAtMs < this.maxBatchAgeMs) {
                     const remaining = [chunk];
                     while (stack.length > 0) {
                         remaining.push(stack.pop());
                     }
+                    // Preserve each child chunk's exact idempotencyKey and retainedAtMs across retries.
                     const requeued = remaining.map((rChunk) => ({
-                        items: rChunk,
-                        idempotencyKey: crypto.randomUUID(),
-                        retainedAtMs: batchRetainedAtMs,
+                        items: rChunk.items,
+                        idempotencyKey: rChunk.idempotencyKey,
+                        retainedAtMs: rChunk.retainedAtMs,
                         lastErr: subErr,
                     }));
                     this.pendingBatches.unshift(...requeued);
@@ -1532,10 +1742,10 @@ export class BatchSpanProcessor {
                     break;
                 }
                 lastErr = subErr;
-                isolatedFailed.push(...chunk);
+                isolatedFailed.push(...chunk.items);
                 if (signal.aborted || this.aborted) {
                     while (stack.length > 0) {
-                        isolatedFailed.push(...stack.pop());
+                        isolatedFailed.push(...stack.pop().items);
                     }
                     break;
                 }
@@ -1696,6 +1906,7 @@ export class TrajectClient {
     maxRetries;
     backoffBaseMs;
     backoffMaxMs;
+    trustedRedirectOrigins;
     tlsConfig;
     httpAgent;
     httpsAgent;
@@ -1707,6 +1918,19 @@ export class TrajectClient {
         this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
         this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
         this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
+        this.trustedRedirectOrigins = new Set();
+        if (Array.isArray(opts.trustedRedirectOrigins)) {
+            for (const raw of opts.trustedRedirectOrigins) {
+                try {
+                    const key = normalizedOriginKey(new URL(String(raw).trim()));
+                    if (key)
+                        this.trustedRedirectOrigins.add(key);
+                }
+                catch {
+                    // Ignore malformed entries.
+                }
+            }
+        }
         this.tlsConfig = {
             caCertPem: opts.caCertPem,
             caCertPath: opts.caCertPath,
@@ -1925,6 +2149,7 @@ export class TrajectClient {
                             }));
                             resp.on("error", doneReject);
                         });
+                        req.on("error", doneReject);
                         const onAbort = () => {
                             req.destroy(new Error("TrajectDB request aborted"));
                         };
@@ -1951,13 +2176,12 @@ export class TrajectClient {
                             timeoutErr.code = "ETIMEDOUT";
                             req.destroy(timeoutErr);
                         });
-                        req.on("error", doneReject);
                         if (payload)
                             req.write(payload);
                         req.end();
                     });
                     if ((res.status === 307 || res.status === 308) && redirects < MAX_REDIRECTS) {
-                        const nextUrl = resolveAllowedRedirect(currentUrl, res.status, res.headers["location"]);
+                        const nextUrl = resolveAllowedRedirect(currentUrl, res.status, res.headers["location"], this.trustedRedirectOrigins);
                         if (nextUrl) {
                             currentUrl = nextUrl;
                             continue;
@@ -1972,6 +2196,9 @@ export class TrajectClient {
                 const isInflight409 = !retryOnlyExplicitRetryAfter && res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
                 if (isInflight409) {
                     outcomeAmbiguous = true;
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
+                        serverReportedAmbiguous = true;
+                    }
                     if (attempt < this.maxRetries) {
                         const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
                         const delayMs = parsedDelay !== undefined
@@ -1983,14 +2210,14 @@ export class TrajectClient {
                             continue;
                     }
                     const bodyStr = res.data.toString("utf8");
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                        `(HTTP 409 in-flight conflict, Idempotency-Key=${idempotencyKey}): ${bodyStr}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                        `(HTTP 409 in-flight conflict, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
                 }
                 const retryableStatusAfterSend = retryOnlyExplicitRetryAfter
                     ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
                     : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
                 if (retryableStatusAfterSend && attempt < this.maxRetries) {
-                    if (responseIndicatesAmbiguousWrite(res.data)) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
                         outcomeAmbiguous = true;
                         serverReportedAmbiguous = true;
                     }
@@ -2005,7 +2232,7 @@ export class TrajectClient {
                 }
                 if (res.status < 200 || res.status >= 300) {
                     let bodyStr = res.data.toString("utf8");
-                    if (responseIndicatesAmbiguousWrite(res.data)) {
+                    if (mutating && responseIndicatesAmbiguousWrite(res.data)) {
                         outcomeAmbiguous = true;
                         serverReportedAmbiguous = true;
                     }
@@ -2013,20 +2240,21 @@ export class TrajectClient {
                         const locRaw = res.headers["location"];
                         const loc = Array.isArray(locRaw) ? locRaw[0] : locRaw;
                         if (loc) {
-                            const prefix = `Unexpected HTTP ${res.status} redirect to ${loc}`;
+                            const prefix = `Unexpected HTTP ${res.status} redirect to ${sanitizeUrlForError(loc)}`;
                             bodyStr = bodyStr ? `${prefix}: ${bodyStr}` : prefix;
                         }
                     }
                     if (upperMethod === "DELETE" && res.status === 404 && deleteSentAmbiguous) {
-                        throw new AmbiguousWriteError(`TrajectDB DELETE outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                            `(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): ${bodyStr}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
+                        throw new AmbiguousWriteError(`TrajectDB DELETE outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                            `(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
                     }
-                    if (serverReportedAmbiguous ||
-                        (RETRYABLE_STATUS.has(res.status) &&
-                            outcomeAmbiguous &&
-                            (Boolean(idempotencyKey) || deleteSentAmbiguous))) {
-                        throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                            `(HTTP ${res.status}, Idempotency-Key=${idempotencyKey ?? ""}): ${bodyStr}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
+                    if (mutating &&
+                        (serverReportedAmbiguous ||
+                            (RETRYABLE_STATUS.has(res.status) &&
+                                outcomeAmbiguous &&
+                                (Boolean(idempotencyKey) || deleteSentAmbiguous)))) {
+                        throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                            `(HTTP ${res.status}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)}): ${sanitizeErrorText(bodyStr)}`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, status: res.status, body: bodyStr });
                     }
                     throw new TrajectHttpError(res.status, bodyStr, reqPath);
                 }
@@ -2059,17 +2287,19 @@ export class TrajectClient {
                     if (keptGoing)
                         continue;
                 }
-                if (outcomeAmbiguous &&
+                if (mutating &&
+                    outcomeAmbiguous &&
                     (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
-                        `(transport error: ${err instanceof Error ? err.message : String(err)}, Idempotency-Key=${idempotencyKey ?? ""})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err });
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${sanitizeUrlForError(reqPath)} ` +
+                        `(transport error: ${sanitizeErrorText(err instanceof Error ? err.name : String(err), 64)}, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: err });
                 }
                 throw err;
             }
         }
-        if (outcomeAmbiguous &&
+        if (mutating &&
+            outcomeAmbiguous &&
             (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
-            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${reqPath} (Idempotency-Key=${idempotencyKey ?? ""})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr });
+            throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: lastErr });
         }
         throw lastErr instanceof Error ? lastErr : new Error("TrajectDB request retries exhausted");
     }
@@ -2078,10 +2308,30 @@ export class TrajectClient {
         return parseJsonLossless(r.data.toString("utf8"));
     }
     async ingestSpan(span, opts) {
-        // Let the server derive timing and preserve omitted fields on updates.
+        // Distinguish newly created spans (SDK-generated span_id) from partial updates of an
+        // existing span ID: preserve end_ns = now when only start_ns is provided on creation.
         const enriched = normalizeSpanPayload(span);
-        if (enriched.span_id == null && enriched.id == null) {
+        const hasValidSpanId = typeof enriched.span_id === "string" && enriched.span_id.trim().length > 0;
+        const hasValidId = typeof enriched.id === "string" && enriched.id.trim().length > 0;
+        let generatedSpanId = false;
+        if (!hasValidSpanId && !hasValidId) {
             enriched.span_id = newSpanId();
+            generatedSpanId = true;
+        }
+        if (generatedSpanId &&
+            enriched.start_ns != null &&
+            enriched.end_ns == null &&
+            enriched.duration_ms == null) {
+            const nowNs = BigInt(Date.now()) * 1000000n;
+            const startBig = typeof enriched.start_ns === "bigint"
+                ? enriched.start_ns
+                : typeof enriched.start_ns === "number" && Number.isFinite(enriched.start_ns)
+                    ? BigInt(Math.trunc(enriched.start_ns))
+                    : typeof enriched.start_ns === "string" && /^[+-]?\d+$/.test(enriched.start_ns.trim())
+                        ? BigInt(enriched.start_ns.trim())
+                        : undefined;
+            const endBig = startBig !== undefined && startBig > nowNs ? startBig : nowNs;
+            enriched.end_ns = typeof enriched.start_ns === "bigint" ? endBig : Number(endBig);
         }
         const r = await this.requestRaw("POST", "/api/v1/spans", enriched, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
@@ -3025,10 +3275,40 @@ function canonicalizeBundleTarget(targetPath) {
  * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
  * Failed packing keeps this handle open and reports the retained working directory.
  */
+function validateEmbeddedStatementEnvelope(parsed, index) {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(`Embedded query statement ${index} returned non-object JSON envelope`);
+    }
+    const obj = parsed;
+    if (obj.error !== undefined && obj.error !== null && obj.error !== "") {
+        const detail = typeof obj.error === "string" ? obj.error : JSON.stringify(obj.error);
+        throw new Error(`Embedded query statement ${index} failed: ${sanitizeErrorText(detail, 256)}`);
+    }
+    if (obj.ok === false) {
+        const detail = typeof obj.message === "string" ? obj.message : "statement reported ok=false";
+        throw new Error(`Embedded query statement ${index} failed: ${sanitizeErrorText(detail, 256)}`);
+    }
+    return obj;
+}
+function validateEmbeddedQueryResponse(obj) {
+    const hasTabularShape = Array.isArray(obj.columns) && Array.isArray(obj.rows);
+    const hasCommandShape = typeof obj.affected_rows === "number" ||
+        typeof obj.affected_rows === "bigint" ||
+        typeof obj.row_count === "number" ||
+        typeof obj.row_count === "bigint" ||
+        typeof obj.status === "string" ||
+        typeof obj.text === "string" ||
+        obj.ok === true;
+    if (!hasTabularShape && !hasCommandShape) {
+        throw new Error("Embedded query returned malformed response envelope missing columns/rows");
+    }
+    return obj;
+}
 function parseEmbeddedQueryOutput(out) {
     const trimmed = out.trim();
     try {
-        return parseJsonLossless(trimmed);
+        const single = validateEmbeddedStatementEnvelope(parseJsonLossless(trimmed), 0);
+        return validateEmbeddedQueryResponse(single);
     }
     catch (singleErr) {
         if (!(singleErr instanceof SyntaxError)) {
@@ -3041,11 +3321,11 @@ function parseEmbeddedQueryOutput(out) {
         if (lines.length <= 1) {
             throw singleErr;
         }
-        let lastParsed;
-        for (const line of lines) {
-            lastParsed = parseJsonLossless(line);
+        let lastObj;
+        for (let idx = 0; idx < lines.length; idx += 1) {
+            lastObj = validateEmbeddedStatementEnvelope(parseJsonLossless(lines[idx]), idx);
         }
-        return lastParsed;
+        return validateEmbeddedQueryResponse(lastObj);
     }
 }
 export class EmbeddedTrajectDb {
@@ -3348,4 +3628,3 @@ export class EmbeddedTrajectDb {
 export function openEmbedded(targetPath, opts) {
     return new EmbeddedTrajectDb(targetPath, opts);
 }
-//# sourceMappingURL=trajectdb.js.map
