@@ -859,3 +859,181 @@ fn wildcard_sql_counts_pass_and_bm25_wildcard_is_limited() {
     let err = top_id("id*").expect_err("the term list must not fit in the query memory limit");
     assert!(matches!(err, DbError::ResourceExhausted(_)), "got {err:?}");
 }
+
+/// Table manifests: `manifest.json` carries a checksum of its own fields, and a segment is listed
+/// at most once. A manifest that fails either check is refused before any file is touched.
+mod table_manifest_checks {
+    use super::*;
+    use std::collections::BTreeMap;
+    use trajectdb::DbError;
+    use trajectdb::codec::json;
+    use trajectdb::storage::custom_tables::{
+        CustomColDef, CustomColType, CustomTableEngine, CustomTableSchema, CustomTableStore,
+    };
+
+    fn insert(store: &CustomTableStore, ids: &[i64]) {
+        let rows = ids
+            .iter()
+            .map(|&id| BTreeMap::from([("id".to_string(), JsonValue::Int(id))]))
+            .collect();
+        assert_eq!(store.insert_rows("t", rows).unwrap(), ids.len());
+    }
+
+    /// New store in `dir` with an empty table `t (id Int64)`.
+    fn create_t(dir: &TestDir) -> CustomTableStore {
+        let store = CustomTableStore::open(dir.path()).unwrap();
+        let schema = CustomTableSchema::new(
+            "t",
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+        store
+    }
+
+    /// Store in `dir` whose table `t` holds ids 1, 2 and 3, each in its own segment.
+    fn three_segments(dir: &TestDir) -> CustomTableStore {
+        let store = create_t(dir);
+        for id in 1..=3 {
+            insert(&store, &[id]);
+            store.flush_table("t").unwrap();
+        }
+        store
+    }
+
+    fn table_file(dir: &TestDir, name: &str) -> PathBuf {
+        dir.path().join("custom_tables").join("t").join(name)
+    }
+
+    fn read_manifest(dir: &TestDir) -> String {
+        fs::read_to_string(table_file(dir, "manifest.json")).unwrap()
+    }
+
+    /// `text` with its only occurrence of `from` replaced by `to`.
+    fn with_change(text: &str, from: &str, to: &str) -> String {
+        assert_eq!(text.matches(from).count(), 1, "{from} in {text}");
+        text.replace(from, to)
+    }
+
+    /// The manifest an earlier release would have written: the same fields without a checksum.
+    fn without_checksum(text: &str) -> String {
+        let JsonValue::Object(mut fields) = json::parse(text).unwrap() else {
+            panic!("manifest.json must be an object: {text}");
+        };
+        assert!(
+            matches!(fields.remove("payload_crc32c"), Some(JsonValue::Int(_))),
+            "a written manifest carries an integer checksum: {text}"
+        );
+        JsonValue::Object(fields).to_canonical_string()
+    }
+
+    fn assert_open_reports_corruption(dir: &TestDir, what: &str) {
+        match CustomTableStore::open(dir.path()) {
+            Ok(_) => panic!("{what}: the store must not open"),
+            Err(DbError::Corruption(msg)) => {
+                assert!(msg.contains("manifest.json"), "{what}: {msg}");
+            }
+            Err(other) => panic!("{what}: expected a corruption error, got {other}"),
+        }
+    }
+
+    fn count(dir: &TestDir) -> usize {
+        let store = CustomTableStore::open(dir.path()).unwrap();
+        store.scan_rows("t", false).unwrap().len()
+    }
+
+    #[test]
+    fn manifest_bit_flip_in_active_seg_ids_is_refused_and_keeps_segments() {
+        let dir = TestDir::new("manifest_bit_flip");
+        drop(three_segments(&dir));
+        let path = table_file(&dir, "manifest.json");
+        let original = read_manifest(&dir);
+        let changed = with_change(
+            &original,
+            r#""active_seg_ids":[1,2,3]"#,
+            r#""active_seg_ids":[1,2,2]"#,
+        );
+
+        for (what, text) in [
+            ("checksum kept", changed.clone()),
+            ("checksum removed", without_checksum(&changed)),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert_open_reports_corruption(&dir, what);
+            for seg in ["seg_000001.ctseg", "seg_000002.ctseg", "seg_000003.ctseg"] {
+                assert!(table_file(&dir, seg).exists(), "{what}: {seg} must stay in place");
+            }
+            assert_eq!(read_manifest(&dir), text, "{what}: the manifest must stay as it is");
+        }
+
+        fs::write(&path, &original).unwrap();
+        let rows = dir.open().query("SELECT id FROM t ORDER BY id").unwrap().rows;
+        assert_eq!(rows, [[JsonValue::Int(1)], [JsonValue::Int(2)], [JsonValue::Int(3)]]);
+    }
+
+    #[test]
+    fn manifest_raised_flushed_through_seq_is_refused() {
+        let dir = TestDir::new("manifest_raised_seq");
+        {
+            let store = create_t(&dir);
+            insert(&store, &[1, 2, 3]);
+            store.flush_table("t").unwrap();
+            // Rows 4 and 5 get the sequences 4 and 5 and are only in the table's WAL.
+            insert(&store, &[4, 5]);
+        }
+        let path = table_file(&dir, "manifest.json");
+        let original = read_manifest(&dir);
+        let changed =
+            with_change(&original, r#""flushed_through_seq":4"#, r#""flushed_through_seq":6"#);
+        fs::write(&path, changed).unwrap();
+        assert_open_reports_corruption(&dir, "raised sequence");
+
+        fs::write(&path, &original).unwrap();
+        assert_eq!(count(&dir), 5);
+    }
+
+    #[test]
+    fn legacy_manifest_without_checksum_opens_and_check_table_sees_duplicates() {
+        // A manifest without the field opens, and the next flush writes one with it.
+        let dir = TestDir::new("manifest_legacy");
+        drop(three_segments(&dir));
+        let legacy = without_checksum(&read_manifest(&dir));
+        fs::write(table_file(&dir, "manifest.json"), &legacy).unwrap();
+        assert_eq!(count(&dir), 3);
+        {
+            let store = CustomTableStore::open(dir.path()).unwrap();
+            assert_eq!(read_manifest(&dir), legacy, "opening does not rewrite the manifest");
+            insert(&store, &[4]);
+            store.flush_table("t").unwrap();
+        }
+        assert!(read_manifest(&dir).contains(r#""payload_crc32c":"#));
+        assert_eq!(count(&dir), 4);
+
+        // CHECK TABLE reads the file again while the store is open.
+        let dir = TestDir::new("manifest_check_table");
+        drop(three_segments(&dir));
+        let store = CustomTableStore::open(dir.path()).unwrap();
+        let manifest_passed = || {
+            let parts = store.check_table("t").unwrap();
+            let part = parts.iter().find(|p| p.part_name == "manifest.json");
+            part.expect("CHECK TABLE reports the manifest").passed
+        };
+        assert!(manifest_passed(), "the untouched manifest passes");
+        let original = read_manifest(&dir);
+        let changed = with_change(
+            &original,
+            r#""active_seg_ids":[1,2,3]"#,
+            r#""active_seg_ids":[1,2,2]"#,
+        );
+        for (what, text) in [
+            ("checksum kept", changed.clone()),
+            ("checksum removed", without_checksum(&changed)),
+        ] {
+            fs::write(table_file(&dir, "manifest.json"), text).unwrap();
+            assert!(!manifest_passed(), "{what}: a repeated segment must not pass");
+        }
+        fs::write(table_file(&dir, "manifest.json"), &original).unwrap();
+        assert!(manifest_passed(), "the restored manifest passes again");
+    }
+}

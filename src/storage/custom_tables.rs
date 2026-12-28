@@ -15321,6 +15321,12 @@ impl TableManifest {
                 })
             })
             .collect::<Result<Vec<u64>>>()?;
+        let mut listed = HashSet::with_capacity(active_seg_ids.len());
+        if let Some(seg_id) = active_seg_ids.iter().find(|&&seg_id| !listed.insert(seg_id)) {
+            return Err(DbError::Corruption(format!(
+                "custom table manifest.json lists segment {seg_id} more than once in 'active_seg_ids'"
+            )));
+        }
         let next_seg_id = v
             .get("next_seg_id")
             .and_then(|x| x.as_u64())
@@ -42880,13 +42886,21 @@ fn manifest_path_in(table_dir: &Path) -> PathBuf {
     table_dir.join("manifest.json")
 }
 
+/// Optional integer field of `manifest.json`: the CRC32C of all other fields as
+/// [`write_table_manifest`] writes them. Earlier releases do not write it and ignore it on read.
+const MANIFEST_CRC32C_FIELD: &str = "payload_crc32c";
+
 fn write_table_manifest(
     table_dir: &Path,
     table_name: &str,
     manifest: &TableManifest,
     key_ring: Option<&KeyRing>,
 ) -> Result<()> {
-    let payload = manifest.to_json().to_tagged_internal_string();
+    let content = manifest.to_json();
+    let checksum = crc32c(content.to_tagged_internal_string().as_bytes());
+    let JsonValue::Object(mut fields) = content else { unreachable!() };
+    fields.insert(MANIFEST_CRC32C_FIELD.into(), JsonValue::Int(i64::from(checksum)));
+    let payload = JsonValue::Object(fields).to_tagged_internal_string();
     let out_bytes: Vec<u8> = if let Some(kr) = key_ring.filter(|k| k.has_master_key()) {
         let aad = format!("ct:manifest:v1:{table_name}");
         kr.encrypt(aad.as_bytes(), payload.as_bytes())?
@@ -42896,6 +42910,9 @@ fn write_table_manifest(
     atomic_write_bytes(&manifest_path_in(table_dir), &out_bytes)
 }
 
+/// Read and check one table's `manifest.json`. A manifest that carries
+/// [`MANIFEST_CRC32C_FIELD`] must match it; one without it was written by an earlier release and
+/// gets the format checks only.
 fn read_table_manifest(
     manifest_path: &Path,
     table_name: &str,
@@ -42924,12 +42941,25 @@ fn read_table_manifest(
             manifest_path.display()
         ))
     })?;
-    let val = json::parse_tagged_internal(text).map_err(|e| {
+    let mut val = json::parse_tagged_internal(text).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
             manifest_path.display()
         ))
     })?;
+    let stored_checksum = match &mut val {
+        JsonValue::Object(fields) => fields.remove(MANIFEST_CRC32C_FIELD),
+        _ => None,
+    };
+    if let Some(stored) = stored_checksum {
+        let computed = crc32c(val.to_tagged_internal_string().as_bytes());
+        if !matches!(stored, JsonValue::Int(v) if v == i64::from(computed)) {
+            return Err(DbError::Corruption(format!(
+                "corrupt custom-table manifest metadata for table '{table_name}' at '{}': '{MANIFEST_CRC32C_FIELD}' does not match the other fields; restore from backup or inspect/repair the manifest file before restarting (after a repair by hand, delete '{MANIFEST_CRC32C_FIELD}')",
+                manifest_path.display()
+            )));
+        }
+    }
     TableManifest::from_json(&val).map_err(|e| {
         DbError::Corruption(format!(
             "corrupt custom-table manifest metadata for table '{table_name}' at '{}': {e}; restore from backup or inspect/repair the manifest file before restarting",
@@ -152350,6 +152380,7 @@ mod scan_perf_tests {
         let mut mval = json::parse(&fs::read_to_string(&mpath).unwrap()).unwrap();
         if let JsonValue::Object(ref mut obj) = mval {
             obj.remove("temporal_zm_modes");
+            obj.remove(MANIFEST_CRC32C_FIELD);
         }
         fs::write(&mpath, mval.to_canonical_string()).unwrap();
         {
