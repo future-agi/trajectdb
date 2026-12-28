@@ -30,6 +30,7 @@ import http.client
 import importlib.metadata
 import inspect
 import io
+import itertools
 import json
 import logging
 import math
@@ -82,14 +83,10 @@ class _TraceSteps:
     """Contexts copied into child tasks share the counter for their root trace."""
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self._next = 0
+        self._counter = itertools.count(0)
 
     def reserve(self) -> int:
-        with self._lock:
-            step = self._next
-            self._next += 1
-            return step
+        return next(self._counter)
 
 
 _current_step: contextvars.ContextVar[Union[int, _TraceSteps]] = contextvars.ContextVar(
@@ -247,6 +244,26 @@ def _tokenize_sql(sql: str) -> Optional[List[Tuple[str, str]]]:
             if end < 0:
                 return None
             i = end + 2
+            continue
+        if ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
+            # PostgreSQL E'...' / e'...' escape string literal (matches src/query/lexer.rs).
+            i += 2
+            closed = False
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            tokens.append(("OTHER", "'"))
             continue
         if ch in ("'", '"', "`"):
             quote = ch
@@ -502,6 +519,57 @@ def parse_retry_after(
     return max(0.0, min(delta, cap))
 
 
+_FLATTENED_AMBIGUOUS_RE = re.compile(
+    r'"(?:ambiguous|outcome_unknown)"\s*:\s*true\b'
+)
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_error_text(text: str, max_len: int = 256) -> str:
+    if not text:
+        return ""
+    cleaned = _CTRL_CHAR_RE.sub(" ", text).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "... [truncated]"
+    return cleaned
+
+
+def _sanitize_url_for_error(raw_url: str, max_len: int = 256) -> str:
+    cleaned = _CTRL_CHAR_RE.sub("", raw_url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(cleaned)
+        if parts.scheme or parts.netloc:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            netloc = f"{host}:{port}" if port is not None else host
+            sanitized = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        else:
+            sanitized = parts.path
+    except Exception:
+        sanitized = cleaned.split("?", 1)[0].split("#", 1)[0]
+    return _sanitize_error_text(sanitized, max_len=max_len)
+
+
+def _redact_idempotency_key_for_log(key: Optional[str]) -> str:
+    if not key:
+        return ""
+    clean = _CTRL_CHAR_RE.sub("", str(key))
+    if len(clean) <= 8:
+        return f"<{len(clean)} chars>"
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def _str_indicates_ambiguous_write(text: str) -> bool:
+    return "SQLSTATE 40003" in text or bool(_FLATTENED_AMBIGUOUS_RE.search(text))
+
+
 def _json_indicates_ambiguous_write(val: Any, depth: int = 0) -> bool:
     if depth > 6:
         return False
@@ -509,13 +577,13 @@ def _json_indicates_ambiguous_write(val: Any, depth: int = 0) -> bool:
         if val.get("ambiguous") is True or val.get("outcome_unknown") is True:
             return True
         for k, v in val.items():
-            if isinstance(v, str) and "SQLSTATE 40003" in v:
+            if isinstance(v, str) and _str_indicates_ambiguous_write(v):
                 return True
             if isinstance(v, (dict, list)) and _json_indicates_ambiguous_write(v, depth + 1):
                 return True
     elif isinstance(val, list):
         for item in val:
-            if isinstance(item, str) and "SQLSTATE 40003" in item:
+            if isinstance(item, str) and _str_indicates_ambiguous_write(item):
                 return True
             if isinstance(item, (dict, list)) and _json_indicates_ambiguous_write(item, depth + 1):
                 return True
@@ -525,10 +593,11 @@ def _json_indicates_ambiguous_write(val: Any, depth: int = 0) -> bool:
 def _response_indicates_ambiguous_write(body: bytes) -> bool:
     if not body:
         return False
-    if b"SQLSTATE 40003" in body:
+    text = body.decode("utf-8", errors="replace")
+    if _str_indicates_ambiguous_write(text):
         return True
     try:
-        parsed = json.loads(body.decode("utf-8", errors="replace"))
+        parsed = json.loads(text)
     except Exception:
         return False
     return _json_indicates_ambiguous_write(parsed)
@@ -541,7 +610,9 @@ class TrajectHttpError(RuntimeError):
         self.status = status
         self.body = body
         self.path = path
-        super().__init__(f"TrajectDB HTTP {status} on {path}: {body}")
+        safe_path = _sanitize_url_for_error(path)
+        safe_body = _sanitize_error_text(body)
+        super().__init__(f"TrajectDB HTTP {status} on {safe_path}: {safe_body}")
 
 
 class AmbiguousWriteError(RuntimeError):
@@ -1299,17 +1370,97 @@ class BatchSpanProcessor:
         except Exception:
             return False
 
+    class _SplitTracker:
+        __slots__ = (
+            "accepted_spans",
+            "consecutive_single_rejects",
+            "split_requests",
+            "max_consecutive_single_rejects",
+            "max_split_requests",
+        )
+
+        def __init__(self, root_size: int) -> None:
+            self.accepted_spans = 0
+            self.consecutive_single_rejects = 0
+            self.split_requests = 0
+            self.max_consecutive_single_rejects = 8
+            self.max_split_requests = max(64, root_size * 2)
+
+    @staticmethod
+    def _classify_batch_4xx(body: str, status: int) -> Tuple[int, int, bool]:
+        """Return `(ingested_count, shards_written, is_request_level_error)` for a 4xx batch reply."""
+        ingested = 0
+        shards_written = 0
+        parsed_obj: Optional[Dict[str, Any]] = None
+        if body:
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    parsed_obj = parsed
+                    raw_ing = parsed.get("ingested")
+                    if isinstance(raw_ing, int) and not isinstance(raw_ing, bool) and raw_ing > 0:
+                        ingested = raw_ing
+                    raw_sw = parsed.get("shards_written")
+                    if isinstance(raw_sw, int) and not isinstance(raw_sw, bool) and raw_sw > 0:
+                        shards_written = raw_sw
+            except Exception:
+                pass
+        if status == 413:
+            return ingested, shards_written, False
+        err_text = ""
+        if parsed_obj is not None:
+            raw_err = parsed_obj.get("error") or parsed_obj.get("message") or ""
+            if isinstance(raw_err, str):
+                err_text = raw_err.lower()
+        else:
+            err_text = (body or "").lower()
+        request_level_markers = (
+            "malformed host",
+            "host header",
+            "invalid host",
+            "missing host",
+            "malformed request",
+            "invalid request line",
+            "unsupported media type",
+            "invalid content-type",
+            "missing content-type",
+            "invalid authorization",
+            "unauthorized",
+            "forbidden",
+            "unknown route",
+            "method not allowed",
+        )
+        is_request_level = any(m in err_text for m in request_level_markers)
+        return ingested, shards_written, is_request_level
+
+    def _collect_pending_for_tracker_locked(self, tracker: Any) -> List[Dict[str, Any]]:
+        drained_spans: List[Dict[str, Any]] = []
+        if tracker is None or not self._pending_batches:
+            return drained_spans
+        kept: "collections.deque[Any]" = collections.deque()
+        while self._pending_batches:
+            item = self._pending_batches.popleft()
+            item_tracker = item[5] if len(item) > 5 else None
+            if item_tracker is tracker:
+                drained_spans.extend(item[0])
+            else:
+                kept.append(item)
+        self._pending_batches = kept
+        return drained_spans
+
     def _push_split_batches_locked(
         self,
         batch: List[Dict[str, Any]],
         *,
         first_failure_ts: Optional[float] = None,
+        tracker: Optional[Any] = None,
     ) -> None:
         mid = len(batch) // 2
         left = batch[:mid]
         right = batch[mid:]
-        self._pending_batches.appendleft((right, uuid.uuid4().hex, first_failure_ts, 0, False))
-        self._pending_batches.appendleft((left, uuid.uuid4().hex, first_failure_ts, 0, False))
+        eff_tracker = tracker if tracker is not None else self._SplitTracker(len(batch))
+        self._pending_batches.appendleft((right, uuid.uuid4().hex, first_failure_ts, 0, False, eff_tracker))
+        self._pending_batches.appendleft((left, uuid.uuid4().hex, first_failure_ts, 0, False, eff_tracker))
 
     def _push_split_batches(
         self,
@@ -1367,6 +1518,7 @@ class BatchSpanProcessor:
         last_was_409: bool = False,
         allow_requeue: bool = True,
         track_inflight: bool = False,
+        split_tracker: Optional[Any] = None,
     ) -> str:
         if not batch:
             return "ok"
@@ -1397,6 +1549,9 @@ class BatchSpanProcessor:
             with self._state_lock:
                 if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=True):
                     return "claimed"
+                if split_tracker is not None:
+                    split_tracker.accepted_spans += len(batch)
+                    split_tracker.consecutive_single_rejects = 0
                 self._outage_paused = False
                 self.exported_spans += len(batch)
                 self._wake_cond.notify_all()
@@ -1408,11 +1563,93 @@ class BatchSpanProcessor:
                 can_split = (self._shutdown_deadline - time.monotonic()) > 0.05
 
             if isinstance(exc, TrajectHttpError) and exc.status in (400, 413, 422):
+                ingested_cnt, shards_written_cnt, is_request_level = self._classify_batch_4xx(
+                    exc.body, exc.status
+                )
+                # Never split/replay when the reply reports partial acceptance.
+                if ingested_cnt > 0 or shards_written_cnt > 0:
+                    setattr(exc, "ingested", ingested_cnt)
+                    setattr(exc, "shards_written", shards_written_cnt)
+                    setattr(exc, "idempotency_key", idem_key)
+                    return self._complete_failed_batch(
+                        batch,
+                        exc,
+                        track_inflight=track_inflight,
+                        log_msg="TrajectDB BatchSpanProcessor partial acceptance on HTTP 4xx; refusing replay (%d spans): %s",
+                    )
+                # Do not split request-wide errors (e.g. malformed Host header).
+                if is_request_level:
+                    combined = list(batch)
+                    if split_tracker is not None:
+                        with self._state_lock:
+                            if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                                return "claimed"
+                            combined.extend(self._collect_pending_for_tracker_locked(split_tracker))
+                            self.failed_spans += len(combined)
+                        try:
+                            logger.warning(
+                                "TrajectDB BatchSpanProcessor request-level HTTP %d; failing %d spans without splitting: %s",
+                                exc.status, len(combined), exc,
+                            )
+                            self._notify_export_error(combined, exc)
+                        finally:
+                            if track_inflight:
+                                with self._state_lock:
+                                    self._drained_seq += len(combined)
+                                    self._wake_cond.notify_all()
+                        return "failed"
+                    return self._complete_failed_batch(
+                        batch,
+                        exc,
+                        track_inflight=track_inflight,
+                        log_msg="TrajectDB BatchSpanProcessor request-level rejection (%d spans): %s",
+                    )
+
+                eff_tracker = split_tracker
+                if eff_tracker is not None:
+                    eff_tracker.split_requests += 1
+                    if len(batch) == 1:
+                        eff_tracker.consecutive_single_rejects += 1
+
+                stop_splitting = eff_tracker is not None and (
+                    (
+                        eff_tracker.accepted_spans == 0
+                        and eff_tracker.consecutive_single_rejects >= eff_tracker.max_consecutive_single_rejects
+                    )
+                    or eff_tracker.split_requests >= eff_tracker.max_split_requests
+                )
+                if stop_splitting:
+                    combined = list(batch)
+                    with self._state_lock:
+                        if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                            return "claimed"
+                        combined.extend(self._collect_pending_for_tracker_locked(eff_tracker))
+                        self.failed_spans += len(combined)
+                    try:
+                        logger.warning(
+                            "TrajectDB BatchSpanProcessor aborting batch bisection after repeated rejections; failing %d remaining spans: %s",
+                            len(combined), exc,
+                        )
+                        self._notify_export_error(combined, exc)
+                    finally:
+                        if track_inflight:
+                            with self._state_lock:
+                                self._drained_seq += len(combined)
+                                self._wake_cond.notify_all()
+                    return "failed"
+
                 if can_split:
                     with self._state_lock:
                         if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
                             return "claimed"
-                        self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
+                        next_tracker = (
+                            eff_tracker if eff_tracker is not None else self._SplitTracker(len(batch))
+                        )
+                        self._push_split_batches_locked(
+                            batch,
+                            first_failure_ts=first_failure_ts,
+                            tracker=next_tracker,
+                        )
                     logger.warning(
                         "TrajectDB BatchSpanProcessor splitting %d-span batch after HTTP %d",
                         len(batch), exc.status,
@@ -1499,7 +1736,7 @@ class BatchSpanProcessor:
                         if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
                             return "claimed"
                         self._pending_batches.appendleft(
-                            (batch, idem_key, fail_ts, next_timeout_count, effective_last_409)
+                            (batch, idem_key, fail_ts, next_timeout_count, effective_last_409, split_tracker)
                         )
                     if self._outage_attempt == 0:
                         logger.warning(
@@ -1557,7 +1794,8 @@ class BatchSpanProcessor:
                         pending = self._pending_batches.popleft()
                         self._inflight_batch = pending[0]
                 if pending is not None:
-                    p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
+                    p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending[:5]
+                    p_tracker = pending[5] if len(pending) > 5 else None
                     try:
                         status = self._export(
                             p_batch,
@@ -1567,6 +1805,7 @@ class BatchSpanProcessor:
                             last_was_409=p_last_409,
                             allow_requeue=True,
                             track_inflight=True,
+                            split_tracker=p_tracker,
                         )
                     finally:
                         with self._state_lock:
@@ -1622,7 +1861,8 @@ class BatchSpanProcessor:
                     pending = self._pending_batches.popleft()
                     self._inflight_batch = pending[0]
             if pending is not None:
-                p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
+                p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending[:5]
+                p_tracker = pending[5] if len(pending) > 5 else None
                 try:
                     self._export(
                         p_batch,
@@ -1632,6 +1872,7 @@ class BatchSpanProcessor:
                         last_was_409=p_last_409,
                         allow_requeue=False,
                         track_inflight=True,
+                        split_tracker=p_tracker,
                     )
                 finally:
                     with self._state_lock:
@@ -1917,6 +2158,8 @@ class TrajectClient:
                     last_was_inflight_409 = True
                     timeout_count = 0
                     body_bytes = resp.read()
+                    if mutating and _response_indicates_ambiguous_write(body_bytes):
+                        server_reported_ambiguous = True
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
                     if active_conn_cb is not None:
@@ -1927,9 +2170,12 @@ class TrajectClient:
                         attempt += 1
                         continue
                     body_text = body_bytes.decode("utf-8", errors="replace")
+                    safe_path = _sanitize_url_for_error(path)
+                    safe_body = _sanitize_error_text(body_text)
+                    redacted_key = _redact_idempotency_key_for_log(idempotency_key)
                     err = AmbiguousWriteError(
-                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
-                        f"(HTTP 409 in-flight conflict, Idempotency-Key={idempotency_key}): {body_text}",
+                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {safe_path} "
+                        f"(HTTP 409 in-flight conflict, Idempotency-Key={redacted_key}): {safe_body}",
                         idempotency_key=idempotency_key,
                         path=path,
                         status=409,
@@ -1948,7 +2194,7 @@ class TrajectClient:
                 )
                 if retryable_status_after_send and attempt < eff_max_retries:
                     retry_body = resp.read()
-                    if _response_indicates_ambiguous_write(retry_body):
+                    if mutating and _response_indicates_ambiguous_write(retry_body):
                         outcome_ambiguous = True
                         server_reported_ambiguous = True
                     reusable = not wants_close
@@ -1962,14 +2208,16 @@ class TrajectClient:
                         continue
                     # Stopped or deadline reached while waiting to retry
                     retry_body_text = retry_body.decode("utf-8", errors="replace")
-                    if outcome_ambiguous and (
+                    if mutating and outcome_ambiguous and (
                         idempotency_key is not None
                         or server_reported_ambiguous
                         or delete_sent_ambiguous
                     ):
+                        safe_path = _sanitize_url_for_error(path)
+                        redacted_key = _redact_idempotency_key_for_log(idempotency_key)
                         raise AmbiguousWriteError(
-                            f"TrajectDB write outcome unknown on {path} "
-                            f"(HTTP {status}, Idempotency-Key={idempotency_key or ''})",
+                            f"TrajectDB write outcome unknown on {safe_path} "
+                            f"(HTTP {status}, Idempotency-Key={redacted_key})",
                             idempotency_key=idempotency_key or "",
                             path=path,
                             status=status,
@@ -2008,32 +2256,39 @@ class TrajectClient:
 
                 if not (200 <= status < 300):
                     body_text = body.decode("utf-8", errors="replace")
-                    if _response_indicates_ambiguous_write(body):
+                    if mutating and _response_indicates_ambiguous_write(body):
                         outcome_ambiguous = True
                         server_reported_ambiguous = True
                     if 300 <= status < 400:
                         loc = resp_headers.get("location")
                         if loc:
-                            prefix = f"Unexpected HTTP {status} redirect to {loc}"
+                            safe_loc = _sanitize_url_for_error(loc)
+                            prefix = f"Unexpected HTTP {status} redirect to {safe_loc}"
                             body_text = f"{prefix}: {body_text}" if body_text else prefix
+                    safe_path = _sanitize_url_for_error(path)
+                    safe_body = _sanitize_error_text(body_text)
+                    redacted_key = _redact_idempotency_key_for_log(idempotency_key)
                     if method_upper == "DELETE" and status == 404 and delete_sent_ambiguous:
                         raise AmbiguousWriteError(
-                            f"TrajectDB DELETE outcome unknown after {attempts_made} attempts on {path} "
+                            f"TrajectDB DELETE outcome unknown after {attempts_made} attempts on {safe_path} "
                             f"(HTTP 404 after a prior sent attempt lost its reply; the drop may have committed): "
-                            f"{body_text}",
+                            f"{safe_body}",
                             idempotency_key=idempotency_key or "",
                             path=path,
                             status=status,
                             body=body_text,
                         )
-                    if server_reported_ambiguous or (
-                        status in _RETRYABLE_STATUSES
-                        and outcome_ambiguous
-                        and (idempotency_key is not None or delete_sent_ambiguous)
+                    if mutating and (
+                        server_reported_ambiguous
+                        or (
+                            status in _RETRYABLE_STATUSES
+                            and outcome_ambiguous
+                            and (idempotency_key is not None or delete_sent_ambiguous)
+                        )
                     ):
                         raise AmbiguousWriteError(
-                            f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
-                            f"(HTTP {status}, Idempotency-Key={idempotency_key or ''}): {body_text}",
+                            f"TrajectDB write outcome unknown after {attempts_made} attempts on {safe_path} "
+                            f"(HTTP {status}, Idempotency-Key={redacted_key}): {safe_body}",
                             idempotency_key=idempotency_key or "",
                             path=path,
                             status=status,
@@ -2085,14 +2340,16 @@ class TrajectClient:
                 ):
                     attempt += 1
                     continue
-                if outcome_ambiguous and (
+                if mutating and outcome_ambiguous and (
                     idempotency_key is not None
                     or server_reported_ambiguous
                     or delete_sent_ambiguous
                 ):
+                    safe_path = _sanitize_url_for_error(path)
+                    redacted_key = _redact_idempotency_key_for_log(idempotency_key)
                     err = AmbiguousWriteError(
-                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
-                        f"(transport error: {exc}, Idempotency-Key={idempotency_key or ''})",
+                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {safe_path} "
+                        f"(transport error: {type(exc).__name__}, Idempotency-Key={redacted_key})",
                         idempotency_key=idempotency_key or "",
                         path=path,
                         cause=exc,
@@ -2101,14 +2358,16 @@ class TrajectClient:
                     err._last_was_inflight_409 = last_was_inflight_409
                     raise err from exc
                 raise
-        if outcome_ambiguous and (
+        if mutating and outcome_ambiguous and (
             idempotency_key is not None
             or server_reported_ambiguous
             or delete_sent_ambiguous
         ):
+            safe_path = _sanitize_url_for_error(path)
+            redacted_key = _redact_idempotency_key_for_log(idempotency_key)
             err = AmbiguousWriteError(
-                f"TrajectDB write outcome unknown on {path} "
-                f"(Idempotency-Key={idempotency_key or ''}): {last_exc}",
+                f"TrajectDB write outcome unknown on {safe_path} "
+                f"(Idempotency-Key={redacted_key}): {type(last_exc).__name__ if last_exc else ''}",
                 idempotency_key=idempotency_key or "",
                 path=path,
                 cause=last_exc,
@@ -2152,7 +2411,8 @@ class TrajectClient:
                     body = resp.read().decode("utf-8", errors="replace")
                     loc = resp.getheader("Location")
                     if 300 <= resp.status < 400 and loc:
-                        prefix = f"Unexpected HTTP {resp.status} redirect to {loc}"
+                        safe_loc = _sanitize_url_for_error(loc)
+                        prefix = f"Unexpected HTTP {resp.status} redirect to {safe_loc}"
                         body = f"{prefix}: {body}" if body else prefix
                     self._pool.release(conn, False)
                     raise TrajectHttpError(resp.status, body, path)
@@ -3860,6 +4120,10 @@ class TrajectClient:
         steps = _current_step.get()
         if is_root_trace or not isinstance(steps, _TraceSteps):
             steps = _TraceSteps()
+            if not is_root_trace:
+                # Attach the newly allocated counter to this thread/context carrying an
+                # external trace_id so sibling spans receive monotonic step indices.
+                _current_step.set(steps)
         step = steps.reserve()
 
         rec: Dict[str, Any] = {
@@ -4345,11 +4609,13 @@ class ReplayToolError(RuntimeError):
         self.status_message = status_message
         self.result = result
         self.cassette = dict(cassette) if isinstance(cassette, dict) else {}
-        detail = status_message or result
+        safe_tool = _sanitize_error_text(tool_name, max_len=128)
+        safe_status = _sanitize_error_text(status, max_len=64)
+        safe_detail = _sanitize_error_text(status_message, max_len=256)
         msg = (
-            f"Recorded tool '{tool_name}' failed with status {status}: {detail}"
-            if detail
-            else f"Recorded tool '{tool_name}' failed with status {status}"
+            f"Recorded tool '{safe_tool}' failed with status {safe_status}: {safe_detail}"
+            if safe_detail
+            else f"Recorded tool '{safe_tool}' failed with status {safe_status}"
         )
         super().__init__(msg)
 

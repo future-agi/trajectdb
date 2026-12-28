@@ -172,3 +172,7 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.ingest_span({}, idempotency_key=bad)
         self.assertEqual(len(self.requests), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

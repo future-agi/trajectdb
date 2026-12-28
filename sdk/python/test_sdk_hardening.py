@@ -3456,8 +3456,19 @@ else:
     def test_embedded_handle_inherited_across_fork_does_not_hang_on_exit(self):
         try:
             lib_path = trajectdb._find_native_library()
-        except Exception as exc:
-            self.skipTest(f"native library unavailable: {exc}")
+        except FileNotFoundError as exc:
+            if os.environ.get("TRAJECTDB_LIB_PATH") or os.environ.get("TRAJECTDB_REQUIRE_NATIVE") == "1":
+                raise
+            self.skipTest(f"native library not built: {exc}")
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if (
+                not os.environ.get("TRAJECTDB_LIB_PATH")
+                and os.environ.get("TRAJECTDB_REQUIRE_NATIVE") != "1"
+                and ("could not find" in msg or "not found" in msg or "libtrajectdb" in msg)
+            ):
+                self.skipTest(f"native library not built: {exc}")
+            raise
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "fork_safe.tdb")
             script = (
@@ -3561,10 +3572,10 @@ else:
             cli.close()
             _stop_server(srv, thr)
 
-        # 2. Private-CA + mTLS HTTPS server works via ca_cert/client_cert/client_key and TrajectClient
-        #    for both TrajectDbRlvrIterableDataset and TrajectDbRayDatasource.
+    def test_rlvr_and_ray_private_ca_mtls_and_pickled_task(self):
         if shutil.which("openssl") is None:
-            return
+            self.skipTest("openssl binary not found")
+        stream_bytes = _make_tdbdl1_stream(2, rank=0, world_size=1)
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             ca_key = tdir / "ca.key"
@@ -3642,9 +3653,17 @@ else:
                 try:
                     ray_ds = dlp.TrajectDbRayDatasource(endpoint=https_url, client=tls_cli)
                     tasks = ray_ds.get_read_tasks(1)
-                    ray_batches = list(tasks[0]())
+                    # Round-trip both datasource and RayReadTask through pickle to prove
+                    # worker serialization preserves mTLS trust policy without live client/locks.
+                    pickled_task = pickle.loads(pickle.dumps(tasks[0]))
+                    ray_batches = list(pickled_task())
                     self.assertEqual(len(ray_batches), 2)
                     for b in ray_batches:
+                        b.release()
+                    pickled_ray = pickle.loads(pickle.dumps(ray_ds))
+                    ray_batches2 = list(pickled_ray.get_read_tasks(1)[0]())
+                    self.assertEqual(len(ray_batches2), 2)
+                    for b in ray_batches2:
                         b.release()
                 finally:
                     tls_cli.close()
@@ -4117,6 +4136,791 @@ else:
             meta_text = (build_lib / "_trajectdb_build_meta.py").read_text(encoding="utf-8")
             self.assertIn(f"BUNDLED_LIB_NAME = {canonical!r}", meta_text)
 
+
+
+def _test_picklable_ssl_context_factory() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    return ctx
+
+
+class PythonSdkHardeningRegressionTests(unittest.TestCase):
+    """Regression tests for SDK transport, batching and recovery behavior."""
+
+    def test_f01_rlvr_origin_bound_credentials_and_live_key_removal(self):
+        stream_bytes = _make_tdbdl1_stream(1, rank=0, world_size=1)
+        seen_a: List[Tuple[str, Optional[str]]] = []
+        seen_b: List[Tuple[str, Optional[str]]] = []
+
+        def make_handler(bucket):
+            class H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    bucket.append(("GET", self.headers.get("Authorization")))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(stream_bytes)))
+                    self.end_headers()
+                    self.wfile.write(stream_bytes)
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if n:
+                        self.rfile.read(n)
+                    bucket.append(("POST", self.headers.get("Authorization")))
+                    body = b'{"updated_count":1,"tenant_id":"default"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            return H
+
+        srv_a, thr_a, url_a = _start_server(make_handler(seen_a))
+        srv_b, thr_b, url_b = _start_server(make_handler(seen_b))
+        cli_a = trajectdb.TrajectClient(url_a, api_key="secret-origin-a", max_retries=0)
+        cli_https = trajectdb.TrajectClient(
+            url_a.replace("http://", "https://"), api_key="https-only-secret", max_retries=0
+        )
+        try:
+            # Same origin inherits client bearer token on GET and POST.
+            ds_same = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream", client=cli_a
+            )
+            for b in ds_same:
+                b.release()
+            ds_same.update_priorities([1], [1.0])
+            self.assertEqual(seen_a, [("GET", "Bearer secret-origin-a"), ("POST", "Bearer secret-origin-a")])
+
+            # Different port must NOT inherit client bearer token on GET or priority POST.
+            ds_diff_port = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_b}/api/v1/training/grpo/stream", client=cli_a
+            )
+            for b in ds_diff_port:
+                b.release()
+            ds_diff_port.update_priorities([1], [1.0])
+            self.assertEqual(seen_b, [("GET", None), ("POST", None)])
+
+            # Priority endpoint on another port must NOT inherit client bearer token even if stream is same-origin.
+            seen_b.clear()
+            ds_split_prio = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream",
+                priority_endpoint=f"{url_b}/api/v1/training/per/priorities",
+                client=cli_a,
+            )
+            ds_split_prio.update_priorities([1], [1.0])
+            self.assertEqual(seen_b, [("POST", None)])
+
+            # Explicit caller auth is preserved for another origin.
+            seen_b.clear()
+            ds_explicit = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_b}/api/v1/training/grpo/stream",
+                client=cli_a,
+                headers={"Authorization": "Bearer explicit-b-token"},
+            )
+            for b in ds_explicit:
+                b.release()
+            self.assertEqual(seen_b, [("GET", "Bearer explicit-b-token")])
+
+            # HTTPS client must NEVER inherit token onto HTTP endpoint (implicit TLS downgrade).
+            seen_a.clear()
+            ds_downgrade = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream", client=cli_https
+            )
+            for b in ds_downgrade:
+                b.release()
+            self.assertEqual(seen_a, [("GET", None)])
+
+            # Clearing api_key on a live client must stop sending auth immediately (no stale cached fallback).
+            seen_a.clear()
+            cli_a.api_key = None
+            for b in ds_same:
+                b.release()
+            ds_same.update_priorities([1], [1.0])
+            self.assertEqual(seen_a, [("GET", None), ("POST", None)])
+
+            # Pickled worker preserves origin restriction too.
+            seen_a.clear()
+            seen_b.clear()
+            cli_a.api_key = "worker-secret-a"
+            ds_pickled_diff = pickle.loads(
+                pickle.dumps(
+                    dlp.TrajectDbRlvrIterableDataset(
+                        endpoint=f"{url_b}/api/v1/training/grpo/stream", client=cli_a
+                    )
+                )
+            )
+            for b in ds_pickled_diff:
+                b.release()
+            self.assertEqual(seen_b, [("GET", None)])
+        finally:
+            cli_a.close()
+            cli_https.close()
+            _stop_server(srv_a, thr_a)
+            _stop_server(srv_b, thr_b)
+
+    def test_f02_short_first_frame_and_mid_page_truncation_do_not_skip_batches(self):
+        import base64
+        def make_cursor(seq: int) -> str:
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "epoch": 0,
+                    "rank": 0,
+                    "world_size": 1,
+                    "seq_cursor": seq,
+                    "groups_consumed": seq,
+                    "seed": 42,
+                    "tenant_id": "t_priority",
+                    "min_policy_version": 0,
+                    "partition_fingerprint": 0,
+                }
+            ).encode("utf-8")
+            crc = dlp.crc32c_append(dlp.crc32c(b"TDBCUR01."), payload)
+            return f"TDBCUR01.{base64.b64encode(payload).decode('ascii')}.{crc:08x}"
+
+        frames = [
+            dlp.encode_dlpack_stream_frame(
+                [("tokens", dlp.DLDataType(0, 64, 1), (2,), struct.pack("<2q", i * 10, i * 10 + 1))],
+                epoch=0,
+                rank=0,
+                world_size=1,
+                batch_seq=i,
+                flags=dlp.TDBDL1_FLAG_CRC32C | (dlp.TDBDL1_FLAG_FINAL_FRAME if i == 2 else 0),
+                cursor_token=make_cursor(i + 1),
+            )
+            for i in range(3)
+        ]
+        full_page = b"".join(frames)
+        req_cursors: List[Optional[str]] = []
+        calls = [0]
+
+        class TruncatingPageHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                calls[0] += 1
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                cur = qs.get("cursor", [None])[0]
+                req_cursors.append(cur)
+                # Server always advertises page-end cursor (cursor 3) in X-TrajectDB-Cursor header.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("X-TrajectDB-Cursor", make_cursor(3))
+                if calls[0] == 1:
+                    # Truncate inside frame 0 (contains TDBDL1 magic + partial frame 0).
+                    self.send_header("Content-Length", str(len(full_page)))
+                    self.end_headers()
+                    self.wfile.write(frames[0][:24])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if calls[0] == 2:
+                    # Deliver full frame 0 + truncated frame 1.
+                    self.send_header("Content-Length", str(len(full_page)))
+                    self.end_headers()
+                    self.wfile.write(frames[0] + frames[1][:20])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                # Attempt 3: server resumes from cursor 1 -> delivers frames 1 and 2.
+                rem = b"".join(frames[1:]) if cur == make_cursor(1) else full_page
+                self.send_header("Content-Length", str(len(rem)))
+                self.end_headers()
+                self.wfile.write(rem)
+
+        srv, thr, url = _start_server(TruncatingPageHandler)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                tenant_id="t_priority",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            seqs = []
+            for b in ds:
+                seqs.append(b.batch_seq)
+                b.release()
+            self.assertEqual(seqs, [0, 1, 2])
+            self.assertEqual(req_cursors, [None, None, make_cursor(1)])
+        finally:
+            _stop_server(srv, thr)
+
+        # Always-truncating first frame must fail boundedly instead of skipping.
+        bad_calls = [0]
+
+        class AlwaysShortFirstFrame(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                bad_calls[0] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("X-TrajectDB-Cursor", make_cursor(3))
+                self.send_header("Content-Length", str(len(full_page)))
+                self.end_headers()
+                self.wfile.write(frames[0][:20])
+                self.close_connection = True
+
+        srv2, thr2, url2 = _start_server(AlwaysShortFirstFrame)
+        try:
+            ds2 = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url2}/api/v1/training/grpo/stream",
+                tenant_id="t_priority",
+                max_retries=2,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises((http.client.IncompleteRead, ValueError)):
+                list(ds2)
+            self.assertEqual(bad_calls[0], 3)
+        finally:
+            _stop_server(srv2, thr2)
+
+    def test_a7_a8_f03_f14_batch_400_stop_rule_and_no_partial_acceptance_replay(self):
+        # 1. Partial acceptance on 400 (coordinator mixed shard result) must NOT split or replay.
+        partial_reqs = [0]
+
+        class Partial400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                partial_reqs[0] += 1
+                body = b'{"ingested":2,"rejected":2,"shards_written":1,"error":"shard 1 HTTP 400: bad"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv1, thr1, url1 = _start_server(Partial400Handler)
+        errs1 = []
+        cli1 = trajectdb.TrajectClient(
+            url1, batch_export=True, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs1.append((len(rows), exc)),
+        )
+        try:
+            for i in range(4):
+                cli1.batch_processor.enqueue({"name": f"s{i}"})
+            cli1.batch_processor.flush(timeout=5)
+            self.assertEqual(partial_reqs[0], 1)
+            self.assertEqual(cli1.batch_processor.exported_spans, 0)
+            self.assertEqual(cli1.batch_processor.failed_spans, 4)
+            self.assertEqual(len(errs1), 1)
+            self.assertEqual(getattr(errs1[0][1], "ingested", None), 2)
+            self.assertEqual(getattr(errs1[0][1], "shards_written", None), 1)
+        finally:
+            cli1.close()
+            _stop_server(srv1, thr1)
+
+        # 2. Request-level 400 (malformed Host header) stops at 1 request and 1 callback.
+        host_reqs = [0]
+
+        class Host400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                host_reqs[0] += 1
+                body = b'{"error":"malformed Host header"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv2, thr2, url2 = _start_server(Host400Handler)
+        errs2 = []
+        cli2 = trajectdb.TrajectClient(
+            url2, batch_export=True, batch_size=64, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs2.append(len(rows)),
+        )
+        try:
+            for i in range(64):
+                cli2.batch_processor.enqueue({"name": f"h{i}"})
+            cli2.batch_processor.flush(timeout=5)
+            self.assertEqual(host_reqs[0], 1)
+            self.assertEqual(errs2, [64])
+            self.assertEqual(cli2.batch_processor.failed_spans, 64)
+        finally:
+            cli2.close()
+            _stop_server(srv2, thr2)
+
+        # 3. Opaque all-bad 400 stops after 8 consecutive singleton failures with 0 accepted spans.
+        opaque_reqs = [0]
+
+        class Opaque400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                opaque_reqs[0] += 1
+                body = b'{"error":"invalid span payload"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv3, thr3, url3 = _start_server(Opaque400Handler)
+        errs3 = []
+        cli3 = trajectdb.TrajectClient(
+            url3, batch_export=True, batch_size=64, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs3.append(len(rows)),
+        )
+        try:
+            for i in range(64):
+                cli3.batch_processor.enqueue({"name": f"o{i}"})
+            cli3.batch_processor.flush(timeout=5)
+            self.assertLess(opaque_reqs[0], 30)
+            self.assertEqual(sum(errs3), 64)
+            self.assertEqual(cli3.batch_processor.failed_spans, 64)
+        finally:
+            cli3.close()
+            _stop_server(srv3, thr3)
+
+    def test_a9_f06_priority_tenant_resolution_conflict_and_response_verification(self):
+        seen_posts: List[Tuple[Optional[str], Dict[str, Any]]] = []
+        reply_tenant = ["acme"]
+
+        class TenantHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n))
+                seen_posts.append((self.headers.get("X-TrajectDB-Tenant"), body))
+                resp = json.dumps({"updated_count": len(body["sample_ids"]), "tenant_id": reply_tenant[0]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv, thr, url = _start_server(TenantHandler)
+        try:
+            # URL-only ?tenant_id=acme, URL-only ?tenant=acme, header-only X-TrajectDB-Tenant: acme
+            cases = [
+                dlp.TrajectDbRlvrIterableDataset(endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme"),
+                dlp.TrajectDbRlvrIterableDataset(endpoint=f"{url}/api/v1/training/grpo/stream?tenant=acme"),
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream",
+                    headers={"X-TrajectDB-Tenant": "acme"},
+                ),
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream", tenant_id="acme"
+                ),
+            ]
+            for ds in cases:
+                res = ds.update_priorities([11], [2.0])
+                self.assertEqual(res["tenant_id"], "acme")
+                self.assertEqual(seen_posts[-1][0], "acme")
+                self.assertEqual(seen_posts[-1][1]["tenant_id"], "acme")
+
+            # Server answering with wrong tenant ("default") must be rejected!
+            reply_tenant[0] = "default"
+            with self.assertRaisesRegex(ValueError, "tenant_id"):
+                cases[0].update_priorities([11], [2.0])
+
+            # Conflicting tenant sources must raise ValueError immediately.
+            with self.assertRaisesRegex(ValueError, "conflicting tenant_id"):
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme",
+                    tenant_id="beta",
+                )
+            with self.assertRaisesRegex(ValueError, "conflicting tenant_id"):
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme",
+                    headers={"X-TrajectDB-Tenant": "beta"},
+                )
+
+            # Empty update_priorities([], []) succeeds locally without sending a 400-rejected empty POST.
+            before = len(seen_posts)
+            empty_res = cases[0].update_priorities([], [])
+            self.assertEqual(empty_res["updated_count"], 0)
+            self.assertEqual(len(seen_posts), before)
+        finally:
+            _stop_server(srv, thr)
+
+    def test_f08_worker_serialization_tls_precedence_and_custom_ssl_context(self):
+        unverified_cli = trajectdb.TrajectClient("https://127.0.0.1:9443", verify=False)
+        try:
+            # Explicit verify=True must NOT inherit client's verify=False after pickling.
+            ds_strict = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                client=unverified_cli,
+                verify=True,
+            )
+            rt = pickle.loads(pickle.dumps(ds_strict))
+            self.assertTrue(rt.verify)
+            self.assertIsNotNone(rt._ssl_ctx)
+            self.assertNotEqual(rt._ssl_ctx.verify_mode, ssl.CERT_NONE)
+
+            # Custom non-reconstructable SSLContext without factory must fail loudly on pickle.
+            custom_ctx = ssl.create_default_context()
+            ds_custom = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context=custom_ctx,
+            )
+            with self.assertRaises(TypeError):
+                pickle.dumps(ds_custom)
+
+            ray_custom = dlp.TrajectDbRayDatasource(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context=custom_ctx,
+            )
+            with self.assertRaises(TypeError):
+                pickle.dumps(ray_custom)
+            with self.assertRaises(TypeError):
+                ray_custom.get_read_tasks(1)
+
+            # Picklable ssl_context_factory round-trips cleanly.
+            ds_factory = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context_factory=_test_picklable_ssl_context_factory,
+            )
+            rt_factory = pickle.loads(pickle.dumps(ds_factory))
+            self.assertIsNotNone(rt_factory._ssl_ctx)
+            self.assertTrue(rt_factory._ssl_ctx.check_hostname)
+        finally:
+            unverified_cli.close()
+
+    def test_f09_shm_strict_precommit_cap_and_bounded_http_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Pre-commit byte cap stops BEFORE crossing cap and rejects oversized first slot without retiring.
+            ring = os.path.join(tmp, "strict_cap.shm")
+            w = _TestShmRingWriter(ring, slot_count=8, slot_stride=2048)
+            for i in range(4):
+                w.push_int64_batch([i] * 16)  # ~320 bytes per TDBDL1 frame
+            w.close_producer()
+
+            # Tiny cap smaller than a single frame must reject without retiring slot 0.
+            with self.assertRaises(ValueError):
+                dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2, max_drain_bytes=64)
+            self.assertEqual(w.read_seq(), 0)
+
+            # Cap allowing only 1 frame drains strictly 1 frame and leaves slots 1..3 unread.
+            grain = dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2, max_drain_bytes=500)
+            self.assertEqual(len(grain), 1)
+            self.assertEqual(w.read_seq(), 1)
+            b0 = grain[0]
+            self.assertEqual(b0.batch_seq, 0)
+            b0.release()
+
+        # 2. Bounded HTTP page reads reject oversized Content-Length and chunked/unbounded responses.
+        big_payload = b"X" * 4096
+
+        class OversizedHttpHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if "chunked" in self.path:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b'{"batches":[' + b"1," * 1024 + b"1]}"
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(big_payload)))
+                self.end_headers()
+                self.wfile.write(big_payload)
+
+        srv, thr, url = _start_server(OversizedHttpHandler)
+        try:
+            ds_cl = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                max_page_bytes=512,
+                max_retries=0,
+            )
+            with self.assertRaisesRegex(ValueError, "exceeds limit|exceeded limit"):
+                list(ds_cl)
+
+            ds_chunked = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/chunked",
+                max_json_page_bytes=512,
+                max_retries=0,
+            )
+            with self.assertRaisesRegex(ValueError, "exceeds limit|exceeded limit"):
+                list(ds_chunked)
+        finally:
+            _stop_server(srv, thr)
+
+    def test_f10_priority_post_no_blind_retry_without_idempotency_contract(self):
+        post_calls = [0]
+        seen_keys: List[Optional[str]] = []
+        mode = ["drop"]
+
+        class PrioPostHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                post_calls[0] += 1
+                seen_keys.append(self.headers.get("Idempotency-Key"))
+                if mode[0] == "drop":
+                    self.close_connection = True
+                    return
+                if mode[0] == "503_retry_after" and post_calls[0] == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.01")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"updated_count":1,"tenant_id":"default"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(PrioPostHandler)
+        try:
+            # Lost reply after commit must NOT retry POST; raises PriorityUpdateOutcomeUncertainError.
+            ds_std = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises(dlp.PriorityUpdateOutcomeUncertainError):
+                ds_std.update_priorities([1], [0.9])
+            self.assertEqual(post_calls[0], 1)
+
+            # Custom priority_endpoint without idempotency key must NOT retry 503.
+            post_calls[0] = 0
+            mode[0] = "503_retry_after"
+            ds_custom = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                priority_endpoint=f"{url}/custom/priorities",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ds_custom.update_priorities([1], [0.9])
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertTrue(getattr(ctx.exception, "outcome_uncertain", False))
+            self.assertEqual(post_calls[0], 1)
+
+            # Explicit idempotency_key allows retrying with that exact stable key.
+            post_calls[0] = 0
+            seen_keys.clear()
+            res = ds_custom.update_priorities([1], [0.9], idempotency_key="stable-prio-key-1")
+            self.assertEqual(res["updated_count"], 1)
+            self.assertEqual(post_calls[0], 2)
+            self.assertEqual(seen_keys, ["stable-prio-key-1", "stable-prio-key-1"])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_f12_ambiguous_write_gated_on_mutations_409_and_flattened_shards(self):
+        step = [0]
+
+        class AmbHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"error":"SQLSTATE 40003 quoted in read","ambiguous":true}'
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                step[0] += 1
+                if self.path == "/api/v1/query" and b"SELECT" in raw:
+                    body = b'{"error":"SQLSTATE 40003 in SELECT"}'
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/v1/spans" and step[0] == 1:
+                    # 409 + Retry-After carrying explicit outcome_unknown flag.
+                    body = b'{"outcome_unknown":true,"error":"in-flight"}'
+                    self.send_response(409)
+                    self.send_header("Retry-After", "0.01")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/v1/spans" and step[0] == 2:
+                    # Second attempt returns a definite-looking 500 -> must STILL raise AmbiguousWriteError.
+                    body = b'{"error":"storage error"}'
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                # Flattened coordinator shard string with embedded JSON ambiguous flag.
+                body = json.dumps(
+                    {"error": 'shard 0 HTTP 500: {"ambiguous":true,"detail":"raft timeout"}'}
+                ).encode()
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(AmbHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            # Reads quoting SQLSTATE 40003 / ambiguous=true must raise TrajectHttpError, NOT AmbiguousWriteError.
+            with self.assertRaises(trajectdb.TrajectHttpError) as r1:
+                cli.health()
+            self.assertNotIsInstance(r1.exception, trajectdb.AmbiguousWriteError)
+
+            with self.assertRaises(trajectdb.TrajectHttpError) as r2:
+                cli.query("SELECT 1")
+            self.assertNotIsInstance(r2.exception, trajectdb.AmbiguousWriteError)
+
+            # Flagged 409 + Retry-After followed by plain 500 preserves AmbiguousWriteError.
+            step[0] = 0
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.ingest_span({"name": "flagged409"})
+
+            # Coordinator-flattened shard error string with "ambiguous":true raises AmbiguousWriteError on mutation.
+            step[0] = 10
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.ingest_span({"name": "flattened"})
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_f13_sanitized_replay_redirect_and_receipt_errors(self):
+        plan = {
+            "remaining_cassettes": [
+                {"tool_name": "secret_tool", "status": "ERROR", "result": "SENSITIVE_RESULT_TOKEN_98765"}
+            ]
+        }
+        player = trajectdb.ReplayCassettePlayer(plan)
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx:
+            player.play_tool("secret_tool")
+        self.assertNotIn("SENSITIVE_RESULT_TOKEN_98765", str(ctx.exception))
+        self.assertNotIn("SENSITIVE_RESULT_TOKEN_98765", repr(ctx.exception))
+        self.assertEqual(ctx.exception.result, "SENSITIVE_RESULT_TOKEN_98765")
+
+        class RedirSecretHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://alice:topsecret@other.test/next?token=secret_tok#frag")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                body = b'{"ambiguous":true,"detail":"err"}'
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(RedirSecretHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=0)
+        try:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx2:
+                cli.health()
+            self.assertIn("https://other.test/next", str(ctx2.exception))
+            self.assertNotIn("topsecret", str(ctx2.exception))
+            self.assertNotIn("secret_tok", str(ctx2.exception))
+
+            full_key = "receipt-secret-abcdef1234567890"
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx3:
+                cli.ingest_span({"name": "x"}, idempotency_key=full_key)
+            self.assertEqual(ctx3.exception.idempotency_key, full_key)
+            self.assertNotIn(full_key, str(ctx3.exception))
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_f15_sql_escape_strings_and_transport_retry(self):
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT E'it\\'s; DROP TABLE spans'"))
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT e'can\\'t; INSERT INTO x VALUES (1)'"))
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT 'it''s; DROP TABLE spans'"))
+        # In E'...', \\\\ is an escaped backslash so the following ' closes the literal -> mutating!
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT E'ends\\\\'; DROP TABLE spans"))
+        # In standard '...', \\ is literal so the following ' closes the literal -> mutating!
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT 'ends\\'; DROP TABLE spans"))
+        # Unterminated escape string is conservative -> mutating.
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT E'unterminated\\'"))
+
+        # Transport retry check on dropped reply for E'...' read query.
+        calls = [0]
+
+        class EscQueryHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                calls[0] += 1
+                if calls[0] == 1:
+                    self.close_connection = True
+                    return
+                body = b'{"columns":["v"],"rows":[["ok"]]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(EscQueryHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01)
+        try:
+            res = cli.query("SELECT E'it\\'s; DROP TABLE spans' AS v")
+            self.assertEqual(res["rows"], [["ok"]])
+            self.assertEqual(calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_sec_c_sibling_spans_with_trace_id_without_counter_increment(self):
+        records: List[Dict[str, Any]] = []
+        cli = trajectdb.TrajectClient("http://127.0.0.1:9", batch_export=False)
+        cli.ingest_span = records.append
+        t_tok = trajectdb._current_trace_id.set("external-trace-id-1234567890123456")
+        s_tok = trajectdb._current_step.set(0)
+        try:
+            with cli.span("sib1"):
+                pass
+            with cli.span("sib2"):
+                pass
+            self.assertEqual([r["step_index"] for r in records], [0, 1])
+        finally:
+            trajectdb._current_step.reset(s_tok)
+            trajectdb._current_trace_id.reset(t_tok)
+            cli.close()
 
 if __name__ == "__main__":
     unittest.main()
