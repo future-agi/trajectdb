@@ -398,6 +398,31 @@ pub(crate) fn authenticate_http_request_with_policy(
     authenticate_http_request_with_policy_oidc_and_audit(db, req, policy, true).map(|(p, _)| p)
 }
 
+/// Only classify a small, uncompressed SQL request on a cache miss. The result
+/// selects the wait budget and never grants access or executes SQL.
+pub(crate) fn is_process_control_request(req: &HttpRequest) -> bool {
+    if req.headers.contains_key("content-encoding") || req.body.len() + req.query.len() > 8192 {
+        return false;
+    }
+    let sql = match (req.method.as_str(), req.path.as_str()) {
+        ("POST" | "GET", "/") => clickhouse_http_handler_sql(req),
+        ("GET", "/api/v1/query") => parse_query_param(&req.query, "query")
+            .or_else(|| parse_query_param(&req.query, "sql")),
+        ("POST", "/api/v1/query") => std::str::from_utf8(&req.body).ok().map(|s| {
+            match json::parse(s) {
+                Ok(v) => v.get("query").or_else(|| v.get("sql"))
+                    .and_then(|x| x.as_str()).unwrap_or("").to_owned(),
+                Err(_) => s.to_owned(),
+            }
+        }),
+        _ => None,
+    };
+    sql.is_some_and(|sql| {
+        crate::query::parser::parse_query(&sql)
+            .is_ok_and(|stmt| crate::query::executor::is_local_process_control(&stmt))
+    })
+}
+
 fn authenticate_http_request_with_policy_oidc_and_audit(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -448,7 +473,23 @@ fn authenticate_http_request_with_policy_oidc_and_audit(
     // exception could admit the request, defer body parsing until after authentication succeeds.
     let needs_read_only_browser_sql_check = match crate::server::http::check_cross_site_request_with_policy(
         req,
-        db.requires_auth(),
+        db.requires_auth_for_http(req)
+            .map_err(|e| {
+                if is_clickhouse_sql {
+                    let qid = resolve_clickhouse_query_id(req);
+                    let fmt = resolve_clickhouse_default_format(req);
+                    clickhouse_http_error(
+                        503,
+                        CH_HTTP_ERR_UNKNOWN_EXCEPTION,
+                        &e.to_string(),
+                        &qid,
+                        canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                    )
+                    .with_header("Retry-After", "1")
+                } else {
+                    HttpResponse::error_json(503, &e.to_string()).with_header("Retry-After", "1")
+                }
+            })?,
         is_health_or_metrics_probe,
         is_public_ui,
         policy,
@@ -471,7 +512,11 @@ fn authenticate_http_request_with_policy_oidc_and_audit(
     };
 
     if is_protected {
-        match db.authenticate_http_bearer_with_oidc_and_audit(supplied_key.as_deref(), record_success_audit) {
+        match db.authenticate_http_bearer_with_oidc_and_audit(
+            supplied_key.as_deref(),
+            record_success_audit,
+            Some(req),
+        ) {
             Ok((p, oidc_values)) => {
                 if needs_read_only_browser_sql_check
                     && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)

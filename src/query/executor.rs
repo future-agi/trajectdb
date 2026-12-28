@@ -5043,6 +5043,58 @@ fn compact_all_custom_tables(
     })
 }
 
+/// Process inspection and cancellation use only the live process registry. Preserve
+/// normal dispatch while replaying a statement from the replicated log.
+pub(crate) fn is_local_process_control(mut stmt: &Statement) -> bool {
+    while let Statement::Explain(inner) | Statement::ExplainAnalyze(inner) = stmt {
+        stmt = inner;
+    }
+    matches!(stmt, Statement::ShowProcesses | Statement::KillQuery { .. })
+        && !crate::cluster::apply_level::is_in_replicated_apply_scope()
+}
+
+fn enforce_process_control_privileges(db: &TrajectDb, active_role: Option<&str>) -> Result<()> {
+    use crate::engine::CachedRoleLookup;
+
+    let Some(name) = active_role else {
+        return Ok(());
+    };
+    // Resolve grants and policies together. An old connection may outlive its role.
+    let (role, policies) = match db.cached_role_and_policies_bounded(
+        name,
+        std::time::Duration::from_millis(200),
+    )? {
+        CachedRoleLookup::Found(role, policies) => (role, policies),
+        CachedRoleLookup::Missing => {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: unknown role '{name}'"
+            )));
+        }
+        CachedRoleLookup::Busy => {
+            return Err(DbError::unavailable(
+                "auth_store_busy",
+                200,
+                false,
+                "authorization store busy, try again",
+            ));
+        }
+    };
+    if role.is_superuser {
+        return Ok(());
+    }
+    if !role.can_admin {
+        return Err(DbError::InvalidArgument(format!(
+            "permission denied: role '{name}' requires admin/superuser privileges for this statement"
+        )));
+    }
+    if !policies.is_empty() {
+        return Err(DbError::PermissionDenied(format!(
+            "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{name}' requires a superuser or an unscoped admin role"
+        )));
+    }
+    Ok(())
+}
+
 /// Enforce statement-level RBAC (`can_admin`/`is_superuser` for DCL/DDL/COPY/admin ops,
 /// target WRITE for DML/table mutations) whenever executing under an explicit RBAC role.
 /// Prevents any tenant/analyst key from self-granting superuser, creating policies, or writing data!
@@ -12509,58 +12561,66 @@ fn execute_statement_inner_body(
         qctx.check()?;
     }
     ensure_sql_writable_if_mutating(db, &stmt, qctx)?;
+    // Control statements need no catalog, transaction state or key ring. The normal
+    // statement arms below still handle EXPLAIN and its executing variant separately.
+    let process_control = is_local_process_control(&stmt);
+    if process_control {
+        enforce_process_control_privileges(db, active_role)?;
+    }
     // Statements on the read-only list (`SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `VERIFY
     // PROOF`, ...) may only use attestation keys that already exist when they run as a read-only
     // request or on a read-only replica; they never generate or persist key material.
     let _ro_key_scope = (db.is_read_only() || qctx.read_only_request)
         .then(crate::engine::ReadOnlyKeyMaterialScope::enter);
-    ensure_stateless_session_no_tx_control(session_id, &stmt)?;
-    ensure_tx_not_read_only_if_mutating(db, session_id, &stmt)?;
-    validate_statement_functions(&stmt)?;
-    enforce_statement_privileges(db, &stmt, active_role)?;
-    if crate::cluster::apply_level::apply_semantics_at_least(
-        crate::cluster::apply_level::LEVEL_DML_SEARCH_PREDICATE_REFUSAL,
-    ) {
-        pre_check_dml_search_predicates(&stmt)?;
-    }
-    ensure_set_role_supported(session_id, qctx, &stmt)?;
     let active_db = qctx.active_database.as_deref().unwrap_or("default");
-    if !matches!(binding, BindMode::Bound)
-        && let Err(err) = super::namespace::bind_statement_in_session(
-            db,
-            &mut stmt,
-            active_db,
-            matches!(binding, BindMode::WireCatalog),
-            session_id,
-        )
-    {
-        if matches!(err, DbError::NotFound(_)) {
-            let no_op = match &stmt {
-                Statement::DropTable { name, if_exists: true, .. } => Some(("DROP TABLE", name)),
-                Statement::TruncateTable { name, if_exists: true, .. } => Some(("TRUNCATE TABLE", name)),
-                Statement::DropExternalTable { name, if_exists: true } => Some(("DROP EXTERNAL TABLE", name)),
-                Statement::DropDictionary { name, if_exists: true } => Some(("DROP DICTIONARY", name)),
-                Statement::DropMaterializedView { name, if_exists: true } => Some(("DROP VIEW", name)),
-                Statement::DropRollupView { name, if_exists: true, .. } => Some(("DROP ROLLUP VIEW", name)),
-                _ => None,
-            };
-            if let Some((operation, name)) = no_op {
-                return Ok(ok_status_res(&format!("{operation} {name}"), 0, start));
-            }
+    if !process_control {
+        ensure_stateless_session_no_tx_control(session_id, &stmt)?;
+        ensure_tx_not_read_only_if_mutating(db, session_id, &stmt)?;
+        validate_statement_functions(&stmt)?;
+        enforce_statement_privileges(db, &stmt, active_role)?;
+        if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DML_SEARCH_PREDICATE_REFUSAL,
+        ) {
+            pre_check_dml_search_predicates(&stmt)?;
         }
-        return Err(err);
-    }
-    ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
-    // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
-    if db.custom_tables().key_ring_clone().is_none()
-        && db.has_key_ring()
-        && let Ok(mut guard) = db.inner.write()
-    {
-        if let Some(kr) = guard.config.key_ring.clone() {
-            db.custom_tables().set_key_ring(Some(kr));
-        } else if let Some(kr) = guard.config.resolved_key_ring() {
-            guard.config.key_ring = Some(kr.clone());
-            db.custom_tables().set_key_ring(Some(kr));
+        ensure_set_role_supported(session_id, qctx, &stmt)?;
+        if !matches!(binding, BindMode::Bound)
+            && let Err(err) = super::namespace::bind_statement_in_session(
+                db,
+                &mut stmt,
+                active_db,
+                matches!(binding, BindMode::WireCatalog),
+                session_id,
+            )
+        {
+            if matches!(err, DbError::NotFound(_)) {
+                let no_op = match &stmt {
+                    Statement::DropTable { name, if_exists: true, .. } => Some(("DROP TABLE", name)),
+                    Statement::TruncateTable { name, if_exists: true, .. } => Some(("TRUNCATE TABLE", name)),
+                    Statement::DropExternalTable { name, if_exists: true } => Some(("DROP EXTERNAL TABLE", name)),
+                    Statement::DropDictionary { name, if_exists: true } => Some(("DROP DICTIONARY", name)),
+                    Statement::DropMaterializedView { name, if_exists: true } => Some(("DROP VIEW", name)),
+                    Statement::DropRollupView { name, if_exists: true, .. } => Some(("DROP ROLLUP VIEW", name)),
+                    _ => None,
+                };
+                if let Some((operation, name)) = no_op {
+                    return Ok(ok_status_res(&format!("{operation} {name}"), 0, start));
+                }
+            }
+            return Err(err);
+        }
+        ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
+        // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
+        if db.custom_tables().key_ring_clone().is_none()
+            && db.has_key_ring()
+            && let Ok(mut guard) = db.inner.write()
+        {
+            if let Some(kr) = guard.config.key_ring.clone() {
+                db.custom_tables().set_key_ring(Some(kr));
+            } else if let Some(kr) = guard.config.resolved_key_ring() {
+                guard.config.key_ring = Some(kr.clone());
+                db.custom_tables().set_key_ring(Some(kr));
+            }
         }
     }
     if let Some((target_table, require_later_statement)) = match &stmt {
@@ -19234,8 +19294,7 @@ fn execute_statement_inner_body(
             Ok(ok_status_res(&format!("USE {name}"), 0, start))
         }
         Statement::ShowProcesses => {
-            let caller = resolve_caller_identity(db, active_role)?;
-            if !caller.is_admin {
+            if !process_control && !resolve_caller_identity(db, active_role)?.is_admin {
                 return Err(DbError::PermissionDenied(
                     "SHOW PROCESSES requires admin privileges".into(),
                 ));
@@ -21048,12 +21107,12 @@ fn execute_statement_inner_body(
         }
         Statement::ExplainAnalyze(inner) => {
             enforce_explain_access(db, &inner, active_role, &HashSet::new())?;
-            let caller = resolve_caller_identity(db, active_role)?;
+            let caller_admin = process_control || resolve_caller_identity(db, active_role)?.is_admin;
             let plan_txt = render_explain_statement(db, &inner, active_role)?;
             let exec_start = Instant::now();
             let executed = execute_statement_inner(db, *inner, active_role, session_id, qctx, BindMode::Bound)?;
             let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
-            let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
+            let sees_scan_counters = caller_admin && !process_control && db.role_sees_scan_counters(active_role);
             let (txt, seg_sc, seg_pr) = if sees_scan_counters {
                 (
                     format!(
@@ -148668,6 +148727,9 @@ fn render_explain_statement(
     inner: &Statement,
     active_role: Option<&str>,
 ) -> Result<String> {
+    if is_local_process_control(inner) {
+        return Ok(format!("DirectEnginePlan({inner:?})"));
+    }
     let caller = resolve_caller_identity(db, active_role)?;
     let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
     if let Statement::Select(sel) = inner
