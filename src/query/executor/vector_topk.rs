@@ -1189,8 +1189,9 @@ impl Snapshot {
                 || (!span_is_lww_deleted(sp)
                     && winners.get(&sp.lww_key()) == Some(&self.rank(pos, sp)))
         };
+        let raw_attr_map_mask = ctx.span_raw_attr_map_mask;
         let row_for = |sp: &Span| {
-            let mut row = span_to_row_with_exts(sp, extensions);
+            let mut row = span_to_row_with_exts_with_raw_maps(sp, extensions, raw_attr_map_mask);
             if let Some(alias) = &stmt.from_alias {
                 let qualified: Vec<_> = row
                     .iter()

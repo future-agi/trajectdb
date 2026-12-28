@@ -922,10 +922,12 @@ pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 /// keeps `v1.13.2` pre-filter evaluation order so rolling upgrades never diverge.
 pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
-/// First level at which `SELECT` filters and segment/plan pushdown hints over `spans` honor
-/// added `spans` columns: non-`NULL`, non-volatile `DEFAULT` values on promoted added `spans`
-/// columns (and `is_deleted`) across vectorized, row-prefilter, join, last-write-wins aggregate,
-/// and `SIMILAR_TO` paths when no active row policy names the column, and plan-hint reduction for
+/// First level at which `SELECT` filters, values, and segment/plan pushdown hints over `spans`
+/// honor added `spans` columns: non-`NULL`, non-volatile `DEFAULT` values on promoted added `spans`
+/// columns (and `is_deleted`), plus added `organization_id` and `parent_id` columns (with or
+/// without a non-volatile `DEFAULT`), across vectorized, light-row, row-prefilter, join,
+/// last-write-wins aggregate, and `SIMILAR_TO` paths when no active row policy names the column,
+/// and plan-hint reduction for
 /// renamed, cleared, and defaulted added columns across standard, join, `EXPLAIN`, hybrid, and
 /// vector top-K planning when no persisted built-in `ALTER TABLE` step already covers the current
 /// log-entry step (inside a replicated log entry, plan hints stay unchanged when the `WHERE`

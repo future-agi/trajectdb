@@ -7018,7 +7018,9 @@ fn is_lossy_native_span_field(name_low: &str) -> bool {
 }
 
 /// `true` when a native-named extension column may be skipped on ingest because the core `Span`
-/// field already round-trips its value (no rename, no clear, not a lossy core mapping).
+/// field already round-trips its value (no rename, no clear, not a lossy core mapping, and not an
+/// added `parent_id` column at `LEVEL_SPAN_SELECT_ADDED_COLUMNS`, which reads from the extension
+/// attribute rather than `parent_span_id`).
 fn skip_native_span_extension(
     ext: &crate::engine::BuiltinColumnExtension,
     name_low: &str,
@@ -7027,6 +7029,10 @@ fn skip_native_span_extension(
         && ext.attr_key.eq_ignore_ascii_case(&ext.name)
         && is_native_span_field_or_alias(name_low)
         && !is_lossy_native_span_field(name_low)
+        && !(name_low == "parent_id"
+            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+            ))
 }
 
 fn apply_span_builtin_extensions(db: &TrajectDb, raw_json: &JsonValue, sp: &mut Span) {
@@ -12772,7 +12778,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             )));
         }
         db.check_span_write_rbac(principal.resolved_role.as_deref())?;
-        let span_exts = db.builtin_table_extensions("spans");
+        let mut span_exts = db.builtin_table_extensions("spans");
+        span_exts.retain(|e| {
+            e.is_cleared()
+                || !e.attr_key.eq_ignore_ascii_case(&e.name)
+                || !e.name.eq_ignore_ascii_case("parent_id")
+        });
         let mut spans = Vec::with_capacity(arr.len());
         for item in arr {
             let norm = normalize_edge_sync_span_json(item);
@@ -12814,7 +12825,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         let body_str = std::str::from_utf8(body_bytes)
             .map_err(|e| DbError::InvalidArgument(format!("invalid utf8 body: {e}")))?;
         let mut val = json::parse(body_str)?;
-        let span_exts = db.builtin_table_extensions("spans");
+        let mut span_exts = db.builtin_table_extensions("spans");
+        span_exts.retain(|e| {
+            e.is_cleared()
+                || !e.attr_key.eq_ignore_ascii_case(&e.name)
+                || !e.name.eq_ignore_ascii_case("parent_id")
+        });
         let mut spans = Vec::new();
         if let JsonValue::Array(ref mut arr) = val {
             spans.reserve(arr.len());
@@ -12883,7 +12899,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
     )
     .map_err(DbError::PermissionDenied)?;
 
-    let span_exts = db.builtin_table_extensions("spans");
+    let mut span_exts = db.builtin_table_extensions("spans");
+    span_exts.retain(|e| {
+        e.is_cleared()
+            || !e.attr_key.eq_ignore_ascii_case(&e.name)
+            || !e.name.eq_ignore_ascii_case("parent_id")
+    });
     let mut spans = Vec::new();
     match parsed_insert.format {
         ClickHouseHttpInsertFormat::Native => {
@@ -40687,6 +40708,321 @@ mod route_fence_http_tests {
         assert!(
             body_admin.contains("read-only"),
             "expected read-only error for admin, got {body_admin}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_native_span_extension_parent_id_apply_level_and_two_store_parity() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::ids::{SpanId, TraceId};
+
+        let open_store = |label: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_skip_parent_id_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+                .unwrap();
+            (dir, db)
+        };
+
+        let (dir_a, db_a) = open_store("a");
+        let (dir_b, db_b) = open_store("b");
+
+        // Direct unit check on `skip_native_span_extension` across apply levels.
+        let ext = db_a
+            .builtin_table_extensions("spans")
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case("parent_id"))
+            .expect("parent_id extension");
+        assert!(
+            !skip_native_span_extension(&ext, "parent_id"),
+            "direct write outside apply scope must store parent_id attribute"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 401, || {
+            let _lvl = ApplyLevelScope::enter(2);
+            assert!(
+                skip_native_span_extension(&ext, "parent_id"),
+                "level 2 must skip parent_id attribute to match v1.13.2"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 402, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+            assert!(
+                !skip_native_span_extension(&ext, "parent_id"),
+                "level 3 must store parent_id attribute"
+            );
+        });
+
+        let trace_hex = TraceId([0x61; 16]).to_hex();
+        let parent_hex = "0000000000000001";
+        let post_json = |db: &TrajectDb, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            let resp = handle_request(
+                db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    headers,
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert!(
+                resp.status == 200 || resp.status == 201,
+                "POST /api/v1/spans failed: {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        };
+        let post_json_each_row = |db: &TrajectDb, line: &str| {
+            let body = format!("INSERT INTO spans FORMAT JSONEachRow\n{line}\n");
+            let resp = handle_request(
+                db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.into_bytes(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "JSONEachRow failed: {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        };
+
+        let root_json = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"{parent_hex}","name":"root","start_ns":1700000000000000000}}]"#
+        );
+        let l2_json_span = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"0000000000000002","parent_id":"{parent_hex}","name":"l2_json","start_ns":1700000001000000000}}]"#
+        );
+        let l2_jer_span = format!(
+            r#"{{"trace_id":"{trace_hex}","span_id":"0000000000000003","parent_id":"{parent_hex}","name":"l2_jer","start_ns":1700000002000000000}}"#
+        );
+        let l3_json_span = format!(
+            r#"[{{"trace_id":"{trace_hex}","span_id":"0000000000000004","parent_id":"{parent_hex}","name":"l3_json","start_ns":1700000003000000000}}]"#
+        );
+        let l3_jer_span = format!(
+            r#"{{"trace_id":"{trace_hex}","span_id":"0000000000000005","parent_id":"{parent_hex}","name":"l3_jer","start_ns":1700000004000000000}}"#
+        );
+
+        for db in [&db_a, &db_b] {
+            post_json(db, &root_json);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 410, || {
+                let _lvl = ApplyLevelScope::enter(2);
+                post_json(db, &l2_json_span);
+                post_json_each_row(db, &l2_jer_span);
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 411, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                post_json(db, &l3_json_span);
+                post_json_each_row(db, &l3_jer_span);
+            });
+        }
+
+        // Verify stored span attributes directly on both stores, before and after flush.
+        for flushed in [false, true] {
+            if flushed {
+                db_a.flush().unwrap();
+                db_b.flush().unwrap();
+            }
+            for (store_name, db) in [("store_a", &db_a), ("store_b", &db_b)] {
+                let spans = db.get_trace_spans(&TraceId([0x61; 16])).unwrap();
+                let by_id = |hex: &str| {
+                    let sid = SpanId::from_hex(hex).unwrap();
+                    spans
+                        .iter()
+                        .find(|s| s.span_id == sid)
+                        .unwrap_or_else(|| panic!("{store_name} flushed={flushed}: missing {hex}"))
+                };
+                for hex in ["0000000000000002", "0000000000000003"] {
+                    let sp = by_id(hex);
+                    assert_eq!(
+                        sp.parent_span_id,
+                        Some(SpanId::from_hex(parent_hex).unwrap()),
+                        "{store_name} flushed={flushed} {hex}: parent_span_id must stay populated at level 2"
+                    );
+                    assert!(
+                        !sp.attributes.contains_key("parent_id"),
+                        "{store_name} flushed={flushed} {hex}: level-2 apply must not store parent_id attribute, got {:?}",
+                        sp.attributes
+                    );
+                }
+                for hex in ["0000000000000004", "0000000000000005"] {
+                    let sp = by_id(hex);
+                    assert_eq!(
+                        sp.parent_span_id,
+                        Some(SpanId::from_hex(parent_hex).unwrap()),
+                        "{store_name} flushed={flushed} {hex}: parent_span_id must stay populated at level 3"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("parent_id"),
+                        Some(&JsonValue::String(parent_hex.into())),
+                        "{store_name} flushed={flushed} {hex}: level-3 apply must store parent_id attribute"
+                    );
+                }
+            }
+            let rows_a = db_a
+                .query("SELECT span_id, parent_id, parent_span_id FROM spans ORDER BY start_time ASC")
+                .unwrap()
+                .rows;
+            let rows_b = db_b
+                .query("SELECT span_id, parent_id, parent_span_id FROM spans ORDER BY start_time ASC")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows_a, rows_b,
+                "two stores must match identically flushed={flushed}"
+            );
+            let join_a = db_a
+                .query("SELECT count() FROM spans c JOIN spans p ON c.parent_id = p.span_id")
+                .unwrap()
+                .rows;
+            let join_b = db_b
+                .query("SELECT count() FROM spans c JOIN spans p ON c.parent_id = p.span_id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                join_a,
+                vec![vec![JsonValue::Int(2)]],
+                "only the two level-3 spans must join on added parent_id flushed={flushed}"
+            );
+            assert_eq!(
+                join_a, join_b,
+                "join count must match across two stores flushed={flushed}"
+            );
+        }
+
+        drop(db_a);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn extract_http_lww_omits_plain_added_parent_id_for_level1_gate() {
+        use crate::model::ids::{SpanId, TraceId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_extract_lww_parent_id_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+            .unwrap();
+
+        let trace_hex = TraceId([0x62; 16]).to_hex();
+        let parent_hex = "0000000000000001";
+        let child_hex = "0000000000000002";
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+
+        let reqs = [
+            (
+                "rest_batch",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/spans/batch".into(),
+                    query: "dedup_span_id=1".into(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"[{{"trace_id":"{trace_hex}","span_id":"{child_hex}","parent_id":"{parent_hex}","name":"c","_version":7,"start_ns":1700000000000000000}}]"#
+                    )
+                    .into_bytes(),
+                },
+            ),
+            (
+                "json_each_row",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        "INSERT INTO spans FORMAT JSONEachRow\n{{\"trace_id\":\"{trace_hex}\",\"span_id\":\"{child_hex}\",\"parent_id\":\"{parent_hex}\",\"name\":\"c\",\"_version\":7,\"start_ns\":1700000000000000000}}\n"
+                    )
+                    .into_bytes(),
+                },
+            ),
+            (
+                "edge_sync_push",
+                HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/edge/sync".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_hex}","span_id":"{child_hex}","parent_id":"{parent_hex}","name":"c","_version":7,"start_ns":1700000000000000000}}]}}"#
+                    )
+                    .into_bytes(),
+                },
+            ),
+        ];
+
+        for (label, req) in &reqs {
+            let extracted = extract_http_lww_spans_for_raft_propose(&db, req, &principal)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected extracted spans"));
+            assert_eq!(extracted.spans.len(), 1, "{label}: expected 1 span");
+            let sp = &extracted.spans[0];
+            assert_eq!(
+                sp.parent_span_id,
+                Some(SpanId::from_hex(parent_hex).unwrap()),
+                "{label}: parent_span_id must still be populated"
+            );
+            assert!(
+                !sp.attributes.contains_key("parent_id"),
+                "{label}: level-1 propose extraction must not attach plain parent_id attribute, got {:?}",
+                sp.attributes
+            );
+        }
+
+        // Clearing `parent_id` means `skip_native_span_extension` never skipped it at level 1, so
+        // extraction must still retain it.
+        db.query("ALTER TABLE spans CLEAR COLUMN parent_id").unwrap();
+        let extracted_cleared =
+            extract_http_lww_spans_for_raft_propose(&db, &reqs[0].1, &principal)
+                .unwrap()
+                .expect("cleared parent_id extraction");
+        assert_eq!(
+            extracted_cleared.spans[0].attributes.get("parent_id"),
+            Some(&JsonValue::String(parent_hex.into())),
+            "cleared parent_id extension must still be populated in propose extraction"
         );
 
         drop(db);

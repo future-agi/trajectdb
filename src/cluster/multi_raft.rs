@@ -172723,4 +172723,117 @@ mod shared_refusal_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn extract_http_lww_level1_parent_id_duplicate_version_accepted() -> Result<()> {
+        let dir = temp_dir("l1_parent_id_dup_ver");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mgr = MultiRaftManager::new(1, dir.join("raft"), "127.0.0.1:0");
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft").join("shard_0"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = true;
+        let group = mgr.open_and_add_shard(cfg)?;
+        let _ = group.trigger_election()?;
+        group.apply_committed()?;
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        );
+
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")?;
+
+        let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        let tid = TraceId::new_random();
+        let parent_hex = "0000000000000001";
+
+        // 1. REST ?dedup_span_id=1 JSON
+        let rest_sid = SpanId::new_random();
+        let rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","parent_id":"{}","name":"rest_p","_version":7,"start_ns":1700000000000000000}}]"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+            parent_hex,
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial REST parent_id write commits at level 1");
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("duplicate REST parent_id write with same _version must be accepted at level 1");
+
+        // 2. ClickHouse HTTP JSONEachRow
+        let jer_sid = SpanId::new_random();
+        let jer_body = format!(
+            "INSERT INTO spans FORMAT JSONEachRow\n{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"parent_id\":\"{}\",\"name\":\"jer_p\",\"_version\":7,\"start_ns\":1700000001000000000}}\n",
+            tid.to_hex(),
+            jer_sid.to_hex(),
+            parent_hex,
+        );
+        group
+            .propose_cmd_local(http_cmd("/", "", jer_body.as_bytes()), None)?
+            .expect("initial JSONEachRow parent_id write commits at level 1");
+        group
+            .propose_cmd_local(http_cmd("/", "", jer_body.as_bytes()), None)?
+            .expect("duplicate JSONEachRow parent_id write with same _version must be accepted at level 1");
+
+        // 3. Edge sync push
+        let es_sid = SpanId::new_random();
+        let es_body = format!(
+            r#"{{"mode":"push","spans":[{{"trace_id":"{}","span_id":"{}","parent_id":"{}","name":"es_p","_version":7,"start_ns":1700000002000000000,"is_deleted":0}}]}}"#,
+            tid.to_hex(),
+            es_sid.to_hex(),
+            parent_hex,
+        );
+        group
+            .propose_cmd_local(http_cmd("/api/v1/edge/sync", "", es_body.as_bytes()), None)?
+            .expect("initial edge/sync parent_id write commits at level 1");
+        group
+            .propose_cmd_local(http_cmd("/api/v1/edge/sync", "", es_body.as_bytes()), None)?
+            .expect("duplicate edge/sync parent_id write with same _version must be accepted at level 1");
+
+        // Confirm a genuinely changed payload at the same _version is still refused at level 1.
+        let rest_changed = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","parent_id":"{}","name":"rest_p_changed","_version":7,"start_ns":1700000000000000000}}]"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+            parent_hex,
+        );
+        let err = group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", rest_changed.as_bytes()),
+                None,
+            )
+            .expect_err("changed payload with same _version must still be refused at level 1");
+        assert!(
+            matches!(err, DbError::Unavailable { reason, .. } if reason == "mixed_version_gate"),
+            "expected mixed_version_gate refusal, got {err:?}"
+        );
+
+        drop(group);
+        drop(mgr);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
