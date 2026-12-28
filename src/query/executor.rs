@@ -60869,6 +60869,227 @@ fn execute_select_leaf_inner(
                             rows.push(row);
                         }
                     } else {
+                        // Direct narrow projection path for simple `SELECT <cols> FROM scores`
+                        // without RLS, joins, grouping, or arbitrary ordering: streams straight
+                        // into projected `Vec<JsonValue>` rows (zero 22-entry `RowMap` retention)
+                        // and charges only actual retained output cell bytes.
+                        let can_direct_proj = score_extensions.is_empty()
+                            && stmt.joins.is_empty()
+                            && stmt.array_joins.is_empty()
+                            && stmt.from_alias.is_none()
+                            && stmt.from_column_aliases.is_empty()
+                            && !select_has_row_multiplying_func(&stmt)
+                            && !has_agg_proj
+                            && !stmt.distinct
+                            && stmt.having.is_none()
+                            && stmt.sample.is_none()
+                            && stmt.limit_by.is_none()
+                            && !stmt_has_window(&stmt)
+                            && !ctx.has_correlated_subqueries
+                            && rls_policies.is_empty()
+                            && span_rls_policies.is_empty()
+                            && (stmt.order_by.is_empty()
+                                || (eff_filter.desc_created_at
+                                    && stmt.order_by.len() == 1
+                                    && all_where_pushed))
+                            && !stmt.projections.is_empty();
+                        let direct_proj_cols: Option<Vec<(String, String)>> = if can_direct_proj {
+                            let mut parsed = Vec::with_capacity(stmt.projections.len());
+                            let mut all_ok = true;
+                            for item in &stmt.projections {
+                                let SelectItem::Expr {
+                                    expr: Expr::Column(col_raw),
+                                    alias,
+                                } = item
+                                else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                let lower_full = col_raw.to_ascii_lowercase();
+                                let bare = lower_full
+                                    .strip_prefix("scores.")
+                                    .unwrap_or(lower_full.as_str());
+                                let supported = matches!(
+                                    bare,
+                                    "score_id"
+                                        | "trace_id"
+                                        | "span_id"
+                                        | "name"
+                                        | "score_name"
+                                        | "value_num"
+                                        | "score"
+                                        | "value_bool"
+                                        | "value_cat"
+                                        | "label"
+                                        | "pass"
+                                        | "source"
+                                        | "evaluator_version"
+                                        | "annotator"
+                                        | "experiment_id"
+                                        | "dataset_item_id"
+                                        | "rationale"
+                                        | "comment"
+                                        | "created_ns"
+                                        | "created_at"
+                                        | "version_ns"
+                                );
+                                if !supported {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let out_name = alias
+                                    .clone()
+                                    .unwrap_or_else(|| col_raw.clone());
+                                parsed.push((bare.to_string(), out_name));
+                            }
+                            all_ok.then_some(parsed)
+                        } else {
+                            None
+                        };
+
+                        if let Some(proj_cols) = direct_proj_cols {
+                            let out_names: Vec<String> =
+                                proj_cols.iter().map(|(_, n)| n.clone()).collect();
+                            if stmt.limit == Some(0) {
+                                return Ok(QueryResult {
+                                    columns: out_names,
+                                    rows: Vec::new(),
+                                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                    segments_scanned: plan.segments_scanned,
+                                    segments_pruned: plan.segments_pruned,
+                                    text_output: None,
+                                    extra_json: None,
+                                });
+                            }
+                            let residual_where: Option<Expr> = if !all_where_pushed
+                                && let Some(ref w) = stmt.where_clause
+                            {
+                                let (aliases, src_cols) =
+                                    build_where_alias_map(&stmt, &cols, None, false, &[], &[]);
+                                Some(substitute_select_aliases_bounded_default(
+                                    w,
+                                    &aliases,
+                                    &src_cols,
+                                    Some(qctx),
+                                )?)
+                            } else {
+                                None
+                            };
+                            let stop_limit = stmt
+                                .limit
+                                .map(|lim| stmt.offset.saturating_add(lim));
+                            let mut out_rows: Vec<Vec<JsonValue>> = Vec::new();
+                            let mut out_scratch = QueryScratch::new_scan(qctx);
+                            let mut matched_seen = 0usize;
+                            snap.visit_scores_filtered(
+                                &eff_filter,
+                                || qctx.check(),
+                                |s| {
+                                    qctx.check()?;
+                                    if qctx
+                                        .exclude_migrated_ring
+                                        .as_ref()
+                                        .is_some_and(|ex| ex.should_exclude_trace_id(&s.trace_id))
+                                    {
+                                        return Ok(true);
+                                    }
+                                    if let Some(ref rw) = residual_where {
+                                        let tmp_bytes =
+                                            crate::storage::eval_lsm::eval_score_mem_bytes(&s);
+                                        let mut tmp = QueryScratch::new_scan(qctx);
+                                        tmp.reserve(tmp_bytes)?;
+                                        let tmp_row = convert_score_to_row(s.clone());
+                                        let matched = eval_bool(rw, &tmp_row, &ctx);
+                                        drop(tmp_row);
+                                        drop(tmp);
+                                        if let Some(err) = ctx.take_eval_error() {
+                                            return Err(err);
+                                        }
+                                        if !matched {
+                                            return Ok(true);
+                                        }
+                                    }
+                                    matched_seen += 1;
+                                    if matched_seen <= stmt.offset {
+                                        return Ok(true);
+                                    }
+                                    let mut out_row = Vec::with_capacity(proj_cols.len());
+                                    for (field, _) in &proj_cols {
+                                        let v = match field.as_str() {
+                                            "score_id" => JsonValue::String(s.score_id.clone()),
+                                            "trace_id" => JsonValue::String(s.display_trace_id()),
+                                            "span_id" => s
+                                                .display_span_id()
+                                                .map(JsonValue::String)
+                                                .unwrap_or(JsonValue::Null),
+                                            "name" | "score_name" => {
+                                                JsonValue::String(s.name.clone())
+                                            }
+                                            "value_num" | "score" => s
+                                                .value_num
+                                                .map(JsonValue::Float)
+                                                .unwrap_or(JsonValue::Null),
+                                            "value_bool" => s
+                                                .value_bool
+                                                .map(JsonValue::Bool)
+                                                .unwrap_or(JsonValue::Null),
+                                            "value_cat" | "label" => s
+                                                .value_cat
+                                                .clone()
+                                                .map(JsonValue::String)
+                                                .unwrap_or(JsonValue::Null),
+                                            "pass" => s
+                                                .effective_pass()
+                                                .map(JsonValue::Bool)
+                                                .unwrap_or(JsonValue::Null),
+                                            "source" => {
+                                                JsonValue::String(s.source.as_str().into())
+                                            }
+                                            "evaluator_version" | "annotator" => {
+                                                JsonValue::String(s.evaluator_version.clone())
+                                            }
+                                            "experiment_id" => {
+                                                JsonValue::String(s.experiment_id.clone())
+                                            }
+                                            "dataset_item_id" => {
+                                                JsonValue::String(s.dataset_item_id.clone())
+                                            }
+                                            "rationale" | "comment" => {
+                                                JsonValue::String(s.display_rationale())
+                                            }
+                                            "created_ns" | "created_at" => {
+                                                JsonValue::Int(s.created_ns as i64)
+                                            }
+                                            "version_ns" => JsonValue::Int(s.version_ns as i64),
+                                            _ => JsonValue::Null,
+                                        };
+                                        out_row.push(v);
+                                    }
+                                    let row_bytes: usize = out_row
+                                        .iter()
+                                        .map(json_value_mem_bytes)
+                                        .fold(0usize, usize::saturating_add);
+                                    out_scratch.reserve(row_bytes)?;
+                                    out_rows.push(out_row);
+                                    if let Some(lim) = stop_limit
+                                        && matched_seen >= lim
+                                    {
+                                        return Ok(false);
+                                    }
+                                    Ok(true)
+                                },
+                            )?;
+                            return Ok(QueryResult {
+                                columns: out_names,
+                                rows: out_rows,
+                                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                segments_scanned: plan.segments_scanned,
+                                segments_pruned: plan.segments_pruned,
+                                text_output: None,
+                                extra_json: None,
+                            });
+                        }
+
                         // When a residual non-pushable predicate is present without ordering,
                         // joins, or aggregation, evaluate it during streaming conversion so
                         // non-matching rows are not retained and `LIMIT` can stop early.
@@ -69721,8 +69942,10 @@ fn eval_expr_with_temporal_meta<'a>(
                         if ctx.has_eval_error() {
                             return (JsonValue::Null, EffectiveTemporalMeta::None);
                         }
-                        if !matches!(w_val, JsonValue::Null)
-                            && matches!(
+                        let case_eq = if ctx.is_legacy_temporal_eval() {
+                            val_eq_sql(&op_val, &w_val, op_expr, when_expr, ctx)
+                        } else {
+                            matches!(
                                 compare_sql_pred_exprs_in_row_with_meta(
                                     &op_val,
                                     &w_val,
@@ -69737,7 +69960,8 @@ fn eval_expr_with_temporal_meta<'a>(
                                 ),
                                 Some(SqlPredCmp::Ordered(Ordering::Equal))
                             )
-                        {
+                        };
+                        if !matches!(w_val, JsonValue::Null) && case_eq {
                             let (tv, tmeta) = eval_expr_with_temporal_meta(then_expr, row, ctx);
                             chosen = Some((then_expr, tv, tmeta));
                             break;

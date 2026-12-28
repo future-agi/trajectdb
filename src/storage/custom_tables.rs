@@ -126185,14 +126185,34 @@ fn temporal_order_proven_i64_ns(
     if !tkind.can_exceed_i64_ns() {
         return true;
     }
-    if !state.memtable.is_empty() {
+    let col_name = state.schema.columns[col_idx].name.as_str();
+    let mem_fits_i64 = state.memtable.iter().all(|row| match row.data.get(col_name) {
+        None | Some(JsonValue::Null) => true,
+        Some(v) => tkind
+            .json_to_ns_i128(v)
+            .is_some_and(|ns| i64::try_from(ns).is_ok()),
+    });
+    if !mem_fits_i64 {
         return false;
     }
     let col_id = state.schema.columns[col_idx].col_id;
     state.segments.iter().all(|seg| {
-        seg.cols_by_id
-            .get(&col_id)
-            .is_none_or(|e| e.non_null_count == 0 || e.temporal_zm_mode == TemporalZmMode::CanonicalNs)
+        seg.cols_by_id.get(&col_id).is_none_or(|e| {
+            if e.non_null_count == 0 || e.temporal_zm_mode == TemporalZmMode::CanonicalNs {
+                return true;
+            }
+            if e.temporal_zm_mode == TemporalZmMode::RawTicks
+                && let Some(ZoneMapRange::Int { min, max }) = &e.zone_map
+            {
+                return tkind
+                    .i64_to_ns_i128(*min)
+                    .is_some_and(|ns| i64::try_from(ns).is_ok())
+                    && tkind
+                        .i64_to_ns_i128(*max)
+                        .is_some_and(|ns| i64::try_from(ns).is_ok());
+            }
+            false
+        })
     })
 }
 
