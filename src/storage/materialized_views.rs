@@ -3964,7 +3964,7 @@ pub(crate) fn emit_json_array_parts<F>(
     owner_key: &str,
     owner: &str,
     field: &str,
-    items: Vec<JsonValue>,
+    items: impl IntoIterator<Item = JsonValue>,
     target_bytes: usize,
     sink: F,
 ) -> Result<()>
@@ -3988,7 +3988,7 @@ pub(crate) fn emit_json_array_parts_with_internal_floats<F>(
     owner_key: &str,
     owner: &str,
     field: &str,
-    items: Vec<JsonValue>,
+    items: impl IntoIterator<Item = JsonValue>,
     target_bytes: usize,
     internal_floats: bool,
     mut sink: F,
