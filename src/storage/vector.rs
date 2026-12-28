@@ -21,6 +21,20 @@ use crate::storage::fulltext::for_each_token;
 const THNSW_MAGIC: &[u8; 4] = b"THNS";
 const THNSW_V3_MAGIC: &[u8; 4] = b"THN3";
 const THNSW_V3_FLAG_EXACT_VECTORS: u8 = 0x01;
+/// Chunked graph file for graphs above the single-block limit of `THN3`. This release reads it
+/// and does not write it.
+///
+/// After the magic: the graph header as in `THN3`, the graph chunk count (`u32`), then per chunk
+/// its node count (`u32`), its length (`u32`) and an LZ4 frame of whole nodes. Then one flag byte
+/// and, with [`THNSW_V4_FLAG_EXACT_VECTORS`], the first node with an exact vector (`u64`), the
+/// exact chunk count (`u32`) and per chunk its length (`u32`) and a `TV01` tensor of whole
+/// vectors. A CRC32C of all of it ends the file. Deleted nodes are never in it.
+const THNSW_V4_MAGIC: &[u8; 4] = b"THN4";
+const THNSW_V4_FLAG_EXACT_VECTORS: u8 = 0x01;
+/// The most bytes one graph chunk of a `THN4` file unpacks to.
+const THNSW_V4_GRAPH_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// The most values one exact-vector chunk of a `THN4` file unpacks to.
+const THNSW_V4_EXACT_CHUNK_ELEMS: usize = 16 * 1024 * 1024;
 /// Maximum live vectors persisted in a single `.thnsw` file (matches the reader's cap).
 pub(crate) const MAX_HNSW_NODES: usize = 10_000_000;
 /// Compact `THN3` graph payload marking an index that exceeds the single-file persistence limit.
@@ -1128,7 +1142,8 @@ impl HnswIndex {
         declared_len > GRAPH_LOAD_LIMIT_BYTES || comp.len() > GRAPH_LOAD_LIMIT_BYTES
     }
 
-    /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
+    /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3`, chunked `THN4` and
+    /// legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::from_bytes_inner(bytes, false)
     }
@@ -1144,19 +1159,24 @@ impl HnswIndex {
             return Err(DbError::Corruption("truncated .thnsw file".into()));
         }
         let magic = &bytes[0..4];
-        let is_v3 = if magic == THNSW_V3_MAGIC {
-            true
-        } else if magic == THNSW_MAGIC {
-            false
-        } else {
+        let is_v4 = magic == THNSW_V4_MAGIC;
+        let is_v3 = magic == THNSW_V3_MAGIC;
+        if !is_v4 && !is_v3 && magic != THNSW_MAGIC {
             return Err(DbError::Corruption("invalid .thnsw magic".into()));
-        };
+        }
         let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
         if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
             return Err(DbError::Corruption("CRC32C mismatch in .thnsw".into()));
         }
 
         let body = &bytes[4..bytes.len() - 4];
+        if is_v4 {
+            return Self::from_chunked_body(
+                body,
+                THNSW_V4_GRAPH_CHUNK_BYTES,
+                THNSW_V4_EXACT_CHUNK_ELEMS,
+            );
+        }
         let (mut raw, trailer) = if is_v3 {
             if body.len() < 5 {
                 return Err(DbError::Corruption("truncated THN3 header".into()));
@@ -1371,6 +1391,214 @@ impl HnswIndex {
         res
     }
 
+    /// Read the part of a `THN4` file between the magic and the CRC. A chunk that declares more
+    /// than `graph_chunk_bytes` or `exact_chunk_elems` is refused before it is unpacked.
+    fn from_chunked_body(
+        body: &[u8],
+        graph_chunk_bytes: usize,
+        exact_chunk_elems: usize,
+    ) -> Result<Self> {
+        fn take<'a>(body: &'a [u8], pos: &mut usize, len: usize, what: &str) -> Result<&'a [u8]> {
+            let part = pos
+                .checked_add(len)
+                .and_then(|end| body.get(*pos..end))
+                .ok_or_else(|| DbError::Corruption(format!("truncated THN4 {what}")))?;
+            *pos += len;
+            Ok(part)
+        }
+        fn take_u32(body: &[u8], pos: &mut usize, what: &str) -> Result<usize> {
+            let part = take(body, pos, 4, what)?;
+            Ok(u32::from_le_bytes(part.try_into().unwrap()) as usize)
+        }
+
+        let mut pos = 0usize;
+        let dim = varint::decode_u64(body, &mut pos)?;
+        if dim == 0 || dim > 65_536 {
+            return Err(DbError::Corruption(format!("invalid HNSW dim {dim}")));
+        }
+        let dim = dim as usize;
+        let metric = match take(body, &mut pos, 1, "metric")?[0] {
+            0 => DistanceMetric::Cosine,
+            1 => DistanceMetric::L2,
+            2 => DistanceMetric::Dot,
+            other => return Err(DbError::Corruption(format!("unknown THN4 metric {other}"))),
+        };
+        let max_level = varint::decode_u64(body, &mut pos)?;
+        if max_level > 64 {
+            return Err(DbError::Corruption(format!("invalid HNSW max_level {max_level}")));
+        }
+        let entry_point = match take(body, &mut pos, 1, "entry point flag")?[0] {
+            0 => None,
+            _ => Some(varint::decode_u64(body, &mut pos)?),
+        };
+        let n = varint::decode_u64(body, &mut pos)?;
+        if n > MAX_HNSW_NODES as u64 {
+            return Err(DbError::Corruption(format!("excessive HNSW node count {n}")));
+        }
+        if entry_point.is_none() != (n == 0) || entry_point.is_some_and(|ep| ep >= n) {
+            return Err(DbError::Corruption(format!(
+                "HNSW entry point {entry_point:?} does not fit {n} nodes"
+            )));
+        }
+        let n = n as usize;
+
+        let mut nodes: Vec<HnswNode> = Vec::with_capacity(n.min(4096));
+        let mut lookup = HashMap::with_capacity(n.min(4096));
+        for _ in 0..take_u32(body, &mut pos, "graph chunk count")? {
+            let chunk_nodes = take_u32(body, &mut pos, "graph chunk header")?;
+            let chunk_len = take_u32(body, &mut pos, "graph chunk header")?;
+            if chunk_nodes == 0 || chunk_nodes > n - nodes.len() {
+                return Err(DbError::Corruption(format!(
+                    "THN4 graph chunk of {chunk_nodes} nodes after {} of {n}",
+                    nodes.len()
+                )));
+            }
+            let chunk = take(body, &mut pos, chunk_len, "graph chunk")?;
+            let mut raw = lz4::decompress_bounded(chunk, graph_chunk_bytes)?;
+            let mut raw_pos = 0usize;
+            let decoded: Result<()> = (0..chunk_nodes).try_for_each(|_| {
+                let node = Self::decode_chunked_node(&raw, &mut raw_pos, dim, n)?;
+                lookup.insert((node.trace_id, node.span_id), nodes.len() as u32);
+                nodes.push(node);
+                Ok(())
+            });
+            let left = raw.len() - raw_pos.min(raw.len());
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            decoded?;
+            if left != 0 {
+                return Err(DbError::Corruption(format!(
+                    "THN4 graph chunk has {left} trailing bytes"
+                )));
+            }
+        }
+        if nodes.len() != n || lookup.len() != n {
+            return Err(DbError::Corruption(format!(
+                "THN4 holds {} nodes of {} spans, not {n}",
+                nodes.len(),
+                lookup.len()
+            )));
+        }
+
+        // A search follows the links of a layer without looking whether the other node has it.
+        let has_layer = |id: u32, layer: usize| nodes[id as usize].neighbors.len() > layer;
+        let linked = nodes.iter().all(|node| {
+            let mut upper = node.neighbors.iter().enumerate().skip(1);
+            upper.all(|(layer, ids)| ids.iter().all(|&id| has_layer(id, layer)))
+        });
+        if !linked || entry_point.is_some_and(|ep| !has_layer(ep as u32, max_level as usize)) {
+            return Err(DbError::Corruption("THN4 graph links a node to a layer it lacks".into()));
+        }
+
+        // The nodes in front of `exact_start_node` have only rounded values. They are never
+        // passed off as exact ones.
+        let mut exact_start_node = n;
+        let mut exact_vectors = Vec::new();
+        let mut exact_comp_bytes = 0u64;
+        match take(body, &mut pos, 1, "flags")?[0] {
+            0 => {}
+            THNSW_V4_FLAG_EXACT_VECTORS => {
+                let start = take(body, &mut pos, 8, "exact-vector header")?;
+                let start = u64::from_le_bytes(start.try_into().unwrap());
+                if start >= n as u64 {
+                    return Err(DbError::Corruption(format!(
+                        "THN4 exact vectors start at node {start} of {n}"
+                    )));
+                }
+                exact_start_node = start as usize;
+                let expected = (n - exact_start_node)
+                    .checked_mul(dim)
+                    .ok_or_else(|| DbError::Corruption("THN4 exact vector overflow".into()))?;
+                for _ in 0..take_u32(body, &mut pos, "exact chunk count")? {
+                    let chunk_len = take_u32(body, &mut pos, "exact chunk header")?;
+                    let chunk = take(body, &mut pos, chunk_len, "exact chunk")?;
+                    let vals = decode_f32_tensor_lossless(chunk, exact_chunk_elems)?;
+                    if vals.is_empty()
+                        || !vals.len().is_multiple_of(dim)
+                        || vals.len() > expected - exact_vectors.len()
+                    {
+                        return Err(DbError::Corruption(format!(
+                            "THN4 exact chunk of {} values after {} of {expected}",
+                            vals.len(),
+                            exact_vectors.len()
+                        )));
+                    }
+                    exact_vectors.extend_from_slice(&vals);
+                    exact_comp_bytes = exact_comp_bytes.saturating_add(chunk.len() as u64);
+                }
+                if exact_vectors.len() != expected {
+                    return Err(DbError::Corruption(format!(
+                        "THN4 holds {} exact values, not {expected}",
+                        exact_vectors.len()
+                    )));
+                }
+            }
+            other => {
+                return Err(DbError::Corruption(format!("unknown THN4 flags {other:#04x}")));
+            }
+        }
+        if pos != body.len() {
+            return Err(DbError::Corruption(format!(
+                "THN4 file has {} trailing bytes",
+                body.len() - pos
+            )));
+        }
+
+        let mut idx = HnswIndex::new(dim, metric);
+        idx.max_level = max_level as usize;
+        idx.entry_point = entry_point.map(|ep| ep as u32);
+        idx.nodes = nodes;
+        idx.lookup = lookup;
+        idx.exact_start_node = exact_start_node;
+        idx.exact_vectors = exact_vectors;
+        idx.exact_stats_cache = ExactStatsCache::new(idx.exact_vectors.len(), exact_comp_bytes);
+        Ok(idx)
+    }
+
+    /// One node of a `THN4` graph chunk, in the layout [`Self::encode_graph_raw`] writes.
+    fn decode_chunked_node(raw: &[u8], pos: &mut usize, dim: usize, n: usize) -> Result<HnswNode> {
+        let fixed = pos
+            .checked_add(32 + dim)
+            .and_then(|end| raw.get(*pos..end))
+            .ok_or_else(|| DbError::Corruption("truncated HNSW node".into()))?;
+        *pos += fixed.len();
+        let layers = varint::decode_u64(raw, pos)?;
+        if layers == 0 || layers > 65 {
+            return Err(DbError::Corruption(format!("invalid HNSW layers_len {layers}")));
+        }
+        let mut neighbors = Vec::with_capacity(layers as usize);
+        for _ in 0..layers {
+            let len = varint::decode_u64(raw, pos)?;
+            if len > 4096 {
+                return Err(DbError::Corruption(format!("excessive HNSW neighbor list {len}")));
+            }
+            let mut layer = Vec::with_capacity(len as usize);
+            for _ in 0..len {
+                let nbr = varint::decode_u64(raw, pos)?;
+                if nbr >= n as u64 {
+                    return Err(DbError::Corruption(format!(
+                        "HNSW neighbor {nbr} out of bounds for {n} nodes"
+                    )));
+                }
+                layer.push(nbr as u32);
+            }
+            neighbors.push(layer);
+        }
+        let vector = Sq8Vec {
+            min: f32::from_le_bytes(fixed[24..28].try_into().unwrap()),
+            scale: f32::from_le_bytes(fixed[28..32].try_into().unwrap()),
+            codes: fixed[32..].to_vec(),
+        };
+        let rounded = vector.decode();
+        Ok(HnswNode {
+            trace_id: TraceId(fixed[..16].try_into().unwrap()),
+            span_id: SpanId(fixed[16..24].try_into().unwrap()),
+            rabitq: RaBitQCode::encode(&rounded),
+            is_zero_norm: vec_is_zero_norm(&rounded),
+            vector,
+            neighbors,
+        })
+    }
+
     /// Persist HNSW graph to `.thnsw` (v3 `THN3`) with LZ4 graph + optional bit-exact `TV01`
     /// lossless vector block & CRC32C. 100% backwards-compatible with legacy `THNS` v1/v2 on load.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -1511,6 +1739,405 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `idx` without its deleted nodes. Unlike the copy that `to_bytes` makes, it keeps the nodes
+    /// that have only rounded values out of the exact vectors.
+    fn live_copy(idx: &HnswIndex) -> HnswIndex {
+        let mut live = HnswIndex::new(idx.dim, idx.metric);
+        let mut rounded = 0usize;
+        for (id, node) in idx.nodes.iter().enumerate() {
+            if idx.deleted_nodes.contains(&(id as u32)) {
+                continue;
+            }
+            match idx.get_exact_vector(id as u32) {
+                Some(exact) => live.insert(node.trace_id, node.span_id, exact),
+                None => {
+                    assert_eq!(rounded, live.nodes.len(), "rounded nodes stand in front");
+                    rounded += 1;
+                    live.insert(node.trace_id, node.span_id, &node.vector.decode())
+                }
+            };
+        }
+        live.exact_vectors.drain(..rounded * idx.dim);
+        live.exact_start_node = rounded;
+        live
+    }
+
+    /// Append the CRC32C that ends every `.thnsw` file.
+    fn seal(mut bytes: Vec<u8>) -> Vec<u8> {
+        let crc = crc32c(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    /// A `THN4` file and the offsets of its graph chunk count and of its flag byte.
+    struct Chunked {
+        bytes: Vec<u8>,
+        graph_at: usize,
+        flags_at: usize,
+    }
+
+    /// Write `idx` as `THN4` with at most `chunk_nodes` nodes and exact vectors per chunk.
+    fn chunked(idx: &HnswIndex, chunk_nodes: usize) -> Chunked {
+        if !idx.deleted_nodes.is_empty() {
+            return chunked(&live_copy(idx), chunk_nodes);
+        }
+        // `encode_graph_raw` writes the header and then every node. A copy with only the nodes
+        // of one chunk gives their bytes; the header in front of them is cut off.
+        let encode = |nodes: &[HnswNode]| {
+            let mut part = HnswIndex::new(idx.dim, idx.metric);
+            part.max_level = idx.max_level;
+            part.entry_point = idx.entry_point;
+            part.nodes = nodes.to_vec();
+            part.encode_graph_raw()
+        };
+        let count_len = |n: usize| {
+            let mut buf = Vec::new();
+            varint::encode_u64(n as u64, &mut buf);
+            buf.len()
+        };
+        let empty = encode(&[]);
+        let prefix = empty.len() - count_len(0);
+
+        let mut out = THNSW_V4_MAGIC.to_vec();
+        out.extend_from_slice(&empty[..prefix]);
+        varint::encode_u64(idx.nodes.len() as u64, &mut out);
+        let graph_at = out.len();
+        out.extend_from_slice(&(idx.nodes.len().div_ceil(chunk_nodes) as u32).to_le_bytes());
+        for nodes in idx.nodes.chunks(chunk_nodes) {
+            let raw = encode(nodes);
+            let comp = lz4::compress(&raw[prefix + count_len(nodes.len())..]);
+            out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        }
+        let flags_at = out.len();
+        if idx.exact_vectors.is_empty() {
+            out.push(0);
+        } else {
+            out.push(THNSW_V4_FLAG_EXACT_VECTORS);
+            out.extend_from_slice(&(idx.exact_start_node as u64).to_le_bytes());
+            let elems = chunk_nodes * idx.dim;
+            out.extend_from_slice(&(idx.exact_vectors.len().div_ceil(elems) as u32).to_le_bytes());
+            for vals in idx.exact_vectors.chunks(elems) {
+                let tv01 = encode_f32_tensor_lossless(vals, idx.compression_profile);
+                out.extend_from_slice(&(tv01.len() as u32).to_le_bytes());
+                out.extend_from_slice(&tv01);
+            }
+        }
+        Chunked {
+            bytes: seal(out),
+            graph_at,
+            flags_at,
+        }
+    }
+
+    fn nth_id(i: usize) -> (TraceId, SpanId) {
+        let n = i as u64 + 1;
+        (TraceId(u128::from(n).to_be_bytes()), SpanId(n.to_be_bytes()))
+    }
+
+    fn nth_vector(i: usize, dim: usize) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..dim)
+            .map(|d| ((i * 7 + d * 13) % 97) as f32 * 0.031_25 - 1.5)
+            .collect();
+        // A negative zero shows whether a value came back bit for bit.
+        v[0] = -0.0;
+        v
+    }
+
+    fn filled(n: usize, dim: usize, metric: DistanceMetric) -> HnswIndex {
+        let mut idx = HnswIndex::new(dim, metric);
+        for i in 0..n {
+            let (t, s) = nth_id(i);
+            idx.insert(t, s, &nth_vector(i, dim));
+        }
+        idx
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn thn4_reader_accepts_chunked_graph_and_refuses_bad_chunk() {
+        let dim = 6usize;
+        for metric in [DistanceMetric::Cosine, DistanceMetric::L2, DistanceMetric::Dot] {
+            let mut idx = filled(50, dim, metric);
+            let deleted = [0usize, 13, 49];
+            for i in deleted {
+                let (t, s) = nth_id(i);
+                assert!(idx.remove(t, s));
+            }
+            let file = chunked(&idx, 8).bytes;
+            {
+                // The graph is above the limit of one block, and each chunk is far below it.
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                assert!(matches!(idx.to_bytes(), Err(DbError::Codec(_))));
+                assert!(HnswIndex::is_oversize_marker(&idx.to_file_bytes().unwrap()));
+                assert!(HnswIndex::from_bytes(&file).is_ok());
+            }
+            assert!(!HnswIndex::graph_over_load_limit(&file));
+            assert!(!HnswIndex::is_oversize_marker(&file));
+            for read in [HnswIndex::from_bytes(&file), HnswIndex::from_bytes_large(&file)] {
+                let read = read.unwrap();
+                assert_eq!((read.len(), read.dim(), read.metric), (47, dim, metric));
+                assert!(read.lossless_vector_stats().1 > 0);
+                for i in 0..50 {
+                    let (t, s) = nth_id(i);
+                    let got = read.get_exact_vector_for_span(t, s).map(bits);
+                    let want = (!deleted.contains(&i)).then(|| bits(&nth_vector(i, dim)));
+                    assert_eq!(got, want, "span {i}");
+                }
+                // Same hits as the same graph read from one block.
+                let block = HnswIndex::from_bytes(&idx.to_bytes().unwrap()).unwrap();
+                let hits = |x: &HnswIndex| -> Vec<(SpanId, u32)> {
+                    x.search(&nth_vector(30, dim), 5)
+                        .iter()
+                        .map(|h| (h.span_id, h.distance.to_bits()))
+                        .collect()
+                };
+                assert_eq!(hits(&read).len(), 5);
+                assert_eq!(hits(&read), hits(&block));
+            }
+        }
+
+        let empty = HnswIndex::new(dim, DistanceMetric::L2);
+        assert!(HnswIndex::from_bytes(&chunked(&empty, 8).bytes).unwrap().is_empty());
+
+        // An index file on disk goes through the same reader.
+        let idx = filled(50, dim, DistanceMetric::L2);
+        let Chunked {
+            bytes: good,
+            graph_at,
+            flags_at,
+        } = chunked(&idx, 8);
+        let path = std::env::temp_dir().join(format!("thn4_{}.thnsw", SpanId::new_random().to_hex()));
+        fs::write(&path, &good).unwrap();
+        assert_eq!(HnswIndex::load(&path).unwrap().len(), 50);
+        let _ = fs::remove_file(&path);
+
+        // A chunk above the limit is refused, one at the limit is not.
+        let body = &good[4..good.len() - 4];
+        let first_len = u32::from_le_bytes(good[graph_at + 13..graph_at + 17].try_into().unwrap());
+        let first_len = first_len as usize;
+        let fits = |graph: usize, exact: usize| HnswIndex::from_chunked_body(body, graph, exact);
+        assert!(fits(first_len - 1, 8 * dim).is_err());
+        assert!(fits(64 * 1024, 8 * dim).is_ok());
+        assert!(fits(64 * 1024, 8 * dim - 1).is_err());
+
+        let refuse = |what: &str, bytes: Vec<u8>| {
+            for read in [
+                HnswIndex::from_bytes(&seal(bytes.clone())),
+                HnswIndex::from_bytes_large(&seal(bytes.clone())),
+            ] {
+                match read {
+                    Err(DbError::Corruption(_) | DbError::Codec(_)) => {}
+                    other => panic!("{what}: {:?}", other.map(|x| x.len())),
+                }
+            }
+        };
+        let plain = &good[..good.len() - 4];
+        let patched = |at: usize, value: u32| {
+            let mut bad = plain.to_vec();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            bad
+        };
+        // Cut off at every byte, and with one byte too many.
+        for cut in 4..plain.len() {
+            refuse("cut off", plain[..cut].to_vec());
+        }
+        refuse("trailing byte", [plain, &[0]].concat());
+        // Every changed byte fails the CRC.
+        for at in 0..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 0x10;
+            assert!(HnswIndex::from_bytes(&bad).is_err(), "changed byte {at}");
+        }
+        refuse("one chunk too few", patched(graph_at, 6));
+        refuse("one chunk too many", patched(graph_at, 8));
+        refuse("no chunks", patched(graph_at, 0));
+        refuse("chunk without nodes", patched(graph_at + 4, 0));
+        refuse("one node too few in a chunk", patched(graph_at + 4, 7));
+        refuse("one node too many in a chunk", patched(graph_at + 4, 9));
+        refuse("chunk with more nodes than the graph", patched(graph_at + 4, 51));
+        refuse("chunk longer than the file", patched(graph_at + 8, u32::MAX));
+        refuse(
+            "chunk that declares more than the limit",
+            patched(graph_at + 13, THNSW_V4_GRAPH_CHUNK_BYTES as u32 + 1),
+        );
+        refuse("one exact chunk too few", patched(flags_at + 9, 6));
+        refuse("one exact chunk too many", patched(flags_at + 9, 8));
+        refuse("exact values for fewer nodes", patched(flags_at + 1, 1));
+        refuse("exact values start past the end", patched(flags_at + 1, 50));
+        let mut unknown = plain.to_vec();
+        unknown[flags_at] |= 0x80;
+        refuse("unknown flag", unknown);
+        // The same span twice: its older vector must not come back.
+        let mut twice = idx.clone();
+        twice.nodes[49] = twice.nodes[0].clone();
+        refuse("span stored twice", {
+            let bytes = chunked(&twice, 8).bytes;
+            bytes[..bytes.len() - 4].to_vec()
+        });
+        let mut stray = idx.clone();
+        stray.nodes[20].neighbors[0].push(50);
+        refuse("neighbor out of range", {
+            let bytes = chunked(&stray, 8).bytes;
+            bytes[..bytes.len() - 4].to_vec()
+        });
+        let low = idx.nodes.iter().position(|n| n.neighbors.len() == 1).unwrap();
+        let mut stray = idx.clone();
+        stray.nodes[20].neighbors = vec![Vec::new(), vec![low as u32]];
+        refuse("neighbor without that layer", {
+            let bytes = chunked(&stray, 8).bytes;
+            bytes[..bytes.len() - 4].to_vec()
+        });
+        let mut stray = idx.clone();
+        assert!(stray.max_level > 0);
+        stray.entry_point = Some(low as u32);
+        refuse("entry point without the top layer", {
+            let bytes = chunked(&stray, 8).bytes;
+            bytes[..bytes.len() - 4].to_vec()
+        });
+    }
+
+    #[test]
+    fn thn4_rounded_vectors_are_not_marked_exact_after_a_delete() {
+        let dim = 6usize;
+        let start = 15usize;
+        let mut idx = filled(50, dim, DistanceMetric::L2);
+        // An old file has no exact vectors: its nodes stand in front of those written later.
+        idx.exact_vectors.drain(..start * dim);
+        idx.exact_start_node = start;
+        let check = |read: &HnswIndex, deleted: &[usize], front: usize| {
+            assert_eq!(read.len(), 50 - deleted.len());
+            assert_eq!(read.exact_start_node, front);
+            for i in 0..50 {
+                let (t, s) = nth_id(i);
+                let got = read.get_exact_vector_for_span(t, s).map(bits);
+                let want = (i >= start && !deleted.contains(&i)).then(|| bits(&nth_vector(i, dim)));
+                assert_eq!(got, want, "span {i} with {deleted:?} deleted");
+                assert_eq!(read.get_vector(t, s).is_some(), !deleted.contains(&i));
+            }
+        };
+        check(&HnswIndex::from_bytes(&chunked(&idx, 8).bytes).unwrap(), &[], start);
+        for (deleted, front) in [(3usize, start - 1), (start, start), (49, start)] {
+            let mut less = idx.clone();
+            let (t, s) = nth_id(deleted);
+            assert!(less.remove(t, s));
+            let read = HnswIndex::from_bytes(&chunked(&less, 8).bytes).unwrap();
+            check(&read, &[deleted], front);
+        }
+
+        // No node has an exact vector.
+        idx.exact_vectors.clear();
+        idx.exact_start_node = 50;
+        let (t, s) = nth_id(3);
+        assert!(idx.remove(t, s));
+        let read = HnswIndex::from_bytes(&chunked(&idx, 8).bytes).unwrap();
+        assert_eq!((read.len(), read.exact_start_node), (49, 49));
+        assert_eq!(read.lossless_vector_stats(), (0, 0));
+        assert!((0..50).map(nth_id).all(|(t, s)| read.get_exact_vector_for_span(t, s).is_none()));
+    }
+
+    /// A store whose index file is `THN4` opens with it, also with a key, passes the integrity
+    /// check, and writes `THN3` again at the next flush.
+    #[cfg(feature = "full")]
+    #[test]
+    fn store_reads_thn4_file_and_writes_thn3_back() {
+        use crate::crypto::aead::KeyRing;
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::model::span::Span;
+
+        let dim = 6usize;
+        for key in [None, Some([7u8; 32])] {
+            let ring = || key.map(|k| KeyRing::new(1, k));
+            let dir = std::env::temp_dir().join(format!("thn4_store_{}", SpanId::new_random().to_hex()));
+            let open = |read_only: bool| {
+                let mut cfg = DbConfig::new(&dir);
+                cfg.vector_dim = dim;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                cfg.read_only = read_only;
+                cfg.key_ring = ring();
+                TrajectDb::open(cfg).unwrap()
+            };
+            let ingest = |db: &TrajectDb, i: usize| {
+                let (trace_id, span_id) = nth_id(i);
+                db.ingest_span(Span {
+                    trace_id,
+                    span_id,
+                    name: format!("span {i}"),
+                    embedding: Some(nth_vector(i, dim)),
+                    start_ns: 1_700_000_000_000_000_000 + i as u64,
+                    end_ns: 1_700_000_000_000_001_000 + i as u64,
+                    ..Span::default()
+                })
+                .unwrap();
+            };
+            let finds = |db: &TrajectDb, i: usize| {
+                let hits = db.search_vector_raw(&nth_vector(i, dim), 1).unwrap();
+                hits.first().is_some_and(|h| (h.trace_id, h.span_id) == nth_id(i))
+            };
+            {
+                let db = open(false);
+                ingest(&db, 0);
+                db.flush().unwrap();
+            }
+            // Span 1 is only in the index file, so a read-only server that finds it has read the
+            // file. A writable one indexes the stored spans again when the file was replaced.
+            let path = dir.join("indexes").join("vectors.thnsw");
+            let aad = b"trajectdb:idx:hnsw";
+            let mut file = chunked(&filled(2, dim, DistanceMetric::Cosine), 1).bytes;
+            if let Some(ring) = ring() {
+                file = ring.encrypt(aad, &file).unwrap();
+            }
+            fs::write(&path, file).unwrap();
+            {
+                let db = open(true);
+                assert!(finds(&db, 0) && finds(&db, 1), "read-only, key: {}", key.is_some());
+            }
+            {
+                let db = open(false);
+                assert!(finds(&db, 0), "writable, key: {}", key.is_some());
+                let stored = fs::read(&path).unwrap();
+                assert!(key.is_some() || stored.starts_with(THNSW_V4_MAGIC));
+                let report = db.verify_integrity().unwrap();
+                assert!(report.corruptions_found.is_empty(), "{:?}", report.corruptions_found);
+                assert!(report.indexes_checked > 0);
+                ingest(&db, 2);
+                db.flush().unwrap();
+            }
+            let mut file = fs::read(&path).unwrap();
+            if let Some(ring) = ring() {
+                file = ring.decrypt(aad, &file).unwrap();
+            }
+            assert_eq!(&file[..4], THNSW_V3_MAGIC);
+            let read = HnswIndex::from_bytes(&file).unwrap();
+            assert!([0, 2].map(nth_id).iter().all(|&(t, s)| read.contains(t, s)));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn store_with_one_delete_still_writes_thn3() {
+        let dim = 6usize;
+        let mut idx = filled(50, dim, DistanceMetric::Cosine);
+        let (t, s) = nth_id(20);
+        assert!(idx.remove(t, s));
+        // The same index after a chunked file was read also goes back to `THN3`.
+        let reread = HnswIndex::from_bytes(&chunked(&idx, 8).bytes).unwrap();
+        for idx in [&idx, &reread] {
+            for file in [idx.to_bytes().unwrap(), idx.to_file_bytes().unwrap()] {
+                assert_eq!(&file[..4], THNSW_V3_MAGIC);
+                let read = HnswIndex::from_bytes(&file).unwrap();
+                assert_eq!(read.len(), 49);
+                assert!(!read.contains(t, s));
+                assert_eq!(read.nodes.len(), 49, "no trace of the deleted node");
+            }
+        }
+    }
 
     #[test]
     fn test_hnsw_semantic_retrieval_and_persistence() {
