@@ -2131,14 +2131,16 @@ fn dispatch_http_route(
             let (status, val) = db.iceberg_catalog().list_namespaces(allowed);
             HttpResponse::json(status, val.to_canonical_string())
         }
-        ("POST", "/v1/namespaces") => handle_iceberg_create_namespace(db, req, principal),
+        ("POST", "/v1/namespaces") => {
+            handle_iceberg_create_namespace(db, db.iceberg_catalog(), req, principal)
+        }
         ("POST", "/v1/trajectdb/namespaces") => {
             if !crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
             ) {
                 return HttpResponse::error_json(404, "route not found");
             }
-            handle_iceberg_create_namespace(db, req, principal)
+            handle_iceberg_create_namespace(db, db.iceberg_catalog(), req, principal)
         }
 
         // Bi-Temporal Cognitive Agent Memory
@@ -2379,7 +2381,7 @@ fn handle_dynamic_routes(
     //   GET/POST             /v1/[trajectdb/]namespaces/{ns}/tables
     //   GET/HEAD/POST/DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}
     if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "namespaces" {
-        return handle_iceberg_rest_dynamic(db, req, &segs[1..], principal);
+        return handle_iceberg_rest_dynamic(db, db.iceberg_catalog(), req, &segs[1..], principal);
     }
     if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "trajectdb" && segs[2] == "namespaces" {
         if !crate::cluster::apply_level::apply_semantics_at_least(
@@ -2387,7 +2389,7 @@ fn handle_dynamic_routes(
         ) {
             return HttpResponse::error_json(404, "route not found");
         }
-        return handle_iceberg_rest_dynamic(db, req, &segs[2..], principal);
+        return handle_iceberg_rest_dynamic(db, db.iceberg_catalog(), req, &segs[2..], principal);
     }
 
     // Apache Iceberg v2 Snapshot Refs REST routes (v1.10.0):
@@ -2402,7 +2404,7 @@ fn handle_dynamic_routes(
         && segs[6] == "tables"
         && segs[8] == "refs"
     {
-        return handle_iceberg_v2_refs_route(db, req, &segs, principal);
+        return handle_iceberg_v2_refs_route(db, db.iceberg_catalog(), req, &segs, principal);
     }
 
     // POST /api/v1/dictionaries/<name>/rows (RBAC `can_write` enforced; accepts JSON array, {"rows":[...]}, single object, or NDJSON)
@@ -23979,6 +23981,7 @@ fn handle_analytics_correlation(
 
 fn handle_iceberg_create_namespace(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
@@ -24021,12 +24024,14 @@ fn handle_iceberg_create_namespace(
             }
         }
     }
-    let (status, val) = db.iceberg_catalog().create_namespace(&ns_name, props);
+    let (status, val) = cat.create_namespace(&ns_name, props);
     HttpResponse::json(status, val.to_canonical_string())
 }
 
+/// `cat` is the catalog of `db`, or a check copy of it on a Multi-Raft leader.
 fn handle_iceberg_rest_dynamic(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     segs: &[&str],
     principal: &AuthenticatedPrincipal,
@@ -24045,7 +24050,6 @@ fn handle_iceberg_rest_dynamic(
             &format!("forbidden: namespace '{ns}' outside tenant scope"),
         );
     }
-    let cat = db.iceberg_catalog();
     match (req.method.as_str(), segs.len()) {
         ("GET", 2) => {
             let (status, val) = cat.get_namespace(&ns);
@@ -30002,18 +30006,9 @@ fn handle_list_iceberg_schedules(
     HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }
 
-fn handle_upsert_iceberg_schedule(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
-    }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+/// The schedule a `POST /api/v1/iceberg/schedules` body names, and whether the request runs that
+/// schedule instead of storing one.
+fn iceberg_schedule_request(val: &JsonValue) -> (String, bool) {
     let schedule_id = val
         .get("schedule_id")
         .or_else(|| val.get("id"))
@@ -30032,9 +30027,25 @@ fn handle_upsert_iceberg_schedule(
         .or_else(|| val.get("prefix"))
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
-    if matches!(action.as_deref(), Some("run" | "trigger"))
-        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true))
-    {
+    let run = matches!(action.as_deref(), Some("run" | "trigger"))
+        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true));
+    (schedule_id, run)
+}
+
+fn handle_upsert_iceberg_schedule(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
+    }
+    let val = match parse_http_json_object_or_empty(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (schedule_id, run) = iceberg_schedule_request(&val);
+    if run {
         return match db.run_iceberg_refresh_schedule_now(&schedule_id) {
             Ok(rep) => HttpResponse::json(200, rep.to_json().to_canonical_string()),
             Err(e) => db_err_to_http_resp(e),
@@ -30453,8 +30464,39 @@ fn exec_list_continuous_alerts_json(
     Ok(JsonValue::Object(out))
 }
 
-/// Leader-only check. Keep receipt lookup ahead of returning the handler response.
-pub(crate) fn preflight_catalog_drop(
+/// Whether [`preflight_catalog_write`] looks up the target of `req`: the writes to the Iceberg
+/// REST catalog, and the drops and runs of schedules, alerts, stream sources, CDC sinks, geo
+/// policies and lake tables. Other routes with a stored target have their own checks.
+pub(crate) fn is_catalog_target_write(req: &HttpRequest) -> bool {
+    let path = req.path.as_str();
+    match req.method.as_str() {
+        "GET" | "HEAD" | "OPTIONS" => false,
+        _ if path.starts_with("/v1/namespaces") || path.starts_with("/v1/trajectdb/namespaces") => {
+            true
+        }
+        "DELETE" => [
+            "/api/v1/alerts/",
+            "/api/v1/iceberg/",
+            "/api/v1/streaming/sources/",
+            "/api/v1/streaming/cdc-sinks/",
+            "/api/v1/cluster/geo/policies/",
+            "/api/v1/lake/external-tables/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix)),
+        "POST" => {
+            matches!(path, "/api/v1/alerts/drop" | "/api/v1/iceberg/schedules")
+                || path.starts_with("/api/v1/iceberg/v1/namespaces/")
+                || path.starts_with("/api/v1/streaming/cdc-sinks/")
+        }
+        _ => false,
+    }
+}
+
+/// Leader-only check of a request that [`is_catalog_target_write`] accepts. `Some` is the reply of
+/// the route handler to a caller who may not write the target, or to a target that is missing.
+/// Keep receipt lookup ahead of returning the handler response.
+pub(crate) fn preflight_catalog_write(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
@@ -30493,13 +30535,14 @@ pub(crate) fn preflight_catalog_drop(
             )))
         });
     }
-    if req.method != "DELETE" {
-        return None;
-    }
     let v2 = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
     );
     let segs: Vec<_> = path.strip_prefix('/')?.trim_end_matches('/').split('/').collect();
+    if req.method != "DELETE" {
+        return preflight_registry_post(db, req, principal, &segs)
+            .or_else(|| preflight_iceberg_rest(db, req, principal, &segs));
+    }
     let (ns, table, refs) = match segs.as_slice() {
         ["v1", "trajectdb", "namespaces", _, ..] if !v2 => {
             return Some(HttpResponse::error_json(404, "route not found"));
@@ -30510,7 +30553,10 @@ pub(crate) fn preflight_catalog_drop(
         ["api", "v1", "iceberg", "v1", "namespaces", ns, "tables", table, "refs", ..] => {
             (*ns, Some(*table), true)
         }
-        _ => return None,
+        _ => {
+            return preflight_registry_drop(db, req, principal, &segs)
+                .or_else(|| preflight_iceberg_rest(db, req, principal, &segs));
+        }
     };
     let ns = url_decode_path_segment(ns);
     if !principal_can_write_globally(db, principal) {
@@ -30559,6 +30605,154 @@ pub(crate) fn preflight_catalog_drop(
         }
     }
     (status != 200).then(|| HttpResponse::json(status, body.to_canonical_string()))
+}
+
+/// Drops of schedules, stream sources, CDC sinks, geo policies and lake tables. A caller without
+/// the role for the route is left to the handler, which refuses it without a look at the target
+/// and records the denial.
+fn preflight_registry_drop(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+
+    let superuser = principal.is_superuser;
+    let tenant = parse_query_param(&req.query, "tenant_id")
+        .or_else(|| parse_query_param(&req.query, "tenant"))
+        .unwrap_or_default();
+    let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+    let (kind, id, found, if_exists) = match segs {
+        ["api", "v1", "iceberg", "schedules", id] if principal.is_admin => {
+            let id = url_decode_path_segment(id);
+            let found = Ok(db.has_iceberg_refresh_schedule(&id));
+            ("schedule", id, found, false)
+        }
+        ["api", "v1", "streaming", "sources", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.check_stream_source_drop(&id, &tenant, superuser);
+            ("stream source", id, found, if_exists)
+        }
+        ["api", "v1", "streaming", "cdc-sinks", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.check_cdc_sink_drop(&id, &tenant, superuser);
+            ("CDC sink", id, found, if_exists)
+        }
+        ["api", "v1", "cluster", "geo", "policies", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.has_geo_residency_policy(&id);
+            if !if_exists && matches!(found, Ok(false)) {
+                // The delete audits a missing policy too, and it no longer runs for this request.
+                let _audit = crate::engine::audit::AuditRequest::enter(principal);
+                crate::engine::audit::AuditLabels::current(None, None).record(
+                    db,
+                    "geo.residency.delete",
+                    &id,
+                    "not_found",
+                    false,
+                );
+            }
+            ("geo residency policy for tenant", id, found, if_exists)
+        }
+        ["api", "v1", "lake", "external-tables", id] if superuser && !if_exists => {
+            let id = url_decode_path_segment(id);
+            let tenant = if tenant.trim().is_empty() { "default" } else { tenant.as_str() };
+            let found = db
+                .external_lake_catalog()
+                .and_then(|catalog| catalog.resolve_table(tenant, superuser, &id));
+            return match found {
+                Err(e @ DbError::NotFound(_)) => Some(db_err_to_http_resp(e)),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    match found {
+        Ok(true) => None,
+        Ok(false) => (!if_exists)
+            .then(|| HttpResponse::error_json(404, &format!("{kind} '{id}' not found"))),
+        Err(e) => Some(db_err_to_http_resp(e)),
+    }
+}
+
+/// `POST` requests that run a stored schedule or replay the failed deliveries of a CDC sink.
+fn preflight_registry_post(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+
+    if req.method != "POST" {
+        return None;
+    }
+    let missing = match segs {
+        ["api", "v1", "iceberg", "schedules"] if principal.is_admin => {
+            let (id, run) = iceberg_schedule_request(&parse_http_json_object_or_empty(req).ok()?);
+            (run && !db.has_iceberg_refresh_schedule(&id))
+                .then(|| format!("Iceberg refresh schedule {id} not found"))
+        }
+        ["api", "v1", "streaming", "cdc-sinks", id, "replay-dlq"] if principal.is_superuser => {
+            let id = url_decode_path_segment(id);
+            match db.check_cdc_sink_drop(&id, "", true) {
+                Ok(found) => (!found).then(|| format!("CDC sink '{id}' not found")),
+                Err(e) => return Some(db_err_to_http_resp(e)),
+            }
+        }
+        _ => None,
+    };
+    missing.map(|msg| db_err_to_http_resp(DbError::NotFound(msg)))
+}
+
+/// Run the Iceberg REST handler of `req` on a check copy of its namespace and table, so the
+/// checks, their order and the reply are the handler's own and nothing is written. Only 403 and
+/// 404 end the request here: a follower cannot tell them from a lost grant or object, while every
+/// replica records any other refusal alike.
+fn preflight_iceberg_rest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    let namespaces = segs.iter().position(|s| *s == "namespaces")?;
+    let refs = match &segs[..namespaces] {
+        ["v1"] => false,
+        ["v1", "trajectdb"] => {
+            if !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+            ) {
+                return None;
+            }
+            false
+        }
+        ["api", "v1", "iceberg", "v1"] => true,
+        _ => return None,
+    };
+    let target = &segs[namespaces..];
+    let ns = target.get(1).map(|s| url_decode_path_segment(s)).unwrap_or_default();
+    let table = match target {
+        [_, _, "tables", table, ..] => Some(url_decode_path_segment(table)),
+        _ => None,
+    };
+    let copy = match db.iceberg_catalog().check_copy(&ns, table.as_deref()) {
+        Ok(copy) => copy,
+        Err(e) => return Some(db_err_to_http_resp(e)),
+    };
+    let resp = if refs {
+        if !matches!(target, [_, _, "tables", _, "refs", ..]) {
+            return None;
+        }
+        handle_iceberg_v2_refs_route(db, &copy, req, segs, principal)
+    } else if target.len() > 1 {
+        handle_iceberg_rest_dynamic(db, &copy, req, target, principal)
+    } else if req.method == "POST" && !req.path.ends_with('/') {
+        handle_iceberg_create_namespace(db, &copy, req, principal)
+    } else {
+        return None;
+    };
+    matches!(resp.status, 403 | 404).then_some(resp)
 }
 
 fn resolve_alert_drop_tenant(
@@ -33311,6 +33505,7 @@ fn iceberg_drop_ref_name(req: &HttpRequest, segs: &[&str]) -> std::result::Resul
 
 fn handle_iceberg_v2_refs_route(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     segs: &[&str],
     principal: &AuthenticatedPrincipal,
@@ -33399,7 +33594,7 @@ fn handle_iceberg_v2_refs_route(
                     Err(e) => return db_err_to_http_resp(e),
                 },
             };
-            match db.iceberg_set_snapshot_ref(
+            match db.finish_iceberg_ref_change(cat.set_snapshot_ref(
                 &ns,
                 &tbl,
                 ref_name,
@@ -33407,7 +33602,7 @@ fn handle_iceberg_v2_refs_route(
                 snapshot_id,
                 min_snapshots_to_keep,
                 max_ref_age_ms,
-            ) {
+            )) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
                 Err(e) => db_err_to_http_resp(e),
             }
@@ -33417,7 +33612,7 @@ fn handle_iceberg_v2_refs_route(
                 Ok(name) => name,
                 Err(resp) => return resp,
             };
-            match db.iceberg_remove_snapshot_ref(&ns, &tbl, &ref_name) {
+            match db.finish_iceberg_ref_change(cat.remove_snapshot_ref(&ns, &tbl, &ref_name)) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
                 Err(e) => db_err_to_http_resp(e),
             }

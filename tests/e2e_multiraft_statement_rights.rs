@@ -808,6 +808,35 @@ fn concurrent_catalog_drops_append_one_entry_and_replay_cached_alert_receipts() 
         assert_eq!(db.iceberg_catalog().get_namespace("orders").0, 404);
         assert!(!db.is_multi_raft_apply_halted());
     }
+
+    // A repeated request keeps its cached reply after its target is gone; a new one gets 404.
+    for (path, body) in [
+        ("/v1/namespaces", br#"{"namespace":["lake"]}"#.as_slice()),
+        ("/v1/namespaces/lake/tables", br#"{"name":"t"}"#),
+        (
+            "/v1/namespaces/lake/tables/t",
+            br#"{"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"timestamp-ms":1000,"summary":{"operation":"append"},"manifest-list":"s3://b/m1.avro","schema-id":0}}]}"#,
+        ),
+    ] {
+        assert_eq!(submit("POST", path, body, None).http_status, Some(200), "{path}");
+    }
+    let set_ref = |key: &str| submit(
+        "POST", "/api/v1/iceberg/v1/namespaces/lake/tables/t/refs",
+        br#"{"ref_name":"b","snapshot_id":1}"#, Some(key),
+    );
+    let stored = set_ref("ref-1");
+    assert_eq!(stored.http_status, Some(200));
+    let dropped = submit("DELETE", "/v1/namespaces/lake/tables/t", b"", None);
+    assert_eq!(dropped.http_status, Some(204));
+    let repeated = set_ref("ref-1");
+    assert_eq!(repeated.index, stored.index);
+    assert_eq!(repeated.http_body_b64, stored.http_body_b64);
+    assert_eq!(set_ref("ref-2").http_status, Some(404));
+    wait_all_replicas_applied(&nodes, dropped.index, Duration::from_secs(5));
+    for (node, db) in nodes.iter().zip(&dbs) {
+        assert_eq!(node.shard_status(0).unwrap().commit_index, dropped.index);
+        assert!(!db.is_multi_raft_apply_halted());
+    }
     for node in &nodes {
         node.stop();
     }

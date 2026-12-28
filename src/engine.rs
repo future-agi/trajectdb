@@ -51016,6 +51016,12 @@ impl TrajectDb {
         Ok(removed)
     }
 
+    /// Whether [`Self::remove_iceberg_refresh_schedule`] or [`Self::run_iceberg_refresh_schedule_now`]
+    /// would find `schedule_id`.
+    pub(crate) fn has_iceberg_refresh_schedule(&self, schedule_id: &str) -> bool {
+        self.iceberg_scheduler.get(schedule_id).is_some()
+    }
+
     pub fn run_iceberg_refresh_schedule_now(
         &self,
         schedule_id: &str,
@@ -65291,6 +65297,32 @@ fn reencrypt_training_per_stores(
     Ok(())
 }
 
+/// Tenant rule of a stream source or CDC sink drop, where `owner` is the tenant of the stored
+/// object. `Ok(false)` when there is no such object.
+fn check_stream_object_drop(
+    kind: &str,
+    id: &str,
+    owner: Option<&str>,
+    tenant_id: &str,
+    is_superuser: bool,
+) -> Result<bool> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let clean_tenant = tenant_id.trim();
+    let authorized = if clean_tenant.is_empty() {
+        is_superuser
+    } else {
+        owner == clean_tenant
+    };
+    if !authorized {
+        return Err(DbError::PermissionDenied(format!(
+            "tenant '{clean_tenant}' is not authorized to drop {kind} '{id}'"
+        )));
+    }
+    Ok(true)
+}
+
 fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
     if (200..300).contains(&status) {
         return Ok(body);
@@ -69938,7 +69970,7 @@ impl TrajectDb {
         min_snapshots_to_keep: Option<i32>,
         max_ref_age_ms: Option<i64>,
     ) -> Result<JsonValue> {
-        let (status, body) = self.iceberg_catalog.set_snapshot_ref(
+        self.finish_iceberg_ref_change(self.iceberg_catalog.set_snapshot_ref(
             namespace,
             table,
             ref_name,
@@ -69946,7 +69978,14 @@ impl TrajectDb {
             snapshot_id,
             min_snapshots_to_keep,
             max_ref_age_ms,
-        );
+        ))
+    }
+
+    /// Result of a snapshot ref change from the catalog's `(status, body)`.
+    pub(crate) fn finish_iceberg_ref_change(
+        &self,
+        (status, body): (u16, JsonValue),
+    ) -> Result<JsonValue> {
         let res = iceberg_status_to_result(status, body)?;
         self.data_generation.fetch_add(1, Ordering::SeqCst);
         Ok(res)
@@ -69959,12 +69998,10 @@ impl TrajectDb {
         table: &str,
         ref_name: &str,
     ) -> Result<JsonValue> {
-        let (status, body) = self
-            .iceberg_catalog
-            .remove_snapshot_ref(namespace, table, ref_name);
-        let res = iceberg_status_to_result(status, body)?;
-        self.data_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(res)
+        self.finish_iceberg_ref_change(
+            self.iceberg_catalog
+                .remove_snapshot_ref(namespace, table, ref_name),
+        )
     }
 
     /// Zero-copy read of a registered external Apache Iceberg v2 table at any [`IcebergReadTarget`]
@@ -75777,19 +75814,8 @@ impl TrajectDb {
             .stream_sources
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let clean_tenant = tenant_id.trim();
-        if let Some(existing) = cat.get_source(id) {
-            let authorized = if is_superuser {
-                clean_tenant.is_empty() || existing.tenant_id == clean_tenant
-            } else {
-                !clean_tenant.is_empty() && existing.tenant_id == clean_tenant
-            };
-            if !authorized {
-                return Err(DbError::PermissionDenied(format!(
-                    "tenant '{clean_tenant}' is not authorized to drop stream source '{id}'"
-                )));
-            }
-        }
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)?;
         let mut next = cat.clone();
         let removed = next.remove_source(id);
         if removed {
@@ -75797,6 +75823,21 @@ impl TrajectDb {
             *cat = next;
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_stream_source_with_role`] would have, without the drop.
+    pub(crate) fn check_stream_source_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let cat = self
+            .stream_sources
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)
     }
 
     /// Enable or disable dialing loopback/RFC1918 Kafka & NATS brokers from background stream
@@ -76067,19 +76108,8 @@ impl TrajectDb {
                 .cdc_sinks
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let clean_tenant = tenant_id.trim();
-            if let Some(existing) = mgr.get_sink(id) {
-                let authorized = if is_superuser {
-                    clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
-                } else {
-                    !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
-                };
-                if !authorized {
-                    return Err(DbError::PermissionDenied(format!(
-                        "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
-                    )));
-                }
-            }
+            let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+            check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)?;
             let mut next = mgr.clone();
             let removed = next.remove_sink(id);
             if removed {
@@ -76104,6 +76134,21 @@ impl TrajectDb {
             self.notify_cdc_sink_worker();
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_cdc_sink_with_role`] would have, without the drop.
+    pub(crate) fn check_cdc_sink_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let mgr = self
+            .cdc_sinks
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+        check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)
     }
 
     #[inline]
@@ -77603,6 +77648,23 @@ impl TrajectDb {
             let _ = mesh.stream().registry().remove_policy(&canon);
         }
         Ok(removed)
+    }
+
+    /// Whether [`Self::delete_geo_residency_policy`] would find a policy of `tenant_id`.
+    pub(crate) fn has_geo_residency_policy(&self, tenant_id: &str) -> Result<bool> {
+        let path = self.geo_residency_path();
+        // The delete reads a stored registry that this process has not opened yet, so read it here too.
+        if !self.geo_residency_disk_backed.load(Ordering::Acquire) && path.exists() {
+            let kr = self.require_unlocked_tde_keyring()?;
+            return Ok(GeoResidencyRegistry::open(&path, kr)?
+                .get_policy(tenant_id)?
+                .is_some());
+        }
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.get_policy(tenant_id)?.is_some())
     }
 
     /// List all registered tenant geo-residency policies sorted by `tenant_id`.

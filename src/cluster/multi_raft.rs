@@ -3078,6 +3078,14 @@ const CATALOG_CHANGE_NOT_APPLIED_MSG: &str =
 /// Text of the refusal a leader returns when its catalog reads are not current within the
 /// catalog wait budget (`ShardRaftGroup::wait_leader_catalog_reads_current`).
 const LEADER_CATALOG_NOT_CURRENT_MSG: &str = "leader catalog state is not current";
+/// Text of the refusal a leader returns when its term or apply level moved between the lookup of a
+/// request's target and the append, so the lookup no longer holds.
+const CATALOG_CHANGED_IN_PREFLIGHT_MSG: &str = "catalog changed during the target preflight";
+/// Common text of the refusals a leader returns when the apply level moved between a pre-check and
+/// the append.
+const APPLY_LEVEL_CHANGED_MSG: &str = "apply level changed";
+/// Text of the same refusal for a pre-check that resolved the tenants of traces.
+const APPLY_LEVEL_ADVANCED_MSG: &str = "advanced to apply level";
 /// Text of the refusal a leader returns when all per-server leader-local read slots are busy.
 const LEADER_LOCAL_READ_SATURATED_MSG: &str = "too many concurrent leader-local reads; retry";
 /// Upper bound on the JSON wrapper fields around `http_body_b64` in a propose reply.
@@ -3172,8 +3180,9 @@ enum ProposeRefusalClass {
     /// catches up: its propose worker pool is full, it has not yet applied an earlier schema
     /// change, its catalog reads are not current yet (including leader-local reads and
     /// below-level-3 `CREATE TABLE IF NOT EXISTS` no-op receipts for an existing relational table
-    /// or view), too many leader-local reads are running, or fewer than a quorum of replicas have
-    /// reported support for the command in the current term.
+    /// or view), its term or apply level moved during a pre-check, too many leader-local reads are
+    /// running, or fewer than a quorum of replicas have reported support for the command in the
+    /// current term.
     Unavailable,
     /// A replica has reported that it does not support the command. A retry cannot succeed until
     /// that replica runs a build that does.
@@ -3204,6 +3213,9 @@ impl ProposeRefusalClass {
             Some(Self::FeatureNotFinalized)
         } else if msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG)
             || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+            || msg.contains(CATALOG_CHANGED_IN_PREFLIGHT_MSG)
+            || msg.contains(APPLY_LEVEL_CHANGED_MSG)
+            || msg.contains(APPLY_LEVEL_ADVANCED_MSG)
             || msg.contains(LEADER_LOCAL_READ_SATURATED_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
             || msg.contains(PROMOTE_PRECHECK_RETRY_MSG)
@@ -22045,8 +22057,8 @@ impl ShardRaftGroup {
         // span write scope, and branch/rollup/training-priority REST writes. Returned only after
         // the proposer `Idempotency-Key` lookup so repeated writes still replay their cached receipt.
         let mut deferred_http_write_precheck_err: Option<DbError> = None;
-        let mut deferred_drop_response = None;
-        let mut drop_checked_level = None;
+        let mut deferred_target_response = None;
+        let mut target_checked_level = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
         let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
@@ -23034,18 +23046,14 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(effective_level);
                 }
-                if ((auth_req.method == "DELETE"
-                    && (auth_req.path.starts_with("/v1/")
-                        || auth_req.path.starts_with("/api/v1/iceberg/")
-                        || auth_req.path.starts_with("/api/v1/alerts/")))
-                    || (auth_req.method == "POST" && auth_req.path == "/api/v1/alerts/drop"))
+                if crate::server::routes::is_catalog_target_write(&auth_req)
                     && self.leader_ready_for_catalog_check()?
                 {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
-                    deferred_drop_response =
-                        crate::server::routes::preflight_catalog_drop(&self.db, &auth_req, &verified)
+                    deferred_target_response =
+                        crate::server::routes::preflight_catalog_write(&self.db, &auth_req, &verified)
                             .map(|resp| (resp.status, resp.body));
-                    drop_checked_level = Some(effective_level);
+                    target_checked_level = Some(effective_level);
                 }
                 if deferred_http_write_precheck_err.is_none()
                     && crate::server::routes::is_branch_rollup_or_priority_http_write(&auth_req)
@@ -24569,14 +24577,15 @@ impl ShardRaftGroup {
             }
             // Keep cached successes ahead of a missing target on a retry. Both
             // positive and negative lookups require the original catalog and level.
-            if let Some(level) = drop_checked_level {
+            if let Some(level) = target_checked_level {
                 if level != stamp_level || catalog_wait_term != Some(cur_term) {
                     *apply_level_changed = level != stamp_level;
-                    return Err(DbError::ResourceExhausted(
-                        "catalog changed during drop preflight; retry the write".into(),
-                    ));
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {CATALOG_CHANGED_IN_PREFLIGHT_MSG}; retry the write",
+                        self.shard_id
+                    )));
                 }
-                if let Some(response) = deferred_drop_response.take() {
+                if let Some(response) = deferred_target_response.take() {
                     return self.catalog_receipt_locked(&rt, Some(response)).map(LocalProposeStep::Done);
                 }
             }
@@ -24726,7 +24735,7 @@ impl ShardRaftGroup {
             {
                 *apply_level_changed = true;
                 return Err(DbError::ResourceExhausted(format!(
-                    "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
+                    "shard {} {APPLY_LEVEL_ADVANCED_MSG} {stamp_level} while resolving geo trace tenants; retry proposal",
                     self.shard_id
                 )));
             }
@@ -60024,6 +60033,9 @@ mod tests {
         for retryable in [
             format!("shard 0: {LEADER_CATALOG_NOT_CURRENT_MSG} (applied=1, noop=2, catalog_change=1); retry the write"),
             format!("shard 0: {LEADER_LOCAL_READ_SATURATED_MSG}"),
+            format!("shard 0: {CATALOG_CHANGED_IN_PREFLIGHT_MSG}; retry the write"),
+            "shard 0 apply level changed from 1 to 2 during proposal; retry write".into(),
+            format!("shard 0 {APPLY_LEVEL_ADVANCED_MSG} 2 while resolving geo trace tenants; retry proposal"),
         ] {
             assert_eq!(
                 ProposeRefusalClass::of_refusal(&retryable),
@@ -95148,6 +95160,251 @@ mod tests {
             drop((leader, f1, f2, dbs));
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    /// A write to a missing catalog object gets the route handler's reply without a log entry, and
+    /// a caller without rights gets 403 for it, not 404. Writes to stored objects and drops with
+    /// `if_exists` still commit on every replica.
+    #[test]
+    fn missing_catalog_targets_are_answered_before_append_across_levels() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::server::routes::handle_request_with_principal;
+
+        let token = "missing-target-admin";
+        let commit = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"timestamp-ms":1000,"summary":{"operation":"append"},"manifest-list":"s3://b/m1.avro","schema-id":0}}]}"#;
+        let stored_ref = r#"{"ref_name":"b","snapshot_id":1}"#;
+        let setup = [
+            ("/v1/namespaces", r#"{"namespace":["lake"]}"#),
+            (
+                "/v1/namespaces/lake/tables",
+                r#"{"name":"t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long"}]}}"#,
+            ),
+            ("/v1/namespaces/lake/tables/t", commit),
+            ("/api/v1/iceberg/schedules", r#"{"schedule_id":"s1","target":"s1","enabled":false}"#),
+            (
+                "/api/v1/streaming/cdc-sinks",
+                r#"{"sink_id":"sink_1","tenant_id":"acme","target":{"type":"webhook","url":"https://hooks.example.com/cdc"}}"#,
+            ),
+        ];
+        let missing = [
+            ("DELETE", "/api/v1/iceberg/schedules/absent", ""),
+            ("POST", "/api/v1/iceberg/schedules", r#"{"id":"absent","action":"run"}"#),
+            ("DELETE", "/api/v1/streaming/sources/absent", ""),
+            ("DELETE", "/api/v1/streaming/cdc-sinks/absent", ""),
+            ("POST", "/api/v1/streaming/cdc-sinks/absent/replay-dlq", ""),
+            ("DELETE", "/api/v1/cluster/geo/policies/absent", ""),
+            ("DELETE", "/api/v1/lake/external-tables/absent", ""),
+            ("POST", "/v1/namespaces/absent/tables", r#"{"name":"t"}"#),
+            ("POST", "/v1/namespaces/absent/tables/t", commit),
+            ("POST", "/v1/namespaces/lake/tables/absent", commit),
+            ("PUT", "/v1/namespaces/lake", "{}"),
+            ("DELETE", "/v1/namespaces/lake/views", ""),
+            ("POST", "/api/v1/iceberg/v1/namespaces/absent/tables/t/refs", stored_ref),
+            ("POST", "/api/v1/iceberg/v1/namespaces/lake/tables/absent/refs", stored_ref),
+            (
+                "POST",
+                "/api/v1/iceberg/v1/namespaces/lake/tables/t/refs",
+                r#"{"ref_name":"b","snapshot_id":7}"#,
+            ),
+            // Below level 2 this prefix is no route, which every replica records alike.
+            ("POST", "/v1/trajectdb/namespaces/absent/tables", r#"{"name":"t"}"#),
+        ];
+        let request = |method: &str, path: &str, query: &str, body: &str| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("missing_targets_l{level}"));
+            let plain = TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap();
+            let direct = |method: &str, path: &str, body: &str| {
+                let _level = ApplyLevelScope::enter(level);
+                handle_request_with_principal(
+                    &plain,
+                    &request(method, path, "", body),
+                    superuser_replicated_principal_for_test().into_principal(),
+                )
+            };
+            let (dbs, [leader, f1, f2]) = open_three_replica_group_at_level(&dir, level, token);
+            let last_index = || leader.runtime.lock().unwrap().node.last_log_index();
+            let command = |key: &str, method: &str, path: &str, query: &str, body: &str| {
+                let mut cmd = admin_http_post(key, path, body);
+                if let MultiRaftCmd::ApplyLocalHttpWrite { method: m, query: q, .. } = &mut cmd {
+                    *m = method.into();
+                    *q = query.into();
+                }
+                cmd
+            };
+            let commits = |cmd: MultiRaftCmd, label: &str| {
+                sync_three_replicas(&leader, &f1, &f2);
+                let (idx, term, spans) = leader
+                    .propose_cmd_local(cmd, None)
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"))
+                    .unwrap();
+                sync_three_replicas(&leader, &f1, &f2);
+                let receipt = leader
+                    .wait_for_commit(idx, term, spans, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{label} at level {level}: {e:?}"));
+                assert!(
+                    receipt.http_status.is_none_or(|s| (200..300).contains(&s)),
+                    "{label} at level {level}: {receipt:?}"
+                );
+                for db in &dbs {
+                    assert!(!db.is_multi_raft_apply_halted(), "{label} at level {level}");
+                }
+            };
+            for (path, body) in setup {
+                let status = direct("POST", path, body).status;
+                assert!((200..300).contains(&status), "{path} at level {level}: {status}");
+                commits(command(token, "POST", path, "", body), path);
+            }
+            for sql in [
+                "CREATE ROLE no_write API_KEY 'no_write_key'",
+                "CREATE ROLE tenant_writer WRITE API_KEY 'tenant_writer_key'",
+                "GRANT WRITE ON * TO tenant_writer",
+                "CREATE POLICY scope_a ON spans FOR tenant_writer USING (tenant_id = 'a')",
+            ] {
+                commits(MultiRaftCmd::execute_ddl(0, sql.into(), None), sql);
+            }
+
+            let before = last_index();
+            for (method, path, body) in missing {
+                if level < 2 && path.starts_with("/v1/trajectdb/") {
+                    continue;
+                }
+                let expected = direct(method, path, body);
+                assert_eq!(expected.status, 404, "{method} {path} at level {level}");
+                sync_three_replicas(&leader, &f1, &f2);
+                let mut logged = false;
+                let result = leader
+                    .propose_cmd_local_within(
+                        command(token, method, path, "", body), None, None, None,
+                        Duration::from_secs(2), Duration::from_secs(2), &mut logged, true,
+                    )
+                    .unwrap();
+                assert!(!logged, "{method} {path} at level {level}");
+                let LocalProposeResult::Replayed(receipt) = result else {
+                    panic!("{method} {path} at level {level}: {result:?}")
+                };
+                assert_eq!(receipt.http_status, Some(404), "{method} {path} at level {level}");
+                assert_eq!(
+                    receipt.http_body_b64,
+                    Some(base64_encode(&expected.body)),
+                    "{method} {path} at level {level}"
+                );
+                assert_eq!(last_index(), before, "{method} {path} at level {level}");
+            }
+            for key in ["no_write_key", "tenant_writer_key"] {
+                for (method, path, body) in [
+                    ("POST", "/v1/namespaces/absent/tables", r#"{"name":"t"}"#),
+                    ("POST", "/v1/namespaces/absent/tables/t", commit),
+                    ("POST", "/api/v1/iceberg/v1/namespaces/absent/tables/t/refs", stored_ref),
+                    ("DELETE", "/api/v1/streaming/cdc-sinks/absent", ""),
+                    ("DELETE", "/api/v1/iceberg/schedules/absent", ""),
+                ] {
+                    sync_three_replicas(&leader, &f1, &f2);
+                    let mut logged = false;
+                    let result = leader.propose_cmd_local_within(
+                        command(key, method, path, "", body), None, None, None,
+                        Duration::from_secs(2), Duration::from_secs(2), &mut logged, true,
+                    );
+                    match result {
+                        Err(DbError::PermissionDenied(_)) => {}
+                        Ok(LocalProposeResult::Replayed(r)) if r.http_status == Some(403) => {}
+                        other => panic!("{key} {method} {path} at level {level}: {other:?}"),
+                    }
+                    assert!(!logged, "{key} {method} {path} at level {level}");
+                    assert_eq!(last_index(), before, "{key} {method} {path} at level {level}");
+                }
+            }
+
+            for path in [
+                "/api/v1/streaming/sources/absent",
+                "/api/v1/streaming/cdc-sinks/absent",
+                "/api/v1/cluster/geo/policies/absent",
+                "/api/v1/lake/external-tables/absent",
+            ] {
+                commits(command(token, "DELETE", path, "if_exists=1", ""), path);
+            }
+            for (method, path, body) in [
+                ("POST", "/api/v1/iceberg/v1/namespaces/lake/tables/t/refs", stored_ref),
+                ("DELETE", "/api/v1/iceberg/schedules/s1", ""),
+                ("DELETE", "/api/v1/streaming/cdc-sinks/sink_1", ""),
+                ("DELETE", "/v1/namespaces/lake/tables/t", ""),
+                ("DELETE", "/v1/namespaces/lake", ""),
+            ] {
+                commits(command(token, method, path, "", body), path);
+            }
+            assert_eq!(last_index(), before + 9, "level {level}");
+            for db in &dbs {
+                assert_eq!(db.iceberg_catalog().get_namespace("lake").0, 404);
+                assert!(!db.has_iceberg_refresh_schedule("s1"));
+                assert!(!db.check_cdc_sink_drop("sink_1", "", true).unwrap());
+            }
+            drop((leader, f1, f2, dbs, plain));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The lookup of a request's target holds only for the term it ran in. A leader that was
+    /// elected again before the append refuses the request with a class the router retries.
+    #[test]
+    fn target_lookup_from_an_earlier_term_is_refused_as_retryable() {
+        let token = "target-term-admin";
+        let dir = temp_dir("target_lookup_term");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.set_api_key(vec![token.to_string()]).unwrap();
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0, 1, "127.0.0.1:0", HashMap::new(), dir.join("raft"), db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+        let _ = group.apply_committed().unwrap();
+        let propose = || {
+            let mut cmd = admin_http_post(token, "/v1/namespaces/absent", "");
+            if let MultiRaftCmd::ApplyLocalHttpWrite { method, .. } = &mut cmd {
+                *method = "DELETE".into();
+            }
+            let mut logged = false;
+            let result = group.propose_cmd_local_within(
+                cmd, None, None, None, Duration::from_secs(2), Duration::from_secs(2),
+                &mut logged, true,
+            );
+            assert!(!logged, "nothing may reach the log: {result:?}");
+            result
+        };
+        let elected_again = group.clone();
+        BEFORE_APPEND_TEST_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                elected_again.runtime.lock().unwrap().node.step_down_quorum_lost();
+                elected_again.trigger_election().unwrap();
+            }));
+        });
+        let err = propose().unwrap_err();
+        BEFORE_APPEND_TEST_HOOK.with(|h| *h.borrow_mut() = None);
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGED_IN_PREFLIGHT_MSG),
+            "{msg}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "{msg}"
+        );
+
+        let _ = group.apply_committed().unwrap();
+        let LocalProposeResult::Replayed(receipt) = propose().unwrap() else {
+            panic!("the retry must get the missing-object answer")
+        };
+        assert_eq!(receipt.http_status, Some(404));
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Every form of a change to another role's table or view is refused before the append:
@@ -169278,8 +169535,10 @@ mod shared_refusal_tests {
             cluster.assert_no_stop_no_copy();
         }
 
-        // 2. Iceberg commit naming a missing table -> HTTP 404!
+        // 2. Iceberg commit naming a missing table -> HTTP 404 before the log. A log can hold such
+        // a commit from an earlier build, so the refusal of a committed one must still be shared.
         {
+            let l3 = crate::cluster::apply_level::LEVEL_REFUSALS_SHARED;
             let before = cluster.node(li).shard_status(0).unwrap().commit_index;
             let body = br#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"manifest-list":"s3://bucket/m1.avro"}}]}"#;
             let rec = cluster.propose_http(
@@ -169294,12 +169553,42 @@ mod shared_refusal_tests {
                 Some(404),
                 "Iceberg commit naming missing table must return HTTP 404"
             );
-            assert!(
-                rec.index > before,
-                "Iceberg missing-table commit must commit into Raft log (rec.index={} > before={before})",
-                rec.index
+            assert_eq!(
+                cluster.node(li).shard_status(0).unwrap().commit_index,
+                before,
+                "Iceberg missing-table commit must not enter the Raft log"
             );
-            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            let idx = {
+                let mut rt = leader_grp.runtime.lock().unwrap();
+                let term = rt.node.current_term;
+                let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: term,
+                    method: "POST".into(),
+                    path: "/v1/namespaces/default/tables/no_such_iceberg_table".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(ReplicatedPrincipal {
+                        actor: "admin".into(),
+                        resolved_role: None,
+                        is_admin: true,
+                        is_superuser: true,
+                        can_write: true,
+                        tenant_scopes: Vec::new(),
+                        unscoped_single_tenant: false,
+                        auth_method: "api_key".into(),
+                    }),
+                }
+                .to_log_bytes(l3);
+                assert!(entry_waits_for_leader_results(&cmd));
+                let idx = rt.node.propose(cmd).unwrap();
+                rt.locally_proposed_entries.insert(idx, term);
+                idx
+            };
+            cluster.node(li).manager().wake_peers();
+            cluster.node(li).manager().notify_applier();
+            cluster.wait_all_applied(idx, Duration::from_secs(10));
             cluster.assert_no_stop_no_copy();
             assert!(
                 leader_grp
@@ -169307,7 +169596,7 @@ mod shared_refusal_tests {
                     .lock()
                     .unwrap()
                     .own_refused
-                    .contains_key(&rec.index),
+                    .contains_key(&idx),
                 "Iceberg missing-table commit refusal must be published to leader own_refused"
             );
             cluster.propose_span_and_verify("after_iceberg_missing_table", 2002);
