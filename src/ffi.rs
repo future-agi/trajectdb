@@ -553,16 +553,22 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
             .and_then(|v| v.as_i64())
             .map(|d| d as usize)
             .unwrap_or(inferred_dim);
-        let metric = match obj
-            .get("metric")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cosine")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "l2" => DistanceMetric::L2,
-            "dot" => DistanceMetric::Dot,
-            _ => DistanceMetric::Cosine,
+        let metric = match obj.get("metric") {
+            None | Some(JsonValue::Null) => DistanceMetric::Cosine,
+            Some(JsonValue::String(raw)) => {
+                let name = raw.trim().to_ascii_lowercase();
+                match name.as_str() {
+                    "cosine" => DistanceMetric::Cosine,
+                    "l2" | "euclidean" => DistanceMetric::L2,
+                    "dot" | "ip" => DistanceMetric::Dot,
+                    _ => {
+                        return Err(DbError::InvalidArgument(format!(
+                            "unknown IVF metric '{name}': use cosine, l2 (euclidean) or dot (ip)"
+                        )));
+                    }
+                }
+            }
+            Some(_) => return Err(DbError::InvalidArgument("'metric' must be a string".into())),
         };
         let nlist = obj
             .get("nlist")
@@ -583,7 +589,13 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
         let raw_slice = has_any_raw_id.then_some(raw_ids.as_slice());
         let sum = h.db_ref()?.build_ivf_vector_index_with_raw_ids(&items, raw_slice, &cfg)?;
         let mut out = BTreeMap::new();
+        let metric_name = match sum.metric {
+            DistanceMetric::Cosine => "cosine",
+            DistanceMetric::L2 => "l2",
+            DistanceMetric::Dot => "dot",
+        };
         out.insert("dim".into(), JsonValue::Int(sum.dim as i64));
+        out.insert("metric".into(), JsonValue::String(metric_name.into()));
         out.insert("total_vectors".into(), JsonValue::Int(sum.total_vectors as i64));
         out.insert("nlist".into(), JsonValue::Int(sum.nlist as i64));
         out.insert("ram_bytes".into(), JsonValue::Int(sum.ram_bytes as i64));
@@ -864,6 +876,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
         // SAFETY: `path_c` is a valid NUL-terminated `CString` alive for the call.
+        // SAFETY: The path pointer is a live NUL-terminated CString for this call.
         let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
         assert!(!handle.is_null(), "trajectdb_open failed");
 
@@ -906,5 +919,92 @@ mod tests {
         // SAFETY: `handle` is a live pointer from `trajectdb_open` and closed exactly once.
         unsafe { trajectdb_close(handle) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_summary(req: &str) -> (String, *mut TrajectDbHandle, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ffi_ivf_metric_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        // SAFETY: The path pointer is a live NUL-terminated CString for this call.
+        let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
+        assert!(!handle.is_null(), "trajectdb_open failed");
+        let req_c = CString::new(req).unwrap();
+        // SAFETY: The handle is live and the request pointer is a live NUL-terminated CString.
+        let ptr = unsafe { trajectdb_build_ivf_json(handle, req_c.as_ptr()) };
+        assert!(!ptr.is_null(), "build failed: {}", last_error_string());
+        // SAFETY: The successful build returned a valid owned NUL-terminated string pointer.
+        let summary = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        // SAFETY: `ptr` was returned by the FFI allocator and is freed exactly once.
+        unsafe { trajectdb_free_string(ptr) };
+        (summary, handle, dir)
+    }
+
+    fn last_error_string() -> String {
+        // SAFETY: The FFI error accessor returns a valid process-local NUL-terminated string.
+        unsafe { std::ffi::CStr::from_ptr(trajectdb_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn test_ffi_build_ivf_metric_aliases_match_rest() {
+        for metric in ["l2", "euclidean", "EUCLIDEAN"] {
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"vector":[10.0,0.0]}},{{"vector":[1.0,1.0]}}]}}"#);
+            let (summary, handle, dir) = build_summary(&req);
+            assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("l2"));
+            let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"nprobe":1}"#).unwrap();
+            // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+            assert!(!ptr.is_null(), "search failed: {}", last_error_string());
+            // SAFETY: The successful search returned a valid owned NUL-terminated string pointer.
+            let result = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+            unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+            let parsed = json::parse(&result).unwrap();
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for metric in ["dot", "ip"] {
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"vector":[1.0,0.0]}},{{"vector":[5.0,5.0]}}]}}"#);
+            let (summary, handle, dir) = build_summary(&req);
+            assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("dot"));
+            // SAFETY: `handle` is a live pointer from `build_summary` and is closed exactly once.
+            unsafe { trajectdb_close(handle) };
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (summary, handle, dir) = build_summary(r#"{"nlist":1,"nprobe":1,"items":[{"vector":[1.0,0.0]},{"vector":[0.0,1.0]}]}"#);
+        assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("cosine"));
+        // SAFETY: `handle` is a live pointer from `build_summary` and is closed exactly once.
+        unsafe { trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_ffi_build_ivf_refuses_unknown_or_non_string_metric() {
+        let (_summary, handle, dir) = build_summary(r#"{"metric":"cosine","nlist":1,"nprobe":1,"items":[{"vector":[1.0,0.0]},{"vector":[0.0,1.0]}]}"#);
+        for bad in [r#"{"metric":"manhattan","nlist":1,"items":[{"vector":[1.0,0.0]}]}"#, r#"{"metric":2,"nlist":1,"items":[{"vector":[1.0,0.0]}]}"#] {
+            let req = CString::new(bad).unwrap();
+            // SAFETY: The handle is live and the request pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_build_ivf_json(handle, req.as_ptr()) };
+            assert!(ptr.is_null(), "invalid metric unexpectedly built");
+            assert!(last_error_string().contains("metric"));
+        }
+        let q = CString::new(r#"{"vector":[1.0,0.0],"k":1}"#).unwrap();
+        // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+        let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+        assert!(!ptr.is_null(), "existing index was replaced after invalid build");
+        // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+        unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

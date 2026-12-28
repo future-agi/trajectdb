@@ -68,7 +68,8 @@ char *trajectdb_ingest_spans_json(TrajectDbHandle *handle, const char *spans_jso
 /**
  * Build a disk-paged `.tivf` IVF-RaBitQ + SQ8 + exact `TV01` vector index in-process.
  * `req_json`: `{"dim":128,"metric":"cosine","nlist":0,"store_exact_f32":true,"items":[{"trace_id":"...","span_id":"...","tenant_id":"...","vector":[...]}]}`
- * Returns JSON index summary. Caller must free with `trajectdb_free_string`.
+ * `metric` accepts `cosine`, `l2`/`euclidean`, or `dot`/`ip`. Unknown names and non-string values are refused.
+ * The returned summary includes the normalized `metric` name. Caller must free with `trajectdb_free_string`.
  */
 char *trajectdb_build_ivf_json(TrajectDbHandle *handle, const char *req_json);
 
