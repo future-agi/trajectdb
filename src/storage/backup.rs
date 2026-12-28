@@ -177,6 +177,12 @@ impl Drop for DataDirLock {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Views decoded on this thread, rows included.
+    pub(crate) static DECODED_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Persisted Materialized View definition + pre-computed rows (ClickHouse / Postgres style).
 #[derive(Debug, Clone)]
 pub struct MaterializedView {
@@ -276,6 +282,8 @@ impl MaterializedView {
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
+        #[cfg(test)]
+        DECODED_VIEWS.set(DECODED_VIEWS.get() + 1);
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
         Self::from_json(&json::parse(s)?)
     }

@@ -3575,10 +3575,22 @@ fn lookup_table_schema_columns(
         out.unresolved_wildcard_from = Some(0);
         return out;
     }
-    if let Some(view) = db
-        .list_materialized_views()
-        .ok()
-        .and_then(|vs| vs.into_iter().find(|m| m.name.eq_ignore_ascii_case(table_name)))
+    // System tables, and the built-in names that CREATE VIEW refuses, are never views. Any other
+    // name is one point lookup: a list of all views decodes the stored rows of every snapshot
+    // view, and this runs after each typed query.
+    let low = table_name.to_ascii_lowercase();
+    let view = if low.starts_with("system.") || crate::engine::is_builtin_table_name(&low) {
+        None
+    } else {
+        db.inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.eval_lsm.get_materialized_view(&low).ok().flatten())
+    };
+    // Reading a snapshot view does not run its body, so its body may name the view itself or
+    // form a cycle. Follow stored bodies only as deep as live views may nest.
+    if let Some(view) = view
+        && let Ok(_nested) = LiveViewDepthGuard::enter(&low)
     {
         let raw = view
             .query_sql
@@ -178420,6 +178432,39 @@ SQL: {stmt}"));
         let ch_types = res.clickhouse_column_types_with_db(&db, Some(sql));
         assert_eq!(ch_types, vec!["String", "String", "UInt8"]);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wire type lookup runs after every typed query, so it must not decode the stored rows
+    /// of views that the query does not read.
+    #[test]
+    fn wire_type_lookup_decodes_only_the_views_it_reads() {
+        let dir = test_temp_dir("wire_type_view_lookup");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for ddl in [
+            "CREATE MATERIALIZED VIEW Snap AS SELECT 1 AS x",
+            "CREATE MATERIALIZED VIEW other AS SELECT 'a' AS y",
+            "CREATE VIEW live AS SELECT x FROM snap",
+        ] {
+            db.query(ddl).unwrap();
+        }
+        for (sql, decoded, first_type) in [
+            ("SELECT trace_id FROM traces", 0, "String"),
+            ("SELECT name FROM system.settings", 0, "String"),
+            ("SELECT x FROM SNAP", 1, "Int64"),
+            ("SELECT x FROM live", 2, "Int64"),
+        ] {
+            let res = db.query(sql).unwrap();
+            let before = crate::storage::backup::DECODED_VIEWS.get();
+            let types = res.clickhouse_column_types_with_db(&db, Some(sql));
+            assert_eq!(
+                crate::storage::backup::DECODED_VIEWS.get() - before,
+                decoded,
+                "views decoded for {sql}"
+            );
+            assert_eq!(types, vec![first_type], "{sql}");
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

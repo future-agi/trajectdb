@@ -1744,3 +1744,37 @@ fn listings_show_a_role_its_objects_and_a_tenant_its_groups() {
         }
     });
 }
+
+// Views that read their own name. The unit test `wire_type_lookup_decodes_only_the_views_it_reads`
+// covers how many views one query decodes.
+mod wire_types_of_cyclic_snapshot_views {
+    use trajectdb::{DbConfig, SpanId, TrajectDb};
+
+    #[test]
+    fn typed_query_on_snapshot_views_in_a_cycle_answers() {
+        let dir = std::env::temp_dir().join(format!("sql-edge-cyclic-views-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for ddl in [
+            "CREATE MATERIALIZED VIEW own AS SELECT 1 AS x",
+            // Reads the rows stored so far, then stores a body that names the view itself.
+            "CREATE MATERIALIZED VIEW own AS SELECT x FROM own",
+            "CREATE MATERIALIZED VIEW a AS SELECT 'one' AS x",
+            "CREATE MATERIALIZED VIEW b AS SELECT x FROM a",
+            "CREATE MATERIALIZED VIEW a AS SELECT x FROM b",
+        ] {
+            db.query(ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+        }
+        for (sql, expected) in [
+            ("SELECT x FROM own", "Int64"),
+            ("SELECT x FROM a", "String"),
+            ("SELECT * FROM b", "String"),
+        ] {
+            let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(res.rows.len(), 1, "{sql}");
+            assert_eq!(res.clickhouse_column_types_with_db(&db, Some(sql)), [expected], "{sql}");
+            assert_eq!(res.declared_arrow_type_hints_with_db(&db, Some(sql)), [None::<String>], "{sql}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
