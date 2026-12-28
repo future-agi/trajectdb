@@ -55,3 +55,6 @@ mod edge_sync_pages;
 #[cfg(all(not(target_arch = "wasm32"), any(unix, windows)))]
 #[path = "edge_writer_lock.rs"]
 mod edge_writer_lock;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "edge_snapshot_temps_regression.rs"]
+mod edge_snapshot_temps_regression;

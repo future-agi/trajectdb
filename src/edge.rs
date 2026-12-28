@@ -6158,6 +6158,7 @@ impl TrajectEdgeDb {
             self.install_snapshot(&nw.snapshot.path, None)?
         } else {
             let _guard = WriterLock::acquire(path)?;
+            remove_stale_snapshot_temps(path);
             // Standalone exports still rename over the supplied directory entry.
             self.install_snapshot(path, None)?
         };
@@ -6173,20 +6174,21 @@ impl TrajectEdgeDb {
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let bytes = self.to_bytes()?;
         let pid = std::process::id();
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tedge.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("edge"),
-            pid,
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut retries = 16;
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = snapshot_temp_prefix(path);
+            tmp_name.push(format!("{pid}.{seq}"));
+            let tmp_path = path.with_file_name(tmp_name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+                Ok(file) => break (tmp_path, file),
+                // An earlier process with this id can have left the name behind.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         let write_res = (|| -> Result<()> {
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -6578,6 +6580,7 @@ impl TrajectEdgeDb {
         } else {
             WriterLock::acquire(wal_path)?
         };
+        remove_stale_snapshot_temps(&snapshot.path);
 
         let existing = snapshot.path.try_exists()? && fs::metadata(&snapshot.path)?.len() > 0;
         let mut db = if existing {
@@ -11595,6 +11598,42 @@ pub(crate) fn compute_merkle_node_hash(parent: Option<[u8; 32]>, role: &str, con
 }
 
 // ── WAL & Sync JSON / Binary Serialization Helpers ───────────────────────────────────────────────
+
+/// Start of the temporary file names for a snapshot at `path`; `<process id>.<counter>` follows.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_temp_prefix(path: &Path) -> std::ffi::OsString {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(path.file_name().unwrap_or("edge".as_ref()));
+    prefix.push(".tedge.tmp.");
+    prefix
+}
+
+/// Remove temporary snapshot files that a killed process left beside `path`. Call it only while
+/// the writer lock of `path` is held: every writer of these names takes that lock first.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_stale_snapshot_temps(path: &Path) {
+    let prefix = snapshot_temp_prefix(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .and_then(|rest| {
+                let dot = rest.iter().position(|b| *b == b'.')?;
+                Some((&rest[..dot], &rest[dot + 1..]))
+            })
+            .is_some_and(|(pid, seq)| is_number(pid) && is_number(seq));
+        // `file_type` does not follow symlinks, so only regular files are removed.
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 // The file sync doesn't persist the rename. Recovery can also see a rename left by
 // an interrupted checkpoint, so it needs the same barrier before clearing a stale WAL.
