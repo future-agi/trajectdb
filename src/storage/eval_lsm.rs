@@ -1237,6 +1237,9 @@ struct SstMeta {
     scol_granules: Vec<ScolGranuleMeta>,
     /// True when `scol_granules` are strictly non-decreasing in `min_tid`/`max_tid` (enables O(log G) seek).
     scol_tid_sorted: bool,
+    /// Optional open file handle captured under the store read lock so off-lock snapshot reads
+    /// remain consistent even if compaction unlinks the path while the snapshot is active.
+    open_file: Option<Arc<File>>,
 }
 
 /// Exact live entity inventory counts across all `EvalLsmStore` namespaces.
@@ -2466,6 +2469,724 @@ pub(crate) fn linked_record_decodes() -> usize {
 #[cfg(test)]
 fn note_linked_record_decode() {
     LINKED_RECORD_DECODES.with(|c| c.set(c.get() + 1));
+}
+
+/// Estimated owned heap + struct memory footprint of an [`EvalScore`] for query memory accounting.
+pub fn eval_score_mem_bytes(sc: &EvalScore) -> usize {
+    std::mem::size_of::<EvalScore>()
+        .saturating_add(sc.score_id.len())
+        .saturating_add(sc.name.len())
+        .saturating_add(sc.value_cat.as_ref().map_or(0, String::len))
+        .saturating_add(sc.evaluator_version.len())
+        .saturating_add(sc.experiment_id.len())
+        .saturating_add(sc.dataset_item_id.len())
+        .saturating_add(sc.rationale.len())
+}
+
+/// Consistent, owned read-only snapshot of live score storage captured briefly under the store
+/// read lock so all SST decoding, LWW merging, filtering, and row conversion execute off-lock.
+///
+/// When the bounded `ScoreHotIndex` is already warm, capture is an O(1) `Arc::clone`. Otherwise
+/// only score-range memtable entries and score-overlapping SST descriptors (with pinned local file
+/// handles surviving concurrent compaction unlinks) are cloned.
+pub struct EvalScoreSnapshot {
+    hot: Option<Arc<ScoreHotIndex>>,
+    memtable: BTreeMap<String, LsmEntry>,
+    ssts: Vec<SstMeta>,
+    key_ring: Option<KeyRing>,
+}
+
+/// Cursor streaming one score-overlapping SST in sorted composite-key order, one 64-entry block
+/// at a time, for O(num_ssts) bounded K-way LWW merging without buffering all keys in memory.
+struct SstScoreCursor<'a> {
+    sst: &'a SstMeta,
+    key_ring: Option<&'a KeyRing>,
+    prefix: String,
+    next_block: usize,
+    end_block: usize,
+    legacy_done: bool,
+    buf: std::collections::VecDeque<(String, LsmEntry)>,
+}
+
+impl<'a> SstScoreCursor<'a> {
+    fn new(sst: &'a SstMeta, key_ring: Option<&'a KeyRing>, prefix: &str) -> Self {
+        let (next_block, end_block) = if sst.blocks.is_empty() {
+            (0, 0)
+        } else {
+            let start_idx = sst.blocks.partition_point(|b| b.max_key.as_str() < prefix);
+            let mut end_idx = start_idx;
+            while end_idx < sst.blocks.len() {
+                let b = &sst.blocks[end_idx];
+                if !b.min_key.starts_with(prefix) && b.min_key.as_str() > prefix {
+                    break;
+                }
+                end_idx += 1;
+            }
+            (start_idx, end_idx)
+        };
+        Self {
+            sst,
+            key_ring,
+            prefix: prefix.to_string(),
+            next_block,
+            end_block,
+            legacy_done: false,
+            buf: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<(String, LsmEntry)>> {
+        loop {
+            while let Some((k, e)) = self.buf.pop_front() {
+                if k.starts_with(&self.prefix) {
+                    return Ok(Some((k, e)));
+                }
+                if k.as_str() > self.prefix.as_str() {
+                    self.next_block = self.end_block;
+                    self.legacy_done = true;
+                    self.buf.clear();
+                    return Ok(None);
+                }
+            }
+            if self.sst.blocks.is_empty() {
+                if self.legacy_done {
+                    return Ok(None);
+                }
+                self.legacy_done = true;
+                for (k, e) in read_sst_all(self.sst, self.key_ring)? {
+                    if k.starts_with(&self.prefix) {
+                        self.buf.push_back((k, e));
+                    }
+                }
+                continue;
+            }
+            if self.next_block >= self.end_block {
+                return Ok(None);
+            }
+            let bi = self.next_block;
+            self.next_block += 1;
+            let entries = read_sst_block(self.sst, bi, self.key_ring)?;
+            self.buf.extend(entries);
+        }
+    }
+}
+
+fn parse_score_key_trace_id(composite_key: &str) -> Option<TraceId> {
+    let rest = composite_key.strip_prefix(SCORE_NS_PREFIX)?;
+    let (tid_hex, _) = rest.split_once(':')?;
+    TraceId::from_hex(tid_hex).ok()
+}
+
+impl EvalScoreSnapshot {
+    fn is_disjoint_compacted(&self) -> bool {
+        if !self.memtable.is_empty() {
+            return false;
+        }
+        let mut ranges: Vec<(&str, &str)> = Vec::new();
+        for sst in &self.ssts {
+            if sst.level == 0 || !sst_key_range_overlaps_scores(sst, None) {
+                return false;
+            }
+            ranges.push((sst.min_key.as_str(), sst.max_key.as_str()));
+        }
+        ranges.sort_unstable_by_key(|r| r.0);
+        ranges.windows(2).all(|w| w[0].1 < w[1].0)
+    }
+
+    fn all_sources_pruned_by_zonemap(&self, filter: &EvalScoreFilter) -> bool {
+        for (k, entry) in &self.memtable {
+            if !k.starts_with(SCORE_NS_PREFIX) {
+                continue;
+            }
+            if !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter) {
+                return false;
+            }
+        }
+        let prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, &prefix) {
+                continue;
+            }
+            match &sst.score_zm {
+                Some(zm) => {
+                    if zm.may_match(filter, true) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn get_exact_score_entry(&self, composite_key: &str) -> Result<Option<LsmEntry>> {
+        let mut best: Option<LsmEntry> = self.memtable.get(composite_key).cloned();
+        for sst in self.ssts.iter().rev() {
+            if composite_key < sst.min_key.as_str()
+                || composite_key > sst.max_key.as_str()
+                || !sst.bloom.may_contain(composite_key.as_bytes())
+            {
+                continue;
+            }
+            if let Some(entry) = read_sst_point(sst, composite_key, self.key_ring.as_ref())? {
+                match &best {
+                    Some(b) if b.version_ns >= entry.version_ns => {}
+                    _ => best = Some(entry),
+                }
+            }
+        }
+        Ok(best.filter(|e| !e.deleted))
+    }
+
+    /// Stream LWW-resolved live score entries under `prefix` in sorted key order using O(num_ssts)
+    /// memory (never materializing a full-store `BTreeMap`). Calls `on_entry(key, entry)` and
+    /// stops immediately when `on_entry` returns `Ok(false)` or `check_cancel` returns `Err`.
+    fn stream_merged_prefix_checked<C, F>(
+        &self,
+        prefix: &str,
+        score_filter: Option<&EvalScoreFilter>,
+        check_cancel: &mut C,
+        mut on_entry: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(&str, LsmEntry) -> Result<bool>,
+    {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        check_cancel()?;
+
+        enum CursorSrc<'a> {
+            Mem(std::collections::btree_map::Range<'a, String, LsmEntry>),
+            Sst(SstScoreCursor<'a>),
+        }
+        impl<'a> CursorSrc<'a> {
+            fn next_item(&mut self, prefix: &str) -> Result<Option<(String, LsmEntry)>> {
+                match self {
+                    Self::Mem(it) => match it.next() {
+                        Some((k, v)) if k.starts_with(prefix) => Ok(Some((k.clone(), v.clone()))),
+                        _ => Ok(None),
+                    },
+                    Self::Sst(c) => c.next_entry(),
+                }
+            }
+        }
+
+        let mut sources: Vec<CursorSrc<'_>> = Vec::with_capacity(self.ssts.len() + 1);
+        if !self.memtable.is_empty() {
+            sources.push(CursorSrc::Mem(self.memtable.range(prefix.to_string()..)));
+        }
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_prefix(sst, prefix) {
+                continue;
+            }
+            if let (Some(filter), Some(zm)) = (score_filter, &sst.score_zm)
+                && !zm.may_match(filter, false)
+            {
+                continue;
+            }
+            sources.push(CursorSrc::Sst(SstScoreCursor::new(
+                sst,
+                self.key_ring.as_ref(),
+                prefix,
+            )));
+        }
+
+        let mut current: Vec<Option<(String, LsmEntry)>> = vec![None; sources.len()];
+        let mut heap: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::with_capacity(sources.len());
+        for (si, src) in sources.iter_mut().enumerate() {
+            check_cancel()?;
+            if let Some((k, e)) = src.next_item(prefix)? {
+                heap.push(Reverse((k.clone(), si)));
+                current[si] = Some((k, e));
+            }
+        }
+
+        let mut visited = 0usize;
+        while let Some(Reverse((min_key, first_si))) = heap.pop() {
+            visited += 1;
+            if (visited & 255) == 0 {
+                check_cancel()?;
+            }
+            let (_, mut winner) = current[first_si]
+                .take()
+                .expect("heap source always has buffered item");
+            if let Some((nk, ne)) = sources[first_si].next_item(prefix)? {
+                heap.push(Reverse((nk.clone(), first_si)));
+                current[first_si] = Some((nk, ne));
+            }
+            // Coalesce all other sources that hold the same composite key via LWW (`version_ns`).
+            while let Some(Reverse((peek_key, _))) = heap.peek() {
+                if *peek_key != min_key {
+                    break;
+                }
+                let Reverse((_, si)) = heap.pop().unwrap();
+                let (_, cand) = current[si]
+                    .take()
+                    .expect("heap source always has buffered item");
+                if cand.version_ns >= winner.version_ns {
+                    winner = cand;
+                }
+                if let Some((nk, ne)) = sources[si].next_item(prefix)? {
+                    heap.push(Reverse((nk.clone(), si)));
+                    current[si] = Some((nk, ne));
+                }
+            }
+            if winner.deleted {
+                continue;
+            }
+            if !on_entry(&min_key, winner)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded, fallible, cancellation-checked score visitor operating completely off-lock on
+    /// this consistent snapshot. Supports warm hot-index, cold `trace_id` seeks, static zone-map
+    /// pruning, disjoint compacted L1 streaming, sparse candidate lookups, and O(num_ssts) K-way
+    /// streaming merges over overlapping SSTs and memtable entries.
+    pub fn visit_scores_filtered<C, F>(
+        &self,
+        filter: &EvalScoreFilter,
+        mut check_cancel: C,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(EvalScore) -> Result<bool>,
+    {
+        check_cancel()?;
+        if filter.limit == Some(0) || filter.is_statically_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref hot) = self.hot {
+            let (cands, target_pid, target_name, target_cfg) = hot.resolve_filter(filter);
+            if !filter.desc_created_at {
+                let mut emitted = 0usize;
+                let mut checked = 0usize;
+                match cands {
+                    HotCandidateIter::Empty => {}
+                    HotCandidateIter::Slice(slice) => {
+                        for &idx_u32 in slice {
+                            checked += 1;
+                            if (checked & 255) == 0 {
+                                check_cancel()?;
+                            }
+                            let idx = idx_u32 as usize;
+                            if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                note_score_rows_decoded_or_cloned(1);
+                                emitted += 1;
+                                if !on_score(hot.scores[idx].clone())? {
+                                    break;
+                                }
+                                if filter.limit == Some(emitted) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    HotCandidateIter::All(n) => {
+                        for idx in 0..n {
+                            checked += 1;
+                            if (checked & 255) == 0 {
+                                check_cancel()?;
+                            }
+                            if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                                note_score_rows_decoded_or_cloned(1);
+                                emitted += 1;
+                                if !on_score(hot.scores[idx].clone())? {
+                                    break;
+                                }
+                                if filter.limit == Some(emitted) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let mut matched_idx: Vec<u32> = Vec::new();
+            let mut checked = 0usize;
+            match cands {
+                HotCandidateIter::Empty => {}
+                HotCandidateIter::Slice(slice) => {
+                    for &idx_u32 in slice {
+                        checked += 1;
+                        if (checked & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        let idx = idx_u32 as usize;
+                        if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            matched_idx.push(idx_u32);
+                        }
+                    }
+                }
+                HotCandidateIter::All(n) => {
+                    for idx in 0..n {
+                        checked += 1;
+                        if (checked & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if hot.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
+                            matched_idx.push(idx as u32);
+                        }
+                    }
+                }
+            }
+            let cmp_idx = |&a: &u32, &b: &u32| {
+                hot.created_ns[b as usize]
+                    .cmp(&hot.created_ns[a as usize])
+                    .then_with(|| hot.scores[a as usize].score_id.cmp(&hot.scores[b as usize].score_id))
+            };
+            if let Some(lim) = filter.limit
+                && matched_idx.len() > lim
+            {
+                matched_idx.select_nth_unstable_by(lim, cmp_idx);
+                matched_idx.truncate(lim);
+            }
+            matched_idx.sort_unstable_by(cmp_idx);
+            for (pos, idx_u32) in matched_idx.into_iter().enumerate() {
+                if (pos & 255) == 0 {
+                    check_cancel()?;
+                }
+                note_score_rows_decoded_or_cloned(1);
+                if !on_score(hot.scores[idx_u32 as usize].clone())? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        if self.all_sources_pruned_by_zonemap(filter) {
+            return Ok(());
+        }
+
+        let full_prefix = match filter.trace_id {
+            Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
+            None => SCORE_NS_PREFIX.to_string(),
+        };
+
+        // Descending `created_ns` ordering with optional `LIMIT`: keep a bounded heap of winners
+        // when `limit` is set, or collect and sort when unbounded, polling cancellation throughout.
+        if filter.desc_created_at {
+            let mut winners: Vec<EvalScore> = Vec::new();
+            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String, usize)>> =
+                std::collections::BinaryHeap::new();
+            let lim = filter.limit;
+            self.stream_merged_prefix_checked(
+                &full_prefix,
+                Some(filter),
+                &mut check_cancel,
+                |_k, entry| {
+                    if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                        return Ok(true);
+                    }
+                    if let Some(l) = lim
+                        && heap.len() >= l
+                        && let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                        && let Some(std::cmp::Reverse((floor_ns, _, _))) = heap.peek()
+                        && meta.created_ns < *floor_ns
+                    {
+                        return Ok(true);
+                    }
+                    note_score_rows_decoded_or_cloned(1);
+                    let sc = EvalScore::decode_bin(&entry.payload)?;
+                    if !score_matches_filter(&sc, filter) {
+                        return Ok(true);
+                    }
+                    if let Some(l) = lim {
+                        let key = (sc.created_ns, sc.score_id.clone());
+                        if heap.len() < l {
+                            let slot = winners.len();
+                            winners.push(sc);
+                            heap.push(std::cmp::Reverse((key.0, key.1, slot)));
+                        } else if let Some(&std::cmp::Reverse((w_ns, ref w_id, w_slot))) =
+                            heap.peek()
+                            && (key.0 > w_ns || (key.0 == w_ns && key.1 < *w_id))
+                        {
+                            heap.pop();
+                            winners[w_slot] = sc;
+                            heap.push(std::cmp::Reverse((key.0, key.1, w_slot)));
+                        }
+                    } else {
+                        winners.push(sc);
+                    }
+                    Ok(true)
+                },
+            )?;
+            winners.sort_unstable_by(|a, b| {
+                b.created_ns
+                    .cmp(&a.created_ns)
+                    .then_with(|| a.score_id.cmp(&b.score_id))
+            });
+            for (pos, sc) in winners.into_iter().enumerate() {
+                if (pos & 255) == 0 {
+                    check_cancel()?;
+                }
+                if !on_score(sc)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        // Disjoint compacted L1 fast streaming (zero merge overhead).
+        if self.is_disjoint_compacted() {
+            let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+            sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+            let mut emitted = 0usize;
+            let mut visited = 0usize;
+            let mut stop = false;
+            for idx in sst_order {
+                check_cancel()?;
+                let sst = &self.ssts[idx];
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        if stop {
+                            return Ok(false);
+                        }
+                        visited += 1;
+                        if (visited & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if entry.deleted || !k.starts_with(&full_prefix) {
+                            return Ok(true);
+                        }
+                        if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                            return Ok(true);
+                        }
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if score_matches_filter(&sc, filter) {
+                            emitted += 1;
+                            if !on_score(sc)? {
+                                stop = true;
+                                return Ok(false);
+                            }
+                            if let Some(lim) = filter.limit
+                                && emitted >= lim
+                            {
+                                stop = true;
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if stop {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        // Sparse filter (`experiment_id` or human annotations without `trace_id`): gather candidate
+        // keys from zone-map-eligible SSTs + memtable, then verify exact LWW winners.
+        if filter.trace_id.is_none() && is_sparse_score_filter(filter) {
+            let mut candidate_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut visited = 0usize;
+            for sst in &self.ssts {
+                check_cancel()?;
+                if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
+                    continue;
+                }
+                if let Some(ref zm) = sst.score_zm
+                    && !zm.may_match(filter, true)
+                {
+                    continue;
+                }
+                visit_sst_prefix_streaming(
+                    sst,
+                    &full_prefix,
+                    self.key_ring.as_ref(),
+                    |k, entry| {
+                        visited += 1;
+                        if (visited & 255) == 0 {
+                            check_cancel()?;
+                        }
+                        if !entry.deleted
+                            && k.starts_with(&full_prefix)
+                            && raw_score_payload_may_match_filter(&entry.payload, filter)
+                        {
+                            candidate_keys.insert(k);
+                        }
+                        Ok(true)
+                    },
+                )?;
+            }
+            for (k, entry) in self.memtable.range(full_prefix.clone()..) {
+                if !k.starts_with(&full_prefix) {
+                    break;
+                }
+                visited += 1;
+                if (visited & 255) == 0 {
+                    check_cancel()?;
+                }
+                if !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter) {
+                    candidate_keys.insert(k.clone());
+                }
+            }
+            let mut emitted = 0usize;
+            for ck in candidate_keys {
+                check_cancel()?;
+                let Some(winner) = self.get_exact_score_entry(&ck)? else {
+                    continue;
+                };
+                if !raw_score_payload_may_match_filter(&winner.payload, filter) {
+                    continue;
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&winner.payload)?;
+                if score_matches_filter(&sc, filter) {
+                    emitted += 1;
+                    if !on_score(sc)? {
+                        break;
+                    }
+                    if let Some(lim) = filter.limit
+                        && emitted >= lim
+                    {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // General overlapping SSTs / active memtable: bounded O(num_ssts) K-way streaming merge!
+        let mut emitted = 0usize;
+        self.stream_merged_prefix_checked(
+            &full_prefix,
+            Some(filter),
+            &mut check_cancel,
+            |_k, entry| {
+                if !raw_score_payload_may_match_filter(&entry.payload, filter) {
+                    return Ok(true);
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&entry.payload)?;
+                if score_matches_filter(&sc, filter) {
+                    emitted += 1;
+                    if !on_score(sc)? {
+                        return Ok(false);
+                    }
+                    if let Some(lim) = filter.limit
+                        && emitted >= lim
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )
+    }
+
+    /// Bounded score lookup scoped strictly to `trace_ids` (used by entity rollups such as
+    /// `traces`, `conversations`, `users`, and `experiments`). Never decodes unrelated scores:
+    /// uses O(1) `by_trace_id` lookups when warm, direct O(log B) prefix seeks for small sets
+    /// (`<= 256` traces), and key-filtered K-way streaming for larger trace sets.
+    pub fn visit_scores_for_traces<C, F>(
+        &self,
+        trace_ids: &std::collections::BTreeSet<TraceId>,
+        mut check_cancel: C,
+        mut on_score: F,
+    ) -> Result<()>
+    where
+        C: FnMut() -> Result<()>,
+        F: FnMut(EvalScore) -> Result<bool>,
+    {
+        check_cancel()?;
+        if trace_ids.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref hot) = self.hot {
+            for (ti, tid) in trace_ids.iter().enumerate() {
+                if (ti & 63) == 0 {
+                    check_cancel()?;
+                }
+                if let Some(idxs) = hot.by_trace_id.get(tid) {
+                    for &idx_u32 in idxs {
+                        note_score_rows_decoded_or_cloned(1);
+                        if !on_score(hot.scores[idx_u32 as usize].clone())? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if trace_ids.len() <= 256 {
+            let mut stopped = false;
+            for tid in trace_ids {
+                check_cancel()?;
+                let filter = EvalScoreFilter {
+                    trace_id: Some(*tid),
+                    ..Default::default()
+                };
+                if self.all_sources_pruned_by_zonemap(&filter) {
+                    continue;
+                }
+                let prefix = format!("{SCORE_NS_PREFIX}{}:", tid.to_hex());
+                self.stream_merged_prefix_checked(
+                    &prefix,
+                    Some(&filter),
+                    &mut check_cancel,
+                    |_k, entry| {
+                        note_score_rows_decoded_or_cloned(1);
+                        let sc = EvalScore::decode_bin(&entry.payload)?;
+                        if sc.trace_id == *tid && !on_score(sc)? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if stopped {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        self.stream_merged_prefix_checked(
+            SCORE_NS_PREFIX,
+            None,
+            &mut check_cancel,
+            |k, entry| {
+                if let Some(tid) = parse_score_key_trace_id(k)
+                    && !trace_ids.contains(&tid)
+                {
+                    return Ok(true);
+                }
+                note_score_rows_decoded_or_cloned(1);
+                let sc = EvalScore::decode_bin(&entry.payload)?;
+                if trace_ids.contains(&sc.trace_id) {
+                    return on_score(sc);
+                }
+                Ok(true)
+            },
+        )
+    }
 }
 
 pub struct EvalLsmStore {
@@ -5549,6 +6270,48 @@ impl EvalLsmStore {
         self.query_scores_filtered(&EvalScoreFilter {
             trace_id: Some(*trace_id),
             ..Default::default()
+        })
+    }
+
+    /// Capture a consistent, owned score snapshot under the store read lock so all SST reads,
+    /// LWW merging, filtering, and SQL row conversion execute off-lock.
+    pub fn snapshot_scores(&self) -> Result<EvalScoreSnapshot> {
+        let cached = self
+            .hot_score_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hot) = cached {
+            return Ok(EvalScoreSnapshot {
+                hot: Some(hot),
+                memtable: BTreeMap::new(),
+                ssts: Vec::new(),
+                key_ring: None,
+            });
+        }
+        let mut memtable = BTreeMap::new();
+        for (k, entry) in self.memtable.range(SCORE_NS_PREFIX.to_string()..) {
+            if !k.starts_with(SCORE_NS_PREFIX) {
+                break;
+            }
+            memtable.insert(k.clone(), entry.clone());
+        }
+        let mut ssts = Vec::with_capacity(self.ssts.len());
+        for sst in &self.ssts {
+            if !sst_key_range_overlaps_scores(sst, None) {
+                continue;
+            }
+            let mut cloned = sst.clone();
+            if cloned.open_file.is_none() && cloned.path.exists() {
+                cloned.open_file = Some(Arc::new(File::open(&cloned.path)?));
+            }
+            ssts.push(cloned);
+        }
+        Ok(EvalScoreSnapshot {
+            hot: None,
+            memtable,
+            ssts,
+            key_ring: self.key_ring.clone(),
         })
     }
 
@@ -10639,6 +11402,7 @@ fn write_sst(
         score_rollup,
         scol_granules,
         scol_tid_sorted,
+        open_file: None,
     })
 }
 
@@ -10857,6 +11621,7 @@ fn parse_sst_meta_slice(
         score_rollup,
         scol_granules,
         scol_tid_sorted,
+        open_file: None,
     })
 }
 
@@ -11021,6 +11786,27 @@ fn read_sst_block_from_file(
     decode_sst_block_buf(sst.id, blk_idx, &buf, key_ring)
 }
 
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
+fn read_all_from_pinned_file(file: &File) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len() as usize;
+    let mut buf = vec![0u8; len];
+    read_exact_at_file(file, 0, &mut buf)?;
+    Ok(buf)
+}
+
 fn read_sst_block(
     sst: &SstMeta,
     blk_idx: usize,
@@ -11037,7 +11823,11 @@ fn read_sst_block(
     if abs_end > sst.file_size_bytes.saturating_sub(4) {
         return Err(DbError::Corruption(".tsst block exceeds file bounds".into()));
     }
-    let buf = if sst.path.exists() {
+    let buf = if let Some(ref pinned) = sst.open_file {
+        let mut buf = vec![0u8; blk.byte_len as usize];
+        read_exact_at_file(pinned, abs_off, &mut buf)?;
+        buf
+    } else if sst.path.exists() {
         let mut f = File::open(&sst.path)?;
         f.seek(SeekFrom::Start(abs_off))?;
         let mut buf = vec![0u8; blk.byte_len as usize];
@@ -11487,6 +12277,20 @@ where
     if end_idx <= start_idx {
         return Ok(());
     }
+    if let Some(ref pinned) = sst.open_file {
+        for bi in start_idx..end_idx {
+            if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+                return Ok(());
+            }
+            for (k, e) in read_sst_block(sst, bi, key_ring)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = pinned;
+        return Ok(());
+    }
     if sst.path.exists() {
         let mut file: Option<File> = None;
         for bi in start_idx..end_idx {
@@ -11541,6 +12345,12 @@ fn read_sst_all(
 ) -> Result<Vec<(String, LsmEntry)>> {
     if !sst.blocks.is_empty() {
         let mut out = Vec::new();
+        if sst.open_file.is_some() {
+            for bi in 0..sst.blocks.len() {
+                out.extend(read_sst_block(sst, bi, key_ring)?);
+            }
+            return Ok(out);
+        }
         if sst.path.exists() {
             let mut f = File::open(&sst.path)?;
             for bi in 0..sst.blocks.len() {
@@ -11573,7 +12383,9 @@ fn read_sst_all(
     }
     // Legacy v1 single-block `.tsst` fallback (rejected if at-rest encryption is active!)
     reject_legacy_sst_under_encryption(key_ring)?;
-    let data = if sst.path.exists() {
+    let data = if let Some(ref pinned) = sst.open_file {
+        read_all_from_pinned_file(pinned)?
+    } else if sst.path.exists() {
         fs::read(&sst.path)?
     } else if let (Some(rkey), Some(store)) = (&sst.remote_key, &sst.remote_store) {
         store.get(rkey)?
@@ -15789,6 +16601,7 @@ mod tests {
                         flags,
                     }],
                     scol_tid_sorted: true,
+                    open_file: None,
                 }
             };
 

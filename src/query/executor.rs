@@ -60659,89 +60659,205 @@ fn execute_select_leaf_inner(
                     eff_filter.desc_created_at = false;
                 }
 
-                let mut scores = if score_stat_empty {
-                    Vec::new()
+                // Capture a consistent owned score snapshot under the read lock and release
+                // `DbInner` immediately before any SST disk I/O, score decoding, or row conversion.
+                let score_snap = if score_stat_empty {
+                    None
                 } else {
-                    guard_opt
-                        .as_ref()
-                        .unwrap()
-                        .eval_lsm
-                        .query_scores_filtered_until(&eff_filter, score_deadline)?
+                    Some(guard_opt.as_ref().unwrap().eval_lsm.snapshot_scores()?)
                 };
-                if let Some(ref br_name) = non_main_branch {
+                let br_target = non_main_branch.as_ref().map(|br_name| {
                     let br_scope = non_main_branch_scope
                         .as_ref()
                         .expect("branch scope resolved for non-main branch");
                     let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
-                    let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
-                    scores = view.evals;
-                }
-                if let Some(ref ex) = qctx.exclude_migrated_ring {
-                    scores.retain(|s| !ex.should_exclude_trace_id(&s.trace_id));
-                }
+                    (br_name.clone(), br_tenant)
+                });
+                drop(guard_opt.take());
+
                 let score_extensions = load_query_builtin_extensions(db, "scores", qctx);
                 let has_det_uuid = score_extensions.iter().any(|e| e.deterministic_uuid);
                 let cols = builtin_wildcard_columns("scores", &score_extensions);
-                let rows = scores
-                    .into_iter()
-                    .map(|s| {
-                        let score_key = has_det_uuid.then(|| s.lsm_key());
-                        let eff_pass = s.effective_pass();
-                        let disp_tid = s.display_trace_id();
-                        let disp_sid = s.display_span_id();
-                        let pub_rationale = s.display_rationale();
-                        let parsed_meta = s.parse_rationale_metadata();
-                        let row_ts_ns = s.created_ns.max(s.version_ns) as i64;
-                        let mut r = BTreeMap::new();
-                        r.insert("score_id".into(), JsonValue::String(s.score_id));
-                        r.insert("trace_id".into(), JsonValue::String(disp_tid));
-                        r.insert(
-                            "span_id".into(),
-                            disp_sid.map(JsonValue::String).unwrap_or(JsonValue::Null),
-                        );
-                        r.insert("name".into(), JsonValue::String(s.name.clone()));
-                        r.insert("score_name".into(), JsonValue::String(s.name));
-                        r.insert("value_num".into(), s.value_num.map(JsonValue::Float).unwrap_or(JsonValue::Null));
-                        r.insert("score".into(), s.value_num.map(JsonValue::Float).unwrap_or(JsonValue::Null));
-                        r.insert("value_bool".into(), s.value_bool.map(JsonValue::Bool).unwrap_or(JsonValue::Null));
-                        r.insert("value_cat".into(), s.value_cat.clone().map(JsonValue::String).unwrap_or(JsonValue::Null));
-                        r.insert("label".into(), s.value_cat.map(JsonValue::String).unwrap_or(JsonValue::Null));
-                        r.insert("pass".into(), eff_pass.map(JsonValue::Bool).unwrap_or(JsonValue::Null));
-                        r.insert("source".into(), JsonValue::String(s.source.as_str().into()));
-                        r.insert("evaluator_version".into(), JsonValue::String(s.evaluator_version.clone()));
-                        r.insert("annotator".into(), JsonValue::String(s.evaluator_version));
-                        r.insert("experiment_id".into(), JsonValue::String(s.experiment_id));
-                        r.insert("dataset_item_id".into(), JsonValue::String(s.dataset_item_id));
-                        if let Some(ref meta) = parsed_meta {
-                            for k in [
-                                "project_id",
-                                "session_id",
-                                "target_type",
-                                "custom_eval_config_id",
-                                "annotator_id",
-                                "_version",
-                                "is_deleted",
-                            ] {
-                                if let Some(v) = meta.get(k) {
-                                    r.entry(k.to_string()).or_insert_with(|| v.clone());
-                                }
+
+                let convert_score_to_row = |s: EvalScore| -> RowMap {
+                    let score_key = has_det_uuid.then(|| s.lsm_key());
+                    let eff_pass = s.effective_pass();
+                    let disp_tid = s.display_trace_id();
+                    let disp_sid = s.display_span_id();
+                    let pub_rationale = s.display_rationale();
+                    let parsed_meta = s.parse_rationale_metadata();
+                    let row_ts_ns = s.created_ns.max(s.version_ns) as i64;
+                    let mut r = BTreeMap::new();
+                    r.insert("score_id".into(), JsonValue::String(s.score_id));
+                    r.insert("trace_id".into(), JsonValue::String(disp_tid));
+                    r.insert(
+                        "span_id".into(),
+                        disp_sid.map(JsonValue::String).unwrap_or(JsonValue::Null),
+                    );
+                    r.insert("name".into(), JsonValue::String(s.name.clone()));
+                    r.insert("score_name".into(), JsonValue::String(s.name));
+                    r.insert("value_num".into(), s.value_num.map(JsonValue::Float).unwrap_or(JsonValue::Null));
+                    r.insert("score".into(), s.value_num.map(JsonValue::Float).unwrap_or(JsonValue::Null));
+                    r.insert("value_bool".into(), s.value_bool.map(JsonValue::Bool).unwrap_or(JsonValue::Null));
+                    r.insert("value_cat".into(), s.value_cat.clone().map(JsonValue::String).unwrap_or(JsonValue::Null));
+                    r.insert("label".into(), s.value_cat.map(JsonValue::String).unwrap_or(JsonValue::Null));
+                    r.insert("pass".into(), eff_pass.map(JsonValue::Bool).unwrap_or(JsonValue::Null));
+                    r.insert("source".into(), JsonValue::String(s.source.as_str().into()));
+                    r.insert("evaluator_version".into(), JsonValue::String(s.evaluator_version.clone()));
+                    r.insert("annotator".into(), JsonValue::String(s.evaluator_version));
+                    r.insert("experiment_id".into(), JsonValue::String(s.experiment_id));
+                    r.insert("dataset_item_id".into(), JsonValue::String(s.dataset_item_id));
+                    if let Some(ref meta) = parsed_meta {
+                        for k in [
+                            "project_id",
+                            "session_id",
+                            "target_type",
+                            "custom_eval_config_id",
+                            "annotator_id",
+                            "_version",
+                            "is_deleted",
+                        ] {
+                            if let Some(v) = meta.get(k) {
+                                r.entry(k.to_string()).or_insert_with(|| v.clone());
                             }
                         }
-                        r.insert("rationale".into(), JsonValue::String(pub_rationale.clone()));
-                        r.insert("comment".into(), JsonValue::String(pub_rationale));
-                        r.insert("created_ns".into(), JsonValue::Int(s.created_ns as i64));
-                        r.insert("created_at".into(), JsonValue::Int(s.created_ns as i64));
-                        r.insert("version_ns".into(), JsonValue::Int(s.version_ns as i64));
-                        apply_score_extensions(
-                            &mut r,
-                            parsed_meta.as_ref(),
-                            row_ts_ns,
-                            score_key.as_deref().map_or(&[][..], str::as_bytes),
-                            &score_extensions,
-                        );
-                        r
-                    })
-                    .collect();
+                    }
+                    r.insert("rationale".into(), JsonValue::String(pub_rationale.clone()));
+                    r.insert("comment".into(), JsonValue::String(pub_rationale));
+                    r.insert("created_ns".into(), JsonValue::Int(s.created_ns as i64));
+                    r.insert("created_at".into(), JsonValue::Int(s.created_ns as i64));
+                    r.insert("version_ns".into(), JsonValue::Int(s.version_ns as i64));
+                    apply_score_extensions(
+                        &mut r,
+                        parsed_meta.as_ref(),
+                        row_ts_ns,
+                        score_key.as_deref().map_or(&[][..], str::as_bytes),
+                        &score_extensions,
+                    );
+                    r
+                };
+
+                let mut rows: Vec<RowMap> = Vec::new();
+                if let Some(snap) = score_snap {
+                    if let Some((br_name, br_tenant)) = br_target {
+                        let mut base_scores: Vec<EvalScore> = Vec::new();
+                        let mut base_scratch = QueryScratch::new_scan(qctx);
+                        snap.visit_scores_filtered(
+                            &eff_filter,
+                            || qctx.check(),
+                            |s| {
+                                qctx.check()?;
+                                base_scratch.reserve(
+                                    crate::storage::eval_lsm::eval_score_mem_bytes(&s),
+                                )?;
+                                base_scores.push(s);
+                                Ok(true)
+                            },
+                        )?;
+                        let view =
+                            db.branches
+                                .resolve_branch_view(&br_name, &br_tenant, &[], &base_scores)?;
+                        drop(base_scores);
+                        drop(base_scratch);
+                        for s in view.evals {
+                            qctx.check()?;
+                            if qctx
+                                .exclude_migrated_ring
+                                .as_ref()
+                                .is_some_and(|ex| ex.should_exclude_trace_id(&s.trace_id))
+                            {
+                                continue;
+                            }
+                            let score_bytes = crate::storage::eval_lsm::eval_score_mem_bytes(&s);
+                            let mut tmp = QueryScratch::new_scan(qctx);
+                            tmp.reserve(score_bytes)?;
+                            let row = convert_score_to_row(s);
+                            drop(tmp);
+                            let row_bytes = estimate_row_map_mem_bytes(&row);
+                            scan_scratch.reserve(row_bytes)?;
+                            rows.push(row);
+                        }
+                    } else {
+                        // When a residual non-pushable predicate is present without ordering,
+                        // joins, or aggregation, evaluate it during streaming conversion so
+                        // non-matching rows are not retained and `LIMIT` can stop early.
+                        let can_stream_residual = !all_where_pushed
+                            && stmt.where_clause.is_some()
+                            && stmt.joins.is_empty()
+                            && stmt.array_joins.is_empty()
+                            && stmt.from_alias.is_none()
+                            && stmt.from_column_aliases.is_empty()
+                            && !select_has_row_multiplying_func(&stmt)
+                            && !has_agg_proj
+                            && !stmt.distinct
+                            && stmt.having.is_none()
+                            && stmt.sample.is_none()
+                            && stmt.limit_by.is_none()
+                            && !stmt_has_window(&stmt)
+                            && !ctx.has_correlated_subqueries
+                            && rls_policies.is_empty()
+                            && span_rls_policies.is_empty();
+                        let residual_where: Option<Expr> = if can_stream_residual
+                            && let Some(ref w) = stmt.where_clause
+                        {
+                            let (aliases, src_cols) =
+                                build_where_alias_map(&stmt, &cols, None, false, &[], &[]);
+                            Some(substitute_select_aliases_bounded_default(
+                                w,
+                                &aliases,
+                                &src_cols,
+                                Some(qctx),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let stream_stop_limit: Option<usize> = if residual_where.is_some()
+                            && stmt.order_by.is_empty()
+                        {
+                            stmt.limit.map(|lim| stmt.offset.saturating_add(lim))
+                        } else {
+                            None
+                        };
+                        snap.visit_scores_filtered(
+                            &eff_filter,
+                            || qctx.check(),
+                            |s| {
+                                qctx.check()?;
+                                if qctx
+                                    .exclude_migrated_ring
+                                    .as_ref()
+                                    .is_some_and(|ex| ex.should_exclude_trace_id(&s.trace_id))
+                                {
+                                    return Ok(true);
+                                }
+                                let score_bytes =
+                                    crate::storage::eval_lsm::eval_score_mem_bytes(&s);
+                                let mut tmp = QueryScratch::new_scan(qctx);
+                                tmp.reserve(score_bytes)?;
+                                let row = convert_score_to_row(s);
+                                drop(tmp);
+                                if let Some(ref rw) = residual_where {
+                                    let matched = eval_bool(rw, &row, &ctx);
+                                    if let Some(err) = ctx.take_eval_error() {
+                                        return Err(err);
+                                    }
+                                    if !matched {
+                                        return Ok(true);
+                                    }
+                                }
+                                let row_bytes = estimate_row_map_mem_bytes(&row);
+                                scan_scratch.reserve(row_bytes)?;
+                                rows.push(row);
+                                if let Some(stop_lim) = stream_stop_limit
+                                    && rows.len() >= stop_lim
+                                {
+                                    return Ok(false);
+                                }
+                                Ok(true)
+                            },
+                        )?;
+                    }
+                }
                 (cols, rows)
             }
         TableRef::Datasets => {
@@ -65868,6 +65984,12 @@ fn filter_rows_with_where_expr(
             Ok(kept)
         }
     }
+}
+
+fn estimate_row_map_mem_bytes(row: &RowMap) -> usize {
+    row.iter()
+        .map(|(k, v)| 48usize.saturating_add(k.len()).saturating_add(json_value_mem_bytes(v)))
+        .fold(64usize, usize::saturating_add)
 }
 
 fn expand_scalar_array_joins(
