@@ -266,6 +266,11 @@ fn e2e_mv_v1132_old_views_keep_groups_across_upgrade_and_rebuild() {
                  SELECT labels['env'] AS env, countState() AS c FROM ev GROUP BY env",
             )
             .expect("create v_plain");
+            db.query(
+                "CREATE MATERIALIZED VIEW v_case TO t_case AS \
+                 SELECT toString(Labels['env']) AS env, countState() AS c FROM ev GROUP BY env",
+            )
+            .expect("create v_case");
 
             db.query(
                 r#"INSERT INTO ev VALUES (1, '{}', '{}'), (2, '{"env":"prod"}', '{"env":"prod"}')"#,
@@ -367,6 +372,15 @@ fn e2e_mv_v1132_old_views_keep_groups_across_upgrade_and_rebuild() {
     );
     assert_eq!(plain_null_cnt, Some(2), "old v_plain NULL count must be 2");
     assert_eq!(plain_prod_cnt, Some(2), "old v_plain prod count must be 2");
+
+    let q_case = db
+        .query("SELECT env, countMerge(c) AS c FROM t_case GROUP BY env ORDER BY env ASC")
+        .expect("query t_case");
+    assert_eq!(
+        q_case.rows,
+        vec![vec![JsonValue::String(String::new()), JsonValue::Int(4)]],
+        "old v_case (toString(Labels['env'])) must keep exact-case '' 4"
+    );
 
     // 3. Rebuild v2 outside the scope with CREATE OR REPLACE ... POPULATE.
     db.query(
