@@ -10611,6 +10611,10 @@ fn parse_rehydrate_mode(mode: &str) -> Result<EdgeRehydrateMode> {
 #[inline(never)]
 fn parse_frame_modality(s: &str, camera_id: u8) -> Result<FrameModality> {
     let lower = s.trim().to_ascii_lowercase();
+    // Before the prefixes: "cam" would leave "era" as the index.
+    if lower == "camera" {
+        return Ok(FrameModality::Camera(camera_id));
+    }
     if let Some(rest) = lower
         .strip_prefix("camera:")
         .or_else(|| lower.strip_prefix("camera_"))
@@ -10622,7 +10626,6 @@ fn parse_frame_modality(s: &str, camera_id: u8) -> Result<FrameModality> {
         return Ok(FrameModality::Camera(idx));
     }
     match lower.as_str() {
-        "camera" => Ok(FrameModality::Camera(camera_id)),
         "lidar" => Ok(FrameModality::Lidar),
         "can_bus" | "canbus" | "can" => Ok(FrameModality::CanBus),
         "imu" => Ok(FrameModality::Imu),
@@ -14317,6 +14320,23 @@ mod tests {
         assert_eq!(err.error_code(), "ERR_CORRUPTION");
         assert_eq!(victim.stats().spans, 0);
         assert_eq!(victim.stats().blobs, 0);
+    }
+
+    #[test]
+    fn camera_modality_forms_agree() {
+        for (text, camera_id, want) in
+            [("camera", 0, 0), (" Camera ", 7, 7), ("camera:3", 7, 3), ("camera_3", 7, 3), ("cam4", 7, 4)]
+        {
+            assert_eq!(
+                parse_frame_modality(text, camera_id).unwrap(),
+                FrameModality::Camera(want),
+                "{text}"
+            );
+        }
+        for text in ["camera:x", "camera:300", "camera:", "camerax"] {
+            let err = parse_frame_modality(text, 7).unwrap_err();
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{text}: {err}");
+        }
     }
 
     #[cfg(all(unix, not(target_arch = "wasm32")))]
