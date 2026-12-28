@@ -71062,11 +71062,20 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(ns) = ns_opt else {
                     return JsonValue::Null;
                 };
-                let prec = args
-                    .get(1)
-                    .and_then(|p| eval_expr(p, row, ctx).as_i64())
-                    .unwrap_or(9)
-                    .clamp(0, 9) as u32;
+                // The two names without `64` return a `DateTime`, which holds whole seconds, as
+                // `toDateTime` does. Replicated apply keeps the fraction it stored before.
+                let whole_seconds = matches!(
+                    fn_upper.as_str(),
+                    "PARSEDATETIMEBESTEFFORT" | "PARSEDATETIMEBESTEFFORTORNULL"
+                ) && !keeps_replicated_rules();
+                let prec = if whole_seconds {
+                    0u32
+                } else {
+                    args.get(1)
+                        .and_then(|p| eval_expr(p, row, ctx).as_i64())
+                        .unwrap_or(9)
+                        .clamp(0, 9) as u32
+                };
                 let step = 10i64.pow(9 - prec);
                 JsonValue::Int(ns.div_euclid(step).saturating_mul(step))
             }

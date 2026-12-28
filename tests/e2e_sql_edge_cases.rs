@@ -3,7 +3,7 @@
 //! Where a fix changes the value or text a statement can store, the test also runs the statement
 //! as replicated apply and expects the earlier result, so replicas on different builds agree.
 use trajectdb::cluster::apply_level::ApplyLevelScope;
-use trajectdb::codec::json::JsonValue::{self, Array, Int};
+use trajectdb::codec::json::JsonValue::{self, Array, Bool, Int, Null};
 use trajectdb::{DbConfig, QueryResult, SpanId, TrajectDb};
 
 fn with_db(test: impl FnOnce(&TrajectDb)) {
@@ -14,6 +14,10 @@ fn with_db(test: impl FnOnce(&TrajectDb)) {
     test(&db);
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn run(db: &TrajectDb, sql: &str) {
+    db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
@@ -115,5 +119,46 @@ fn case_insensitive_position_counts_in_the_original_text() {
             ),
             vec![vec![Int(8), Int(7), Int(2), Int(1)]]
         );
+    });
+}
+
+#[test]
+fn parse_date_time_best_effort_returns_whole_seconds() {
+    const WHOLE: i64 = 1_780_315_200_000_000_000;
+    const EXACT: i64 = 1_780_315_200_789_000_000;
+    with_db(|db| {
+        let sql = "SELECT parseDateTimeBestEffort('2026-06-01 12:00:00.789'), parseDateTimeBestEffortOrNull('2026-06-01 12:00:00.789'), parseDateTimeBestEffort('2026-06-01 12:00:00.789', 'UTC'), parseDateTime64BestEffort('2026-06-01 12:00:00.789'), parseDateTime64BestEffortOrNull('2026-06-01 12:00:00.789', 1)";
+        let expect = |a: i64| vec![vec![Int(a), Int(a), Int(a), Int(EXACT), Int(WHOLE + 700_000_000)]];
+        assert_eq!(rows(db, sql), expect(WHOLE));
+        assert_eq!(replicated(db, sql).rows, expect(EXACT));
+        assert_eq!(
+            rows(
+                db,
+                "SELECT parseDateTimeBestEffort('2026-06-01 12:00:00.789') = toDateTime('2026-06-01 12:00:00.789'), parseDateTimeBestEffortOrNull('no date')"
+            ),
+            vec![vec![Bool(true), Null]]
+        );
+
+        // The same over stored text, before and after a flush, and as a filter bound.
+        run(db, "CREATE TABLE ev (id Int64, at String, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO ev VALUES (1,'2026-06-01 12:00:00.789','2026-06-01 12:00:00.500'),(2,'1969-12-31 23:59:59.5','2026-06-01 11:59:59.900')");
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("ev").unwrap();
+            }
+            assert_eq!(
+                rows(db, "SELECT parseDateTimeBestEffort(at) FROM ev ORDER BY id"),
+                vec![vec![Int(WHOLE)], vec![Int(-1_000_000_000)]],
+                "flushed: {flush}"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT id FROM ev WHERE ts >= parseDateTimeBestEffort('2026-06-01 12:00:00.789')"
+                ),
+                vec![vec![Int(1)]],
+                "flushed: {flush}"
+            );
+        }
     });
 }
