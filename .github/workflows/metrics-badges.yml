@@ -43,7 +43,7 @@ jobs:
       # later `git push` uses that credential, so the push must come from the App as well.
       - name: Mint the badge publishing token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ vars.METRICS_BADGES_APP_ID }}
           private-key: ${{ secrets.METRICS_BADGES_APP_PRIVATE_KEY }}
