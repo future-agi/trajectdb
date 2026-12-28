@@ -1037,3 +1037,108 @@ mod table_manifest_checks {
         assert!(manifest_passed(), "the restored manifest passes again");
     }
 }
+
+/// Table `t (id Int64, f Float64)` sorted by `id`.
+fn create_float_table(db: &TrajectDb) {
+    db.query("CREATE TABLE t (id Int64, f Float64) ENGINE = MergeTree ORDER BY id")
+        .expect("create table");
+}
+
+fn load_json_rows(db: &TrajectDb, ndjson: &str, count: usize) {
+    let loaded = db
+        .custom_tables()
+        .insert_json_each_row_columnar("t", ndjson.as_bytes())
+        .expect("load JSONEachRow");
+    assert_eq!(loaded, Some(count));
+}
+
+/// Ids that the Top-K scan of the table itself keeps for `ORDER BY f [DESC], id LIMIT <limit>`.
+fn topk_scan_ids(db: &TrajectDb, desc: bool, limit: usize) -> Vec<JsonValue> {
+    let order_by = [("f".to_string(), desc, None), ("id".to_string(), false, None)];
+    db.custom_tables()
+        .read_rows_filtered_topk_multi("t", false, &[], None, &order_by, limit)
+        .expect("Top-K scan")
+        .into_iter()
+        .map(|row| row["id"].clone())
+        .collect()
+}
+
+fn ids(db: &TrajectDb, sql: &str) -> Vec<JsonValue> {
+    let rows = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    rows.into_iter().flatten().collect()
+}
+
+#[test]
+fn topk_float_order_treats_signed_zero_as_equal() {
+    let dir = TestDir::new("topk_signed_zero");
+    let db = dir.open();
+    create_float_table(&db);
+    load_json_rows(&db, "{\"id\":2,\"f\":-0.0}\n{\"id\":1,\"f\":0.0}\n", 2);
+
+    for flushed in [false, true] {
+        if flushed {
+            db.custom_tables().flush_table("t").expect("flush table");
+        }
+        for (sql, expected) in [
+            ("SELECT id FROM t ORDER BY f, id", vec![1, 2]),
+            ("SELECT id FROM t ORDER BY f, id LIMIT 1", vec![1]),
+            ("SELECT id FROM t ORDER BY f, id LIMIT 1 OFFSET 1", vec![2]),
+        ] {
+            let expected: Vec<JsonValue> = expected.into_iter().map(JsonValue::Int).collect();
+            assert_eq!(ids(&db, sql), expected, "flushed={flushed}: {sql}");
+        }
+        assert_eq!(topk_scan_ids(&db, false, 1), vec![JsonValue::Int(1)], "flushed={flushed}");
+
+        // Only the sort key is normalised: the stored value keeps its sign.
+        let rows = db.query("SELECT f FROM t WHERE id = 2").expect("read the value").rows;
+        assert!(
+            matches!(rows[0][0], JsonValue::Float(f) if f == 0.0 && f.is_sign_negative()),
+            "flushed={flushed}: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn topk_float_desc_does_not_prune_segment_tied_on_zero() {
+    let dir = TestDir::new("topk_zero_segments");
+    let db = dir.open();
+    create_float_table(&db);
+    for line in ["{\"id\":1,\"f\":-0.0}", "{\"id\":2,\"f\":0.0}"] {
+        load_json_rows(&db, line, 1);
+        db.custom_tables().flush_table("t").expect("flush table");
+    }
+    let stats = db.custom_tables().table_disk_stats("t").expect("table statistics");
+    assert_eq!((stats.segment_count, stats.memtable_rows), (2, 0));
+
+    assert_eq!(
+        ids(&db, "SELECT id FROM t ORDER BY f DESC, id LIMIT 1"),
+        vec![JsonValue::Int(1)]
+    );
+    assert_eq!(topk_scan_ids(&db, true, 1), vec![JsonValue::Int(1)]);
+}
+
+#[test]
+fn topk_float_order_in_replicated_apply_keeps_old_result() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::custom_tables::with_ct_int_expr_legacy_for_test;
+
+    let dir = TestDir::new("topk_zero_apply");
+    let db = dir.open();
+    create_float_table(&db);
+    load_json_rows(&db, "{\"id\":2,\"f\":-0.0}\n{\"id\":1,\"f\":0.0}\n", 2);
+    db.custom_tables().flush_table("t").expect("flush table");
+
+    let sql = "SELECT id FROM t ORDER BY f, id LIMIT 1";
+    for level in 1..=3 {
+        for legacy_scan in [true, false] {
+            with_ct_int_expr_legacy_for_test(legacy_scan, || {
+                let _level = ApplyLevelScope::enter(level);
+                let context = format!("level {level}, legacy_scan={legacy_scan}");
+                assert_eq!(ids(&db, sql), vec![JsonValue::Int(2)], "{context}");
+                assert_eq!(topk_scan_ids(&db, false, 1), vec![JsonValue::Int(2)], "{context}");
+            });
+        }
+    }
+    // The same query run directly breaks the tie by `id`.
+    assert_eq!(ids(&db, sql), vec![JsonValue::Int(1)]);
+}

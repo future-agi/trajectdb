@@ -25256,7 +25256,7 @@ impl CustomTableStore {
                                             {
                                                 TopKKey::TsNs(ns)
                                             } else {
-                                                TopKKey::Num(f)
+                                                TopKKey::from_f64_read(f)
                                             }
                                         }
                                     };
@@ -26761,7 +26761,7 @@ impl CustomTableStore {
                                         {
                                             TopKKey::TsNs(ns)
                                         } else {
-                                            TopKKey::Num(f)
+                                            TopKKey::from_f64_read(f)
                                         }
                                     }
                                 };
@@ -26978,7 +26978,7 @@ impl CustomTableStore {
                                                 {
                                                     TopKKey::TsNs(ns)
                                                 } else {
-                                                    TopKKey::Num(fv)
+                                                    TopKKey::from_f64_read(fv)
                                                 }
                                             }
                                         },
@@ -126136,6 +126136,24 @@ impl TopKKey {
         }
     }
 
+    /// Sort key of a float that a Top-K scan reads. `-0.0` and `0.0` are equal numbers, as in every
+    /// other sort, so both give the key `0.0` and the next sort column decides between the rows.
+    /// Row keys and zone-map bounds use this same rule.
+    ///
+    /// A statement applied from a replicated log keeps the raw key, so an entry picks the same rows
+    /// on every replica and version. The stored row order also keeps it (see
+    /// [`Self::from_json_layout`]).
+    #[inline]
+    fn from_f64_read(f: f64) -> Self {
+        if f == 0.0
+            && !(ct_int_expr_legacy()
+                || crate::cluster::apply_level::forwarded_apply_level().is_some())
+        {
+            return TopKKey::Num(0.0);
+        }
+        TopKKey::Num(f)
+    }
+
     #[inline]
     fn from_wide_str(s: &str, wide: CtWideIntKind) -> Option<Self> {
         let trimmed = s.trim();
@@ -126183,7 +126201,7 @@ impl TopKKey {
                 if let Some(ns) = tkind.f64_to_ns_u64(f) {
                     return TopKKey::TsNs(ns);
                 }
-                TopKKey::Num(f)
+                TopKKey::from_f64_read(f)
             }
             Some(RawScalarRef::Str(s)) => {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
@@ -126286,7 +126304,7 @@ impl TopKKey {
                 if let Some(ns) = tkind.f64_to_ns_u64(*f) {
                     return TopKKey::TsNs(ns);
                 }
-                TopKKey::Num(*f)
+                TopKKey::from_f64_read(*f)
             }
             JsonValue::String(s) => {
                 if let Some(ns) = tkind.str_to_ns_u64(s) {
@@ -126358,7 +126376,7 @@ impl TopKKey {
                     }
                     Some(TopKKey::TsNs(if desc { hi } else { lo }))
                 } else {
-                    Some(TopKKey::Num(v))
+                    Some(TopKKey::from_f64_read(v))
                 }
             }
             ZoneMapRange::Str { min, max } => {
@@ -154228,6 +154246,69 @@ mod maintenance_io_concurrency_tests {
             TopKKey::Int(-6).cmp(&TopKKey::Num(-5.5)),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn topk_float_read_key_joins_signed_zeros_and_layout_key_does_not() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        fn read_keys(neg: f64, pos: f64) -> Vec<Ordering> {
+            let json = |f: f64| {
+                let v = JsonValue::Float(f);
+                TopKKey::from_json(&v, CtTemporalKind::None, CtWideIntKind::None)
+            };
+            let raw = |f: f64| {
+                let v = Some(RawScalarRef::Float(f));
+                TopKKey::from_raw_opt(v, CtTemporalKind::None, CtWideIntKind::None)
+            };
+            let bound = |f: f64, desc: bool| {
+                TopKKey::from_zone_map_bound(
+                    &ZoneMapRange::Float { min: f, max: f },
+                    desc,
+                    CtTemporalKind::None,
+                    TemporalZmMode::Legacy,
+                    CtWideIntKind::None,
+                )
+                .unwrap()
+            };
+            vec![
+                json(neg).cmp(&json(pos)),
+                raw(neg).cmp(&raw(pos)),
+                bound(neg, true).cmp(&json(pos)),
+                bound(neg, false).cmp(&raw(pos)),
+            ]
+        }
+        let on_workers = || crate::query::morsel::run_scoped_map(4, 16, |_| read_keys(-0.0, 0.0));
+
+        assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Equal; 4]);
+        assert_eq!(on_workers(), vec![vec![Ordering::Equal; 4]; 16]);
+        // Every other value keeps its order.
+        for (lo, hi) in [
+            (-1.0, -0.0),
+            (0.0, f64::MIN_POSITIVE),
+            (f64::NEG_INFINITY, -1.0),
+            (1.0, f64::INFINITY),
+            (f64::INFINITY, f64::NAN),
+        ] {
+            assert_eq!(read_keys(lo, hi), vec![Ordering::Less; 4], "{lo} {hi}");
+        }
+
+        // A replicated statement keeps the raw key, on this thread and on pool workers.
+        with_ct_int_expr_legacy_for_test(true, || {
+            assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Less; 4]);
+            assert_eq!(on_workers(), vec![vec![Ordering::Less; 4]; 16]);
+        });
+        for level in 1..=3 {
+            let _level = ApplyLevelScope::enter(level);
+            assert_eq!(read_keys(-0.0, 0.0), vec![Ordering::Less; 4], "level {level}");
+            assert_eq!(on_workers(), vec![vec![Ordering::Less; 4]; 16], "level {level}");
+        }
+
+        // Rows inside a segment stay sorted by the raw key.
+        let layout = |f: f64| {
+            TopKKey::from_json_layout(&JsonValue::Float(f), false, CtWideIntKind::None)
+        };
+        assert_eq!(layout(-0.0).cmp(&layout(0.0)), Ordering::Less);
     }
 
     #[test]
