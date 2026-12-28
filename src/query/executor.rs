@@ -98294,8 +98294,7 @@ impl VjAcc {
     #[inline(always)]
     fn add_row_streaming(
         &mut self,
-        spec: &VjAggSpec,
-        fast_num: Option<&VjFastNumExpr<'_>>,
+        (spec, fast_num): (&VjAggSpec, Option<&VjFastNumExpr<'_>>),
         probe_rel: usize,
         tile: &crate::storage::custom_tables::CtJoinTileBatch<'_>,
         dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
@@ -102810,8 +102809,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     *any_hit = true;
                                     for (ai, sp) in agg_specs.iter().enumerate() {
                                         accs[ai].add_row_streaming(
-                                            sp,
-                                            fast_nums_ref[ai].as_ref(),
+                                            (sp, fast_nums_ref[ai].as_ref()),
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
@@ -102952,8 +102950,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     });
                                     for (ai, sp) in agg_specs.iter().enumerate() {
                                         accs[ai].add_row_streaming(
-                                            sp,
-                                            fast_nums_ref[ai].as_ref(),
+                                            (sp, fast_nums_ref[ai].as_ref()),
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
@@ -103027,8 +103024,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     };
                                     for (ai, sp) in agg_specs.iter().enumerate() {
                                         accs[ai].add_row_streaming(
-                                            sp,
-                                            fast_nums_ref[ai].as_ref(),
+                                            (sp, fast_nums_ref[ai].as_ref()),
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
@@ -104380,8 +104376,7 @@ fn try_stream_probe_ctseg_join_rows(
                             });
                             for (ai, sp) in agg_specs.iter().enumerate() {
                                 accs[ai].add_row_streaming(
-                                    sp,
-                                    fast_nums[ai].as_ref(),
+                                    (sp, fast_nums[ai].as_ref()),
                                     probe_rel,
                                     &tile,
                                     dims,
@@ -104672,8 +104667,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                     for (ai, sp) in agg_specs.iter().enumerate() {
                         accs[ai].add_row_streaming(
-                            sp,
-                            fast_nums[ai].as_ref(),
+                            (sp, fast_nums[ai].as_ref()),
                             probe_rel,
                             &tile,
                             dims,
@@ -104801,8 +104795,7 @@ fn try_stream_probe_ctseg_join_rows(
                     });
                     for (ai, sp) in agg_specs.iter().enumerate() {
                         accs[ai].add_row_streaming(
-                            sp,
-                            fast_nums[ai].as_ref(),
+                            (sp, fast_nums[ai].as_ref()),
                             probe_rel,
                             &tile,
                             dims,
@@ -105102,8 +105095,7 @@ fn try_stream_probe_ctseg_join_rows(
                         });
                         for (ai, sp) in agg_specs.iter().enumerate() {
                             accs[ai].add_row_streaming(
-                                sp,
-                                fast_nums[ai].as_ref(),
+                                (sp, fast_nums[ai].as_ref()),
                                 probe_rel,
                                 &tile,
                                 dims,
@@ -105988,8 +105980,7 @@ fn try_stream_probe_ctseg_join_rows(
                 };
                 for (ai, sp) in agg_specs.iter().enumerate() {
                     accs[ai].add_row_streaming(
-                        sp,
-                        fast_nums[ai].as_ref(),
+                        (sp, fast_nums[ai].as_ref()),
                         probe_rel,
                         &tile,
                         dims,
