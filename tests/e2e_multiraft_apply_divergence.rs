@@ -3702,6 +3702,1244 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn spawn_three_node_geo_shard_at_level_with_delay(
+    tag: &str,
+    region_id: &str,
+    target_level: u32,
+    auto_snapshot_repair_delay_ms: u64,
+    install_initial_policies: bool,
+) -> (
+    PathBuf,
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
+    use std::collections::HashSet;
+    use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = make_temp_dir(tag);
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))
+            .with_region_id(region_id);
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin_super".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create admin_super");
+        if install_initial_policies {
+            let us = RegionId::new("us-east-1").unwrap();
+            let eu = RegionId::new("eu-central-1").unwrap();
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("tenant_a", us.clone(), vec![us]).unwrap(),
+            )
+            .expect("set tenant_a geo policy");
+            db.set_geo_residency_policy(
+                GeoResidencyPolicy::strict_pinned("tenant_eu_only", eu.clone(), vec![eu]).unwrap(),
+            )
+            .expect("set tenant_eu_only geo policy");
+        }
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}/shard_0", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
+        scfg.apply_level_max_override = Some(target_level);
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+    let _ = router.discover_leader(0);
+
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "shard did not settle at apply level {target_level}: {statuses:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+    (dir, nodes, dbs, router)
+}
+
+fn exec_admin_sql_direct(db: &TrajectDb, api_key: &str, sql: &str) {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    headers.insert("x-api-key".into(), api_key.to_string());
+    let body = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql.to_string()).to_canonical_string()
+    );
+    let resp = trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers,
+            body: body.into_bytes(),
+        },
+    );
+    let resp_body = String::from_utf8_lossy(&resp.body);
+    assert_eq!(
+        resp.status, 200,
+        "admin SQL `{sql}` failed with HTTP {}: {resp_body}",
+        resp.status
+    );
+}
+
+#[test]
+fn test_multiraft_level3_region_whole_request_refusals_do_not_halt() {
+    use trajectdb::cluster::apply_results::apply_results_mismatch_total;
+    use trajectdb::codec::base64::base64_decode;
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let (dir, nodes, dbs, router) = spawn_three_node_geo_shard_at_level_with_delay(
+        "region_whole_req_l3",
+        "us-east-1",
+        3,
+        60_000,
+        true,
+    );
+
+    let admin_headers = |ct: &str| {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), ct.to_string()),
+        ])
+    };
+    let leader_commit = || {
+        let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        nodes[l_idx].shard_status(0).unwrap().commit_index
+    };
+    let assert_all_ready_and_clean = |ctx: &str, expect_no_snapshot: bool| {
+        let target = leader_commit();
+        wait_all_replicas_applied(&nodes, target, Duration::from_secs(8));
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).unwrap();
+            assert!(
+                !dbs[i].is_multi_raft_apply_halted()
+                    && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+                "{ctx}: replica {i} halted unexpectedly: {st:?}"
+            );
+            assert!(
+                st.last_apply_error.is_none(),
+                "{ctx}: replica {i} recorded apply error: {st:?}"
+            );
+            assert!(
+                st.apply_results_mismatch_peers.is_empty(),
+                "{ctx}: replica {i} reported apply mismatch: {st:?}"
+            );
+            if expect_no_snapshot {
+                assert_eq!(
+                    st.snapshot_index, 0,
+                    "{ctx}: replica {i} installed unexpected snapshot copy: {st:?}"
+                );
+            }
+            let readyz = trajectdb::server::routes::handle_request(
+                &dbs[i],
+                &trajectdb::server::http::HttpRequest {
+                    method: "GET".into(),
+                    path: "/readyz".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                },
+            );
+            assert_eq!(
+                readyz.status,
+                200,
+                "{ctx}: replica {i} /readyz returned {}: {}",
+                readyz.status,
+                String::from_utf8_lossy(&readyz.body)
+            );
+        }
+    };
+    let assert_probe_tenant_a_replicates = |ctx: &str| {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let name = format!("probe_a_{ctx}");
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","attributes":{{"tenant_id":"tenant_a"}}}}"#
+        );
+        let r = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/spans".into(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers("application/json"),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("{ctx}: probe tenant_a span failed: {e:?}"));
+        assert_eq!(r.http_status, Some(201), "{ctx}: probe tenant_a status");
+        wait_all_replicas_applied(&nodes, r.index, Duration::from_secs(8));
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                ),
+                1,
+                "{ctx}: probe tenant_a span missing on replica {i}"
+            );
+        }
+        assert_all_ready_and_clean(ctx, true);
+    };
+    let assert_whole_http_refused_403 = |ctx: &str,
+                                         path: &str,
+                                         query: &str,
+                                         content_type: &str,
+                                         body: &[u8],
+                                         absent_trace_ids: &[String]| {
+        let before = leader_commit();
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                path.to_string(),
+                query.to_string(),
+                body,
+                admin_headers(content_type),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{ctx}: expected committed whole-request 403 receipt, got Err({e:?})")
+            });
+        assert_eq!(
+            receipt.http_status,
+            Some(403),
+            "{ctx}: expected HTTP 403 refusal, got {receipt:?}"
+        );
+        let resp_body = receipt
+            .http_body_b64
+            .as_deref()
+            .and_then(|b64| base64_decode(b64).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        assert!(
+            resp_body.contains("geo_residency_violation"),
+            "{ctx}: expected geo_residency_violation in 403 body, got: {resp_body}"
+        );
+        assert!(
+            receipt.index > before,
+            "{ctx}: expected whole-request entry to enter the Raft log past {before}, got {}",
+            receipt.index
+        );
+        assert_all_ready_and_clean(ctx, true);
+        for (i, db) in dbs.iter().enumerate() {
+            for tid in absent_trace_ids {
+                assert_eq!(
+                    query_count_where(
+                        db,
+                        &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                    ),
+                    0,
+                    "{ctx}: refused trace {tid} must not be stored on replica {i}"
+                );
+            }
+        }
+        assert_probe_tenant_a_replicates(ctx);
+    };
+
+    // 1. Without a tenant: `/api/v1/spans` and `/v1/traces`.
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"no_tenant_rest"}}"#);
+        assert_whole_http_refused_403(
+            "untenanted_rest_spans",
+            "/api/v1/spans",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+    }
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"no_tenant_otlp","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}}]}}]}}]}}"#
+        );
+        assert_whole_http_refused_403(
+            "untenanted_otlp_traces",
+            "/v1/traces",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+    }
+
+    // 2. `tenant_eu_only`: `/api/v1/internal/shard/import`,
+    //    `POST /?query=INSERT INTO spans FORMAT JSONEachRow`, and `/api/v1/spans/batch`
+    //    (with and without `?dedup_span_id=1`) mixed with a `tenant_a` span.
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid}","span_id":"{sid}","name":"eu_shard_import","attributes":{{"tenant_id":"tenant_eu_only"}}}}]}}"#
+        );
+        assert_whole_http_refused_403(
+            "eu_internal_shard_import",
+            "/api/v1/internal/shard/import",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+    }
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            "{{\"trace_id\":\"{tid}\",\"span_id\":\"{sid}\",\"name\":\"eu_ch_json_each_row\",\"attributes\":{{\"tenant_id\":\"tenant_eu_only\"}}}}\n"
+        );
+        assert_whole_http_refused_403(
+            "eu_clickhouse_json_each_row",
+            "/",
+            "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            "text/plain",
+            body.as_bytes(),
+            &[tid],
+        );
+    }
+    for (ctx, query) in [
+        ("eu_mixed_batch_plain", ""),
+        ("eu_mixed_batch_dedup", "dedup_span_id=1"),
+    ] {
+        let tid_a = TraceId::new_random().to_hex();
+        let sid_a = SpanId::new_random().to_hex();
+        let tid_eu = TraceId::new_random().to_hex();
+        let sid_eu = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"spans":[{{"trace_id":"{tid_a}","span_id":"{sid_a}","name":"{ctx}_a","attributes":{{"tenant_id":"tenant_a"}}}},{{"trace_id":"{tid_eu}","span_id":"{sid_eu}","name":"{ctx}_eu","attributes":{{"tenant_id":"tenant_eu_only"}}}}]}}"#
+        );
+        assert_whole_http_refused_403(
+            ctx,
+            "/api/v1/spans/batch",
+            query,
+            "application/json",
+            body.as_bytes(),
+            &[tid_a, tid_eu],
+        );
+    }
+
+    // 3. `EXPLAIN ANALYZE INSERT INTO spans ...` on `/api/v1/query` and `execute_ddl`.
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let sql = format!(
+            "EXPLAIN ANALYZE INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', 'ea_http_query')"
+        );
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql).to_canonical_string()
+        );
+        assert_whole_http_refused_403(
+            "explain_analyze_insert_query",
+            "/api/v1/query",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+    }
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let sql = format!(
+            "EXPLAIN ANALYZE INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', 'ea_execute_ddl')"
+        );
+        let before = leader_commit();
+        let err = router
+            .propose_ddl_quorum(0, sql, None, Duration::from_secs(5))
+            .expect_err("EXPLAIN ANALYZE INSERT via execute_ddl must be refused");
+        assert!(
+            matches!(err, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
+            "expected PermissionDenied(geo_residency_violation) from execute_ddl, got: {err:?}"
+        );
+        assert_eq!(err.http_status(), 403, "execute_ddl refusal must map to 403");
+        assert!(
+            leader_commit() > before,
+            "EXPLAIN ANALYZE INSERT via execute_ddl must enter the Raft log past {before}"
+        );
+        assert_all_ready_and_clean("explain_analyze_insert_execute_ddl", true);
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                ),
+                0,
+                "execute_ddl refused trace {tid} must not be stored on replica {i}"
+            );
+        }
+        assert_probe_tenant_a_replicates("explain_analyze_insert_execute_ddl");
+    }
+
+    // 4. Same `INSERT`: via `PREPARE`/`EXECUTE`, `/api/v1/admin/migrations/record`, and
+    //    `public.spans` with `concat('x', 'y')` as name.
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let prep_sql = format!(
+            "PREPARE p_geo_refused AS INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', 'prep_exec_span')"
+        );
+        let prep_body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(prep_sql).to_canonical_string()
+        );
+        let r_prep = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                prep_body.as_bytes(),
+                admin_headers("application/json"),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("PREPARE statement must succeed");
+        assert_eq!(r_prep.http_status, Some(200), "PREPARE HTTP status");
+        wait_all_replicas_applied(&nodes, r_prep.index, Duration::from_secs(8));
+
+        let exec_body = r#"{"query":"EXECUTE p_geo_refused"}"#;
+        assert_whole_http_refused_403(
+            "prepare_execute_insert_spans",
+            "/api/v1/query",
+            "",
+            "application/json",
+            exec_body.as_bytes(),
+            &[tid],
+        );
+    }
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let ins_sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', 'mig_record_span')"
+        );
+        let body = format!(
+            r#"{{"version":"v_geo_refused_1","statements":[{}]}}"#,
+            JsonValue::String(ins_sql).to_canonical_string()
+        );
+        assert_whole_http_refused_403(
+            "migration_record_insert_spans",
+            "/api/v1/admin/migrations/record",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+        for (i, db) in dbs.iter().enumerate() {
+            assert!(
+                db.migrations()
+                    .get_applied("v_geo_refused_1")
+                    .expect("read migrations")
+                    .is_none(),
+                "refused migration must not be recorded on replica {i}"
+            );
+        }
+    }
+    {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let sql = format!(
+            "INSERT INTO public.spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', concat('x', 'y'))"
+        );
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql).to_canonical_string()
+        );
+        assert_whole_http_refused_403(
+            "public_spans_concat_insert",
+            "/api/v1/query",
+            "",
+            "application/json",
+            body.as_bytes(),
+            &[tid],
+        );
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(db, "SELECT count() FROM spans WHERE name = 'xy'"),
+                0,
+                "refused concat('x', 'y') span must not be stored on replica {i}"
+            );
+        }
+    }
+
+    // 5. Looser policy drift on one follower (`DROP GEO RESIDENCY POLICY 'tenant_eu_only'`):
+    //    leader refuses `tenant_eu_only` span with 403, drifted follower stores it, nobody stops,
+    //    and `trajectdb_multi_raft_apply_results_mismatch_total` rises.
+    {
+        let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+        let loose_idx = followers[0];
+        let clean_idx = followers[1];
+        let loose_node_id = nodes[loose_idx].node_id();
+
+        exec_admin_sql_direct(
+            &dbs[loose_idx],
+            "key_admin_super",
+            "DROP GEO RESIDENCY POLICY 'tenant_eu_only'",
+        );
+        let mismatch_before = apply_results_mismatch_total();
+
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"drift_loose_eu","attributes":{{"tenant_id":"tenant_eu_only"}}}}"#
+        );
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/spans".into(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers("application/json"),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect("propose tenant_eu_only span with drifted follower");
+        assert_eq!(
+            receipt.http_status,
+            Some(403),
+            "leader must still refuse tenant_eu_only with 403"
+        );
+        wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(8));
+
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).unwrap();
+            assert!(
+                !dbs[i].is_multi_raft_apply_halted()
+                    && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none()
+                    && st.last_apply_error.is_none(),
+                "looser follower drift must not halt replica {i}: {st:?}"
+            );
+        }
+        assert_eq!(
+            query_count_where(
+                &dbs[leader_idx],
+                &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+            ),
+            0,
+            "leader must not store refused tenant_eu_only span"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs[clean_idx],
+                &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+            ),
+            0,
+            "clean follower must not store refused tenant_eu_only span"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs[loose_idx],
+                &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+            ),
+            1,
+            "follower that dropped tenant_eu_only policy must store the span"
+        );
+
+        let mismatch_dl = Instant::now() + Duration::from_secs(8);
+        loop {
+            let cur_total = apply_results_mismatch_total();
+            let (cur_l, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            let peers = nodes[cur_l].shard_status(0).unwrap().apply_results_mismatch_peers;
+            if cur_total > mismatch_before && peers.contains(&loose_node_id) {
+                break;
+            }
+            assert!(
+                Instant::now() < mismatch_dl,
+                "expected apply_results_mismatch_total > {mismatch_before} (got {cur_total}) and peer {loose_node_id} in {peers:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_level3_stricter_follower_halts_and_snapshot_repairs() {
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let (dir, nodes, dbs, router) = spawn_three_node_geo_shard_at_level_with_delay(
+        "region_stricter_follower_repair",
+        "us-east-1",
+        3,
+        1_200,
+        true,
+    );
+    let admin_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let strict_idx = followers[0];
+    let clean_idx = followers[1];
+
+    // Tighten `tenant_a` locally on one follower while leader still allows `tenant_a` in `us-east-1`.
+    exec_admin_sql_direct(
+        &dbs[strict_idx],
+        "key_admin_super",
+        "SET GEO RESIDENCY POLICY 'tenant_a' REGION 'eu-central-1' ALLOWED 'eu-central-1' MODE STRICT",
+    );
+
+    let tid = TraceId::new_random().to_hex();
+    let sid = SpanId::new_random().to_hex();
+    let body = format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"leader_stores_stricter_halts","attributes":{{"tenant_id":"tenant_a"}}}}"#
+    );
+    let receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans".into(),
+            String::new(),
+            body.as_bytes(),
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("leader must store tenant_a span");
+    assert_eq!(receipt.http_status, Some(201));
+
+    // Stricter follower must halt first on the committed entry it refused while leader stored it.
+    let halt_dl = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = nodes[strict_idx].shard_status(0).unwrap();
+        if dbs[strict_idx].is_multi_raft_apply_halted()
+            && st
+                .last_apply_error
+                .as_deref()
+                .is_some_and(|m| m.contains("geo_residency_violation"))
+        {
+            assert!(
+                st.last_applied < receipt.index,
+                "halted stricter follower must not advance past {}: {st:?}",
+                receipt.index
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < halt_dl,
+            "stricter follower did not halt on leader-stored span: halted={}, st={st:?}",
+            dbs[strict_idx].is_multi_raft_apply_halted()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(!dbs[leader_idx].is_multi_raft_apply_halted());
+    assert!(!dbs[clean_idx].is_multi_raft_apply_halted());
+
+    // Leader automatically repairs the halted follower via snapshot copy, restoring the leader's
+    // stored span and clearing the apply halt.
+    let repair_dl = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = nodes[strict_idx].shard_status(0).unwrap();
+        if !dbs[strict_idx].is_multi_raft_apply_halted()
+            && st.last_apply_error.is_none()
+            && st.snapshot_index >= receipt.index
+            && st.last_applied >= receipt.index
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < repair_dl,
+            "stricter follower did not recover via snapshot copy: halted={}, st={st:?}",
+            dbs[strict_idx].is_multi_raft_apply_halted()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(
+                db,
+                &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+            ),
+            1,
+            "replica {i} must hold leader-stored span after snapshot repair"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_level3_refused_span_after_policy_snapshot_copy_stops_nobody() {
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let (dir, nodes, dbs, router) = spawn_three_node_geo_shard_at_level_with_delay(
+        "region_refused_after_snap",
+        "us-east-1",
+        3,
+        60_000,
+        false,
+    );
+    let admin_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Partition f2 before policies are installed so f2 learns them exclusively from a snapshot copy.
+    nodes[f2_idx].set_partitioned(true);
+    let r_p1 = router
+        .propose_ddl_quorum(
+            0,
+            "SET GEO RESIDENCY POLICY 'tenant_a' REGION 'us-east-1' ALLOWED 'us-east-1' MODE STRICT"
+                .into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("set tenant_a policy on active quorum");
+    let r_p2 = router
+        .propose_ddl_quorum(
+            0,
+            "SET GEO RESIDENCY POLICY 'tenant_eu_only' REGION 'eu-central-1' ALLOWED 'eu-central-1' MODE STRICT"
+                .into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("set tenant_eu_only policy on active quorum");
+    let seed_tid = TraceId::new_random().to_hex();
+    let seed_sid = SpanId::new_random().to_hex();
+    let seed_body = format!(
+        r#"{{"trace_id":"{seed_tid}","span_id":"{seed_sid}","name":"seed_a_before_snap","attributes":{{"tenant_id":"tenant_a"}}}}"#
+    );
+    let r_seed = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans".into(),
+            String::new(),
+            seed_body.as_bytes(),
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("seed tenant_a span");
+    assert_eq!(r_seed.http_status, Some(201));
+    assert!(r_seed.index > r_p2.index && r_p2.index > r_p1.index);
+    assert!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty(),
+        "partitioned follower must have zero policies before snapshot"
+    );
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_seed.index,
+        Duration::from_secs(15),
+        "level-3 geo policy snapshot catchup",
+    );
+    assert_eq!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().len(),
+        2,
+        "snapshot-restored follower must hold both geo-residency policies"
+    );
+
+    // Send refused spans (`tenant_eu_only` and untenanted) after the snapshot copy: 403, zero rows,
+    // zero halts, zero apply mismatches across all three servers.
+    for (label, body, tid) in [
+        {
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            (
+                "post_snap_eu_only",
+                format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"post_snap_eu","attributes":{{"tenant_id":"tenant_eu_only"}}}}"#
+                ),
+                tid,
+            )
+        },
+        {
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            (
+                "post_snap_untenanted",
+                format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"post_snap_untenanted"}}"#),
+                tid,
+            )
+        },
+    ] {
+        let r_refused = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/spans".into(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("{label}: expected committed 403 receipt, got {e:?}"));
+        assert_eq!(r_refused.http_status, Some(403), "{label}: expected 403");
+        wait_all_replicas_applied(&nodes, r_refused.index, Duration::from_secs(8));
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).unwrap();
+            assert!(
+                !dbs[i].is_multi_raft_apply_halted()
+                    && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none()
+                    && st.last_apply_error.is_none()
+                    && st.apply_results_mismatch_peers.is_empty(),
+                "{label}: replica {i} halted or mismatched after post-snapshot refusal: {st:?}"
+            );
+            assert_eq!(
+                query_count_where(
+                    &dbs[i],
+                    &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'")
+                ),
+                0,
+                "{label}: refused span must not be stored on replica {i}"
+            );
+        }
+    }
+
+    // Confirm a new allowed `tenant_a` span lands on all three replicas.
+    let ok_tid = TraceId::new_random().to_hex();
+    let ok_sid = SpanId::new_random().to_hex();
+    let ok_body = format!(
+        r#"{{"trace_id":"{ok_tid}","span_id":"{ok_sid}","name":"post_snap_ok_a","attributes":{{"tenant_id":"tenant_a"}}}}"#
+    );
+    let r_ok = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans".into(),
+            String::new(),
+            ok_body.as_bytes(),
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("post-snapshot tenant_a span");
+    assert_eq!(r_ok.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_ok.index, Duration::from_secs(8));
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(
+                db,
+                &format!("SELECT count() FROM spans WHERE trace_id = '{ok_tid}'")
+            ),
+            1,
+            "post-snapshot tenant_a span missing on replica {i}"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_branch_span_geo_policy_checked_before_missing_branch() {
+    use std::collections::HashSet;
+    use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+    use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+    use trajectdb::security::RoleDef;
+
+    let (dir, nodes, dbs, router) = spawn_three_node_geo_shard_at_level_with_delay(
+        "branch_geo_before_missing",
+        "us-east-1",
+        3,
+        60_000,
+        true,
+    );
+
+    // Matching standalone single-server DB with identical region, admin role, and geo policies.
+    let single_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.join("single_db")).with_region_id("us-east-1"))
+            .expect("open single_db"),
+    );
+    single_db
+        .create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin_super".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create single_db admin_super");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-central-1").unwrap();
+    single_db
+        .set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_a", us.clone(), vec![us]).unwrap(),
+        )
+        .expect("set single_db tenant_a policy");
+    single_db
+        .set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_eu_only", eu.clone(), vec![eu]).unwrap(),
+        )
+        .expect("set single_db tenant_eu_only policy");
+
+    let json_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+    let assert_parity = |label: &str,
+                         expected_status: u16,
+                         path: &str,
+                         query: &str,
+                         body: &[u8],
+                         headers: &BTreeMap<String, String>| {
+        let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+        let log_before = nodes[l_idx].shard_status(0).unwrap().log_len;
+        let leader_addr = nodes[l_idx].addr().to_string();
+        let (propose_status, propose_body) =
+            post_raw_propose_local_http_write(&leader_addr, "POST", path, query, body, headers);
+        let (single_status, single_body) =
+            single_server_http_request(&single_db, "POST", path, query, body, headers);
+        assert_eq!(
+            single_status, expected_status,
+            "[{label}]: single-server status mismatch (body={single_body})"
+        );
+        assert_eq!(
+            propose_status, expected_status,
+            "[{label}]: leader /propose status mismatch (propose={propose_body}, single={single_body})"
+        );
+        let is_otlp_pb = path == "/v1/traces"
+            && headers
+                .get("content-type")
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("protobuf"));
+        if expected_status == 403 {
+            if is_otlp_pb {
+                let p_json = trajectdb::codec::json::parse(&propose_body).unwrap_or_else(|e| {
+                    panic!("[{label}]: invalid JSON from /propose: {e}: {propose_body}")
+                });
+                let p_err = p_json
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("[{label}]: missing error in {propose_body}"));
+                assert!(
+                    p_err.contains("geo_residency_violation"),
+                    "[{label}]: expected geo_residency_violation in /propose 403: {p_err}"
+                );
+                assert!(
+                    single_body.contains(p_err),
+                    "[{label}]: single-server OTLP protobuf 403 body did not contain `{p_err}`: {single_body:?}"
+                );
+            } else {
+                assert!(
+                    propose_body.contains("geo_residency_violation"),
+                    "[{label}]: expected geo_residency_violation in /propose 403: {propose_body}"
+                );
+                assert_eq!(
+                    propose_body, single_body,
+                    "[{label}]: leader /propose 403 body diverged from single-server 403 body"
+                );
+            }
+        } else if expected_status == 404 {
+            let p_json = trajectdb::codec::json::parse(&propose_body).unwrap_or_else(|e| {
+                panic!("[{label}]: invalid JSON from /propose: {e}: {propose_body}")
+            });
+            let p_err = p_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("[{label}]: missing error in {propose_body}"));
+            let expected_nf = DbError::NotFound(p_err.to_string()).to_string();
+            let s_json = trajectdb::codec::json::parse(&single_body).unwrap_or_else(|e| {
+                panic!("[{label}]: invalid JSON from single server: {e}: {single_body}")
+            });
+            let s_err = s_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("[{label}]: missing error in {single_body}"));
+            assert_eq!(expected_nf, s_err, "[{label}]: 404 error text diverged");
+        }
+        assert_eq!(
+            nodes[l_idx].shard_status(0).unwrap().log_len,
+            log_before,
+            "[{label}]: leader log_len grew on pre-checked {expected_status} refusal"
+        );
+        for (i, db) in dbs.iter().enumerate() {
+            assert!(!db.is_multi_raft_apply_halted(), "[{label}]: replica {i} halted");
+        }
+    };
+
+    // JSON span ingests naming a missing branch AND violating region policy -> 403 matching single server.
+    let eu_span = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"eu_missing_br","attributes":{{"tenant_id":"tenant_eu_only"}}}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let untenanted_span = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"untenanted_missing_br"}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let eu_span_body_branch = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"eu_body_br","branch":"typo","attributes":{{"tenant_id":"tenant_eu_only"}}}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let mixed_batch_body = format!(
+        r#"{{"branch":"typo","spans":[{{"trace_id":"{}","span_id":"{}","name":"ok_a","attributes":{{"tenant_id":"tenant_a"}}}},{{"trace_id":"{}","span_id":"{}","name":"bad_eu","attributes":{{"tenant_id":"tenant_eu_only"}}}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+
+    assert_parity(
+        "json_branch_path_eu_only",
+        403,
+        "/api/v1/branches/typo/spans",
+        "",
+        eu_span.as_bytes(),
+        &json_headers(),
+    );
+    assert_parity(
+        "json_branch_path_untenanted",
+        403,
+        "/api/v1/branches/typo/spans",
+        "",
+        untenanted_span.as_bytes(),
+        &json_headers(),
+    );
+    assert_parity(
+        "json_spans_query_branch_eu_only",
+        403,
+        "/api/v1/spans",
+        "branch=typo",
+        eu_span.as_bytes(),
+        &json_headers(),
+    );
+    assert_parity(
+        "json_spans_body_branch_eu_only",
+        403,
+        "/api/v1/spans",
+        "",
+        eu_span_body_branch.as_bytes(),
+        &json_headers(),
+    );
+    assert_parity(
+        "json_spans_batch_mixed_missing_branch",
+        403,
+        "/api/v1/spans/batch",
+        "",
+        mixed_batch_body.as_bytes(),
+        &json_headers(),
+    );
+
+    // OTLP span ingests (JSON, gzip JSON, protobuf) naming a missing branch AND violating region
+    // policy -> 403 matching single server.
+    let otlp_eu_json = format!(
+        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"tenant_id","value":{{"stringValue":"tenant_eu_only"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_eu_missing_br","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let otlp_untenanted_json = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_untenanted_missing_br","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    assert_parity(
+        "otlp_json_missing_branch_eu_only",
+        403,
+        "/v1/traces",
+        "branch=typo",
+        otlp_eu_json.as_bytes(),
+        &json_headers(),
+    );
+    assert_parity(
+        "otlp_json_missing_branch_untenanted",
+        403,
+        "/v1/traces",
+        "branch=typo",
+        otlp_untenanted_json.as_bytes(),
+        &json_headers(),
+    );
+    let otlp_eu_gzip = gzip_bytes(otlp_eu_json.as_bytes());
+    let mut gzip_hdrs = json_headers();
+    gzip_hdrs.insert("content-encoding".into(), "gzip".into());
+    assert_parity(
+        "otlp_gzip_missing_branch_eu_only",
+        403,
+        "/v1/traces",
+        "branch=typo",
+        &otlp_eu_gzip,
+        &gzip_hdrs,
+    );
+    let otlp_pb = sample_otlp_protobuf_bytes("otlp_pb_untenanted_missing_br");
+    let pb_hdrs = BTreeMap::from([
+        ("x-api-key".into(), "key_admin_super".into()),
+        ("content-type".into(), "application/x-protobuf".into()),
+        ("x-trajectdb-branch".into(), "typo".into()),
+    ]);
+    assert_parity(
+        "otlp_protobuf_missing_branch_untenanted",
+        403,
+        "/v1/traces",
+        "",
+        &otlp_pb,
+        &pb_hdrs,
+    );
+
+    // Contrast controls: allowed `tenant_a` span naming a missing branch still gets 404 on both
+    // JSON and OTLP matching single server.
+    let ok_json_span = format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"a_missing_br","attributes":{{"tenant_id":"tenant_a"}}}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    assert_parity(
+        "json_allowed_tenant_missing_branch_still_404",
+        404,
+        "/api/v1/branches/typo/spans",
+        "",
+        ok_json_span.as_bytes(),
+        &json_headers(),
+    );
+    let ok_otlp_json = format!(
+        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"tenant_id","value":{{"stringValue":"tenant_a"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_a_missing_br","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}}]}}]}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    assert_parity(
+        "otlp_allowed_tenant_missing_branch_still_404",
+        404,
+        "/v1/traces",
+        "branch=typo",
+        ok_otlp_json.as_bytes(),
+        &json_headers(),
+    );
+
+    // Empty span batch on missing branch stays 201 (neither geo-refused nor 404), matching single server.
+    let (empty_single_st, empty_single_body) = single_server_http_request(
+        &single_db,
+        "POST",
+        "/api/v1/spans/batch",
+        "",
+        br#"{"branch":"typo","spans":[]}"#,
+        &json_headers(),
+    );
+    assert_eq!(empty_single_st, 201, "single-server empty branch batch: {empty_single_body}");
+    let empty_r = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans/batch".into(),
+            String::new(),
+            br#"{"branch":"typo","spans":[]}"#,
+            json_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("empty branch batch must not be pre-check refused");
+    assert_eq!(empty_r.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, empty_r.index, Duration::from_secs(5));
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+    drop(single_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 fn run_shard_import_geo_residency_precheck_at_level(target_level: u32) {
     use std::collections::HashSet;
     use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
