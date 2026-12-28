@@ -57,9 +57,39 @@ fn rows(db: &TrajectDb, sql: &str) -> Vec<Vec<JsonValue>> {
     }
 }
 
+fn cell(db: &TrajectDb, sql: &str) -> JsonValue {
+    rows(db, sql)[0][0].clone()
+}
+
 fn three_rows(db: &TrajectDb) {
     run(db, "CREATE TABLE t (id Int64, x Int64) ENGINE=MergeTree ORDER BY id");
     run(db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+}
+
+#[test]
+fn not_empty_of_a_map_is_the_negation_of_empty() {
+    let (_dir, db) = open("not_empty");
+    run(
+        &db,
+        "CREATE TABLE tm (id Int64, m Map(String,String), a Array(Int64), s String) ENGINE=MergeTree ORDER BY id",
+    );
+    run(
+        &db,
+        "CREATE MATERIALIZED VIEW mv ENGINE=AggregatingMergeTree ORDER BY id AS SELECT id, sum(if(notEmpty(m), 1, 0)) AS n, sum(if(empty(m), 1, 0)) AS e FROM tm GROUP BY id",
+    );
+    run(&db, "INSERT INTO tm VALUES (1, map(), [], ''), (2, map('k','v'), [1], 'x')");
+    let flags = "SELECT empty(m), notEmpty(m), empty(a), notEmpty(a), empty(s), notEmpty(s) FROM tm ORDER BY id";
+    let alternating = |first: bool| -> Vec<JsonValue> {
+        (0..6).map(|i| JsonValue::Bool((i % 2 == 0) == first)).collect()
+    };
+    assert_eq!(rows(&db, flags), vec![alternating(true), alternating(false)]);
+    let counts: Vec<Vec<i64>> = rows(&db, "SELECT id, n, e FROM mv ORDER BY id")
+        .iter()
+        .map(|r| r.iter().map(|v| v.as_f64().unwrap() as i64).collect())
+        .collect();
+    assert_eq!(counts, [[1, 0, 1], [2, 1, 0]]);
+    let _entry = ApplyLevelScope::enter(3);
+    assert_eq!(cell(&db, "SELECT notEmpty(m) FROM tm WHERE id = 1"), JsonValue::Bool(true));
 }
 
 #[test]

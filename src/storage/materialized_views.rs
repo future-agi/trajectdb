@@ -11733,6 +11733,9 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => true,
                     MvEvalOutcome::Value(JsonValue::String(st)) => st.is_empty(),
                     MvEvalOutcome::Value(JsonValue::Array(a)) => a.is_empty(),
+                    MvEvalOutcome::Value(JsonValue::Object(m)) => {
+                        m.is_empty() && !crate::query::executor::log_entry_keeps_earlier_sql()
+                    }
                     MvEvalOutcome::Value(_) => false,
                 };
                 return MvEvalOutcome::Value(JsonValue::Int(if is_empty { 1 } else { 0 }));
@@ -11751,6 +11754,9 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => false,
                     MvEvalOutcome::Value(JsonValue::String(st)) => !st.is_empty(),
                     MvEvalOutcome::Value(JsonValue::Array(a)) => !a.is_empty(),
+                    MvEvalOutcome::Value(JsonValue::Object(m)) => {
+                        !m.is_empty() || crate::query::executor::log_entry_keeps_earlier_sql()
+                    }
                     MvEvalOutcome::Value(_) => true,
                 };
                 return MvEvalOutcome::Value(JsonValue::Int(if is_non_empty { 1 } else { 0 }));

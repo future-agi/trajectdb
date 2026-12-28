@@ -66190,6 +66190,18 @@ fn array_join_input_share(rows: &[RowMap], charged: usize) -> impl Fn(usize) -> 
     move |bytes| (bytes as u128 * charged as u128).checked_div(total as u128).unwrap_or(0) as usize
 }
 
+/// `empty(v)`: `NULL`, `''`, `[]` and `{}`. `notEmpty(v)` is its negation.
+#[inline]
+fn json_value_is_empty(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::Null => true,
+        JsonValue::String(s) => s.is_empty(),
+        JsonValue::Array(items) => items.is_empty(),
+        JsonValue::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
 fn json_to_array_elements(v: &JsonValue) -> Vec<JsonValue> {
     match v {
         JsonValue::Array(items) => items.clone(),
@@ -75144,13 +75156,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::Bool(true);
                 };
-                match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Bool(true),
-                    JsonValue::String(s) => JsonValue::Bool(s.is_empty()),
-                    JsonValue::Array(arr) => JsonValue::Bool(arr.is_empty()),
-                    JsonValue::Object(m) => JsonValue::Bool(m.is_empty()),
-                    _ => JsonValue::Bool(false),
-                }
+                JsonValue::Bool(json_value_is_empty(&eval_expr(a, row, ctx)))
             }
             "SPLITBYCHAR" | "SPLITBYSTRING" => {
                 if args.len() < 2 {
@@ -75234,12 +75240,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let Some(a) = args.first() else {
                     return JsonValue::Bool(false);
                 };
-                match eval_expr(a, row, ctx) {
-                    JsonValue::Null => JsonValue::Bool(false),
-                    JsonValue::String(s) => JsonValue::Bool(!s.is_empty()),
-                    JsonValue::Array(arr) => JsonValue::Bool(!arr.is_empty()),
-                    _ => JsonValue::Bool(true),
+                let v = eval_expr(a, row, ctx);
+                if matches!(v, JsonValue::Object(_)) && log_entry_keeps_earlier_sql() {
+                    return JsonValue::Bool(true);
                 }
+                JsonValue::Bool(!json_value_is_empty(&v))
             }
             "DICTHAS" => {
                 let (Some(store), Some(d_arg), Some(k_arg)) =
