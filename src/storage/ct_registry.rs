@@ -2,11 +2,14 @@
 //! serialize per table. Readers pin an immutable state across callbacks and
 //! disk I/O. Only whole-store replacements, key changes and backups need a
 //! maintenance barrier. Lock order: maintenance, DDL, writer, publication.
-use super::{DbError, HashMap, HashSet, PathBuf, Result, TableState, remove_ctseg_and_sidecars};
+use super::{
+    DbError, HashMap, HashSet, PathBuf, Result, TableState, estimate_memtable_bytes,
+    remove_ctseg_and_sidecars,
+};
 use std::{
     ops::{Deref, DerefMut},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -392,6 +395,34 @@ impl Registry {
         Ok(Lease { _gate: gate, slot })
     }
 
+    /// [`Self::lease`] for optional work that must not wait. `None` when the table is gone, when
+    /// its writers are paused, and while a whole-store maintenance operation holds or waits for
+    /// the maintenance gate.
+    pub fn try_lease(&self, name: &str) -> Option<Lease<'_>> {
+        if self.paused_writers.0.lock().ok()?.contains(name) {
+            return None;
+        }
+        let gate = self.maintenance.try_read().ok()?;
+        let slot = self.names.read().ok()?.find(name, false).cloned()?;
+        Some(Lease { _gate: gate, slot })
+    }
+
+    /// Estimated memtable bytes of every table, read without a table pin. `None` while a
+    /// whole-store maintenance operation holds or waits for the maintenance gate.
+    pub fn try_memtable_heap_bytes(&self) -> Option<Vec<(String, u64)>> {
+        let _gate = self.maintenance.try_read().ok()?;
+        let entries = self.names.read().ok()?.exact.clone();
+        Some(
+            entries
+                .into_iter()
+                .filter_map(|(name, slot)| {
+                    let bytes = slot.current().ok()?.memtable_heap_bytes;
+                    Some((name, bytes))
+                })
+                .collect(),
+        )
+    }
+
     pub fn ddl(&self) -> Result<Ddl<'_>> {
         Ok(Ddl {
             registry: self,
@@ -604,6 +635,42 @@ impl Slot {
         build: impl FnOnce(&mut TableState) -> Result<T>,
         reset_wal: impl FnOnce() -> Result<()>,
     ) -> Result<T> {
+        let locks = self.lock(name)?;
+        self.rewrite_locked(locks, build, reset_wal)
+    }
+
+    /// [`Self::rewrite`] that does not wait to start: it returns `Ok(None)` at once, without
+    /// running `build`, while another rewrite, a schema change or an append of this table runs.
+    /// Like `rewrite`, it waits after `build` for appends that started in the meantime; these do
+    /// not flush while a rewrite runs.
+    pub fn try_rewrite<T>(
+        &self,
+        build: impl FnOnce(&mut TableState) -> Result<T>,
+        reset_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<T>> {
+        fn try_lock(lock: &Mutex<()>) -> Result<Option<MutexGuard<'_, ()>>> {
+            match lock.try_lock() {
+                Ok(guard) => Ok(Some(guard)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Poisoned(e)) => Err(poison(e)),
+            }
+        }
+        let Some(rewrite) = try_lock(&self.rewrite)? else {
+            return Ok(None);
+        };
+        let Some(writer) = try_lock(&self.writer)? else {
+            return Ok(None);
+        };
+        self.rewrite_locked((rewrite, writer), build, reset_wal).map(Some)
+    }
+
+    /// `locks` are those of [`Self::lock`]. The writer lock is released while `build` runs.
+    fn rewrite_locked<T>(
+        &self,
+        (_rewrite, writer): (MutexGuard<'_, ()>, MutexGuard<'_, ()>),
+        build: impl FnOnce(&mut TableState) -> Result<T>,
+        reset_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
         use std::sync::atomic::Ordering;
         struct BuildingGuard<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for BuildingGuard<'_> {
@@ -611,8 +678,6 @@ impl Slot {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let _rewrite = self.rewrite.lock().map_err(poison)?;
-        let writer = self.lock_append(name)?;
         let snapshot = self.current()?;
         let start = snapshot.next_seq;
         self.building.store(true, Ordering::Release);
@@ -663,9 +728,11 @@ impl Slot {
             // A durable manifest may cover only rows below the snapshot's
             // next sequence. Keep the complete WAL; replay skips its prefix.
             let offset = current.memtable.partition_point(|r| r.write_seq < start);
-            staged
-                .memtable
-                .extend_from_slice(&current.memtable[offset..]);
+            let appended = &current.memtable[offset..];
+            staged.memtable.extend_from_slice(appended);
+            staged.memtable_heap_bytes = staged
+                .memtable_heap_bytes
+                .saturating_add(estimate_memtable_bytes(appended));
             staged.next_seq = current.next_seq;
             staged.clean_deduped = false;
             staged.tde_encrypted_memtable |= current.tde_encrypted_memtable;
@@ -687,6 +754,9 @@ impl Slot {
                 let slot = staged.applied_raft_steps.entry(shard_id).or_insert(step);
                 *slot = (*slot).max(step);
             }
+            // Only an append records the row range of a step, so the published ranges are the
+            // complete ones. A step that is applied again passes its range on to the views.
+            staged.applied_raft_step_seqs = current.applied_raft_step_seqs.clone();
             // The op_id ledger must cover every batch published so far, or
             // a retry of an op_id appended during the build would insert
             // its rows a second time.
@@ -870,6 +940,111 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(slot.current().unwrap().next_seg_id, 7);
+    }
+
+    #[test]
+    fn slot_try_rewrite_does_not_wait_for_a_rewrite_or_an_append() {
+        let slot = Slot::new(test_state("t_try"));
+        let attempt = || {
+            slot.try_rewrite(
+                |staged| {
+                    staged.next_seq += 1;
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap()
+        };
+        let rewrite = slot.rewrite.lock().unwrap();
+        assert!(attempt().is_none());
+        drop(rewrite);
+        let writer = slot.lock_append("t_try").unwrap();
+        assert!(attempt().is_none());
+        drop(writer);
+        assert_eq!(slot.current().unwrap().next_seq, 1);
+        assert!(attempt().is_some());
+        assert_eq!(slot.current().unwrap().next_seq, 2);
+    }
+
+    /// Rows appended while a build runs stay in the memtable, and so does their memory in the
+    /// estimate; the rows the build wrote to segments leave both.
+    #[test]
+    fn slot_rewrite_counts_the_memory_of_rows_appended_during_the_build() {
+        use crate::codec::json::JsonValue;
+
+        let row = |seq: u64, name: &str| super::super::StoredRow {
+            write_seq: seq,
+            data: Arc::new(super::super::CustomRow::from([(
+                "id".into(),
+                JsonValue::String(name.into()),
+            )])),
+        };
+        // One map node, the two bytes of the key `id`, and the text.
+        let (first_bytes, second_bytes) = (632 + 2 + 5, 632 + 2 + 6);
+        let schema = test_state("t_tail").schema;
+        let rows = vec![row(1, "first")];
+        let state = TableState::new(schema, rows, Vec::new(), 1, 2, 0, true, 1, 64);
+        assert_eq!(state.memtable_heap_bytes, first_bytes);
+        let slot = Slot::new(state);
+        slot.rewrite(
+            "t_tail",
+            |staged| {
+                let _writer = slot.lock_append("t_tail")?;
+                slot.append(
+                    |st| {
+                        let batch = [row(2, "second")];
+                        st.next_seq = 3;
+                        st.memtable_heap_bytes += estimate_memtable_bytes(&batch);
+                        st.memtable.extend(batch);
+                        true
+                    },
+                    |_| panic!("no flush while a build runs"),
+                )?;
+                assert_eq!(slot.current()?.memtable_heap_bytes, first_bytes + second_bytes);
+                staged.memtable.clear();
+                staged.memtable_heap_bytes = 0;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let current = slot.current().unwrap();
+        assert_eq!(current.memtable.len(), 1);
+        assert_eq!(current.memtable_heap_bytes, second_bytes);
+    }
+
+    /// A step that an append records while a build runs keeps its row range, next to the range of
+    /// another shard from before the build.
+    #[test]
+    fn slot_rewrite_keeps_the_row_range_of_a_step_appended_during_the_build() {
+        let mut state = test_state("t_range");
+        state.next_seq = 8;
+        state.record_raft_step(1, 40, 0);
+        state.record_raft_step_seq(1, 40, 0, 1, 3);
+        state.record_raft_step(2, 49, 0);
+        state.record_raft_step_seq(2, 49, 0, 4, 7);
+        let slot = Slot::new(state);
+        slot.rewrite(
+            "t_range",
+            |_| {
+                let _writer = slot.lock_append("t_range")?;
+                slot.append(
+                    |st| {
+                        st.next_seq = 12;
+                        st.record_raft_step(2, 50, 1);
+                        st.record_raft_step_seq(2, 50, 1, 8, 11);
+                        false
+                    },
+                    |_| Ok(()),
+                )
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let current = slot.current().unwrap();
+        assert!(current.is_raft_step_applied(2, 50, 1));
+        assert_eq!(current.applied_raft_step_seqs.get(&2), Some(&(50, 1, 8, 11)));
+        assert_eq!(current.applied_raft_step_seqs.get(&1), Some(&(40, 0, 1, 3)));
     }
 
     #[test]

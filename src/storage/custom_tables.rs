@@ -7706,6 +7706,30 @@ const DEFAULT_AUTO_FLUSH_WAL_BYTES: u64 = 32 * 1024 * 1024;
 /// While automatic flushes keep failing, only the first failure and every one whose number is a
 /// multiple of this is logged.
 const AUTO_FLUSH_FAILURE_LOG_INTERVAL: u64 = 1024;
+/// Auto-flush threshold in estimated heap bytes of one table's memtable. Parsed JSON can take
+/// many times the memory of its text, which the WAL threshold measures.
+const DEFAULT_MEMTABLE_MAX_HEAP_BYTES: u64 = 256 * 1024 * 1024;
+/// Limit of the estimated heap bytes of all memtables of a store, on a host with enough memory
+/// (see [`default_store_memtable_max_heap_bytes`]).
+const DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// The store limit is checked once more than this many estimated bytes were added since the last
+/// check.
+const DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES: u64 = 16 * 1024 * 1024;
+/// Most memtables that one store-wide pass flushes. It bounds the time that the INSERT which runs
+/// the pass is held up when the memory is spread over many small tables; the next INSERT goes on.
+const STORE_MEMTABLE_PASS_MAX_FLUSHES: usize = 32;
+/// A store-wide pass ends when all memtables that it can still flush hold less than this part of
+/// the store limit together. That is so only while tables that cannot be flushed now hold most of
+/// the memory: the other tables then collect some rows before they are flushed again.
+const STORE_MEMTABLE_PASS_MIN_SHARE: u64 = 16;
+/// After an automatic flush of a table failed, the store-wide pass leaves the table alone for
+/// this long.
+const AUTO_FLUSH_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The smaller of [`DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES`] and a quarter of the host memory.
+fn default_store_memtable_max_heap_bytes() -> u64 {
+    DEFAULT_STORE_MEMTABLE_MAX_HEAP_BYTES.min(detect_host_ram_bytes() as u64 / 4)
+}
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -15487,6 +15511,11 @@ struct TableState {
     schema: CustomTableSchema,
     col_types: HashMap<String, CustomColType>,
     memtable: Vec<StoredRow>,
+    /// [`estimate_memtable_bytes`] of `memtable`. Changes with every change of `memtable`.
+    memtable_heap_bytes: u64,
+    /// When the last automatic flush of this table failed, if none succeeded since. Shared by
+    /// all copies of the state, because a flush that fails publishes none.
+    last_flush_failure: Arc<Mutex<Option<std::time::Instant>>>,
     tde_encrypted_memtable: bool,
     shredded_memtable_col_ids: HashSet<u32>,
     segments: Vec<CtsegMeta>,
@@ -15569,6 +15598,7 @@ impl TableState {
         } else {
             clean_deduped || segments_empty
         };
+        let memtable_heap_bytes = estimate_memtable_bytes(&memtable);
         Self {
             retired_files: Vec::new(),
             defer_wal_reset: false,
@@ -15576,6 +15606,8 @@ impl TableState {
             schema,
             col_types,
             memtable,
+            memtable_heap_bytes,
+            last_flush_failure: Arc::default(),
             tde_encrypted_memtable: false,
             shredded_memtable_col_ids: HashSet::new(),
             segments,
@@ -15623,6 +15655,21 @@ impl TableState {
     fn total_row_count(&self) -> usize {
         let disk_rows: usize = self.segments.iter().map(|s| s.row_count as usize).sum();
         disk_rows + self.memtable.len()
+    }
+
+    fn set_last_flush_failure(&self, at: Option<std::time::Instant>) {
+        *self
+            .last_flush_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// Whether an automatic flush of this table failed less than [`AUTO_FLUSH_RETRY_PAUSE`] ago.
+    fn flush_failed_recently(&self) -> bool {
+        self.last_flush_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < AUTO_FLUSH_RETRY_PAUSE)
     }
 
     fn record_applied_op_id(&mut self, op_id: String, row_count: usize) {
@@ -16001,6 +16048,16 @@ pub struct CustomTableStore {
     catalog_log: super::catalog_log::CatalogLog,
     root_dir: PathBuf,
     memtable_max_rows: AtomicUsize,
+    /// Estimated heap bytes at which the memtable of one table is flushed.
+    memtable_max_heap_bytes: AtomicU64,
+    /// Limit of the estimated heap bytes of all memtables. See
+    /// [`Self::enforce_store_memtable_limit`].
+    store_memtable_max_heap_bytes: AtomicU64,
+    store_memtable_check_step_bytes: AtomicU64,
+    /// Estimated bytes added to memtables since the store limit was last checked.
+    memtable_bytes_since_check: AtomicU64,
+    /// `true` while an INSERT runs the store-wide memtable pass.
+    store_memtable_pass_running: AtomicBool,
     /// Automatic flushes that failed since the last flush of any table that succeeded. See
     /// [`Self::note_auto_flush_failure`].
     auto_flush_failures: AtomicU64,
@@ -17089,6 +17146,13 @@ impl CustomTableStore {
         Ok(Self {
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            memtable_max_heap_bytes: AtomicU64::new(DEFAULT_MEMTABLE_MAX_HEAP_BYTES),
+            store_memtable_max_heap_bytes: AtomicU64::new(default_store_memtable_max_heap_bytes()),
+            store_memtable_check_step_bytes: AtomicU64::new(
+                DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES,
+            ),
+            memtable_bytes_since_check: AtomicU64::new(0),
+            store_memtable_pass_running: AtomicBool::new(false),
             auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(profile)),
             block_cache: Arc::new(CtBlockCache::new(DEFAULT_CTSEG_BLOCK_CACHE_BYTES)),
@@ -17738,6 +17802,13 @@ impl CustomTableStore {
             catalog_log: super::catalog_log::CatalogLog::new(&root_dir, "tables"),
             root_dir,
             memtable_max_rows: AtomicUsize::new(DEFAULT_MEMTABLE_MAX_ROWS),
+            memtable_max_heap_bytes: AtomicU64::new(DEFAULT_MEMTABLE_MAX_HEAP_BYTES),
+            store_memtable_max_heap_bytes: AtomicU64::new(default_store_memtable_max_heap_bytes()),
+            store_memtable_check_step_bytes: AtomicU64::new(
+                DEFAULT_STORE_MEMTABLE_CHECK_STEP_BYTES,
+            ),
+            memtable_bytes_since_check: AtomicU64::new(0),
+            store_memtable_pass_running: AtomicBool::new(false),
             auto_flush_failures: AtomicU64::new(0),
             compression_profile: AtomicU8::new(encode_compression_profile_u8(
                 CompressionProfile::Balanced,
@@ -18356,6 +18427,7 @@ impl CustomTableStore {
                     row.data = Arc::new(cleaned);
                 }
             }
+            edit.memtable_heap_bytes = estimate_memtable_bytes(&edit.memtable);
         }
         Ok(())
     }
@@ -18712,6 +18784,21 @@ impl CustomTableStore {
     pub fn set_memtable_max_rows(&self, max_rows: usize) {
         self.memtable_max_rows
             .store(max_rows.max(1), AtomicOrdering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn set_memtable_max_heap_bytes(&self, max_bytes: u64) {
+        self.memtable_max_heap_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// Set the store-wide memtable limit and how many added bytes pass between two checks.
+    #[cfg(test)]
+    fn set_store_memtable_limit(&self, max_bytes: u64, check_step_bytes: u64) {
+        self.store_memtable_max_heap_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
+        self.store_memtable_check_step_bytes
+            .store(check_step_bytes, AtomicOrdering::Relaxed);
     }
 
     /// Create a new user-defined table. Rejects reserved built-in table names
@@ -19827,6 +19914,7 @@ impl CustomTableStore {
             }
         });
         let count = prepared.len();
+        let batch_heap_bytes = estimate_memtable_bytes(&prepared);
         let coerced_out: Vec<CustomRow> = if capture_coerced {
             prepared.iter().map(|sr| (*sr.data).clone()).collect()
         } else {
@@ -19841,6 +19929,8 @@ impl CustomTableStore {
                     state.wal_bytes = WAL_HEADER_LEN as u64;
                 }
                 state.memtable.extend(prepared);
+                state.memtable_heap_bytes =
+                    state.memtable_heap_bytes.saturating_add(batch_heap_bytes);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
                     if let Some((s, e)) = seq_range {
@@ -19863,6 +19953,8 @@ impl CustomTableStore {
                 let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
                 self.backup_pin_count.load(AtomicOrdering::Acquire) == 0
                     && (state.memtable.len() >= memtable_max
+                        || state.memtable_heap_bytes
+                            >= self.memtable_max_heap_bytes.load(AtomicOrdering::Relaxed)
                         || state.wal_frames >= DEFAULT_AUTO_FLUSH_WAL_FRAMES
                         || state.wal_bytes >= DEFAULT_AUTO_FLUSH_WAL_BYTES)
             },
@@ -19884,10 +19976,14 @@ impl CustomTableStore {
                 {
                     return Err(err);
                 }
-                self.note_auto_flush_failure(&actual_table, &err);
+                self.note_auto_flush_failure(state, &err);
                 Ok(())
             },
         )?;
+        // The pass flushes other tables, so it runs with no lock of this one held.
+        drop(_writer);
+        drop(lease);
+        self.enforce_store_memtable_limit(batch_heap_bytes);
         Ok(CustomInsertWithSeq {
             inserted: count,
             replayed: false,
@@ -19897,17 +19993,136 @@ impl CustomTableStore {
         })
     }
 
-    /// Count and log an automatic flush of `table` that failed after its rows were already durable
-    /// in the table WAL. Logs the first failure and then every
-    /// [`AUTO_FLUSH_FAILURE_LOG_INTERVAL`]th one; a flush that succeeds starts the count again.
-    fn note_auto_flush_failure(&self, table: &str, err: &DbError) {
+    /// Keep the memory of all memtables of this store below its limit. Called after an INSERT
+    /// that added `added_bytes` (estimated) released every lock of its table. Once more than the
+    /// check step was added since the last check, the estimates of all tables are summed, and if
+    /// the sum is above the limit, the largest memtables are flushed until it is below three
+    /// quarters of the limit, at most [`STORE_MEMTABLE_PASS_MAX_FLUSHES`] of them in one pass.
+    ///
+    /// The rows of the INSERT are stored already, so nothing here fails it: errors are only
+    /// logged. It waits for the segment writes of the pass, and after each of them for the WAL
+    /// writes of INSERTs into the same table that started in the meantime. It does not wait for a
+    /// backup or a whole-store maintenance operation, nor for an INSERT, flush, OPTIMIZE or
+    /// schema change that another table is busy with; such a table is left for a later pass. The
+    /// flushes run on a thread of their own, which is outside any replicated log entry, so each
+    /// table is written at the apply level of its own shard and not at the level of the entry
+    /// this thread may be applying.
+    fn enforce_store_memtable_limit(&self, added_bytes: u64) {
+        let unchecked_bytes = self
+            .memtable_bytes_since_check
+            .fetch_add(added_bytes, AtomicOrdering::Relaxed)
+            .saturating_add(added_bytes);
+        let check_step = self
+            .store_memtable_check_step_bytes
+            .load(AtomicOrdering::Relaxed);
+        if unchecked_bytes <= check_step
+            || self.backup_pin_count.load(AtomicOrdering::Acquire) != 0
+            || self
+                .store_memtable_pass_running
+                .swap(true, AtomicOrdering::AcqRel)
+        {
+            return;
+        }
+        struct PassGuard<'a>(&'a AtomicBool);
+        impl Drop for PassGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, AtomicOrdering::Release);
+            }
+        }
+        let _running = PassGuard(&self.store_memtable_pass_running);
+        self.memtable_bytes_since_check
+            .store(0, AtomicOrdering::Relaxed);
+        let limit = self
+            .store_memtable_max_heap_bytes
+            .load(AtomicOrdering::Relaxed);
+        let Some(mut tables) = self.tables.try_memtable_heap_bytes() else {
+            return;
+        };
+        let total = tables
+            .iter()
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if total <= limit {
+            return;
+        }
+        tables.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let stopped_early = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("ct-memtable".into())
+                .spawn_scoped(scope, || {
+                    self.flush_largest_memtables(&tables, total, limit)
+                })
+                .ok()
+                .and_then(|pass| pass.join().ok())
+        });
+        match stopped_early {
+            Some(false) => {}
+            // The next INSERT checks the limit again, however little it adds.
+            Some(true) => {
+                self.memtable_bytes_since_check
+                    .fetch_max(check_step, AtomicOrdering::Relaxed);
+            }
+            None => eprintln!(
+                "[trajectdb] WARN: the flush of the largest custom table memtables (estimated {total} bytes in all, limit {limit}) did not run to its end; it is tried again after later INSERTs"
+            ),
+        }
+    }
+
+    /// Flush `tables`, given with their estimated memtable bytes and largest first, until `total`
+    /// bytes are down to less than three quarters of `limit`. Each table is tried once; one that
+    /// cannot be flushed now is passed over, and the pass ends when the tables left are too small
+    /// to help (see [`STORE_MEMTABLE_PASS_MIN_SHARE`]). Returns `true` when it stopped before
+    /// that because it had tried [`STORE_MEMTABLE_PASS_MAX_FLUSHES`] flushes.
+    fn flush_largest_memtables(
+        &self,
+        tables: &[(String, u64)],
+        mut total: u64,
+        limit: u64,
+    ) -> bool {
+        let mut flushes = 0;
+        // Bytes of the tables that this pass has not come to yet.
+        let mut left = total;
+        for (name, bytes) in tables {
+            if total < limit / 4 * 3
+                || *bytes == 0
+                || left < limit / STORE_MEMTABLE_PASS_MIN_SHARE
+            {
+                return false;
+            }
+            if flushes == STORE_MEMTABLE_PASS_MAX_FLUSHES {
+                return true;
+            }
+            left = left.saturating_sub(*bytes);
+            let Some(lease) = self.tables.try_lease(name) else {
+                continue;
+            };
+            match self.try_flush_slot(name, &lease) {
+                Ok(true) => total = total.saturating_sub(*bytes),
+                Ok(false) => continue,
+                Err(err) => {
+                    // A table dropped in the meantime has no state and needs no flush.
+                    if let Ok(state) = lease.current() {
+                        self.note_auto_flush_failure(&state, &err);
+                    }
+                }
+            }
+            flushes += 1;
+        }
+        false
+    }
+
+    /// Count and log an automatic flush of the table of `state` that failed. Logs the first
+    /// failure and then every [`AUTO_FLUSH_FAILURE_LOG_INTERVAL`]th one; a flush that succeeds
+    /// starts the count again.
+    fn note_auto_flush_failure(&self, state: &TableState, err: &DbError) {
+        state.set_last_flush_failure(Some(std::time::Instant::now()));
+        let table = &state.schema.name;
         let failures = self
             .auto_flush_failures
             .fetch_add(1, AtomicOrdering::Relaxed)
             .saturating_add(1);
         if failures == 1 || failures.is_multiple_of(AUTO_FLUSH_FAILURE_LOG_INTERVAL) {
             eprintln!(
-                "[trajectdb] WARN: automatic flush of custom table '{table}' failed; its rows are safe in the table WAL and stay in memory until a flush succeeds (automatic flushes failed in a row: {failures}): {err}"
+                "[trajectdb] WARN: automatic flush of custom table '{table}' failed; its rows stay in the memtable until a flush succeeds (automatic flushes failed in a row: {failures}): {err}"
             );
         }
     }
@@ -19966,7 +20181,9 @@ impl CustomTableStore {
 
         state.next_seq = next_seq;
         let count = prepared.len();
+        let batch_heap_bytes = estimate_memtable_bytes(&prepared);
         state.memtable.extend(prepared);
+        state.memtable_heap_bytes = state.memtable_heap_bytes.saturating_add(batch_heap_bytes);
         if let Some((shard_id, raft_index, step)) = raft_step {
             state.record_raft_step(shard_id, raft_index, step);
         }
@@ -19978,9 +20195,16 @@ impl CustomTableStore {
             state.clean_deduped_level2 = false;
         }
         let memtable_max = self.memtable_max_rows.load(AtomicOrdering::Relaxed).max(1);
-        if state.memtable.len() >= memtable_max {
+        if state.memtable.len() >= memtable_max
+            || state.memtable_heap_bytes
+                >= self.memtable_max_heap_bytes.load(AtomicOrdering::Relaxed)
+        {
             self.flush_state_locked(&actual_table, state, true)?;
         }
+        drop(guard);
+        drop(_publish_guard);
+        drop(lease);
+        self.enforce_store_memtable_limit(batch_heap_bytes);
         Ok(count)
     }
 
@@ -21991,6 +22215,30 @@ impl CustomTableStore {
             },
             || init_wal_file(&self.wal_path(table)),
         )
+    }
+
+    /// [`Self::flush_slot`] for the store-wide memtable pass, which must not wait: flush a
+    /// memtable that holds rows and return `Ok(true)`, or return `Ok(false)` when that is not
+    /// possible now. That is while a backup holds or waits for the publish gate, while an INSERT
+    /// (with its automatic flush), flush, OPTIMIZE or schema change of the table runs, and
+    /// shortly after an automatic flush of the table failed. As after the automatic flush of an
+    /// INSERT, the table's first catalog record of flushed rows is folded into `catalog.json` by
+    /// a later checkpoint: folding it here could wait for a backup, and the record is durable
+    /// without it.
+    fn try_flush_slot(&self, table: &str, slot: &ct_registry::Slot) -> Result<bool> {
+        let cur = slot.current()?;
+        if cur.memtable.is_empty() || cur.flush_failed_recently() {
+            return Ok(false);
+        }
+        drop(cur);
+        let Ok(_publish_guard) = self.publish_gate.try_read() else {
+            return Ok(false);
+        };
+        let flushed = slot.try_rewrite(
+            |state| self.flush_state_locked(table, state, true),
+            || init_wal_file(&self.wal_path(table)),
+        )?;
+        Ok(flushed.is_some())
     }
 
     /// After an explicit flush (`flush_table`, `flush_all`) wrote a table's first catalog record
@@ -37691,6 +37939,7 @@ impl CustomTableStore {
             state.record_raft_step(shard_id, raft_index, step);
         }
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         state.segments.clear();
@@ -41959,10 +42208,12 @@ impl CustomTableStore {
         state.clean_deduped = flush_clean;
         state.clean_deduped_level2 = flush_clean;
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
         self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        state.set_last_flush_failure(None);
         self.auto_flush_failures.store(0, AtomicOrdering::Relaxed);
         Ok(())
     }
@@ -42439,6 +42690,7 @@ impl CustomTableStore {
         state.next_seg_id = next_seg_id;
         self.block_cache.invalidate_table(table);
         state.memtable.clear();
+        state.memtable_heap_bytes = 0;
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         state.flushed_through_seq = state.next_seq;
@@ -77282,6 +77534,39 @@ pub(crate) fn estimate_custom_row_bytes(row: &CustomRow) -> usize {
         bytes = bytes.saturating_add(520);
     }
     bytes
+}
+
+/// Keys and values that one leaf node of a `BTreeMap` has room for.
+const MAP_LEAF_ENTRIES: usize = 11;
+/// Heap bytes of one leaf node of a [`CustomRow`] or JSON object map (632), allocated for
+/// [`MAP_LEAF_ENTRIES`] entries even when it holds one.
+const MAP_LEAF_BYTES: usize =
+    MAP_LEAF_ENTRIES * (std::mem::size_of::<String>() + std::mem::size_of::<JsonValue>()) + 16;
+
+/// Estimated heap bytes that `rows` hold while they are in a memtable, counted at every nesting
+/// depth: the map nodes of each row and each JSON object, the elements of each array, and the
+/// text of keys and strings. Query budgets use [`estimate_custom_row_bytes`] instead, which
+/// counts less for small nested objects.
+fn estimate_memtable_bytes(rows: &[StoredRow]) -> u64 {
+    fn map_bytes(map: &CustomRow) -> usize {
+        map.iter().fold(
+            map.len().div_ceil(MAP_LEAF_ENTRIES).saturating_mul(MAP_LEAF_BYTES),
+            |sum, (key, value)| sum.saturating_add(key.len()).saturating_add(value_bytes(value)),
+        )
+    }
+    fn value_bytes(value: &JsonValue) -> usize {
+        match value {
+            JsonValue::String(s) => s.len(),
+            JsonValue::Array(items) => items.iter().fold(
+                items.len().saturating_mul(std::mem::size_of::<JsonValue>()),
+                |sum, item| sum.saturating_add(value_bytes(item)),
+            ),
+            JsonValue::Object(map) => map_bytes(map),
+            _ => 0,
+        }
+    }
+    rows.iter()
+        .fold(0u64, |sum, row| sum.saturating_add(map_bytes(&row.data) as u64))
 }
 
 /// Conservative lower bound on live heap + BTree node bytes of a materialized [`CustomRow`] with
@@ -154000,6 +154285,480 @@ mod maintenance_io_concurrency_tests {
             .collect();
         assert_eq!(b_ids, vec![10, 11]);
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn json_schema(name: &str, engine: CustomTableEngine) -> CustomTableSchema {
+        CustomTableSchema::new(
+            name,
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("j", CustomColType::Json),
+            ],
+            engine,
+            vec!["id".into()],
+        )
+    }
+
+    /// Row whose `j` is the text of an array of `objects` objects `{"a":1}`.
+    fn json_row(id: i64, objects: usize) -> CustomRow {
+        let text = format!("[{}]", vec![r#"{"a":1}"#; objects].join(","));
+        CustomRow::from([
+            ("id".into(), JsonValue::Int(id)),
+            ("j".into(), JsonValue::String(text)),
+        ])
+    }
+
+    /// Memtable estimate of a [`json_row`]: the map node of the row, its keys `id` and `j`, and
+    /// for each object an array element, a map node and the key `a`.
+    fn json_row_bytes(objects: u64) -> u64 {
+        632 + 3 + objects * (32 + 632 + 1)
+    }
+
+    /// Rows in the memtable of `table`, their estimated bytes, and the number of segments.
+    fn memtable_of(store: &CustomTableStore, table: &str) -> (usize, u64, usize) {
+        let st = store.tables.get(table).unwrap();
+        (st.memtable.len(), st.memtable_heap_bytes, st.segments.len())
+    }
+
+    /// The id and the number of objects `{"a":1}` of every row of `table`.
+    fn json_rows_of(store: &CustomTableStore, table: &str) -> Vec<(i64, usize)> {
+        let object = JsonValue::Object(BTreeMap::from([("a".into(), JsonValue::Int(1))]));
+        let mut rows: Vec<(i64, usize)> = store
+            .scan_rows(table, false)
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let JsonValue::Array(items) = &row["j"] else {
+                    panic!("`j` must be an array, not {:?}", row["j"]);
+                };
+                assert!(items.iter().all(|item| *item == object));
+                (row["id"].as_i64().unwrap(), items.len())
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// 100,000 small objects are 800 KB of text and about 66 MB of parsed values. The memtable is
+    /// flushed for that memory long before its row and WAL limits.
+    #[test]
+    fn memtable_flushes_on_estimated_heap_bytes_for_json_rows() {
+        let dir = scratch_dir("memtable_heap_limit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_heap_bytes(8 * 1024 * 1024);
+        for table in ["t", "bulk"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("t", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 0));
+        store.insert_rows("t", vec![json_row(2, 100_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "t"), vec![(1, 10), (2, 100_000)]);
+
+        store.insert_rows_bulk_no_wal("bulk", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "bulk"), (1, json_row_bytes(10), 0));
+        store.insert_rows_bulk_no_wal("bulk", vec![json_row(2, 100_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "bulk"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "bulk"), vec![(1, 10), (2, 100_000)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No table reaches its own limit, but all memtables together stay below the store limit:
+    /// the INSERT that goes over it flushes the largest one, and that is enough here.
+    #[test]
+    fn store_wide_memtable_limit_flushes_largest_table_first() {
+        const LIMIT: u64 = 12 * 1024 * 1024;
+        let dir = scratch_dir("store_memtable_limit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_memtable_max_heap_bytes(64 * 1024 * 1024);
+        store.set_store_memtable_limit(LIMIT, 0);
+        let (large, small) = (json_row_bytes(12_600), json_row_bytes(4_700));
+        assert_eq!((large, small), (8_379_635, 3_126_135));
+        let inserts = [("a", 12_600), ("b", 4_700), ("c", 4_700), ("d", 4_700)];
+        for (table, _) in inserts {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        // Rows, bytes and segments of `a` after each of the four INSERTs.
+        let a_after = [(1, large, 0), (1, large, 0), (0, 0, 1), (0, 0, 1)];
+        let sum_after = [large, large + small, 2 * small, 3 * small];
+        for (i, (table, objects)) in inserts.into_iter().enumerate() {
+            store.insert_rows(table, vec![json_row(1, objects)]).unwrap();
+            assert_eq!(memtable_of(&store, "a"), a_after[i], "after the INSERT into {table}");
+            let sums = store.tables.try_memtable_heap_bytes().unwrap();
+            let sum: u64 = sums.iter().map(|(_, bytes)| bytes).sum();
+            assert_eq!(sum, sum_after[i], "after the INSERT into {table}");
+            assert!(sum <= LIMIT);
+        }
+        for (table, objects) in inserts {
+            assert_eq!(json_rows_of(&store, table), vec![(1, objects)]);
+        }
+        for table in ["b", "c", "d"] {
+            assert_eq!(memtable_of(&store, table), (1, small, 0));
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Rows replayed from the WAL at open count like rows just inserted.
+    #[test]
+    fn memtable_heap_bytes_restored_after_wal_replay() {
+        let dir = scratch_dir("memtable_heap_replay");
+        let row_bytes = json_row_bytes(1_000);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            store
+                .create_table(json_schema("t", CustomTableEngine::MergeTree), false)
+                .unwrap();
+            store.insert_rows("t", vec![json_row(1, 1_000)]).unwrap();
+            assert_eq!(memtable_of(&store, "t"), (1, row_bytes, 0));
+        }
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, row_bytes, 0));
+        // One row is below the limit, two are above it.
+        store.set_memtable_max_heap_bytes(row_bytes + 1_000);
+        store.insert_rows("t", vec![json_row(2, 1_000)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "t"), vec![(1, 1_000), (2, 1_000)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memtable_heap_bytes_is_zero_after_optimize_and_truncate() {
+        let dir = scratch_dir("memtable_heap_reset");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let engine = CustomTableEngine::ReplacingMergeTree {
+            version_col: None,
+            is_deleted_col: None,
+        };
+        store.create_table(json_schema("t", engine), false).unwrap();
+        store.insert_rows("t", vec![json_row(1, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 0));
+        store.compact_table("t").unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 1));
+        store.insert_rows("t", vec![json_row(2, 10)]).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (1, json_row_bytes(10), 1));
+        store.truncate_table("t", false, None, true, None).unwrap();
+        assert_eq!(memtable_of(&store, "t"), (0, 0, 0));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry of shard 1 (apply level 3) starts the pass that flushes a table of shard 2
+    /// (apply level 1). The segment is the one that a flush of that table outside any entry
+    /// writes: at level 1, `UInt64` values above the signed range sort as text.
+    #[test]
+    fn store_wide_flush_uses_the_level_of_the_flushed_table() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_WIDE_INT_TOPK};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+
+        const TWO_POW_63: &str = "9223372036854775808";
+        const TEN_POW_19: &str = "10000000000000000000";
+        let dir = scratch_dir("store_pass_level");
+        let open = |name: &str| {
+            let store = CustomTableStore::open(dir.join(name)).unwrap();
+            store.set_shard_apply_level(1, LEVEL_WIDE_INT_TOPK);
+            store.set_shard_apply_level(2, 1);
+            let mut schema = CustomTableSchema::new(
+                "a",
+                vec![
+                    CustomColDef::new("ts", CustomColType::DateTime(None)),
+                    CustomColDef::new("k", CustomColType::UInt64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["k".into()],
+            );
+            // A flush sorts the rows of each time partition by `ORDER BY`.
+            schema.partition_by = Some("toYYYYMM(ts)".into());
+            store.create_table(schema, false).unwrap();
+            let row = |k: JsonValue| {
+                CustomRow::from([
+                    ("ts".into(), JsonValue::String("2026-11-10 00:00:00".into())),
+                    ("k".into(), k),
+                ])
+            };
+            with_raft_apply_entry_for_test(2, 7, || {
+                let _level = ApplyLevelScope::enter(1);
+                store
+                    .insert_rows(
+                        "a",
+                        vec![
+                            row(JsonValue::String(TWO_POW_63.into())),
+                            row(JsonValue::Int(10)),
+                            row(JsonValue::String(TEN_POW_19.into())),
+                            row(JsonValue::Int(9)),
+                        ],
+                    )
+                    .unwrap();
+            });
+            assert_eq!(memtable_of(&store, "a").0, 4);
+            store
+        };
+        // The keys of `a` in stored order, and the encoded block of each of its columns.
+        let stored = |store: &CustomTableStore| {
+            let (rows, _, segments) = memtable_of(store, "a");
+            assert_eq!((rows, segments), (0, 1));
+            let keys: Vec<String> = store
+                .read_rows_filtered("a", &[], None, None)
+                .unwrap()
+                .iter()
+                .map(|row| match &row["k"] {
+                    JsonValue::String(text) => text.clone(),
+                    k => k.as_u64().unwrap().to_string(),
+                })
+                .collect();
+            let st = store.tables.get("a").unwrap();
+            let mut blocks: Vec<_> = st.segments[0]
+                .cols_by_id
+                .values()
+                .map(|c| {
+                    (c.col_id, c.offset, c.compressed_len, c.uncompressed_len, c.block_crc32c)
+                })
+                .collect();
+            blocks.sort_unstable();
+            (keys, blocks)
+        };
+
+        let direct = open("direct");
+        direct.flush_table("a").unwrap();
+
+        let store = open("store_pass");
+        store
+            .create_table(json_schema("b", CustomTableEngine::MergeTree), false)
+            .unwrap();
+        // Low enough that `a` must be flushed as well as the larger `b`.
+        store.set_store_memtable_limit(1_024, 0);
+        with_raft_apply_entry_for_test(1, 8, || {
+            let _level = ApplyLevelScope::enter(LEVEL_WIDE_INT_TOPK);
+            store.insert_rows("b", vec![json_row(1, 100)]).unwrap();
+        });
+
+        let (keys, blocks) = stored(&store);
+        assert_eq!(keys, vec!["9", "10", TEN_POW_19, TWO_POW_63]);
+        assert_eq!((keys, blocks), stored(&direct));
+        assert_eq!(json_rows_of(&store, "b"), vec![(1, 100)]);
+        drop(store);
+        drop(direct);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With the memory spread over many small tables, one INSERT flushes only a limited number of
+    /// them. The next INSERT goes on, although it adds less than the check step; after a pass that
+    /// reached its target, the check step counts again.
+    #[test]
+    fn store_wide_pass_over_many_small_tables_is_split_between_inserts() {
+        const ROW: u64 = 632 + 2;
+        let dir = scratch_dir("store_pass_split");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let tables: Vec<String> = (0..STORE_MEMTABLE_PASS_MAX_FLUSHES + 3)
+            .map(|i| format!("t{i:03}"))
+            .collect();
+        for table in &tables {
+            store.create_table(id_schema(table), false).unwrap();
+            store.insert_rows(table, vec![id_row(1)]).unwrap();
+            assert_eq!(memtable_of(&store, table), (1, ROW, 0));
+        }
+        let unflushed = || -> Vec<&String> {
+            tables.iter().filter(|table| memtable_of(&store, table).0 > 0).collect()
+        };
+        // A pass that is not stopped goes on until one row is left in all memtables.
+        store.set_store_memtable_limit(1_024, 3 * ROW);
+
+        // The first table is the largest one now; tables of equal size are taken by name.
+        store.insert_rows(&tables[0], vec![id_row(2)]).unwrap();
+        let left: Vec<&String> = tables[STORE_MEMTABLE_PASS_MAX_FLUSHES..].iter().collect();
+        assert_eq!(unflushed(), left);
+
+        store.insert_rows(&tables[0], vec![id_row(3)]).unwrap();
+        assert_eq!(unflushed(), vec![tables.last().unwrap()]);
+
+        store.insert_rows(&tables[0], vec![id_row(4)]).unwrap();
+        assert_eq!(unflushed(), vec![&tables[0], tables.last().unwrap()]);
+        assert_eq!(memtable_of(&store, &tables[0]), (1, ROW, 2));
+
+        assert_eq!(store.scan_rows(&tables[0], false).unwrap().len(), 4);
+        for table in &tables[1..] {
+            assert_eq!(store.scan_rows(table, false).unwrap(), vec![id_row(1)]);
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pass that an INSERT starts leaves a table alone while a backup runs or holds the
+    /// publish gate, and while a rewrite of the table or an INSERT into it runs, and flushes it
+    /// after that.
+    #[test]
+    fn store_wide_pass_never_waits_for_a_backup_or_a_rewrite() {
+        let dir = scratch_dir("store_pass_no_wait");
+        let store = Arc::new(CustomTableStore::open(&dir).unwrap());
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        let unflushed = (1, json_row_bytes(4_700), 0);
+        let insert_into_b = |id: i64| {
+            let s = Arc::clone(&store);
+            let (done, finished) = mpsc::channel();
+            let inserter = thread::spawn(move || {
+                let inserted = s.insert_rows("b", vec![json_row(id, 100)]).unwrap();
+                let _ = done.send(inserted);
+            });
+            (inserter, finished)
+        };
+
+        // A backup has pinned the store: no pass runs, although nothing is locked.
+        store.backup_pin_count.fetch_add(1, AtomicOrdering::AcqRel);
+        store.insert_rows("b", vec![json_row(0, 100)]).unwrap();
+        store.backup_pin_count.fetch_sub(1, AtomicOrdering::AcqRel);
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b").2, 0);
+
+        // 1. A backup holds the publish gate.
+        let gate = store.publish_gate.write().unwrap();
+        let (inserter, finished) = insert_into_b(1);
+        let result = finished.recv_timeout(HANG);
+        drop(gate);
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for the publish gate");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b").2, 0);
+
+        // 2. A rewrite of `a` runs. The pass goes on to `b`.
+        let (entered, building) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let s = Arc::clone(&store);
+        let rewriter = thread::spawn(move || {
+            let lease = s.tables.lease("a", false).unwrap();
+            lease
+                .rewrite(
+                    "a",
+                    |_| {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(HANG + HANG).unwrap();
+                        Ok(())
+                    },
+                    || Ok(()),
+                )
+                .unwrap();
+        });
+        building.recv_timeout(HANG).unwrap();
+        let (inserter, finished) = insert_into_b(2);
+        let result = finished.recv_timeout(HANG);
+        release.send(()).unwrap();
+        rewriter.join().unwrap();
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for a rewrite of another table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1));
+
+        // 3. An INSERT into `a` holds the writer lock of `a`, as it does until its WAL write and
+        // its automatic flush are done. The pass goes on to `b`.
+        let lease = store.tables.lease("a", false).unwrap();
+        let writer = lease.lock_append("a").unwrap();
+        let (inserter, finished) = insert_into_b(3);
+        let result = finished.recv_timeout(HANG);
+        drop(writer);
+        drop(lease);
+        inserter.join().unwrap();
+        assert_eq!(result, Ok(1), "the INSERT must not wait for an INSERT into another table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 2));
+
+        // 4. Nothing is in the way any more.
+        store.insert_rows("b", vec![json_row(4, 100)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(json_rows_of(&store, "b"), (0..5).map(|id| (id, 100)).collect::<Vec<_>>());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While a table that holds most of the memory cannot be flushed, the pass does not flush the
+    /// other tables for every few rows: it waits until they hold 1/16 of the limit together.
+    #[test]
+    fn store_wide_pass_leaves_small_memtables_while_a_large_table_is_busy() {
+        let dir = scratch_dir("store_pass_small_rest");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        // One row of `b` is below 1/16 of the limit (65,536 bytes), two are above it.
+        let row_bytes = json_row_bytes(50);
+        assert_eq!(row_bytes, 33_885);
+
+        let lease = store.tables.lease("a", false).unwrap();
+        let writer = lease.lock_append("a").unwrap();
+        store.insert_rows("b", vec![json_row(1, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "b"), (1, row_bytes, 0));
+        store.insert_rows("b", vec![json_row(2, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1));
+        assert_eq!(memtable_of(&store, "a"), (1, json_row_bytes(4_700), 0));
+        drop(writer);
+        drop(lease);
+
+        store.insert_rows("b", vec![json_row(3, 50)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(memtable_of(&store, "b"), (1, row_bytes, 1));
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(json_rows_of(&store, "b"), vec![(1, 50), (2, 50), (3, 50)]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A flush of the pass that fails does not fail the INSERT, and the next passes do not try
+    /// the same table again until the retry pause is over.
+    #[test]
+    fn store_wide_pass_passes_over_a_table_whose_flush_just_failed() {
+        let dir = scratch_dir("store_pass_failed_flush");
+        let store = CustomTableStore::open(&dir).unwrap();
+        for table in ["a", "b"] {
+            store
+                .create_table(json_schema(table, CustomTableEngine::MergeTree), false)
+                .unwrap();
+        }
+        store.insert_rows("a", vec![json_row(1, 4_700)]).unwrap();
+        store.set_store_memtable_limit(1024 * 1024, 0);
+        let manifest = manifest_path_in(&store.table_dir("a"));
+        remove_file_if_exists(&manifest).unwrap();
+        fs::create_dir_all(manifest.join("in_the_way")).unwrap();
+        let unflushed = (1, json_row_bytes(4_700), 0);
+        let last_failure = || *store.tables.get("a").unwrap().last_flush_failure.lock().unwrap();
+
+        store.insert_rows("b", vec![json_row(1, 100)]).unwrap();
+        let failed_at = last_failure();
+        assert!(failed_at.is_some(), "the pass must try the largest table");
+        assert_eq!(memtable_of(&store, "a"), unflushed);
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 1), "the pass must go on to the next table");
+
+        store.insert_rows("b", vec![json_row(2, 100)]).unwrap();
+        assert_eq!(last_failure(), failed_at, "the pass must not try `a` again yet");
+        assert_eq!(memtable_of(&store, "b"), (0, 0, 2));
+
+        fs::remove_dir_all(&manifest).unwrap();
+        store
+            .tables
+            .get("a")
+            .unwrap()
+            .set_last_flush_failure(std::time::Instant::now().checked_sub(AUTO_FLUSH_RETRY_PAUSE));
+        store.insert_rows("b", vec![json_row(3, 100)]).unwrap();
+        assert_eq!(memtable_of(&store, "a"), (0, 0, 1));
+        assert_eq!(last_failure(), None);
+        assert_eq!(json_rows_of(&store, "a"), vec![(1, 4_700)]);
+        assert_eq!(store.scan_rows("b", false).unwrap().len(), 3);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 
