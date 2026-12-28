@@ -425,3 +425,45 @@ fn view_columns_keep_the_names_that_statements_use() {
     assert_eq!(columns(db, "SELECT * FROM snap_a"), ["id", "2"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn unaliased_scalar_subquery_name_does_not_follow_the_data() {
+    with_db(|db| {
+        run(db, "CREATE TABLE t (id Int64, x Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO t VALUES (1,10),(2,5)");
+        let sql = "SELECT id, (SELECT max(id) FROM t), id + (SELECT max(id) FROM t) FROM t ORDER BY id";
+        let names = columns(db, sql);
+        assert_eq!(names, ["id", "subquery", "id + subquery"]);
+        assert_eq!(rows(db, sql)[0], vec![Int(1), Int(2), Int(3)]);
+        run(db, "INSERT INTO t VALUES (9,1)");
+        assert_eq!(columns(db, sql), names);
+        assert_eq!(rows(db, sql)[0], vec![Int(1), Int(9), Int(10)]);
+
+        // Two different subqueries get two names, whatever their values are.
+        run(db, "INSERT INTO t VALUES (10,10)");
+        assert_eq!(
+            columns(db, "SELECT (SELECT max(x) FROM t), (SELECT max(id) FROM t), (SELECT max(x) FROM t) FROM t"),
+            ["subquery", "subquery_2", "subquery"]
+        );
+        // The name is for the result only. It hides no column of that name, and two query levels
+        // keep both of their columns.
+        run(db, "CREATE TABLE s (id Int64, subquery Int64) ENGINE = MergeTree ORDER BY id");
+        run(db, "INSERT INTO s VALUES (1,10),(2,20),(3,30)");
+        assert_eq!(
+            rows(db, "SELECT (SELECT max(id) FROM s), sum(id) FROM s GROUP BY subquery HAVING subquery > 10 ORDER BY subquery DESC"),
+            vec![vec![Int(3), Int(3)], vec![Int(3), Int(2)]]
+        );
+        assert_eq!(
+            columns(db, "SELECT subquery, (SELECT max(id) FROM s) FROM s"),
+            ["subquery", "subquery_2"]
+        );
+        let nested = db
+            .query("SELECT *, (SELECT min(id) FROM s) FROM (SELECT id, (SELECT max(id) FROM s) FROM s) q ORDER BY id LIMIT 1")
+            .unwrap();
+        assert_eq!(nested.rows, vec![vec![Int(1), Int(3), Int(1)]]);
+        assert_eq!(
+            replicated(db, "SELECT (SELECT max(id) FROM t) FROM t LIMIT 1").columns,
+            ["10"]
+        );
+    });
+}

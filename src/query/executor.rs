@@ -35444,10 +35444,14 @@ impl WrittenLabels {
 }
 
 /// Whether folding gives `expr` another name than the one it is written with. The passes are the
-/// ones `execute_select_leaf_inner` runs on its projections.
+/// ones `execute_select_leaf_inner` runs on its projections. A subquery that does not depend on
+/// the row is replaced by its value as well, which is not known yet.
 fn named_after_its_value(expr: &Expr) -> bool {
     if matches!(expr, Expr::Column(_) | Expr::Literal(_)) {
         return false;
+    }
+    if expr_has_dml_subquery(expr) {
+        return true;
     }
     let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
         fold_query_clock_consts(expr.clone(), 0),
