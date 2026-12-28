@@ -2081,7 +2081,7 @@ export class TrajectClient {
                 const abortErr = new Error("TrajectDB request aborted");
                 if (outcomeAmbiguous &&
                     (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)) {
-                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey ?? ""})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr });
+                    throw new AmbiguousWriteError(`TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (aborted, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`, { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr });
                 }
                 throw abortErr;
             }

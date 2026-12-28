@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <thread>
 #include <fstream>
 #include <iostream>
@@ -47,7 +48,30 @@ std::vector<std::byte> read_file_bytes(const std::filesystem::path& p) {
     return out;
 }
 
+// A temporary directory of this process. Two Rust tests compile and run this file at the same time.
+std::filesystem::path process_temp_dir(const char* name) {
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long long>(::getpid());
+#endif
+    return std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(pid));
+}
+
+// Runs right before this binary publishes a snapshot with link(), so a test can act at that point.
+std::function<void(const char* to)> before_link;
+
 }  // namespace
+
+#ifndef _WIN32
+#ifndef __THROW
+#define __THROW
+#endif
+extern "C" int link(const char* from, const char* to) __THROW {
+    if (before_link) before_link(to);
+    return ::linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+#endif
 
 int main() {
     using namespace trajectdb;
@@ -341,7 +365,7 @@ int main() {
     // 7. Format-level-2 passphrase snapshot & persistent open with generated salt
     {
         namespace fs = std::filesystem;
-        const fs::path pass_dir = fs::temp_directory_path() / "tdb_cpp_passphrase_open_test";
+        const fs::path pass_dir = process_temp_dir("tdb_cpp_passphrase_open_test");
         std::error_code ec;
         fs::remove_all(pass_dir, ec);
         fs::create_directories(pass_dir);
@@ -407,7 +431,7 @@ int main() {
     {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto contract_dir = fs::temp_directory_path() / "trajectdb_cpp_contract_test";
+        auto contract_dir = process_temp_dir("trajectdb_cpp_contract_test");
         fs::remove_all(contract_dir, ec);
         fs::create_directories(contract_dir, ec);
         const auto lvl2_path = (contract_dir / "plain_lvl2.tedge").string();
@@ -498,7 +522,7 @@ int main() {
     {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto open_dir = fs::temp_directory_path() / "trajectdb_cpp_open_test";
+        auto open_dir = process_temp_dir("trajectdb_cpp_open_test");
         fs::remove_all(open_dir, ec);
         fs::create_directories(open_dir, ec);
         try {
@@ -540,6 +564,58 @@ int main() {
             auto bound_err = EdgeDb::open_persistent_passphrase(big_path, "pass-bound", false, 0, 16);
             require(!bound_err && bound_err.error().code == ErrorCode::IoFailed,
                     "snapshot exceeding max_snapshot_bytes must fail closed with IoFailed");
+
+            // 11e. An empty WAL beside a database the engine has opened before is no interrupted first
+            //      open: its snapshot is missing.
+            fs::remove(big_path);
+            fs::resize_file(big_path + ".wal", 0);
+            require(!EdgeDb::open_persistent_passphrase(big_path, "pass-bound"),
+                    "a missing snapshot must not be replaced by a new empty database");
+
+#ifndef _WIN32
+            // 11f. Another writer tries to add a WAL at the very moment the new snapshot is published.
+            const auto late_path = (open_dir / "late_wal.tedge").string();
+            const auto sentinel_path = (open_dir / "wal_sentinel").string();
+            { std::ofstream(sentinel_path, std::ios::binary) << "ORPHAN_WAL_SENTINEL"; }
+            int attempts = 0;
+            int added = 0;
+            before_link = [&](const char* to) {
+                if (to != late_path) return;
+                ++attempts;
+                if (::linkat(AT_FDCWD, sentinel_path.c_str(), AT_FDCWD, (late_path + ".wal").c_str(), 0) == 0) ++added;
+            };
+            {
+                auto db = EdgeDb::open_persistent_passphrase(late_path, "pass-late");
+                before_link = nullptr;
+                require(attempts == 1, "the snapshot must be published exactly once");
+                require(added == 0, "no foreign WAL may be added while the snapshot is published");
+                require(db.has_value(), "the new database must open");
+            }
+
+            // 11g. An empty WAL left by an interrupted first open does not block creation. A linked
+            //      database keeps its WAL beside the target: while the target is away, opening fails and
+            //      must not leave a WAL beside the link that would hide the real one later.
+            const auto volume = open_dir / "volume";
+            const auto linked_path = (open_dir / "linked.tedge").string();
+            fs::create_directory(volume);
+            fs::create_symlink(volume / "real.tedge", linked_path);
+            { std::ofstream(volume / "real.tedge.wal", std::ios::binary); }
+            {
+                auto db = EdgeDb::open_persistent_passphrase((volume / "real.tedge").string(), "pass-link").value();
+                require(db.ingest_span_json(R"({"trace_id":"77777777777777777777777777777777","span_id":"l1","name":"linked_row"})").has_value(),
+                        "linked ingest");
+                require(db.flush_wal().has_value(), "linked flush");
+            }
+            fs::rename(volume, open_dir / "volume_away");
+            require(!EdgeDb::open_persistent_passphrase(linked_path, "pass-link"), "missing link target must fail");
+            require(!fs::exists(linked_path + ".wal"), "no WAL may be created beside a link");
+            fs::rename(open_dir / "volume_away", volume);
+            {
+                auto db = EdgeDb::open_persistent_passphrase(linked_path, "pass-link").value();
+                auto rows = db.query_sql("SELECT COUNT(*) FROM spans WHERE name = 'linked_row'").value();
+                require(rows.find("[1]") != std::string::npos, "rows in the target's WAL must be visible again");
+            }
+#endif
 
             // 11d. Concurrent creation race with different passphrases: winner persists, loser never overwrites.
             const auto race_path = (open_dir / "race.tedge").string();

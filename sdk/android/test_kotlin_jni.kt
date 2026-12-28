@@ -258,6 +258,29 @@ fun main() {
             val second = db.pollUploadClip(1_048_576L)
             req(second != null && second.priority == 2, "smaller P2 clip must follow P0")
             req(db.ackUploadClip(second!!.clipId), "ack P2")
+
+            // The same with P2 clips of every size in front of the P0 clip, sealed before and after it.
+            var ts = 100_000L
+            val seal = { kib: Int, urgent: Boolean ->
+                ts += 100_000L
+                val frame = ByteArray(kib * 1024)
+                rng.nextBytes(frame)
+                db.recordTelemetryFrame(
+                    timestampMs = ts,
+                    modality = "camera:0",
+                    payloadBytes = frame,
+                    metrics = if (urgent) mapOf("steering_torque_nm" to 9.0) else mapOf("minor" to 1.0),
+                )
+                db.flushFlightClips()
+            }
+            for (kib in listOf(300, 1536, 300, 300, 300)) seal(kib, false)
+            seal(5 * 1024, true)
+            for (kib in listOf(300, 2560, 300)) seal(kib, false)
+            val order = generateSequence { db.pollUploadClip(1_048_576L) }
+                .onEach { req(db.ackUploadClip(it.clipId), "ack mixed clip") }
+                .map { it.priority }
+                .toList()
+            req(order == listOf(0) + List(8) { 2 }, "oversized P0 clip must precede P2 clips of any size: $order")
         }
     } finally {
         deleteTree(tmpDir)

@@ -2342,6 +2342,42 @@ async function testTypeScriptSdkHardening(): Promise<void> {
       await errorSrv.close();
     }
 
+    // An abort that lands after the retry backoff, before the next send, also redacts the key.
+    const abortKey = "receipt-secret-abort-1234567890";
+    let abortReqs = 0;
+    const abortSrv = await startServer(async (req) => {
+      await readBody(req);
+      abortReqs += 1;
+      req.socket.destroy();
+    });
+    const abortCli = new ClientCtor({ baseUrl: abortSrv.url, maxRetries: 3, backoffBaseMs: 5, backoffMaxMs: 10 });
+    const abortCtl = new AbortController();
+    const abortSignal = abortCtl.signal;
+    // Listener removals: the first belongs to the dropped request, the second to the finished backoff.
+    let removals = 0;
+    const removeListener = abortSignal.removeEventListener.bind(abortSignal);
+    abortSignal.removeEventListener = ((...args: Parameters<typeof removeListener>) => {
+      removeListener(...args);
+      removals += 1;
+      if (removals === 2) abortCtl.abort();
+    }) as typeof abortSignal.removeEventListener;
+    try {
+      await assert.rejects(
+        () => abortCli._ingestSpansInternal([{ name: "aborted" }], { idempotencyKey: abortKey, signal: abortSignal }),
+        (err: unknown) => {
+          assert.ok(err instanceof AmbErrCtor, `${label}: abort after a lost reply is ambiguous`);
+          assert.match(err.message, /\(aborted, Idempotency-Key=/, `${label}: must take the pre-send abort path`);
+          assert.ok(!err.message.includes(abortKey), `${label}: aborted write must not print the full key`);
+          assert.equal(err.idempotencyKey, abortKey);
+          return true;
+        }
+      );
+      assert.equal(abortReqs, 1);
+    } finally {
+      abortCli.close();
+      await abortSrv.close();
+    }
+
     // 5. Same-origin 307 IS followed by default; different port on same host is blocked & Parquet preserved.
     let otherPortHits = 0;
     const otherPortSrv = await startServer(async (req, res) => {

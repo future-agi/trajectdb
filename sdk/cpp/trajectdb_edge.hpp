@@ -845,12 +845,66 @@ public:
                 };
             }
             if (std::filesystem::exists(wal_st)) {
+                // An interrupted first open can leave an empty WAL behind. The engine's lock file,
+                // which is never removed, tells it apart from a checkpointed database whose
+                // snapshot is missing.
+                std::error_code size_ec;
+                std::error_code lock_ec;
+                if (std::filesystem::is_regular_file(wal_st) &&
+                    std::filesystem::file_size(wal_path_str, size_ec) == 0 && !size_ec &&
+                    !std::filesystem::exists(path_str + ".lock", lock_ec) && !lock_ec) {
+                    return {};
+                }
                 return EdgeError{
                     ErrorCode::OpenFailed,
                     "orphan WAL file exists without snapshot file; refusing to create a new database over it"
                 };
             }
             return {};
+        };
+
+        // Creates the empty sibling WAL right before the snapshot is published. Exclusive creation
+        // finds an existing WAL and takes the name in one step, so no one else can create a WAL
+        // between a check and the publish. Never removed on failure: another opener may already be
+        // using it.
+        auto reserve_wal = [&]() -> Result<void> {
+#ifdef _WIN32
+            HANDLE wal_h = CreateFileA(
+                wal_path_str.c_str(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            if (wal_h != INVALID_HANDLE_VALUE) {
+                CloseHandle(wal_h);
+                return {};
+            }
+            const DWORD wal_err = GetLastError();
+            const bool wal_exists = wal_err == ERROR_FILE_EXISTS || wal_err == ERROR_ALREADY_EXISTS;
+#else
+            // Same mode as a WAL created by the engine.
+            const int wal_fd = ::open(wal_path_str.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
+            if (wal_fd >= 0) {
+                (void)::close(wal_fd);
+                return {};
+            }
+            const bool wal_exists = errno == EEXIST;
+#endif
+            if (!wal_exists) {
+                return EdgeError{ErrorCode::IoFailed, "failed to create sibling WAL file"};
+            }
+            return ensure_no_orphan_wal();
+        };
+
+        // Whether anything has the snapshot's name by now: a database another opener created since
+        // the first probe, or a symbolic link whose target is missing. The WAL of a linked database
+        // belongs beside the target, so none may be created beside the link.
+        auto name_is_taken = [&]() -> bool {
+            std::error_code ec;
+            return std::filesystem::exists(std::filesystem::symlink_status(path_str, ec));
         };
 
         std::error_code probe_ec;
@@ -866,7 +920,9 @@ public:
             };
         }
 
+        if (name_is_taken()) return open_existing_snapshot();
         if (auto wal_chk = ensure_no_orphan_wal(); !wal_chk) {
+            if (name_is_taken()) return open_existing_snapshot();
             return wal_chk.error();
         }
 
@@ -883,6 +939,17 @@ public:
         // Atomically publish the initial snapshot without clobbering any concurrent creator.
         bool raced_existing = false;
 #ifdef _WIN32
+        if (name_is_taken()) {
+            db_res.value().close();
+            return open_existing_snapshot();
+        }
+        if (auto wal_res = reserve_wal(); !wal_res) {
+            if (name_is_taken()) {
+                db_res.value().close();
+                return open_existing_snapshot();
+            }
+            return wal_res.error();
+        }
         HANDLE h = CreateFileA(
             path_str.c_str(),
             GENERIC_WRITE,
@@ -966,9 +1033,18 @@ public:
                 "failed to write/sync staged snapshot file: " + std::string(std::strerror(write_errno))
             };
         }
-        if (auto wal_chk2 = ensure_no_orphan_wal(); !wal_chk2) {
+        if (name_is_taken()) {
             (void)::unlink(tmp_path.c_str());
-            return wal_chk2.error();
+            db_res.value().close();
+            return open_existing_snapshot();
+        }
+        if (auto wal_res = reserve_wal(); !wal_res) {
+            (void)::unlink(tmp_path.c_str());
+            if (name_is_taken()) {
+                db_res.value().close();
+                return open_existing_snapshot();
+            }
+            return wal_res.error();
         }
         if (::link(tmp_path.c_str(), path_str.c_str()) != 0) {
             const int link_errno = errno;

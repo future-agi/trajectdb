@@ -2665,7 +2665,7 @@ export class TrajectClient {
           (Boolean(idempotencyKey) || serverReportedAmbiguous || deleteSentAmbiguous)
         ) {
           throw new AmbiguousWriteError(
-            `TrajectDB write outcome unknown on ${reqPath} (aborted, Idempotency-Key=${idempotencyKey ?? ""})`,
+            `TrajectDB write outcome unknown on ${sanitizeUrlForError(reqPath)} (aborted, Idempotency-Key=${redactIdempotencyKeyForError(idempotencyKey)})`,
             { idempotencyKey: idempotencyKey ?? "", path: reqPath, cause: abortErr }
           );
         }

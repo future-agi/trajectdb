@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 import urllib.error
@@ -2657,6 +2658,8 @@ else:
                     self.wfile.write(body)
                     return
                 body = b'{"ok":true,"updated":2}'
+                if mode[0] == "json_tenant":
+                    body = b'{"ok":true,"updated":2,"tenant_id":"default"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -2681,26 +2684,18 @@ else:
                     ds.update_priorities([1, 2], [0.5, 1.5])
                 self.assertEqual(ctx.exception.code, int(err_code))
 
-            mode[0] = "204"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 204, "updated": 2})
+            # A 2xx reply that does not name the updated tenant is never reported as success.
+            for no_tenant in ("204", "empty200", "text200", "json_list", "json_bool", "json"):
+                mode[0] = no_tenant
+                with self.subTest(reply=no_tenant):
+                    with self.assertRaisesRegex(ValueError, "no tenant_id"):
+                        ds.update_priorities([1, 2], [0.5, 1.5])
 
-            mode[0] = "empty200"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 200, "updated": 2})
-
-            mode[0] = "text200"
-            with self.assertLogs("trajectdb_dlpack", level="WARNING") as cm:
-                res = ds.update_priorities([1, 2], [0.5, 1.5])
-            self.assertEqual(res, {"status": 200, "updated": None})
-            self.assertTrue(any("non-JSON" in line for line in cm.output))
-
-            mode[0] = "json_list"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), [1, 2])
-
-            mode[0] = "json_bool"
-            self.assertIs(ds.update_priorities([1, 2], [0.5, 1.5]), True)
-
-            mode[0] = "json"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"ok": True, "updated": 2})
+            mode[0] = "json_tenant"
+            self.assertEqual(
+                ds.update_priorities([1, 2], [0.5, 1.5]),
+                {"ok": True, "updated": 2, "tenant_id": "default"},
+            )
         finally:
             _stop_server(srv, thr)
 
@@ -3504,7 +3499,7 @@ else:
     def test_rlvr_and_ray_http_retry_503_and_private_ca_mtls(self):
         stream_bytes = _make_tdbdl1_stream(2, rank=0, world_size=1)
 
-        # 1. 503 + Retry-After on GET stream and POST update_priorities retries and succeeds.
+        # 1. 503 + Retry-After retries the GET stream; the priority POST retries only with a key.
         get_calls = [0]
         post_calls = [0]
         seen_auth: List[Optional[str]] = []
@@ -3544,7 +3539,7 @@ else:
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                body = b'{"updated_count":2}'
+                body = b'{"updated_count":2,"tenant_id":"default"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -3565,7 +3560,13 @@ else:
             self.assertEqual(get_calls[0], 2)
             self.assertEqual(seen_auth, ["Bearer rlvr-secret-token", "Bearer rlvr-secret-token"])
 
-            prio_res = ds.update_priorities([10, 20], [1.5, 2.5])
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ds.update_priorities([10, 20], [1.5, 2.5])
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertEqual(post_calls[0], 1)
+
+            post_calls[0] = 0
+            prio_res = ds.update_priorities([10, 20], [1.5, 2.5], idempotency_key="prio-step-1")
             self.assertEqual(prio_res["updated_count"], 2)
             self.assertEqual(post_calls[0], 2)
         finally:
@@ -3792,6 +3793,10 @@ else:
             reader.close()
             self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
             self.assertGreaterEqual(reader._fd, 0)
+            # Not even closing the mmap directly may unmap memory under a live derived view.
+            with self.assertRaises(BufferError):
+                reader._mm.close()
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
 
             # Releasing the last derived view retires slot 0 and closes both mmap and fd cleanly.
             sliced.release()
@@ -3800,6 +3805,25 @@ else:
             self.assertEqual(writer.read_seq(), 1)
             self.assertIsNone(reader._mm)
             self.assertEqual(reader._fd, -1)
+
+    def test_shm_memoryview_stays_readable_during_interpreter_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "exit.shm")
+            _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024).push_int64_batch([7, 8])
+            script = (
+                "import atexit, sys\n"
+                f"sys.path.insert(0, {str(SDK_DIR)!r})\n"
+                "views = []\n"
+                "atexit.register(lambda: print('at exit', views[0].cast('q').tolist(), flush=True))\n"
+                "import trajectdb_dlpack as dlp\n"
+                f"reader = dlp.ShmRingReader({ring_path!r})\n"
+                "batch = reader.pop_batch(timeout_s=1.0)\n"
+                "views.append(batch['tokens'].memoryview())\n"
+                "batch.release()\n"
+                "reader.close()\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual((proc.returncode, proc.stdout), (0, "at exit [7, 8]\n"), proc.stderr)
 
     def test_grain_and_ray_ring_drain_preserve_batches_on_timeout_and_cache_read_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4735,6 +4759,174 @@ class PythonSdkHardeningRegressionTests(unittest.TestCase):
             self.assertEqual(seen_keys, ["stable-prio-key-1", "stable-prio-key-1"])
         finally:
             _stop_server(srv, thr)
+
+    def test_priority_post_without_key_is_sent_once_for_every_retryable_status(self):
+        seen_keys: List[Optional[str]] = []
+        status = [503]
+
+        class BusyPriorityHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen_keys.append(self.headers.get("Idempotency-Key"))
+                first = len(seen_keys) == 1
+                body = b'{"error":"busy"}' if first else b'{"updated_count":1,"tenant_id":"default"}'
+                self.send_response(status[0] if first else 200)
+                if first:
+                    self.send_header("Retry-After", "0.01")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(BusyPriorityHandler)
+        try:
+            for priority_endpoint in (None, f"{url}/custom/priorities"):
+                ds = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream",
+                    priority_endpoint=priority_endpoint,
+                    max_retries=3,
+                    backoff_base_secs=0.01,
+                )
+                for code in (429, 502, 503, 504):
+                    with self.subTest(priority_endpoint=priority_endpoint, code=code):
+                        status[0] = code
+                        seen_keys.clear()
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            ds.update_priorities([1], [0.9])
+                        self.assertEqual(ctx.exception.code, code)
+                        self.assertEqual(getattr(ctx.exception, "outcome_uncertain", False), code != 429)
+                        self.assertEqual(seen_keys, [None])
+
+                        # The same reply is retried once the caller supplies a key.
+                        seen_keys.clear()
+                        res = ds.update_priorities([1], [0.9], idempotency_key="step-7")
+                        self.assertEqual(res["updated_count"], 1)
+                        self.assertEqual(seen_keys, ["step-7", "step-7"])
+
+            # The server ignores a blank or over-long key, so such a key must not enable retries.
+            seen_keys.clear()
+            for bad_key in ("", " ", "a b", "k" * 257):
+                with self.assertRaisesRegex(ValueError, "idempotency_key"):
+                    ds.update_priorities([1], [0.9], idempotency_key=bad_key)
+            self.assertEqual(seen_keys, [])
+            ds_auto = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                headers={"idempotency-key": " "},
+                allow_priority_retry=True,
+                backoff_base_secs=0.01,
+            )
+            ds_auto.update_priorities([1], [0.9])
+            self.assertEqual(len(seen_keys), 2)
+            self.assertRegex(seen_keys[0], r"^[0-9a-f]{32}$")
+            self.assertEqual(seen_keys[0], seen_keys[1])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_priority_response_must_confirm_tenant_on_every_endpoint(self):
+        reply: List[Any] = [None]
+
+        class PriorityReplyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.dumps(reply[0]).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        wrong_tenants = ("other", "", None, 7, ["acme"])
+        srv, thr, url = _start_server(PriorityReplyHandler)
+        try:
+            # The route derived from a custom stream URL may omit the tenant, but not name another one.
+            legacy = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/v1/rlvr/stream", tenant_id="acme", max_retries=0
+            )
+            for ok_reply in ({"ok": True, "updated": 1}, [1], True):
+                reply[0] = ok_reply
+                with self.assertLogs("trajectdb_dlpack", level="WARNING") as logs:
+                    self.assertEqual(legacy.update_priorities([1], [0.9]), ok_reply)
+                self.assertIn("without a tenant_id", logs.output[0])
+            reply[0] = {"ok": True, "tenant_id": "acme"}
+            self.assertEqual(legacy.update_priorities([1], [0.9]), reply[0])
+            for wrong in wrong_tenants:
+                reply[0] = {"ok": True, "tenant_id": wrong}
+                with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                    legacy.update_priorities([1], [0.9])
+
+            for priority_endpoint in (None, f"{url}/custom/priorities"):
+                for tenant in (None, "acme"):
+                    expected = tenant or "default"
+                    ds = dlp.TrajectDbRlvrIterableDataset(
+                        endpoint=f"{url}/api/v1/training/grpo/stream",
+                        priority_endpoint=priority_endpoint,
+                        tenant_id=tenant,
+                        max_retries=0,
+                    )
+                    with self.subTest(priority_endpoint=priority_endpoint, tenant=tenant):
+                        reply[0] = {"updated_count": 1, "tenant_id": expected}
+                        self.assertEqual(ds.update_priorities([1], [0.9]), reply[0])
+
+                        reply[0] = {"updated_count": 1}
+                        with self.assertRaisesRegex(ValueError, "no tenant_id"):
+                            ds.update_priorities([1], [0.9])
+                        for wrong in wrong_tenants:
+                            reply[0] = {"updated_count": 1, "tenant_id": wrong}
+                            with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                                ds.update_priorities([1], [0.9])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_ray_single_ring_fan_out_stays_within_max_drain_bytes(self):
+        def peak_bytes(fn):
+            gc.collect()
+            tracemalloc.start()
+            try:
+                result = fn()
+                return result, tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        def make_ring(path: str, frames: int, values: int) -> int:
+            writer = _TestShmRingWriter(path, slot_count=8, slot_stride=8 * values + 4096)
+            for i in range(frames):
+                writer.push_int64_batch([i] * values)
+            writer.close_producer()
+            with dlp.ShmRingReader(path) as reader:
+                return reader.peek_next_encoded_size(timeout_s=0.2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ring = os.path.join(tmp, "fan_out.shm")
+            frame_bytes = make_ring(ring, 8, 2048)
+            self.assertGreater(frame_bytes, 16 * 1024)
+            # Room for the drained frames and bookkeeping, but not for one more joined partition.
+            cap = 8 * frame_bytes + frame_bytes
+            ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2, max_drain_bytes=cap)
+            tasks, peak = peak_bytes(lambda: ds.get_read_tasks(2))
+            self.assertLessEqual(peak, cap)
+            self.assertEqual([t.metadata["num_blocks"] for t in tasks], [4, 4])
+            self.assertEqual([t.metadata["size_bytes"] for t in tasks], [4 * frame_bytes] * 2)
+
+            # A second split reuses the drained frames instead of copying them.
+            again, peak = peak_bytes(lambda: ds.get_read_tasks(3))
+            self.assertLess(peak, frame_bytes)
+            for split in (tasks, again, pickle.loads(pickle.dumps(tasks))):
+                rows = [(b.batch_seq, b["tokens"].read_flat()) for t in split for b in t()]
+                self.assertEqual(rows, [(i, (i,) * 2048) for i in range(8)])
+
+            # One frame that nearly fills the cap must not be held twice while it is encoded.
+            single = os.path.join(tmp, "single.shm")
+            frame_bytes = make_ring(single, 1, 8192)
+            cap = frame_bytes + frame_bytes // 2
+            grain, peak = peak_bytes(
+                lambda: dlp.TrajectDbGrainSource(ring_path=single, timeout_s=0.2, max_drain_bytes=cap)
+            )
+            self.assertEqual(len(grain), 1)
+            self.assertLessEqual(peak, cap)
 
     def test_f12_ambiguous_write_gated_on_mutations_409_and_flattened_shards(self):
         step = [0]

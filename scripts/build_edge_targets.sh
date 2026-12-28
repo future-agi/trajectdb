@@ -154,7 +154,7 @@ build_host() {
 sync_playground_assets() {
   local wasm_src="$1"
   local playground_dir="docs/playground"
-  check_wasm_budget "$wasm_src" "shipped trajectdb.wasm"
+  check_wasm_budget "$wasm_src" "playground trajectdb.wasm"
   mkdir -p "$playground_dir" "sdk/wasm"
 
   cp "$wasm_src" "sdk/wasm/trajectdb.wasm"

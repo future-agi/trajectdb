@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef TRAJECTDB_HAS_RCLCPP
@@ -96,6 +97,9 @@ struct RecorderConfig {
     size_t wal_checkpoint_threshold_bytes = 0;
     size_t max_store_bytes = 256 * 1024 * 1024;
     size_t upload_budget_bytes = 2 * 1024 * 1024;
+    /// Memory limit for copies of drained clips, kept until each is ACKed or back in the queue so
+    /// that a clip the engine evicts meanwhile is not lost. The least urgent, oldest go first.
+    size_t max_held_bytes = 128 * 1024 * 1024;
     std::string initial_policy_json;
     bool allow_plaintext = false;
     std::chrono::milliseconds upload_ack_timeout{30'000};
@@ -358,9 +362,11 @@ public:
             sanitized_cfg.encryption_key_hex.shrink_to_fit();
         }
 
-        return std::unique_ptr<TrajectDbRecorderCore>(
+        std::unique_ptr<TrajectDbRecorderCore> core(
             new TrajectDbRecorderCore(std::move(sanitized_cfg), std::move(db), std::move(startup_policy_notice))
         );
+        core->look_through_restored_queue();
+        return core;
     }
 
     [[nodiscard]] Result<void> install_ota_policy(std::string_view policy_json) {
@@ -534,6 +540,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         auto elapsed = db_.flight_close_completed_clips(now_ms);
         auto flushed = db_.flush_wal();
+        if (auto stats = db_.flight_stats()) note_sealed_clips_locked(stats.value());
         if (!elapsed) return elapsed.error();
         return flushed;
     }
@@ -550,16 +557,23 @@ public:
     [[nodiscard]] Result<size_t> requeue_expired(Clock::time_point now) {
         std::lock_guard<std::mutex> lk(mu_);
         size_t count = 0;
+        std::optional<EdgeError> first_error;
         for (auto it = in_flight_.begin(); it != in_flight_.end();) {
             if (now - it->second < cfg_.upload_ack_timeout) {
                 ++it;
                 continue;
             }
-            auto returned = db_.flight_nack_clip(it->first);
-            if (!returned) return returned.error();
+            auto returned = nack_or_keep_held_locked(it->first);
+            if (!returned) {
+                // Retried at the next check; the other clips do not have to wait for this one.
+                if (!first_error) first_error = returned.error();
+                ++it;
+                continue;
+            }
             if (returned.value()) ++count;
             it = in_flight_.erase(it);
         }
+        if (first_error) return *first_error;
         return count;
     }
 
@@ -591,58 +605,16 @@ public:
 
     [[nodiscard]] Result<std::vector<FlightClip>> drain_encrypted_clips(size_t max_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
+        requeue_held_clips_locked();
         auto clips = db_.flight_drain_clips(max_bytes);
         if (!clips || max_bytes == 0) return clips;
-        constexpr size_t max_clip_bytes = 128 * 1024 * 1024;
-        if (max_bytes < max_clip_bytes && (clips.value().empty() || clips.value()[0].priority > 0)) {
-            auto state = db_.flight_stats();
-            if (!state) return state.error();
-            const auto queued_bytes =
-                detail::extract_json_i64(state.value(), "upload_queue_bytes").value_or(0);
-            const auto queued_clips =
-                detail::extract_json_i64(state.value(), "upload_queue_clips").value_or(0);
-            if (clips.value().empty()) {
-                size_t probe = max_bytes;
-                while (clips.value().empty() && probe < max_clip_bytes &&
-                       queued_clips > 0 && queued_bytes > static_cast<int64_t>(probe)) {
-                    probe = probe > max_clip_bytes / 2 ? max_clip_bytes : probe * 2;
-                    clips = db_.flight_drain_clips(probe);
-                    if (!clips) return clips.error();
-                }
-            } else if (queued_clips > 0 && queued_bytes > static_cast<int64_t>(max_bytes)) {
-                // Ensure an oversized higher-priority clip (e.g. P0) is not starved behind
-                // smaller lower-priority clips that fit within `max_bytes`.
-                const uint8_t baseline_priority = clips.value()[0].priority;
-                size_t probe = max_bytes;
-                std::vector<FlightClip> probe_clips;
-                while (probe < max_clip_bytes && queued_bytes > static_cast<int64_t>(probe)) {
-                    probe = probe > max_clip_bytes / 2 ? max_clip_bytes : probe * 2;
-                    auto escalated = db_.flight_drain_clips(probe);
-                    if (!escalated) return escalated.error();
-                    if (!escalated.value().empty()) {
-                        probe_clips = std::move(escalated.value());
-                        break;
-                    }
-                }
-                if (!probe_clips.empty() && probe_clips[0].priority < baseline_priority) {
-                    for (const auto& lower : clips.value()) {
-                        (void)db_.flight_nack_clip(lower.clip_id);
-                    }
-                    for (size_t i = 1; i < probe_clips.size(); ++i) {
-                        (void)db_.flight_nack_clip(probe_clips[i].clip_id);
-                    }
-                    clips.value().clear();
-                    clips.value().push_back(std::move(probe_clips[0]));
-                } else if (!probe_clips.empty()) {
-                    for (const auto& extra : probe_clips) {
-                        (void)db_.flight_nack_clip(extra.clip_id);
-                    }
-                }
-            }
-        }
+        probe_for_urgent_clips_locked(clips.value(), max_bytes);
+        select_batch_locked(clips.value(), max_bytes);
         const auto now = Clock::now();
         for (const auto& clip : clips.value()) {
-            in_flight_[detail_ros2::normalize_clip_id(clip.clip_id)] = now;
+            const auto id = detail_ros2::normalize_clip_id(clip.clip_id);
+            in_flight_[id] = now;
+            if (!held_clips_.contains(id)) hold_locked(clip);
         }
         return clips;
     }
@@ -655,15 +627,19 @@ public:
         // uppercase ACKs, late ACKs after requeue timeout, and post-restart ACKs all succeed
         // while unknown or already-acknowledged IDs still return false.
         auto result = db_.flight_ack_clip(norm);
-        if (result) in_flight_.erase(norm);
-        return result;
+        if (!result) return result;
+        in_flight_.erase(norm);
+        seen_clips_.erase(norm);
+        // The engine reports a clip it evicted as unknown; the ACK still confirms the held copy.
+        const bool held = held_clips_.erase(norm) > 0;
+        return result.value() || held;
     }
 
     [[nodiscard]] Result<bool> nack_clip(std::string_view clip_id) {
         std::lock_guard<std::mutex> lk(mu_);
         const std::string norm = detail_ros2::normalize_clip_id(clip_id);
         if (norm.empty()) return false;
-        auto result = db_.flight_nack_clip(norm);
+        auto result = nack_or_keep_held_locked(norm);
         if (result) in_flight_.erase(norm);
         return result;
     }
@@ -718,10 +694,246 @@ public:
     }
 
 private:
+    struct SeenClip {
+        int priority;
+        size_t bytes;
+        bool queued;  // back in the queue, as opposed to drained
+    };
+
     TrajectDbRecorderCore(RecorderConfig cfg, EdgeDb db, std::string startup_policy_notice)
         : cfg_(std::move(cfg)),
           db_(std::move(db)),
           startup_policy_notice_(std::move(startup_policy_notice)) {}
+
+    /// Give a drained clip back to the engine, or keep it here if the engine does not take it.
+    void requeue_or_hold_locked(FlightClip clip) {
+        auto returned = db_.flight_nack_clip(clip.clip_id);
+        if (returned && returned.value()) {
+            note_requeued_locked(detail_ros2::normalize_clip_id(clip.clip_id));
+        } else {
+            hold_locked(std::move(clip));
+        }
+    }
+
+    /// Keep a drained clip until it is ACKed or a NACK returns `1`. Until then these bytes may be
+    /// the only copy: a NACK returns `0` once the engine has evicted the clip, and fails when it
+    /// cannot be logged.
+    void hold_locked(FlightClip clip) {
+        auto new_id = detail_ros2::normalize_clip_id(clip.clip_id);
+        held_clips_.insert_or_assign(std::move(new_id), std::move(clip));
+        size_t total = 0;
+        for (const auto& [id, held] : held_clips_) total += held.tdfr_bytes.size();
+        while (total > cfg_.max_held_bytes) {
+            const auto worst = std::max_element(
+                held_clips_.begin(), held_clips_.end(), [](const auto& a, const auto& b) {
+                    if (a.second.priority != b.second.priority) return a.second.priority < b.second.priority;
+                    return a.second.window_end_ms > b.second.window_end_ms;
+                });
+            total -= worst->second.tdfr_bytes.size();
+            // The engine may still count the clip as in flight; the expiry check then requeues it.
+            in_flight_.try_emplace(worst->first, Clock::now());
+            held_clips_.erase(worst);
+        }
+    }
+
+    /// NACK a clip that was out for delivery. Returns `true` when it will be offered again, by the
+    /// engine or from the held copy.
+    [[nodiscard]] Result<bool> nack_or_keep_held_locked(const std::string& clip_id) {
+        auto returned = db_.flight_nack_clip(clip_id);
+        if (returned && returned.value()) {
+            note_requeued_locked(clip_id);
+            held_clips_.erase(clip_id);
+            return true;
+        }
+        if (held_clips_.contains(clip_id)) return true;
+        // Evicted, unless this is a repeated NACK of a clip that is already back in the queue.
+        if (const auto it = seen_clips_.find(clip_id); returned && it != seen_clips_.end() && !it->second.queued) {
+            seen_clips_.erase(it);
+        }
+        return returned;
+    }
+
+    void requeue_held_clips_locked() {
+        for (auto it = held_clips_.begin(); it != held_clips_.end();) {
+            if (!in_flight_.contains(it->first)) {
+                auto returned = db_.flight_nack_clip(it->first);
+                if (returned && returned.value()) {
+                    note_requeued_locked(it->first);
+                    it = held_clips_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    /// A plain drain skips every clip larger than its budget, so a large urgent clip would wait
+    /// behind smaller, less urgent ones. Append drained clips until nothing more urgent can be left
+    /// in the queue; `select_batch_locked` gives back what is not sent now.
+    ///
+    /// The engine offers no way to list its queue, and draining all of it copies up to 128 MiB while
+    /// sensor callbacks wait. But it returns the most urgent clip that fits the budget first. So a
+    /// drain with the size of the largest clip not seen yet also tells how urgent the other ones can
+    /// be at most, and a clip that was seen before is drained with just its own size.
+    void probe_for_urgent_clips_locked(std::vector<FlightClip>& batch, size_t max_bytes) {
+        for (const auto& clip : batch) note_drained_locked(clip);
+        // The clips in `batch` have already left the queue: an error here must not discard them.
+        auto stats = db_.flight_stats();
+        if (!stats) return;
+        note_sealed_clips_locked(stats.value());
+        auto queued = detail::extract_json_i64(stats.value(), "upload_queue_clips").value_or(0);
+        int best = batch.empty() ? kNoPriority : batch.front().priority;
+        // Drains with `budget` and returns the priority of the most urgent clip that fitted.
+        const auto drain_more = [&](size_t budget) -> std::optional<int> {
+            auto more = db_.flight_drain_clips(budget);
+            if (!more) return std::nullopt;
+            const int first = more.value().empty() ? kNoPriority : more.value().front().priority;
+            for (auto& clip : more.value()) {
+                note_drained_locked(clip);
+                --queued;
+                batch.push_back(std::move(clip));
+            }
+            best = std::min(best, first);
+            return first;
+        };
+        if (new_clips_ > 0) {
+            int first = best;
+            if (best > 0 && queued > 0 && new_bytes_ > max_bytes) {
+                const auto found = drain_more(new_bytes_);
+                if (!found) return;
+                first = std::min(first, *found);
+            }
+            largest_unseen_ = std::max(largest_unseen_, new_bytes_);
+            unseen_priority_ = std::min(unseen_priority_, first);
+            new_clips_ = 0;
+            new_bytes_ = 0;
+        }
+        if (best > unseen_priority_ && queued > 0 && largest_unseen_ > max_bytes) {
+            const auto found = drain_more(largest_unseen_);
+            if (!found) return;
+            unseen_priority_ = *found;
+        }
+        while (queued > 0) {
+            auto next = seen_clips_.end();
+            for (auto it = seen_clips_.begin(); it != seen_clips_.end(); ++it) {
+                if (it->second.queued && it->second.priority < best &&
+                    (next == seen_clips_.end() || it->second.priority < next->second.priority)) {
+                    next = it;
+                }
+            }
+            if (next == seen_clips_.end()) break;
+            const auto id = next->first;
+            const auto clip = next->second;
+            if (!drain_more(clip.bytes)) return;
+            // Not returned: it only lacked room beside a clip that is at least as urgent.
+            if (const auto after = seen_clips_.find(id); after != seen_clips_.end() && after->second.queued) {
+                forget_locked(after);
+            }
+        }
+        for (size_t probe = max_bytes; batch.empty() && queued > 0 && probe < kMaxClipBytes;) {
+            probe = probe > kMaxClipBytes / 2 ? kMaxClipBytes : probe * 2;
+            if (!drain_more(probe)) return;
+        }
+        const auto queued_seen = std::count_if(seen_clips_.begin(), seen_clips_.end(), [](const auto& entry) {
+            return entry.second.queued;
+        });
+        if (queued <= queued_seen) {
+            largest_unseen_ = 0;
+            unseen_priority_ = kNoPriority;
+        }
+    }
+
+    /// Learn about clips left by an earlier run. This can copy the whole queue, so it is done before
+    /// the first sensor callback.
+    void look_through_restored_queue() {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<FlightClip> restored;
+        largest_unseen_ = kMaxClipBytes;
+        unseen_priority_ = 0;
+        probe_for_urgent_clips_locked(restored, 1);
+        for (auto& clip : restored) requeue_or_hold_locked(std::move(clip));
+    }
+
+    void note_sealed_clips_locked(const std::string& stats) {
+        const auto read = [&stats](const char* key) {
+            return std::max<int64_t>(0, detail::extract_json_i64(stats, key).value_or(0));
+        };
+        const auto sealed = read("clips_frozen");
+        const auto sealed_bytes = read("frozen_sealed_bytes_total");
+        const auto evicted = read("clips_evicted_low_priority");
+        new_clips_ += std::max<int64_t>(0, sealed - sealed_clips_total_);
+        // Together the clips sealed since the last call have this size, so none of them is larger.
+        const auto added_bytes = static_cast<size_t>(std::max<int64_t>(0, sealed_bytes - sealed_bytes_total_));
+        new_bytes_ = std::max(new_bytes_, std::min(added_bytes, kMaxClipBytes));
+        if (evicted != evicted_total_) {
+            // Any clip in the queue may be gone. Forgetting them all also keeps the list short.
+            for (auto it = seen_clips_.begin(); it != seen_clips_.end();) {
+                it = it->second.queued ? forget_locked(it) : std::next(it);
+            }
+        }
+        sealed_clips_total_ = sealed;
+        sealed_bytes_total_ = sealed_bytes;
+        evicted_total_ = evicted;
+    }
+
+    void note_drained_locked(const FlightClip& clip) {
+        seen_clips_.insert_or_assign(
+            detail_ros2::normalize_clip_id(clip.clip_id),
+            SeenClip{clip.priority, clip.tdfr_bytes.size(), false}
+        );
+    }
+
+    void note_requeued_locked(const std::string& id) {
+        if (const auto it = seen_clips_.find(id); it != seen_clips_.end()) {
+            it->second.queued = true;
+        } else {
+            largest_unseen_ = kMaxClipBytes;
+            unseen_priority_ = 0;
+        }
+    }
+
+    using SeenClips = std::map<std::string, SeenClip, std::less<>>;
+
+    /// Treat a clip that may still be in the queue as not seen.
+    SeenClips::iterator forget_locked(SeenClips::iterator it) {
+        largest_unseen_ = std::max(largest_unseen_, it->second.bytes);
+        unseen_priority_ = std::min(unseen_priority_, it->second.priority);
+        return seen_clips_.erase(it);
+    }
+
+    /// Choose what to send from the drained clips and the held clips that are not out for delivery,
+    /// by the engine's rules: most urgent first, only the first clip may exceed the budget, and
+    /// nothing passes a more urgent clip that has to wait for the next batch. The rest goes back.
+    void select_batch_locked(std::vector<FlightClip>& batch, size_t max_bytes) {
+        std::vector<std::pair<const FlightClip*, bool>> candidates;  // clip, held
+        for (const auto& [id, clip] : held_clips_) {
+            if (!in_flight_.contains(id)) candidates.emplace_back(&clip, true);
+        }
+        size_t drained_bytes = 0;
+        for (const auto& clip : batch) drained_bytes += clip.tdfr_bytes.size();
+        if (candidates.empty() && drained_bytes <= max_bytes) return;
+        const std::vector<FlightClip> drained = std::exchange(batch, {});
+        for (const auto& clip : drained) candidates.emplace_back(&clip, false);
+        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.first->priority < b.first->priority;
+        });
+        size_t used = 0;
+        int waiting_priority = kNoPriority;
+        std::vector<FlightClip> left_over;
+        for (const auto& [clip, held] : candidates) {
+            const size_t size = clip->tdfr_bytes.size();
+            const bool fits = used < max_bytes && size <= max_bytes - used;
+            if (batch.empty() || (fits && clip->priority <= waiting_priority)) {
+                batch.push_back(*clip);
+                used += size;
+                continue;
+            }
+            if (size <= max_bytes) waiting_priority = std::min<int>(waiting_priority, clip->priority);
+            if (!held) left_over.push_back(*clip);
+        }
+        // Last, because holding a clip may drop others from `held_clips_`.
+        for (auto& clip : left_over) requeue_or_hold_locked(std::move(clip));
+    }
 
     [[nodiscard]] Result<std::string> on_imu_impl(
         int64_t timestamp_ms,
@@ -856,6 +1068,20 @@ private:
     int64_t last_evicted_ = 0;
     std::map<uint8_t, std::string> last_camera_hash_;
     std::map<std::string, Clock::time_point, std::less<>> in_flight_;
+    // Copies of drained clips that are neither ACKed nor back in the engine's queue, by normalized
+    // clip ID. Those without an `in_flight_` entry are offered again by the next drain.
+    std::map<std::string, FlightClip, std::less<>> held_clips_;
+    static constexpr size_t kMaxClipBytes = 128 * 1024 * 1024;
+    static constexpr int kNoPriority = 256;
+    // What is known about the engine's upload queue, see `probe_for_urgent_clips_locked`.
+    SeenClips seen_clips_;
+    size_t largest_unseen_ = 0;        // no clip that was looked for but not seen is larger,
+    int unseen_priority_ = kNoPriority;  // or more urgent
+    int64_t new_clips_ = 0;            // sealed since the last look
+    size_t new_bytes_ = 0;             // and none of them is larger
+    int64_t sealed_clips_total_ = 0;
+    int64_t sealed_bytes_total_ = 0;
+    int64_t evicted_total_ = 0;
     std::mutex mu_;
 };
 
@@ -925,6 +1151,12 @@ public:
             throw std::invalid_argument("upload_budget_bytes parameter must be > 0");
         }
         cfg.upload_budget_bytes = static_cast<size_t>(raw_upload_budget);
+        const int64_t raw_held_bytes =
+            declare_parameter<int64_t>("max_held_bytes", 128 * 1024 * 1024);
+        if (raw_held_bytes < 0) {
+            throw std::invalid_argument("max_held_bytes parameter must be >= 0");
+        }
+        cfg.max_held_bytes = static_cast<size_t>(raw_held_bytes);
         cfg.initial_policy_json = declare_parameter<std::string>("policy_json", "");
 
         upload_budget_bytes_ = cfg.upload_budget_bytes;
@@ -1226,6 +1458,8 @@ int main(int argc, char** argv) {
 #endif
 #include <windows.h>
 #else
+#include <csignal>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -1253,6 +1487,30 @@ std::vector<std::byte> read_file(const std::filesystem::path& p) {
     }
     return out;
 }
+
+#ifndef _WIN32
+// Makes every write that would grow a file past the current WAL size fail, like a full disk.
+class FullDisk {
+public:
+    explicit FullDisk(const std::string& wal_path) {
+        previous_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+        require(::getrlimit(RLIMIT_FSIZE, &previous_) == 0, "read file size limit");
+        rlimit full = previous_;
+        full.rlim_cur = static_cast<rlim_t>(std::filesystem::file_size(wal_path));
+        require(::setrlimit(RLIMIT_FSIZE, &full) == 0, "set file size limit");
+    }
+    ~FullDisk() {
+        (void)::setrlimit(RLIMIT_FSIZE, &previous_);
+        (void)std::signal(SIGXFSZ, previous_handler_);
+    }
+    FullDisk(const FullDisk&) = delete;
+    FullDisk& operator=(const FullDisk&) = delete;
+
+private:
+    rlimit previous_{};
+    void (*previous_handler_)(int) = SIG_DFL;
+};
+#endif
 
 // Creates a directory no other run owns. Several test binaries compile and run this node at the
 // same time, so the name carries the process id, and create_directory refuses an existing name
@@ -1588,9 +1846,159 @@ int main() {
         require(second_batch.size() == 1 && second_batch[0].priority == 2,
                 "smaller P2 clip must still be delivered after P0");
 
+        // The same with less urgent clips of every size in front of the P0 clip, also when they are
+        // sealed after it, and with a backlog of them larger than the budget.
+        for (const bool urgent_first : {true, false}) {
+            RecorderConfig mix_cfg = prio_cfg;
+            mix_cfg.db_path = (tmp_dir / (urgent_first ? "mix_a.tedge" : "mix_b.tedge")).string();
+            mix_cfg.initial_policy_json.replace(mix_cfg.initial_policy_json.find("16777216"), 8, "33554432");
+            auto core = TrajectDbRecorderCore::create(mix_cfg).value();
+            int64_t ts = 10'000;
+            const auto seal_urgent = [&] {
+                ts += 40'000;
+                const std::vector<std::byte> scan(5 * 1024 * 1024, std::byte{0x51});
+                require(core->on_lidar_scan(ts, scan, 9.0, 2.5).has_value(), "mixed p0 scan");
+                require(core->on_disengagement(ts + 100, 9.0, 5.0, "mixed").has_value(), "mixed p0");
+                require(core->periodic_flush(ts + 2'000).has_value(), "seal mixed p0");
+            };
+            if (urgent_first) seal_urgent();
+            for (const size_t kib : {300, 1536, 300, 300, 300, 300, 2560}) {
+                ts += 40'000;
+                const std::vector<std::byte> scan(kib * 1024, std::byte{0x52});
+                require(core->on_lidar_scan(ts, scan, 9.0, 2.5).has_value(), "mixed p2 scan");
+                require(core->on_shadow_policy_output(ts + 100, 0.95, "m1").has_value(), "mixed p2 frame 1");
+                require(core->on_shadow_policy_output(ts + 200, 0.95, "m2").has_value(), "mixed p2 frame 2");
+                require(core->periodic_flush(ts + 2'000).has_value(), "seal mixed p2");
+            }
+            if (!urgent_first) seal_urgent();
+            const auto refused = core->drain_encrypted_clips(1 * 1024 * 1024).value();
+            require(refused.size() == 1 && refused[0].priority == 0, "the oversized P0 clip goes out first");
+            require(core->nack_clip(refused[0].clip_id).value(), "NACK requeues the P0 clip");
+            require(!core->nack_clip(refused[0].clip_id).value(), "a repeated NACK changes nothing");
+            size_t delivered = 0;
+            for (int tick = 0; tick < 8 && delivered < 8; ++tick) {
+                auto batch = core->drain_encrypted_clips(1 * 1024 * 1024).value();
+                size_t bytes = 0;
+                for (const auto& clip : batch) bytes += clip.tdfr_bytes.size();
+                require(!batch.empty() && (batch.size() == 1 || bytes <= 1024 * 1024),
+                        "a batch keeps the budget unless one clip alone exceeds it");
+                require((batch[0].priority == 0) == (tick == 0), "the oversized P0 clip goes out first");
+                for (const auto& clip : batch) {
+                    require(core->ack_clip(clip.clip_id).value(), "ack mixed clip");
+                    ++delivered;
+                }
+            }
+            require(delivered == 8, "every mixed clip is delivered once");
+        }
+
+#ifndef _WIN32
+        // A drained clip survives a NACK that cannot be logged and a NACK that returns 0 because the
+        // engine evicted its copy in the meantime.
+        {
+            RecorderConfig hold_cfg = prio_cfg;
+            hold_cfg.db_path = (tmp_dir / "held_clips.tedge").string();
+            hold_cfg.initial_policy_json.replace(
+                hold_cfg.initial_policy_json.find("\"compress_clips\""), 0, "\"max_frozen_clips\":2,");
+            auto core = TrajectDbRecorderCore::create(hold_cfg).value();
+            require(core->on_shadow_policy_output(10'000, 0.95, "h1").has_value(), "held p2 frame 1");
+            require(core->on_shadow_policy_output(10'100, 0.95, "h2").has_value(), "held p2 frame 2");
+            require(core->periodic_flush(12'000).has_value(), "seal held p2");
+            require(core->on_lidar_scan(20'000, big_scan, 9.0, 2.5).has_value(), "held big scan");
+            require(core->on_disengagement(20'500, 9.0, 5.0, "held_p0").has_value(), "held p0 trigger");
+            require(core->periodic_flush(22'000).has_value(), "seal held p0");
+
+            constexpr size_t budget = 1024 * 1024;
+            std::string p0_id;
+            std::vector<FlightClip> held;
+            {
+                FullDisk full(hold_cfg.db_path + ".wal");
+                auto urgent = core->drain_encrypted_clips(budget).value();
+                require(urgent.size() == 1 && urgent[0].priority == 0, "escalation still delivers P0 first");
+                p0_id = urgent[0].clip_id;
+                require(!core->ack_clip(p0_id), "a full disk must refuse the ACK record");
+                held = core->drain_encrypted_clips(budget).value();
+                require(held.size() == 1 && held[0].priority == 2 && !held[0].tdfr_bytes.empty(),
+                        "the P2 clip whose NACK failed must be delivered from the held copy");
+                require(core->drain_encrypted_clips(budget).value().empty(),
+                        "a held clip that is out for delivery is not sent twice");
+                require(core->nack_clip(held[0].clip_id).value(), "NACK of a held clip offers it again");
+                require(core->drain_encrypted_clips(budget).value().size() == 1, "held clip is offered again");
+            }
+            require(core->ack_clip(p0_id).value(), "ack held p0 once the disk has room");
+
+            // Two newer P0 clips fill the two-clip queue and evict the engine's copy of the P2 clip.
+            for (const int64_t ts : {30'000, 40'000}) {
+                require(core->on_disengagement(ts, 9.0, 5.0, "evict").has_value(), "evicting p0");
+                require(core->periodic_flush(ts + 2'000).has_value(), "seal evicting p0");
+            }
+            require(core->poll_queue_loss_deltas().value().evicted == 1, "engine evicted the in-flight P2");
+            const auto later = TrajectDbRecorderCore::Clock::now() + hold_cfg.upload_ack_timeout;
+            require(core->requeue_expired(later).value() == 1, "expired held clip is offered again");
+            auto rest = core->drain_encrypted_clips(budget).value();
+            require(rest.size() == 3 && rest[0].priority == 0 && rest[1].priority == 0,
+                    "newer P0 clips stay ahead of the held P2");
+            require(rest[2].clip_id == held[0].clip_id && rest[2].tdfr_bytes == held[0].tdfr_bytes,
+                    "the evicted P2 clip must be redelivered with identical bytes");
+            for (const auto& clip : rest) {
+                require(core->ack_clip(clip.clip_id).value(), "first ACK confirms, also for the evicted clip");
+                require(!core->ack_clip(clip.clip_id).value(), "repeated ACK is ignored");
+            }
+            require(core->drain_encrypted_clips(budget).value().empty(), "nothing is left after the ACKs");
+        }
+#endif
+
+        // A kept clip that needs most of the budget goes out before less urgent clips that would fill
+        // it, and the clips that made room for it follow in the next batch.
+        {
+            RecorderConfig order_cfg = base_cfg;
+            order_cfg.db_path = (tmp_dir / "held_order.tedge").string();
+            order_cfg.max_ring_bytes = 16 * 1024 * 1024;
+            order_cfg.initial_policy_json =
+                R"({"policy_id":"order","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-order",)"
+                R"("max_ring_bytes":16777216,"max_ring_duration_ms":30000,"compress_clips":false,"max_frozen_clips":4,"rules":[)"
+                R"({"rule_id":"p0_disengage","priority":0,"pre_trigger_ms":100,"post_trigger_ms":100,)"
+                R"("cooldown_ms":0,"max_clips_per_hour":60,)"
+                R"("condition":{"type":"human_steering_override","min_torque_nm":4.5}},)"
+                R"({"rule_id":"p1_ttc","priority":1,"pre_trigger_ms":100,"post_trigger_ms":100,)"
+                R"("cooldown_ms":0,"max_clips_per_hour":60,)"
+                R"("condition":{"type":"metric_threshold","metric":"ttc_s","op":"<","value":1.0}},)"
+                R"({"rule_id":"p2_near","priority":2,"pre_trigger_ms":100,"post_trigger_ms":100,)"
+                R"("cooldown_ms":0,"max_clips_per_hour":60,)"
+                R"("condition":{"type":"metric_threshold","metric":"min_obstacle_dist_m","op":"<","value":1.0}}]})";
+            auto core = TrajectDbRecorderCore::create(order_cfg).value();
+            constexpr size_t budget = 1024 * 1024;
+            int64_t ts = 10'000;
+            const auto seal = [&](size_t bytes, double distance_m, double ttc_s) {
+                ts += 10'000;
+                const std::vector<std::byte> scan(bytes, std::byte{0x33});
+                require(core->on_lidar_scan(ts, scan, distance_m, ttc_s).has_value(), "order scan");
+                require(core->periodic_flush(ts + 1'000).has_value(), "seal order clip");
+            };
+            seal(900 * 1024, 9.0, 0.5);
+            auto urgent = core->drain_encrypted_clips(budget).value();
+            require(urgent.size() == 1 && urgent[0].priority == 1, "P1 clip is out for delivery");
+            for (int i = 0; i < 4; ++i) {
+                ts += 10'000;
+                require(core->on_disengagement(ts, 9.0, 5.0, "evict").has_value(), "order p0");
+                require(core->periodic_flush(ts + 1'000).has_value(), "seal order p0");
+            }
+            require(core->poll_queue_loss_deltas().value().evicted == 1, "engine evicted the P1 clip");
+            const auto evicting = core->drain_encrypted_clips(budget).value();
+            for (const auto& clip : evicting) {
+                require(clip.priority == 0 && core->ack_clip(clip.clip_id).value(), "ack order p0");
+            }
+            for (int i = 0; i < 4; ++i) seal(200 * 1024 + static_cast<size_t>(i), 0.5, 9.0);
+            require(core->nack_clip(urgent[0].clip_id).value(), "P1 upload failed");
+            auto next = core->drain_encrypted_clips(budget).value();
+            require(next.size() == 1 && next[0].clip_id == urgent[0].clip_id,
+                    "the kept P1 clip must not wait behind P2 clips that fill the budget");
+            require(core->ack_clip(next[0].clip_id).value(), "ack kept p1");
+            auto rest = core->drain_encrypted_clips(budget).value();
+            require(rest.size() == 4 && rest[0].priority == 2, "the P2 clips follow in the next batch");
+        }
+
         // clips_evicted_low_priority surfaced via poll_queue_loss_deltas().
         RecorderConfig ev_cfg = base_cfg;
-        ev_cfg.db_path = (tmp_dir / "evict_b6.tedge").string();
         ev_cfg.initial_policy_json =
             R"({"policy_id":"evict-b6","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-b6",)"
             R"("max_ring_bytes":1048576,"max_ring_duration_ms":30000,"max_frozen_clips":1,"rules":[)"
@@ -1600,16 +2008,43 @@ int main() {
             R"({"rule_id":"p2_shadow","priority":2,"pre_trigger_ms":1000,"post_trigger_ms":500,)"
             R"("cooldown_ms":0,"max_clips_per_hour":60,)"
             R"("condition":{"type":"shadow_policy_divergence","min_l2":0.8,"consecutive_frames":2}}]})";
-        auto ev_core = TrajectDbRecorderCore::create(ev_cfg).value();
-        require(ev_core->on_shadow_policy_output(10'000, 0.95, "e1").has_value(), "ev p2 1");
-        require(ev_core->on_shadow_policy_output(10'100, 0.95, "e2").has_value(), "ev p2 2");
-        require(ev_core->periodic_flush(12'000).has_value(), "seal ev p2");
-        auto ev_p2 = ev_core->drain_encrypted_clips(1024 * 1024).value();
-        require(ev_p2.size() == 1 && ev_p2[0].priority == 2, "drain ev p2");
-        require(ev_core->on_disengagement(20'000, 9.0, 5.0, "ev_p0").has_value(), "trigger ev p0");
-        require(ev_core->periodic_flush(22'000).has_value(), "seal ev p0 (evicts in-flight p2)");
-        auto loss = ev_core->poll_queue_loss_deltas().value();
-        require(loss.evicted == 1, "poll_queue_loss_deltas must report evicted == 1");
+        for (const size_t max_held_bytes : {ev_cfg.max_held_bytes, size_t{0}}) {
+            ev_cfg.max_held_bytes = max_held_bytes;
+            ev_cfg.db_path = (tmp_dir / ("evict_b6_" + std::to_string(max_held_bytes) + ".tedge")).string();
+            auto ev_core = TrajectDbRecorderCore::create(ev_cfg).value();
+            require(ev_core->on_shadow_policy_output(10'000, 0.95, "e1").has_value(), "ev p2 1");
+            require(ev_core->on_shadow_policy_output(10'100, 0.95, "e2").has_value(), "ev p2 2");
+            require(ev_core->periodic_flush(12'000).has_value(), "seal ev p2");
+            auto ev_p2 = ev_core->drain_encrypted_clips(1024 * 1024).value();
+            require(ev_p2.size() == 1 && ev_p2[0].priority == 2, "drain ev p2");
+            require(ev_core->on_disengagement(20'000, 9.0, 5.0, "ev_p0").has_value(), "trigger ev p0");
+            require(ev_core->periodic_flush(22'000).has_value(), "seal ev p0 (evicts in-flight p2)");
+            auto loss = ev_core->poll_queue_loss_deltas().value();
+            require(loss.evicted == 1, "poll_queue_loss_deltas must report evicted == 1");
+
+            // The clip was evicted while out for delivery. Without an ACK it is offered again from the
+            // recorder's own copy, unless the memory limit leaves no room for one.
+            const auto ev_later = TrajectDbRecorderCore::Clock::now() + ev_cfg.upload_ack_timeout;
+            const auto refuse = [](const FlightClip&) { return false; };
+            if (max_held_bytes == 0) {
+                require(ev_core->requeue_expired(ev_later).value() == 0, "no copy is kept beyond the limit");
+                require(ev_core->drain_and_deliver_clips(1024 * 1024, refuse).value() == 0, "failed upload");
+                require(ev_core->drain_encrypted_clips(1024 * 1024).value().size() == 1, "only the P0 clip is left");
+                continue;
+            }
+            require(ev_core->requeue_expired(ev_later).value() == 1, "evicted clip is offered again");
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                require(ev_core->drain_and_deliver_clips(1024 * 1024, refuse).value() == 0, "failed upload");
+            }
+            auto ev_rest = ev_core->drain_encrypted_clips(1024 * 1024).value();
+            require(ev_rest.size() == 2 && ev_rest[0].priority == 0, "P0 clip and evicted P2 clip are delivered");
+            require(ev_rest[1].clip_id == ev_p2[0].clip_id && ev_rest[1].tdfr_bytes == ev_p2[0].tdfr_bytes,
+                    "the evicted clip keeps its bytes through failed uploads");
+            for (const auto& clip : ev_rest) {
+                require(ev_core->ack_clip(clip.clip_id).value(), "ACK confirms the redelivered clip");
+            }
+            require(ev_core->drain_encrypted_clips(1024 * 1024).value().empty(), "nothing is left after the ACKs");
+        }
     }
 
     std::filesystem::remove_all(tmp_dir);

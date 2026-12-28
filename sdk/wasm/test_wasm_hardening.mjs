@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  OpfsSnapshotCorruptError,
   IndexedDbLockError,
   OpfsCheckpointError,
   OpfsLockError,
@@ -119,7 +120,13 @@ function createFakeNavigatorLocks() {
   };
 }
 
-function createFakeOpfs({ writeDelayMs = 0, onWrite = null, onWriteStart = null } = {}) {
+function createFakeOpfs({
+  writeDelayMs = 0,
+  onWrite = null,
+  onWriteStart = null,
+  onRemove = null,
+  supportsMove = false,
+} = {}) {
   const files = new Map();
   let nextWriteError = null;
   const root = {
@@ -165,9 +172,22 @@ function createFakeOpfs({ writeDelayMs = 0, onWrite = null, onWriteStart = null 
             async abort() {},
           };
         },
+        ...(supportsMove && {
+          async move(...args) {
+            if (supportsMove === "rejects") throw new Error("Simulated move() rejection");
+            // "webkit" needs the directory argument, "one-arg" does not know it.
+            if (args.length !== (supportsMove === "webkit" ? 2 : supportsMove === "one-arg" ? 1 : args.length)) {
+              throw new TypeError("Simulated move() signature mismatch");
+            }
+            const target = args[args.length - 1];
+            files.set(target, files.get(name));
+            files.delete(name);
+          },
+        }),
       };
     },
     async removeEntry(name) {
+      if (onRemove) onRemove(name);
       files.delete(name);
     },
   };
@@ -1986,6 +2006,324 @@ export async function runWasmHardeningTests(rt) {
       assert.deepEqual(spanIds(dCRecovered), ["c1", "c2"]);
       assert.equal(rotationCrash.files.has(`${fnC}.rot.commit`), false, "commit marker cleaned after recovery");
       await dCRecovered.closeAsync();
+
+      // 11d. An unreadable commit marker proves nothing about the snapshot/WAL pair: opening must
+      //      fail and leave the staged WAL, the old WAL, and the marker exactly as they were.
+      const rotationBad = installOpfsStub();
+      const fnD = "rotation_bad_marker.tedge";
+      const dD = await rt.openFromOpfsWithWal(fnD, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+      dD.ingestSpan({ span_id: "d1", trace_id: "t", name: "n" });
+      await dD.saveToOpfs(fnD);
+      dD.ingestSpan({ span_id: "d2", trace_id: "t", name: "n" });
+      await dD.saveWalToOpfs(fnD);
+      const staleWal = new Uint8Array(rotationBad.files.get(`${fnD}.wal`));
+      dD.setEncryptionKeyHex(k2);
+      dD.ingestSpan({ span_id: "d3", trace_id: "t", name: "n" });
+      const stagedWal = dD.exportWalBytes();
+      assert.ok(staleWal.length > 0 && stagedWal.length > 0);
+      const decode = (bytes) => new TextDecoder().decode(bytes);
+      let goodMarker = null;
+      const origGetDirMarker = navigator.storage.getDirectory;
+      navigator.storage.getDirectory = async () => {
+        const dir = await origGetDirMarker();
+        return {
+          ...dir,
+          removeEntry: async (name) => {
+            if (name === `${fnD}.rot.commit`) goodMarker = new Uint8Array(rotationBad.files.get(name));
+            return dir.removeEntry(name);
+          },
+        };
+      };
+      try {
+        await dD.saveToOpfs(fnD);
+      } finally {
+        navigator.storage.getDirectory = origGetDirMarker;
+      }
+      await dD.closeAsync();
+      assert.deepEqual(Object.keys(JSON.parse(decode(goodMarker))).sort(), [
+        "snap_fp",
+        "wal_fp",
+        "wal_staged",
+      ]);
+      assert.equal(rotationBad.files.has(`${fnD}.rot.commit.tmp`), false, "staged marker name must not remain");
+
+      const encode = (text) => new TextEncoder().encode(text);
+      const goodFields = JSON.parse(decode(goodMarker));
+      const badMarkers = {
+        empty: new Uint8Array(0),
+        truncated: goodMarker.slice(0, goodMarker.length - 5),
+        "not JSON": new Uint8Array([0xff, 0x00, 0x7b]),
+        null: encode("null"),
+        array: encode("[]"),
+        "missing snap_fp": encode(JSON.stringify({ ...goodFields, snap_fp: undefined })),
+        "missing wal_fp": encode(JSON.stringify({ ...goodFields, wal_fp: undefined })),
+        "wrong wal_staged type": encode(JSON.stringify({ ...goodFields, wal_staged: "yes" })),
+      };
+      for (const [kind, markerBytes] of Object.entries(badMarkers)) {
+        // State right after the k2 snapshot was promoted: old k1 WAL, staged k2 WAL, damaged marker.
+        rotationBad.files.set(`${fnD}.wal`, staleWal.slice());
+        rotationBad.files.set(`${fnD}.wal.stage`, stagedWal.slice());
+        rotationBad.files.set(`${fnD}.rot.commit`, markerBytes.slice());
+        const before = new Map([...rotationBad.files].map(([name, bytes]) => [name, bytes.slice()]));
+        for (const open of ["openFromOpfs", "openFromOpfsWithWal"]) {
+          await assert.rejects(
+            () => rt[open](fnD, { encryptionKeyHex: k2 }),
+            (err) => err instanceof OpfsSnapshotCorruptError && /rot\.commit' is unreadable/.test(err.message),
+            `${open} must refuse a rotation marker that is ${kind}`
+          );
+          assert.deepEqual(rotationBad.files, before, `${open} must not change any file (${kind})`);
+        }
+      }
+
+      // The intact marker still rolls the same files forward.
+      rotationBad.files.set(`${fnD}.rot.commit`, goodMarker.slice());
+      const dDRecovered = await rt.openFromOpfsWithWal(fnD, { encryptionKeyHex: k2 });
+      assert.deepEqual(spanIds(dDRecovered), ["d1", "d2", "d3"]);
+      await dDRecovered.closeAsync();
+
+      // A marker write that fails (e.g. quota) leaves an empty marker beside its complete staged copy.
+      // The snapshot is not replaced yet, so the old key must still open the database.
+      const fnE = "rotation_marker_quota.tedge";
+      const quotaOpfs = createFakeOpfs({
+        onWriteStart(name) {
+          if (name === `${fnE}.rot.commit`) throw new Error("Simulated quota exceeded");
+        },
+      });
+      setGlobal("navigator", { storage: quotaOpfs.storage, locks: createFakeNavigatorLocks().api });
+      const dE = await rt.openFromOpfs(fnE, { encryptionKeyHex: k1 });
+      dE.ingestSpan({ span_id: "e1", trace_id: "t", name: "n" });
+      quotaOpfs.files.set(fnE, dE.saveBytes());
+      dE.close();
+      const dERotate = await rt.openFromOpfsWithWal(fnE, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+      dERotate.setEncryptionKeyHex(k2);
+      await assert.rejects(() => dERotate.saveToOpfs(fnE), /Simulated quota exceeded/);
+      assert.equal(quotaOpfs.files.get(`${fnE}.rot.commit`).length, 0);
+      dERotate.close();
+      const dEAgain = await rt.openFromOpfs(fnE, { encryptionKeyHex: k1 });
+      assert.deepEqual(spanIds(dEAgain), ["e1"]);
+      await dEAgain.closeAsync();
+      setGlobal("navigator", { storage: rotationBad.storage, locks: createFakeNavigatorLocks().api });
+
+      // deleteFromOpfs() clears a refused database completely, so the name is usable again.
+      rotationBad.files.set(`${fnD}.wal.stage`, stagedWal.slice());
+      rotationBad.files.set(`${fnD}.rot.commit`, badMarkers.truncated.slice());
+      rotationBad.files.set(`${fnD}.rot.commit.tmp`, badMarkers.truncated.slice());
+      await TrajectEdgeWasm.deleteFromOpfs(fnD);
+      assert.deepEqual([...rotationBad.files.keys()], []);
+      const dDFresh = await rt.openFromOpfsWithWal(fnD);
+      assert.deepEqual(spanIds(dDFresh), []);
+      await dDFresh.closeAsync();
+
+      // 11e. Stop a rotation after every single file change, on the first attempt and on a retry after
+      //      the WAL replacement failed. Each state must open with one of the two keys and keep all rows.
+      const fnF = "rotation_sweep.tedge";
+      const openState = async (files, key) => {
+        const stub = createFakeOpfs();
+        for (const [name, bytes] of files) stub.files.set(name, bytes.slice());
+        setGlobal("navigator", { storage: stub.storage, locks: createFakeNavigatorLocks().api });
+        let db;
+        try {
+          db = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: key, autoFlushOnWrite: false });
+        } catch {
+          return null;
+        }
+        const rows = spanIds(db);
+        await db.closeAsync();
+        return rows;
+      };
+      for (const supportsMove of [false, "webkit", "one-arg", "rejects"]) {
+        for (const newRows of [false, true]) {
+          for (const retry of [false, true]) {
+            const label = JSON.stringify({ supportsMove, newRows, retry });
+            let failWal = false;
+            const stub = createFakeOpfs({
+              supportsMove,
+              onWriteStart(name) {
+                if (failWal && name === `${fnF}.wal`) throw new Error("Simulated WAL write failure");
+              },
+              onRemove(name) {
+                if (failWal && name === `${fnF}.wal`) throw new Error("Simulated WAL removal failure");
+              },
+            });
+            setGlobal("navigator", { storage: stub.storage, locks: createFakeNavigatorLocks().api });
+            const db = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+            db.ingestSpan({ span_id: "s1", trace_id: "t", name: "n" });
+            await db.saveToOpfs(fnF);
+            db.ingestSpan({ span_id: "s2", trace_id: "t", name: "n" });
+            await db.saveWalToOpfs(fnF);
+            db.setEncryptionKeyHex(k2);
+            if (newRows) db.ingestSpan({ span_id: "s3", trace_id: "t", name: "n" });
+            if (retry) {
+              failWal = true;
+              await assert.rejects(() => db.saveToOpfs(fnF), /Simulated WAL/, label);
+              failWal = false;
+              db.ingestSpan({ span_id: "s4", trace_id: "t", name: "n" });
+            }
+            const states = [];
+            for (const op of ["set", "delete"]) {
+              const apply = stub.files[op].bind(stub.files);
+              stub.files[op] = (...args) => {
+                const result = apply(...args);
+                states.push([`${op} ${args[0]}`, new Map(stub.files)]);
+                return result;
+              };
+            }
+            await db.saveToOpfs(fnF);
+            assert.equal(stub.files.has(`${fnF}.rot.commit`), false, label);
+            await db.closeAsync();
+            assert.ok(states.length >= 8, `${label}: ${states.length} file changes recorded`);
+            for (const [step, files] of states) {
+              const opened = [await openState(files, k1), await openState(files, k2)].filter(Boolean);
+              assert.ok(opened.length > 0, `${label}: no key opens the database after '${step}'`);
+              for (const rows of opened) {
+                assert.ok(rows.includes("s1") && rows.includes("s2"), `${label}: rows lost after '${step}'`);
+              }
+            }
+          }
+        }
+      }
+
+      // 11f. A marker that cannot be removed would be applied again later, over newer WAL frames. The
+      //      save must report it, keep WAL flushes blocked, and succeed when it is repeated.
+      let blockRemove = false;
+      const stuckOpfs = createFakeOpfs({
+        onRemove(name) {
+          if (blockRemove && name === `${fnF}.rot.commit`) throw new Error("Simulated removal failure");
+        },
+      });
+      setGlobal("navigator", { storage: stuckOpfs.storage, locks: createFakeNavigatorLocks().api });
+      const dG = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+      dG.ingestSpan({ span_id: "g1", trace_id: "t", name: "n" });
+      await dG.saveToOpfs(fnF);
+      dG.setEncryptionKeyHex(k2);
+      blockRemove = true;
+      await assert.rejects(() => dG.saveToOpfs(fnF), /Simulated removal failure/);
+      dG.ingestSpan({ span_id: "g2", trace_id: "t", name: "n" });
+      await assert.rejects(() => dG.saveWalToOpfs(fnF), OpfsCheckpointError);
+      blockRemove = false;
+      await dG.saveToOpfs(fnF);
+      await dG.closeAsync();
+      const dGAgain = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: k2 });
+      assert.deepEqual(spanIds(dGAgain), ["g1", "g2"]);
+      await dGAgain.closeAsync();
+
+      // 11g. A failed WAL write, then a failed marker removal, and saving works again: the handle must
+      //      not take the WAL it settled itself for an external change.
+      let failRemove = false;
+      let failWalWrite = false;
+      const twiceOpfs = createFakeOpfs({
+        onWriteStart(name) {
+          if (failWalWrite && name.endsWith(".wal")) throw new Error("Simulated WAL write failure");
+        },
+        onRemove(name) {
+          if (failRemove && name.endsWith(".rot.commit")) throw new Error("Simulated removal failure");
+        },
+      });
+      setGlobal("navigator", { storage: twiceOpfs.storage, locks: createFakeNavigatorLocks().api });
+      const dH = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: k1, autoFlushOnWrite: false });
+      dH.ingestSpan({ span_id: "h1", trace_id: "t", name: "n" });
+      await dH.saveToOpfs(fnF);
+      dH.setEncryptionKeyHex(k2);
+      dH.ingestSpan({ span_id: "h2", trace_id: "t", name: "n" });
+      failWalWrite = true;
+      await assert.rejects(() => dH.saveToOpfs(fnF), /Simulated WAL write failure/);
+      failWalWrite = false;
+      failRemove = true;
+      await assert.rejects(() => dH.saveToOpfs(fnF), /Simulated removal failure/);
+      failRemove = false;
+      dH.ingestSpan({ span_id: "h3", trace_id: "t", name: "n" });
+      await dH.saveToOpfs(fnF);
+      await dH.closeAsync();
+      const dHAgain = await rt.openFromOpfsWithWal(fnF, { encryptionKeyHex: k2 });
+      assert.deepEqual(spanIds(dHAgain), ["h1", "h2", "h3"]);
+
+      // 11h. Saving a WAL to a file with a marker left by a failed save: the marker must not bring the
+      //      older staged WAL back at the next open.
+      const fnI = "rotation_other.tedge";
+      const dPlain = await rt.openFromOpfs(fnI);
+      dPlain.ingestSpan({ span_id: "old", trace_id: "t", name: "n" });
+      await dPlain.saveToOpfs(fnI);
+      await dPlain.closeAsync();
+      failRemove = true;
+      await assert.rejects(() => dHAgain.saveToOpfs(fnI), /Simulated removal failure/);
+      failRemove = false;
+      dHAgain.ingestSpan({ span_id: "h4", trace_id: "t", name: "n" });
+      await dHAgain.saveWalToOpfs(fnI);
+      await dHAgain.closeAsync();
+      const dI = await rt.openFromOpfsWithWal(fnI, { encryptionKeyHex: k2 });
+      assert.deepEqual(spanIds(dI), ["h1", "h2", "h3", "h4"]);
+      await dI.closeAsync();
+
+      // 11i. Rows of an encrypted database reach OPFS by auto-flush before any snapshot was saved: with
+      //      the key given on open, set before the first row, and after reopening a WAL-only database.
+      const fnJ = "rotation_new_encrypted.tedge";
+      for (const setKeyLater of [false, true]) {
+        installOpfsStub();
+        const flushErrors = [];
+        const onFlushError = (err) => flushErrors.push(err);
+        const first = await rt.openFromOpfsWithWal(
+          fnJ,
+          setKeyLater ? { onFlushError } : { encryptionKeyHex: k1, onFlushError }
+        );
+        if (setKeyLater) first.setEncryptionKeyHex(k1);
+        first.ingestSpan({ span_id: "j1", trace_id: "t", name: "n" });
+        await waitMs(60);
+        await first.closeAsync();
+        const second = await rt.openFromOpfsWithWal(fnJ, { encryptionKeyHex: k1, onFlushError });
+        assert.deepEqual(spanIds(second), ["j1"], `auto-flushed row survives (setKeyLater=${setKeyLater})`);
+        second.ingestSpan({ span_id: "j2", trace_id: "t", name: "n" });
+        await waitMs(60);
+        await second.closeAsync();
+        const third = await rt.openFromOpfsWithWal(fnJ, { encryptionKeyHex: k1 });
+        assert.deepEqual(spanIds(third), ["j1", "j2"]);
+        await third.closeAsync();
+        assert.deepEqual(flushErrors, []);
+      }
+
+      // 11j. The barrier still holds for a handle without an own file that has saved under another key.
+      installOpfsStub();
+      const dK = rt.open({ encryptionKeyHex: k1 });
+      dK.enableWal(true);
+      dK.ingestSpan({ span_id: "k1", trace_id: "t", name: "n" });
+      await dK.saveToOpfs("rotation_memory.tedge");
+      dK.setEncryptionKeyHex(k2);
+      await assert.rejects(() => dK.saveWalToOpfs("rotation_memory.tedge"), OpfsCheckpointError);
+      dK.close();
+
+      // 11k. A WAL written after a second key change, or under a new key beside a snapshot that was
+      //      loaded from bytes, could be opened with no key. It must be refused until a snapshot is saved.
+      const fnL = "rotation_second_key.tedge";
+      for (const secondKey of ["other key", "same key", "passphrase"]) {
+        const stub = installOpfsStub();
+        const db = await rt.openFromOpfsWithWal(fnL, { encryptionKeyHex: k1 });
+        if (secondKey === "passphrase") db.setEncryptionPassphrase("pass-l", "0123456789abcdef");
+        else db.setEncryptionKeyHex(secondKey === "same key" ? k1 : k2);
+        db.ingestSpan({ span_id: "l1", trace_id: "t", name: "n" });
+        await waitMs(60);
+        assert.equal(stub.files.has(`${fnL}.wal`), false, `no unreadable WAL is flushed (${secondKey})`);
+        await assert.rejects(() => db.saveWalToOpfs(fnL), OpfsCheckpointError);
+        await db.saveToOpfs(fnL);
+        await db.closeAsync();
+        if (secondKey === "passphrase") continue;
+        const again = await rt.openFromOpfsWithWal(fnL, { encryptionKeyHex: secondKey === "same key" ? k1 : k2 });
+        assert.deepEqual(spanIds(again), ["l1"]);
+        await again.closeAsync();
+      }
+      const fnM = "rotation_from_bytes.tedge";
+      const bytesOpfs = installOpfsStub();
+      const dM = rt.open({ encryptionKeyHex: k1 });
+      dM.ingestSpan({ span_id: "m1", trace_id: "t", name: "n" });
+      await dM.saveToOpfs(fnM);
+      dM.close();
+      const dN = rt.openBytes(bytesOpfs.files.get(fnM), { encryptionKeyHex: k1 });
+      dN.enableWal(true);
+      dN.setEncryptionKeyHex(k2);
+      dN.ingestSpan({ span_id: "m2", trace_id: "t", name: "n" });
+      await assert.rejects(() => dN.saveWalToOpfs(fnM), OpfsCheckpointError);
+      dN.close();
+      const dMAgain = await rt.openFromOpfsWithWal(fnM, { encryptionKeyHex: k1 });
+      assert.deepEqual(spanIds(dMAgain), ["m1"]);
+      await dMAgain.closeAsync();
     }
 
   } finally {

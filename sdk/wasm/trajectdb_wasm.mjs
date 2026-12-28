@@ -280,7 +280,8 @@ export class OpfsCheckpointError extends Error {
 
 /**
  * Error thrown when an existing OPFS `.tedge` snapshot file is zero-length, truncated, or has an
- * invalid header and no valid `.prev` fallback snapshot exists.
+ * invalid header and no valid `.prev` fallback snapshot exists, and by opening or saving when the
+ * marker of an interrupted key rotation (`<filename>.rot.commit`) is unreadable.
  */
 export class OpfsSnapshotCorruptError extends Error {
   constructor(filename, message, { code = "OPFS_CORRUPT_SNAPSHOT", cause = undefined } = {}) {
@@ -440,6 +441,134 @@ async function removeOpfsEntryBestEffort(root, name) {
   }
 }
 
+/** Atomically rename a staged file to `name`. Returns false where the browser cannot do it. */
+async function moveOpfsFile(root, fh, name) {
+  if (!fh || typeof fh.move !== "function") {
+    return false;
+  }
+  // WebKit requires the directory argument; the form without it is for engines that lack this one.
+  for (const args of [[root, name], [name]]) {
+    try {
+      await fh.move(...args);
+      return true;
+    } catch {
+      // Try the next form; the caller copies the file if neither works.
+    }
+  }
+  return false;
+}
+
+/**
+ * Decode a `<name>.rot.commit` marker. Returns null unless every field that decides between
+ * roll-forward and roll-back is present and well formed.
+ */
+function parseRotationMarker(bytes) {
+  if (bytes === null) {
+    return null;
+  }
+  let marker;
+  try {
+    marker = JSON.parse(textDecoder.decode(bytes));
+  } catch {
+    return null;
+  }
+  const valid =
+    marker !== null &&
+    typeof marker === "object" &&
+    typeof marker.snap_fp === "string" &&
+    typeof marker.wal_staged === "boolean" &&
+    typeof marker.wal_fp === "string";
+  return valid ? marker : null;
+}
+
+/**
+ * Write `<name>.rot.commit` through `<name>.rot.commit.tmp`. Where `move()` is unavailable the marker
+ * is briefly empty, so the staged copy stays until the marker is complete and stands in for it.
+ */
+async function writeRotationMarker(root, name, bytes) {
+  const tmpName = `${name}.tmp`;
+  if (await moveOpfsFile(root, await writeOpfsFileBytes(root, tmpName, bytes), name)) {
+    return;
+  }
+  await writeOpfsFileBytes(root, name, bytes);
+  await removeOpfsEntryBestEffort(root, tmpName);
+}
+
+/**
+ * Finish or discard a key rotation that stopped after `<name>.rot.commit` was written, so that
+ * `<name>` and `<name>.wal` belong to the same key. Must run before anything else is written to these
+ * files. `onWalSettled` receives the fingerprint of `<name>.wal` when the rotation had already
+ * replaced the snapshot, also if removing the marker fails afterwards.
+ */
+async function settleOpfsRotation(root, normName, { snapBytes = undefined, onWalSettled = () => {} } = {}) {
+  const markerName = `${normName}.rot.commit`;
+  const stageName = `${normName}.wal.stage`;
+  const walName = `${normName}.wal`;
+  const markerBytes = await readOpfsFileBytesIfExists(root, markerName);
+  if (markerBytes === null) {
+    // Staged files without a marker belong to a rotation that was never committed or is complete.
+    await removeOpfsEntryBestEffort(root, `${markerName}.tmp`);
+    await removeOpfsEntryBestEffort(root, stageName);
+    return;
+  }
+  const marker =
+    parseRotationMarker(markerBytes) ??
+    parseRotationMarker(await readOpfsFileBytesIfExists(root, `${markerName}.tmp`));
+  if (marker === null) {
+    // Without the marker nothing proves whether `<name>` was already replaced, so neither the
+    // staged WAL nor `<name>.wal` can be discarded. Leave every file as it is.
+    throw new OpfsSnapshotCorruptError(
+      normName,
+      `OPFS rotation marker '${markerName}' is unreadable (${markerBytes.length} bytes); refusing to use '${normName}' because its snapshot and WAL may belong to different keys. No file was changed. Restore these files from a backup, or discard the database: save an open handle under another name, close it, and call deleteFromOpfs('${normName}').`
+    );
+  }
+  const snapshot = snapBytes !== undefined ? snapBytes : await readOpfsFileBytesIfExists(root, normName);
+  if (marker.snap_fp === fingerprintBytes(snapshot)) {
+    // Skip a WAL that was already replaced: the staged copy may be gone by then.
+    const walBytes = await readOpfsFileBytesIfExists(root, walName);
+    if (fingerprintWalBytes(walBytes) !== marker.wal_fp) {
+      if (marker.wal_staged) {
+        const stagedWal = await readOpfsFileBytesIfExists(root, stageName);
+        if (!stagedWal || fingerprintWalBytes(stagedWal) !== marker.wal_fp) {
+          throw new OpfsSnapshotCorruptError(
+            normName,
+            `OPFS rotation recovery for '${normName}' found missing or mismatched staged WAL '${stageName}'; refusing mixed generation pair.`
+          );
+        }
+        await writeOpfsFileBytes(root, walName, stagedWal);
+      } else {
+        await clearOpfsWal(root, walName);
+      }
+    }
+    onWalSettled(marker.wal_fp);
+  }
+  await dropOpfsRotationFiles(root, normName);
+}
+
+/**
+ * End a rotation. The marker goes first and must really be gone: a staged WAL without a marker is
+ * ignored, but a marker left behind would be applied again after later WAL writes.
+ */
+async function dropOpfsRotationFiles(root, normName) {
+  const markerName = `${normName}.rot.commit`;
+  try {
+    await root.removeEntry(markerName);
+  } catch (err) {
+    if (!(err && err.name === "NotFoundError")) {
+      throw err;
+    }
+  }
+  await removeOpfsEntryBestEffort(root, `${markerName}.tmp`);
+  await removeOpfsEntryBestEffort(root, `${normName}.wal.stage`);
+}
+
+async function clearOpfsWal(root, walName) {
+  await removeOpfsEntryBestEffort(root, walName);
+  if ((await readOpfsFileBytesIfExists(root, walName)) !== null) {
+    await writeOpfsFileBytes(root, walName, new Uint8Array(0));
+  }
+}
+
 async function writeOpfsSnapshotAtomic(root, normName, bytes, existingBytes) {
   const tmpName = `${normName}.tmp`;
   const prevName = `${normName}.prev`;
@@ -459,16 +588,7 @@ async function writeOpfsSnapshotAtomic(root, normName, bytes, existingBytes) {
   }
 
   // 3. Promote `<name>.tmp` to `<name>` via atomic move() when supported, else copy + remove `.tmp`.
-  let moved = false;
-  if (tmpFh && typeof tmpFh.move === "function") {
-    try {
-      await tmpFh.move(normName);
-      moved = true;
-    } catch {
-      // Some OPFS implementations lack cross-overwrite move(); fall back to writing `<name>`.
-    }
-  }
-  if (!moved) {
+  if (!(await moveOpfsFile(root, tmpFh, normName))) {
     try {
       await writeOpfsFileBytes(root, normName, bytes);
     } catch (writeErr) {
@@ -818,7 +938,9 @@ export class TrajectEdgeWasm {
         handle = this._normPtr(this._exports.traject_edge_open_bytes(ptr, u8.length));
       }
       if (!handle) throw new Error(this._lastError());
-      return new TrajectEdgeInstance(this, handle);
+      const db = new TrajectEdgeInstance(this, handle);
+      db._fromSnapshot = true;
+      return db;
     } finally {
       if (keyPtr && keyBuf && keyBuf.length > 0) {
         new Uint8Array(this._memory.buffer, keyPtr, keyBuf.length).fill(0);
@@ -847,41 +969,9 @@ export class TrajectEdgeWasm {
       const root = await navigator.storage.getDirectory();
       const snapBuf = await readOpfsFileBytesIfExists(root, normName);
       const prevBuf = await readOpfsFileBytesIfExists(root, `${normName}.prev`);
-      // Recover any interrupted key-rotation commit marker (`<name>.rot.commit`) before
-      // opening the snapshot or reading `<name>.wal`, guaranteeing a consistent generation pair.
-      const rotCommitName = `${normName}.rot.commit`;
-      const rotWalStageName = `${normName}.wal.stage`;
-      const rotMarkerBytes = await readOpfsFileBytesIfExists(root, rotCommitName);
-      if (rotMarkerBytes !== null) {
-        let marker = null;
-        try {
-          marker = JSON.parse(textDecoder.decode(rotMarkerBytes));
-        } catch {
-          marker = null;
-        }
-        const curSnapFp = fingerprintBytes(snapBuf);
-        if (marker && typeof marker === "object" && marker.snap_fp === curSnapFp) {
-          // Snapshot promotion already succeeded; roll forward staged WAL replacement / removal.
-          if (marker.wal_staged) {
-            const stagedWal = await readOpfsFileBytesIfExists(root, rotWalStageName);
-            if (stagedWal && fingerprintWalBytes(stagedWal) === marker.wal_fp) {
-              await writeOpfsFileBytes(root, `${normName}.wal`, stagedWal);
-            } else {
-              throw new OpfsSnapshotCorruptError(
-                normName,
-                `OPFS rotation recovery for '${normName}' found missing or mismatched staged WAL '${rotWalStageName}'; refusing mixed generation pair.`
-              );
-            }
-          } else {
-            await removeOpfsEntryBestEffort(root, `${normName}.wal`);
-            if ((await readOpfsFileBytesIfExists(root, `${normName}.wal`)) !== null) {
-              await writeOpfsFileBytes(root, `${normName}.wal`, new Uint8Array(0));
-            }
-          }
-        }
-        await removeOpfsEntryBestEffort(root, rotWalStageName);
-        await removeOpfsEntryBestEffort(root, rotCommitName);
-      }
+      // Settle an interrupted key rotation before opening the snapshot or reading
+      // `<name>.wal`, guaranteeing a consistent generation pair.
+      await settleOpfsRotation(root, normName, { snapBytes: snapBuf });
       const snapFp = fingerprintBytes(snapBuf);
 
       const openFresh = () => {
@@ -1012,7 +1102,8 @@ export class TrajectEdgeWasm {
 
   /**
    * Delete an OPFS database and all sibling files (`<filename>`, `<filename>.wal`,
-   * `<filename>.prev`, `<filename>.tmp`). Acquires the exclusive filename lock while deleting.
+   * `<filename>.prev`, `<filename>.tmp`, and the files of an interrupted key rotation).
+   * Acquires the exclusive filename lock while deleting.
    */
   static async deleteFromOpfs(filename = "trajectdb.tedge") {
     const normName = normalizeOpfsFilename(filename);
@@ -1021,8 +1112,9 @@ export class TrajectEdgeWasm {
     try {
       await waitPendingOpfsWalFlushes(normName);
       const root = await navigator.storage.getDirectory();
-      for (const entry of [normName, `${normName}.wal`, `${normName}.prev`, `${normName}.tmp`]) {
-        await removeOpfsEntryBestEffort(root, entry);
+      const suffixes = ["", ".wal", ".prev", ".tmp", ".wal.stage", ".rot.commit.tmp", ".rot.commit"];
+      for (const suffix of suffixes) {
+        await removeOpfsEntryBestEffort(root, `${normName}${suffix}`);
       }
     } finally {
       lock.release();
@@ -1107,6 +1199,9 @@ export class TrajectEdgeInstance {
     this._handle = handle;
     this._opfsLock = null;
     this._opfsFilename = null;
+    this._opfsWalFilename = null;
+    this._opfsWriteStarted = false;
+    this._fromSnapshot = false;
     this._opfsWriteInFlight = 0;
     this._opfsExpectedSnapFp = undefined;
     this._opfsExpectedWalFp = undefined;
@@ -1232,11 +1327,18 @@ export class TrajectEdgeInstance {
       this._opfsFilename !== null &&
       ((this._opfsExpectedSnapFp !== undefined && this._opfsExpectedSnapFp !== "missing") ||
         (this._opfsExpectedWalFp !== undefined && this._opfsExpectedWalFp !== "empty"));
-    // Always advance BOTH key generation and checkpoint generation on every key change
-    // for any persisted, WAL-attached, or checkpoint-pending handle so an in-flight save
-    // captured under an older key can never clear the barrier or restart auto-flush.
+    // Always advance BOTH key generation and checkpoint generation on every key change, so an
+    // in-flight save captured under an older key can never clear the barrier or restart auto-flush.
+    // The one exception is the first key of a new database: nothing exists under another key, and
+    // its WAL can be opened without a snapshot. After a second key change it no longer can.
     this._opfsKeyGen += 1;
-    if (hasPersistedOpfsState || this._opfsCheckpointPending || this._opfsWalFilename !== null) {
+    if (
+      hasPersistedOpfsState ||
+      this._opfsCheckpointPending ||
+      this._opfsWriteStarted ||
+      this._fromSnapshot ||
+      this._opfsKeyGen > 1
+    ) {
       this._markCheckpointPending();
       this._opfsKeyRotationPending = true;
     }
@@ -1478,6 +1580,7 @@ export class TrajectEdgeInstance {
     this._cancelAutoFlushTimer();
     const prev = this._opfsWriteChain || Promise.resolve();
     const priorTargetPending = _pendingOpfsWalFlushes.get(normName) || null;
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const execSave = async () => {
       let transientLock = null;
@@ -1528,6 +1631,14 @@ export class TrajectEdgeInstance {
             );
           }
         }
+        // An earlier attempt may have replaced the snapshot but not the WAL. Settle it first: this
+        // attempt's marker would hide that the two on disk belong to different keys.
+        await settleOpfsRotation(root, normName, {
+          snapBytes: diskBytes,
+          onWalSettled: (walFp) => {
+            if (ownsFile) this._opfsExpectedWalFp = walFp;
+          },
+        });
         const transitionedToEncrypted =
           isEncryptedSnapshotBytes(bytes) && diskBytes !== null && !isEncryptedSnapshotBytes(diskBytes);
         const needsWalReplace = Boolean(keyRotationPending || transitionedToEncrypted);
@@ -1547,7 +1658,7 @@ export class TrajectEdgeInstance {
               wal_fp: hasNewWal ? fingerprintWalBytes(attemptWalBytes) : "empty",
             })
           );
-          await writeOpfsFileBytes(root, rotCommitName, markerPayload);
+          await writeRotationMarker(root, rotCommitName, markerPayload);
         }
         await writeOpfsSnapshotAtomic(root, normName, bytes, diskBytes);
         if (ownsFile) {
@@ -1563,10 +1674,7 @@ export class TrajectEdgeInstance {
               this._lastSavedWalBytes = new Uint8Array(attemptWalBytes);
             }
           } else {
-            await removeOpfsEntryBestEffort(root, walName);
-            if ((await readOpfsFileBytesIfExists(root, walName)) !== null) {
-              await writeOpfsFileBytes(root, walName, new Uint8Array(0));
-            }
+            await clearOpfsWal(root, walName);
             if (ownsFile) {
               this._opfsExpectedWalFp = "empty";
             }
@@ -1574,8 +1682,7 @@ export class TrajectEdgeInstance {
               this._lastSavedWalBytes = new Uint8Array(0);
             }
           }
-          await removeOpfsEntryBestEffort(root, rotWalStageName);
-          await removeOpfsEntryBestEffort(root, rotCommitName);
+          await dropOpfsRotationFiles(root, normName);
           if (this._opfsKeyGen === keyGen && (hadNoOpfsOwner || ownsFile)) {
             this._opfsKeyRotationPending = false;
           }
@@ -1885,6 +1992,7 @@ export class TrajectEdgeInstance {
     this._cancelAutoFlushTimer();
     const prev = this._opfsWriteChain || Promise.resolve();
     const priorTargetPending = _pendingOpfsWalFlushes.get(normName) || null;
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const execSave = async () => {
       let transientLock = null;
@@ -1925,6 +2033,12 @@ export class TrajectEdgeInstance {
             );
           }
         }
+        // A marker left by a failed save would replace the WAL written here at the next open.
+        await settleOpfsRotation(root, normName, {
+          onWalSettled: (walFp) => {
+            if (ownsFile) this._opfsExpectedWalFp = walFp;
+          },
+        });
         const fh = await root.getFileHandle(walName, { create: true });
         const writable = await fh.createWritable();
         try {
@@ -2523,6 +2637,7 @@ export class TrajectEdgeInstance {
     }
     const snapshot = new Uint8Array(walBytes);
     const chain = this._opfsWriteChain || Promise.resolve();
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const next = chain.then(async () => {
       try {

@@ -1270,6 +1270,9 @@ class ShmTensorView:
             raise BufferError("ShmRingReader mapping is closed")
 
         lease_ref = self._lease.acquire()
+        # `arr` only knows an address. This export makes `mmap.close()` raise BufferError instead of
+        # unmapping the memory under a live view.
+        mapping_export = memoryview(mm)
         released_flag = [False]
         flag_lock = threading.Lock()
 
@@ -1280,10 +1283,12 @@ class ShmTensorView:
                     released_flag[0] = True
                     should_release = True
             if should_release:
+                mapping_export.release()
                 lease_ref.release()
 
         arr = (ctypes.c_uint8 * self.nbytes).from_address(self._data_ptr)
-        weakref.finalize(arr, _release_mv_lease)
+        # Not at interpreter exit: a daemon thread or a later exit handler may still read the view.
+        weakref.finalize(arr, _release_mv_lease).atexit = False
         self._reader._register_mv_watcher(weakref.ref(arr), _release_mv_lease)
         raw_mv = memoryview(arr)
         try:
@@ -2177,9 +2182,21 @@ def encode_dlpack_stream_frame(
     cursor_pos = TDBDL1_HEADER_SIZE + desc_table_bytes + len(cursor_bytes)
 
     descs: List[bytes] = []
-    payload_spans: List[Tuple[int, bytes]] = []
+    payload_spans: List[Tuple[int, Union[bytes, memoryview]]] = []
     for name, dtype, shape, raw_data in tensors:
-        data_bytes = bytes(raw_data)
+        data_bytes: Union[bytes, memoryview]
+        if (
+            isinstance(raw_data, memoryview)
+            and raw_data.readonly
+            and raw_data.format == "B"
+            and raw_data.ndim == 1
+            and raw_data.c_contiguous
+        ):
+            # Flat read-only bytes are read in place, so only the finished frame is allocated. A
+            # writable buffer is copied: a change between checksum and join would corrupt the frame.
+            data_bytes = raw_data
+        else:
+            data_bytes = bytes(raw_data)
         shape_t = tuple(int(d) for d in shape)
         strides = _compute_c_strides(shape_t)
         cursor_pos = _align_up(cursor_pos, TENSOR_ALIGNMENT)
@@ -2226,9 +2243,9 @@ def encode_dlpack_stream_frame(
     else:
         eff_flags &= ~TDBDL1_FLAG_HAS_CURSOR
 
-    out = bytearray(total_len)
+    header = bytearray(TDBDL1_HEADER_SIZE)
     _TDBDL1_HEADER_STRUCT.pack_into(
-        out,
+        header,
         0,
         TDBDL1_MAGIC,
         eff_flags,
@@ -2243,19 +2260,23 @@ def encode_dlpack_stream_frame(
         0,
         0,
     )
-    for i, d_bytes in enumerate(descs):
-        off = TDBDL1_HEADER_SIZE + i * SHM_BUNDLE_DESC_SIZE
-        out[off : off + SHM_BUNDLE_DESC_SIZE] = d_bytes
+    # Checksum and join the parts in wire order instead of filling a second full-size buffer.
+    parts: List[Union[bytes, bytearray, memoryview]] = [header, *descs]
     if cursor_bytes:
-        c_off = TDBDL1_HEADER_SIZE + desc_table_bytes
-        out[c_off : c_off + len(cursor_bytes)] = cursor_bytes
+        parts.append(cursor_bytes)
+    pos = TDBDL1_HEADER_SIZE + desc_table_bytes + len(cursor_bytes)
     for data_offset, data_bytes in payload_spans:
-        if data_bytes:
-            out[data_offset : data_offset + len(data_bytes)] = data_bytes
+        if data_offset > pos:
+            parts.append(bytes(data_offset - pos))
+        if len(data_bytes):
+            parts.append(data_bytes)
+        pos = data_offset + len(data_bytes)
 
-    checksum = crc32c(out)
-    struct.pack_into("<I", out, 40, checksum)
-    return bytes(out)
+    checksum = 0
+    for part in parts:
+        checksum = crc32c_append(checksum, part)
+    struct.pack_into("<I", header, 40, checksum)
+    return b"".join(parts)
 
 
 def decode_dlpack_stream_frame(
@@ -2544,6 +2565,24 @@ def _make_tdbdl_bytes_slice_reader(
     return _read
 
 
+class _RayFrameReadFn:
+    """Picklable Ray read task over drained `TDBDL1` frames.
+
+    Holds references to the datasource's frames instead of a joined copy, so all tasks together
+    stay within the `max_drain_bytes` already spent on the drain.
+    """
+
+    def __init__(self, frames: Sequence[bytes], verify_crc: bool, framework: Optional[str]) -> None:
+        self.frames = tuple(frames)
+        self.verify_crc = verify_crc
+        self.framework = framework
+
+    def __call__(self) -> Iterator[Any]:
+        for frame in self.frames:
+            batch, _ = decode_dlpack_stream_frame(frame, verify_crc=self.verify_crc)
+            yield _convert_batch_framework(batch, self.framework)
+
+
 DEFAULT_MAX_RING_DRAIN_BYTES = 512 * 1024 * 1024
 
 
@@ -2599,19 +2638,23 @@ def _drain_shm_ring_snapshot(
 
 
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
-    tensors: List[Tuple[str, DLDataType, Tuple[int, ...], bytes]] = []
-    for name, view in batch.items():
-        with view.memoryview() as mv:
-            tensors.append((name, view.dtype, view.shape, bytes(mv)))
-    return encode_dlpack_stream_frame(
-        tensors,
-        epoch=batch.epoch,
-        rank=batch.rank,
-        world_size=batch.world_size,
-        batch_seq=batch.batch_seq,
-        flags=TDBDL1_FLAG_CRC32C,
-        cursor_token=None,
-    )
+    """Encode `batch` straight from the ring slot; the returned frame is the only payload copy."""
+    tensors: List[Tuple[str, DLDataType, Tuple[int, ...], memoryview]] = []
+    try:
+        for name, view in batch.items():
+            tensors.append((name, view.dtype, view.shape, view.memoryview().toreadonly()))
+        return encode_dlpack_stream_frame(
+            tensors,
+            epoch=batch.epoch,
+            rank=batch.rank,
+            world_size=batch.world_size,
+            batch_seq=batch.batch_seq,
+            flags=TDBDL1_FLAG_CRC32C,
+            cursor_token=None,
+        )
+    finally:
+        for _, _, _, mv in tensors:
+            mv.release()
 
 
 # ── Optional PyTorch IterableDataset Base Class (Zero Required Dependencies!) ────────────────────
@@ -2825,7 +2868,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _DLPACK_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
-_DLPACK_EXPLICIT_RETRY_AFTER_STATUSES = frozenset({429, 503})
 
 
 def _dlpack_parse_retry_after(value: Optional[str], max_delay: float) -> Optional[float]:
@@ -2927,6 +2969,23 @@ def _dlpack_build_ssl_context(
     return None
 
 
+def _dlpack_require_response_tenant(payload: Any, tenant_id: Optional[str]) -> None:
+    """Reject a 2xx priority response that does not name the tenant the update was meant for."""
+    expected = tenant_id if tenant_id is not None else "default"
+    if not isinstance(payload, dict) or "tenant_id" not in payload:
+        raise ValueError(
+            f"priority response has no tenant_id; expected {expected!r}. The endpoint accepted the "
+            f"update but did not confirm which tenant it changed. A service that cannot return "
+            f"tenant_id needs priority_callback instead of priority_endpoint"
+        )
+    actual = payload["tenant_id"]
+    if not isinstance(actual, str) or actual != expected:
+        hint = "" if tenant_id is not None else "; no tenant is configured, set tenant_id if the API key selects one"
+        raise ValueError(
+            f"priority response tenant_id {repr(actual)[:128]} does not match expected tenant_id {expected!r}{hint}"
+        )
+
+
 def _dlpack_is_definite_presend_error(exc: BaseException) -> bool:
     reason = getattr(exc, "reason", exc)
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
@@ -2960,13 +3019,13 @@ def _dlpack_open_http(
             return opener.open(req, timeout=timeout_s)
         except urllib.error.HTTPError as err:
             retry_after = err.headers.get("Retry-After") if err.headers is not None else None
-            has_retry_after = bool(retry_after and str(retry_after).strip())
-            can_retry = False
-            if attempt < retries:
-                if retry_policy in ("read", "post_idempotent"):
-                    can_retry = err.code in _DLPACK_RETRYABLE_STATUSES
-                elif retry_policy == "per_strict":
-                    can_retry = err.code in _DLPACK_EXPLICIT_RETRY_AFTER_STATUSES and has_retry_after
+            # "per_strict" and "none" are POSTs without an Idempotency-Key. The server may have
+            # applied the update before answering, so no HTTP status makes resending it safe.
+            can_retry = (
+                attempt < retries
+                and retry_policy in ("read", "post_idempotent")
+                and err.code in _DLPACK_RETRYABLE_STATUSES
+            )
             if can_retry:
                 try:
                     err.read(max_error_bytes + 1)
@@ -3372,7 +3431,17 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         *,
         idempotency_key: Optional[str] = None,
     ) -> Any:
-        """Push live updated TD-errors / priorities back to TrajectDB's PER SumTree."""
+        """Push live updated TD-errors / priorities back to TrajectDB's PER SumTree.
+
+        The update is sent once. Only `idempotency_key` (or `allow_priority_retry=True`, which
+        generates a key) lets it be sent again after a 429, 502, 503, 504, or lost reply.
+
+        The response of the built-in route and of an explicit `priority_endpoint` must be a JSON
+        object whose `tenant_id` equals the dataset's tenant (`"default"` when none is set);
+        anything else raises `ValueError`. Use `priority_callback` for services that cannot
+        return it. The `<endpoint>/priorities` route derived from a custom stream URL may omit
+        `tenant_id`, which is logged; a `tenant_id` it does return must match as well.
+        """
         ids_list = list(sample_ids)
         prios_list = list(priorities)
         if len(ids_list) != len(prios_list):
@@ -3435,12 +3504,16 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
                 req_headers["Authorization"] = f"Bearer {client_api_key}"
 
+            if idempotency_key is None and self.allow_priority_retry:
+                header_key = next((v for k, v in req_headers.items() if k.lower() == "idempotency-key"), "")
+                idempotency_key = header_key.strip() or uuid.uuid4().hex
             if idempotency_key is not None:
+                # Same rule as TrajectClient. The server ignores a blank or longer key, which would
+                # make the retries unsafe.
+                if not re.fullmatch(r"[!-~]{1,256}", str(idempotency_key)):
+                    raise ValueError("idempotency_key must contain 1 to 256 visible ASCII characters")
+                req_headers = {k: v for k, v in req_headers.items() if k.lower() != "idempotency-key"}
                 req_headers["Idempotency-Key"] = str(idempotency_key)
-                retry_policy = "post_idempotent"
-            elif self.allow_priority_retry:
-                if not any(k.lower() == "idempotency-key" for k in req_headers):
-                    req_headers["Idempotency-Key"] = uuid.uuid4().hex
                 retry_policy = "post_idempotent"
             elif require_count:
                 retry_policy = "per_strict"
@@ -3475,32 +3548,26 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     count = result.get("updated_count") if isinstance(result, dict) else None
                     if type(count) is not int or count != len(validated_ids):
                         raise ValueError("PER response updated_count does not match the submitted updates")
-                    if isinstance(result, dict) and "tenant_id" in result:
-                        expected_tenant = eff_tenant if eff_tenant is not None else "default"
-                        resp_tenant = result.get("tenant_id")
-                        if not isinstance(resp_tenant, str) or resp_tenant != expected_tenant:
-                            raise ValueError(
-                                f"PER response tenant_id {resp_tenant!r} does not match expected tenant_id {expected_tenant!r}"
-                            )
+                    _dlpack_require_response_tenant(result, eff_tenant)
                     return result
-                if not raw:
-                    return {"status": status, "updated": len(validated_ids)}
-                try:
-                    parsed = json.loads(raw.decode("utf-8"))
-                    if isinstance(parsed, dict) and "tenant_id" in parsed and eff_tenant is not None:
-                        resp_tenant = parsed.get("tenant_id")
-                        if not isinstance(resp_tenant, str) or resp_tenant != eff_tenant:
-                            raise ValueError(
-                                f"priority response tenant_id {resp_tenant!r} does not match expected tenant_id {eff_tenant!r}"
-                            )
-                    return parsed
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed = {"status": status, "updated": None}
+                else:
+                    parsed = {"status": status, "updated": len(validated_ids)}
+                names_tenant = isinstance(parsed, dict) and "tenant_id" in parsed
+                if names_tenant or self.priority_endpoint is not None:
+                    _dlpack_require_response_tenant(parsed, eff_tenant)
+                else:
                     logger.warning(
-                        "TrajectDB priority endpoint returned non-JSON HTTP %s response: %s",
+                        "TrajectDB priority endpoint %s returned HTTP %s without a tenant_id; "
+                        "cannot confirm which tenant was updated",
+                        _dlpack_sanitize_url(target_url),
                         status,
-                        exc,
                     )
-                    return {"status": status, "updated": None}
+                return parsed
 
         with self._state_lock:
             self._pending_priority_updates.extend(zip(validated_ids, validated_prios))
@@ -4393,26 +4460,15 @@ class TrajectDbRayDatasource:
                     start = r * base + min(r, rem)
                     length = base + (1 if r < rem else 0)
                     task_chunks = chunks[start : start + length]
-                    rel_spans: List[Tuple[int, int]] = []
-                    rel_off = 0
-                    for ch in task_chunks:
-                        rel_spans.append((rel_off, len(ch)))
-                        rel_off += len(ch)
-                    chunk_bytes = b"".join(task_chunks)
                     tasks.append(
                         RayReadTask(
-                            read_fn=_make_tdbdl_bytes_slice_reader(
-                                chunk_bytes,
-                                rel_spans,
-                                self.verify_crc,
-                                self.framework,
-                            ),
+                            read_fn=_RayFrameReadFn(task_chunks, self.verify_crc, self.framework),
                             metadata={
                                 "rank": r,
                                 "world_size": parallelism,
                                 "epoch": self.epoch,
                                 "num_blocks": len(task_chunks),
-                                "size_bytes": rel_off,
+                                "size_bytes": sum(len(ch) for ch in task_chunks),
                             },
                         )
                     )

@@ -163,10 +163,37 @@ class TrajectEdge private constructor(
     private var retainedConsecutiveServes: Int = 0
     private var nativeConsecutiveServes: Int = 0
 
+    /** A clip this handle has drained before; [queued] when it is back in the engine's queue. */
+    private class SeenClip(val priority: Int, val bytes: Long, var queued: Boolean)
+
+    // What is known about the engine's upload queue, see `probeForUrgentClipLocked`.
+    private val seenClips = HashMap<String, SeenClip>()
+    private var sizesUnknown = true // clips were sealed whose single sizes are not known
+    private var largestUnseen = 0L // no other clip that was not seen is larger,
+    private var unseenPriority = NO_PRIORITY // or more urgent
+    private var newClips = 0L // sealed since the last look
+    private var newBytes = 0L
+    private var sealedClipsTotal = 0L
+    private var sealedBytesTotal = 0L
+    private var evictedTotal = 0L
+
+    // Clips that `lookThroughQueueLocked` could not give back. The engine still stores them.
+    private val unreturnedClipIds = LinkedHashSet<String>()
+    private var nackFails = false
+
+    // A clip of this size could not be received, e.g. for lack of memory. Larger budgets are avoided
+    // for some polls, so that such a clip does not hold up the others.
+    private var receiveLimit = Long.MAX_VALUE
+    private var receiveLimitPolls = 0
+    private var skippedLargeClips = false
+
     companion object {
         /** Default upload drain budget matching the native 128 MiB flight-recorder clip queue limit. */
         const val DEFAULT_FLIGHT_UPLOAD_MAX_BYTES: Long = 128L * 1024L * 1024L
         private const val SINGLE_CLIP_INITIAL_PROBE_MAX_BYTES: Long = 1L * 1024L * 1024L
+        private const val MAX_BLIND_DRAIN_BYTES: Long = 8L * 1024L * 1024L
+        private const val NO_PRIORITY = 256
+        private const val RECEIVE_RETRY_POLLS = 16
 
         init {
             System.loadLibrary("trajectdb")
@@ -706,8 +733,23 @@ class TrajectEdge private constructor(
     private fun nackUploadClipLocked(h: Long, clipId: String): Boolean {
         val rc = nativeFlightRecorderNackUpload(h, clipId)
         if (rc < 0) throw TrajectEdgeException("nackUploadClip failed: ${lastErrorOr("invalid clip_id")}")
-        pendingExtraClips.removeAll { it.clipId == clipId }
+        if (rc == 1) pendingExtraClips.removeAll { it.clipId == clipId }
         return rc == 1
+    }
+
+    /**
+     * `true` only when the engine took the clip back. `false` covers a clip it has evicted in the
+     * meantime and a failed WAL append (e.g. ENOSPC): the drained bytes may then be the only copy.
+     */
+    private fun requeuedByEngineLocked(h: Long, clip: FlightClip): Boolean {
+        val requeued = try {
+            nackUploadClipLocked(h, clip.clipId)
+        } catch (_: TrajectEdgeException) {
+            nackFails = true
+            false
+        }
+        if (requeued) seenClips[clip.clipId] = SeenClip(clip.priority, clip.sealedBytesLen.toLong(), queued = true)
+        return requeued
     }
 
     private fun retainExtraClipLocked(clip: FlightClip) {
@@ -718,26 +760,22 @@ class TrajectEdge private constructor(
 
     private fun requeueOrRetainExtrasLocked(h: Long, extras: List<FlightClip>) {
         for (extra in extras) {
-            try {
-                nackUploadClipLocked(h, extra.clipId)
-            } catch (_: TrajectEdgeException) {
-                // WAL append failed (e.g. ENOSPC or WAL limit); retain under flightQueueLock
-                // so later polls re-nack once space frees or deliver in priority order without stranding.
-                retainExtraClipLocked(extra)
-            }
+            // Retain under flightQueueLock so later polls re-nack once space frees or deliver in
+            // priority order without stranding.
+            if (!requeuedByEngineLocked(h, extra)) retainExtraClipLocked(extra)
         }
     }
 
     private fun retryRequeueRetainedExtrasLocked(h: Long) {
+        nackFails = false
+        val unreturned = unreturnedClipIds.toList()
+        unreturnedClipIds.clear()
+        giveBackLeasedLocked(h, unreturned)
         if (pendingExtraClips.isEmpty()) return
         val snapshot = pendingExtraClips.toList()
         pendingExtraClips.clear()
         for (clip in snapshot) {
-            try {
-                nackUploadClipLocked(h, clip.clipId)
-            } catch (_: TrajectEdgeException) {
-                retainExtraClipLocked(clip)
-            }
+            if (!requeuedByEngineLocked(h, clip)) retainExtraClipLocked(clip)
         }
     }
 
@@ -764,68 +802,229 @@ class TrajectEdge private constructor(
         return out
     }
 
+    private fun drainFlightClipsOnce(h: Long, budget: Long): List<FlightClip> {
+        val clips = try {
+            val raw = nativeFlightRecorderPollUpload(h, budget)
+                ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
+            parseFlightClips(raw)
+        } catch (e: Throwable) {
+            // Out of memory or malformed output: the engine may have drained clips nobody received.
+            giveBackStrandedLocked(h)
+            throw e
+        }
+        for (clip in clips) noteDrainedLocked(clip)
+        return clips
+    }
+
+    private fun noteDrainedLocked(clip: FlightClip) {
+        seenClips[clip.clipId] = SeenClip(clip.priority, clip.sealedBytesLen.toLong(), queued = false)
+    }
+
+    private fun inFlightIds(stats: String): List<String> =
+        stats.substringAfter("\"in_flight_clip_ids\":[", "").substringBefore(']')
+            .split(',').map { it.trim().trim('"') }.filter { it.isNotEmpty() }
+
+    private fun giveBackStrandedLocked(h: Long) {
+        try {
+            for (id in inFlightIds(flightStats())) {
+                val known = seenClips[id]?.queued == false || id in unreturnedClipIds ||
+                    pendingExtraClips.any { it.clipId == id }
+                if (!known) giveBackLeasedLocked(h, listOf(id))
+            }
+        } catch (_: TrajectEdgeException) {
+            // Reported by the failure that led here.
+        }
+    }
+
+    /** NACK clips whose bytes are not kept here. The engine stores them until this succeeds. */
+    private fun giveBackLeasedLocked(h: Long, ids: List<String>) {
+        for (id in ids) {
+            try {
+                if (nackUploadClipLocked(h, id)) seenClips[id]?.queued = true else seenClips.remove(id)
+            } catch (_: TrajectEdgeException) {
+                nackFails = true
+                unreturnedClipIds.add(id)
+            }
+        }
+    }
+
+    /** Read the engine's totals. Clips sealed after this call count as new at the next one. */
+    private fun noteTotalsLocked(stats: String) {
+        val sealedClips = extractJsonLong(stats, "clips_frozen") ?: 0L
+        val sealedBytes = extractJsonLong(stats, "frozen_sealed_bytes_total") ?: 0L
+        val evicted = extractJsonLong(stats, "clips_evicted_low_priority") ?: 0L
+        if (evicted != evictedTotal) {
+            // Any queued clip may be gone. Forgetting them also keeps the map as small as the queue.
+            val inFlight = inFlightIds(stats).toHashSet()
+            seenClips.entries.removeAll { (id, clip) ->
+                if (clip.queued) {
+                    largestUnseen = maxOf(largestUnseen, clip.bytes)
+                    unseenPriority = minOf(unseenPriority, clip.priority)
+                }
+                clip.queued || id !in inFlight
+            }
+        }
+        if (sealedClips < sealedClipsTotal || sealedBytes < sealedBytesTotal) {
+            sizesUnknown = true
+        } else {
+            newClips += sealedClips - sealedClipsTotal
+            newBytes += sealedBytes - sealedBytesTotal
+        }
+        sealedClipsTotal = sealedClips
+        sealedBytesTotal = sealedBytes
+        evictedTotal = evicted
+    }
+
+    /**
+     * A plain drain skips every clip larger than its budget, so a large urgent clip would wait behind
+     * smaller, less urgent ones. Return a queued clip that is more urgent than those in [first], the
+     * result of a plain drain with [budget], if there is one.
+     *
+     * The engine offers no way to list its queue. But it returns the most urgent clip that fits the
+     * budget first. So a drain with the size of the largest clip not seen yet also tells how urgent the
+     * other ones can be at most, and a clip that was seen before is drained with just its own size.
+     */
+    private fun probeForUrgentClipLocked(h: Long, first: List<FlightClip>, budget: Long): FlightClip? {
+        var urgent: FlightClip? = null
+        var best = first.firstOrNull()?.priority ?: NO_PRIORITY
+
+        // Keeps the bytes of one clip only.
+        fun take(clips: List<FlightClip>): Int {
+            val top = clips.firstOrNull() ?: return NO_PRIORITY
+            if (top.priority < best) {
+                val previous = urgent
+                urgent = top
+                best = top.priority
+                requeueOrRetainExtrasLocked(h, listOfNotNull(previous) + clips.drop(1))
+            } else {
+                requeueOrRetainExtrasLocked(h, clips)
+            }
+            return top.priority
+        }
+
+        // Returns the priority of the most urgent clip that fitted, or null if that failed.
+        fun drainMore(size: Long): Int? = receiveLocked(h, size)?.let { take(it) }
+
+        if (newClips == 1L || newBytes <= MAX_BLIND_DRAIN_BYTES) {
+            val top = when {
+                newClips == 0L -> NO_PRIORITY
+                newBytes <= budget -> best
+                best == 0 || nackFails -> 0
+                else -> drainMore(newBytes) ?: 0
+            }
+            largestUnseen = maxOf(largestUnseen, newBytes)
+            unseenPriority = minOf(unseenPriority, top)
+        } else {
+            sizesUnknown = true
+        }
+        newClips = 0L
+        newBytes = 0L
+        if (sizesUnknown && best > 0 && !nackFails && lookThroughQueueLocked(h)) {
+            sizesUnknown = false
+            largestUnseen = 0L
+            unseenPriority = NO_PRIORITY
+        }
+        if (best > unseenPriority && largestUnseen > budget && !nackFails) {
+            drainMore(largestUnseen)?.let { unseenPriority = it }
+        }
+        while (!nackFails) {
+            val (id, clip) = seenClips.entries
+                .filter { it.value.queued && it.value.priority < best && it.value.bytes < receiveLimit }
+                .minByOrNull { it.value.priority } ?: break
+            // Not returned: evicted in the meantime.
+            if (drainMore(clip.bytes) != null && best > clip.priority) seenClips.remove(id)
+        }
+        var probe = budget
+        while (best == NO_PRIORITY && probe < DEFAULT_FLIGHT_UPLOAD_MAX_BYTES && queuedClipCount() > 0L) {
+            // Nothing else is left to deliver, so a failure is reported to the caller.
+            probe = minOf(probe * 2L, DEFAULT_FLIGHT_UPLOAD_MAX_BYTES)
+            take(drainFlightClipsOnce(h, probe))
+        }
+        if (largestUnseen > 0L) {
+            val stats = execJsonOrNull("{\"op\":\"flight_stats\"}") ?: return urgent
+            if (extractJsonLong(stats, "clips_evicted_low_priority") == evictedTotal &&
+                extractJsonLong(stats, "upload_queue_clips") == seenClips.values.count { it.queued }.toLong()
+            ) {
+                largestUnseen = 0L
+                unseenPriority = NO_PRIORITY
+            }
+        }
+        return urgent
+    }
+
+    /** The result of a drain, or null if it failed; what it had drained is back in the queue then. */
+    private fun receiveLocked(h: Long, size: Long): List<FlightClip>? {
+        if (size >= receiveLimit) return null
+        try {
+            return drainFlightClipsOnce(h, minOf(size, DEFAULT_FLIGHT_UPLOAD_MAX_BYTES))
+        } catch (_: TrajectEdgeException) {
+            // Handled below.
+        } catch (_: OutOfMemoryError) {
+            // Handled below.
+        }
+        receiveLimit = size
+        receiveLimitPolls = RECEIVE_RETRY_POLLS
+        skippedLargeClips = true
+        sizesUnknown = true
+        return null
+    }
+
+    private fun execJsonOrNull(request: String): String? =
+        try {
+            execJson(request)
+        } catch (_: TrajectEdgeException) {
+            null
+        }
+
+    private fun queuedClipCount(): Long = extractJsonLong(flightStats(), "upload_queue_clips") ?: 0L
+
+    /**
+     * Learn priority and size of every queued clip, for a backlog of an earlier run or of a longer time
+     * without a poll. Holds the bytes of one small batch or one clip at a time: the clips stay leased
+     * until the end, so each drain returns others, and the budget grows only when none that small is left.
+     */
+    private fun lookThroughQueueLocked(h: Long): Boolean {
+        val leased = ArrayList<String>()
+        try {
+            var probe = SINGLE_CLIP_INITIAL_PROBE_MAX_BYTES
+            var nackWorks = false
+            while (queuedClipCount() > 0L) {
+                val clips = receiveLocked(h, probe) ?: break
+                if (clips.isEmpty()) {
+                    if (probe >= DEFAULT_FLIGHT_UPLOAD_MAX_BYTES) break
+                    probe = minOf(probe * 2L, DEFAULT_FLIGHT_UPLOAD_MAX_BYTES)
+                } else if (!nackWorks) {
+                    // On a full disk nothing could be given back later, so try it with the first ones.
+                    requeueOrRetainExtrasLocked(h, clips)
+                    if (nackFails) return false
+                    nackWorks = true
+                } else {
+                    clips.mapTo(leased) { it.clipId }
+                }
+            }
+        } finally {
+            giveBackLeasedLocked(h, leased)
+        }
+        return true
+    }
+
     private fun drainNativeWithPriorityEscalationLocked(
         h: Long,
         initialBudget: Long,
         singleOnly: Boolean,
     ): List<FlightClip> {
-        val raw = nativeFlightRecorderPollUpload(h, initialBudget)
-            ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
-        var clips = parseFlightClips(raw)
-        if (initialBudget > 0L && initialBudget < DEFAULT_FLIGHT_UPLOAD_MAX_BYTES &&
-            (clips.isEmpty() || clips[0].priority > 0)
-        ) {
-            val stats = flightStats()
-            val queuedClips = extractJsonLong(stats, "upload_queue_clips") ?: 0L
-            val queuedBytes = extractJsonLong(stats, "upload_queue_bytes") ?: 0L
-            if (clips.isEmpty() && queuedClips > 0L) {
-                var budget = initialBudget
-                while (budget < DEFAULT_FLIGHT_UPLOAD_MAX_BYTES) {
-                    budget = if (budget > DEFAULT_FLIGHT_UPLOAD_MAX_BYTES / 2L) {
-                        DEFAULT_FLIGHT_UPLOAD_MAX_BYTES
-                    } else {
-                        budget * 2L
-                    }
-                    val escalatedRaw = nativeFlightRecorderPollUpload(h, budget)
-                        ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
-                    val escalated = parseFlightClips(escalatedRaw)
-                    if (escalated.isNotEmpty()) {
-                        if (escalated.size > 1) {
-                            requeueOrRetainExtrasLocked(h, escalated.subList(1, escalated.size))
-                        }
-                        clips = listOf(escalated[0])
-                        break
-                    }
-                }
-            } else if (clips.isNotEmpty() && clips[0].priority > 0 && queuedClips > 0L && queuedBytes > initialBudget) {
-                // Probe larger budgets so an oversized P0 clip is never starved behind smaller P1/P2 clips.
-                val baselinePriority = clips[0].priority
-                var budget = initialBudget
-                var probed: List<FlightClip> = emptyList()
-                while (budget < DEFAULT_FLIGHT_UPLOAD_MAX_BYTES && queuedBytes > budget) {
-                    budget = if (budget > DEFAULT_FLIGHT_UPLOAD_MAX_BYTES / 2L) {
-                        DEFAULT_FLIGHT_UPLOAD_MAX_BYTES
-                    } else {
-                        budget * 2L
-                    }
-                    val escalatedRaw = nativeFlightRecorderPollUpload(h, budget)
-                        ?: throw TrajectEdgeException("pollUploadClips failed: ${lastErrorOr("poll failed")}")
-                    val escalated = parseFlightClips(escalatedRaw)
-                    if (escalated.isNotEmpty()) {
-                        probed = escalated
-                        break
-                    }
-                }
-                if (probed.isNotEmpty() && probed[0].priority < baselinePriority) {
-                    requeueOrRetainExtrasLocked(h, clips)
-                    if (probed.size > 1) {
-                        requeueOrRetainExtrasLocked(h, probed.subList(1, probed.size))
-                    }
-                    clips = listOf(probed[0])
-                } else if (probed.isNotEmpty()) {
-                    requeueOrRetainExtrasLocked(h, probed)
-                }
-            }
+        if (receiveLimitPolls > 0) receiveLimitPolls -= 1
+        if (receiveLimitPolls == 0 && skippedLargeClips) {
+            receiveLimit = Long.MAX_VALUE
+            skippedLargeClips = false
+            sizesUnknown = true
+        }
+        noteTotalsLocked(flightStats())
+        var clips = drainFlightClipsOnce(h, initialBudget)
+        val urgent = probeForUrgentClipLocked(h, clips, initialBudget)
+        if (urgent != null) {
+            requeueOrRetainExtrasLocked(h, clips)
+            clips = listOf(urgent)
         }
         if (singleOnly && clips.size > 1) {
             requeueOrRetainExtrasLocked(h, clips.subList(1, clips.size))
@@ -877,7 +1076,9 @@ class TrajectEdge private constructor(
      * starved behind smaller lower-priority clips.
      */
     fun pollUploadClips(maxBytes: Long = DEFAULT_FLIGHT_UPLOAD_MAX_BYTES): List<FlightClip> =
-        synchronized(flightQueueLock) { pollUploadLocked(maxBytes, singleOnly = false) }
+        synchronized(flightQueueLock) {
+            pollUploadLocked(maxBytes, singleOnly = false).onEach { noteDrainedLocked(it) }
+        }
 
     /**
      * Drain the highest-priority sealed `TDFR` v1 clip, or `null` when the upload queue is empty.
@@ -885,17 +1086,40 @@ class TrajectEdge private constructor(
      * transient extra leases while guaranteeing oversized high-priority clips are delivered first.
      */
     fun pollUploadClip(maxBytes: Long = DEFAULT_FLIGHT_UPLOAD_MAX_BYTES): FlightClip? =
-        synchronized(flightQueueLock) { pollUploadLocked(maxBytes, singleOnly = true).firstOrNull() }
+        synchronized(flightQueueLock) {
+            pollUploadLocked(maxBytes, singleOnly = true).firstOrNull()?.also { noteDrainedLocked(it) }
+        }
 
     fun ackUploadClip(clipId: String): Boolean = synchronized(flightQueueLock) {
-        val rc = nativeFlightRecorderAckUpload(requireHandle(), clipId)
+        val id = clipId.trim().lowercase()
+        val rc = nativeFlightRecorderAckUpload(requireHandle(), id)
         if (rc < 0) throw TrajectEdgeException("ackUploadClip failed: ${lastErrorOr("invalid clip_id")}")
-        pendingExtraClips.removeAll { it.clipId == clipId }
+        pendingExtraClips.removeAll { it.clipId == id }
+        seenClips.remove(id)
         rc == 1
     }
 
+    /**
+     * Re-enqueue a drained in-flight `TDFR` clip after a transient network failure. Returns `false` if
+     * it is not found, already acknowledged, or evicted by a higher-priority clip, unless this handle
+     * still retains the clip: it is then offered again from the retained copy.
+     */
     fun nackUploadClip(clipId: String): Boolean = synchronized(flightQueueLock) {
-        nackUploadClipLocked(requireHandle(), clipId)
+        val id = clipId.trim().lowercase()
+        val retained = pendingExtraClips.any { it.clipId == id }
+        val requeued = try {
+            nackUploadClipLocked(requireHandle(), id)
+        } catch (e: TrajectEdgeException) {
+            if (!retained) throw e
+            false
+        }
+        val seen = seenClips[id]
+        when {
+            requeued && seen != null -> seen.queued = true
+            requeued -> sizesUnknown = true
+            seen?.queued == false && !retained -> seenClips.remove(id) // evicted
+        }
+        requeued || retained
     }
 
     fun flightStats(): String = execJson("""{"op":"flight_stats"}""")
@@ -904,6 +1128,8 @@ class TrajectEdge private constructor(
     override fun close() {
         val h = synchronized(flightQueueLock) {
             pendingExtraClips.clear()
+            seenClips.clear()
+            unreturnedClipIds.clear()
             retainedConsecutiveServes = 0
             nativeConsecutiveServes = 0
             handleRef.getAndSet(0L)

@@ -76,7 +76,8 @@ class DeliveryTests(unittest.TestCase):
                 endpoint=self.url + "/gateway/api/v1/training/grpo/stream" + suffix,
                 tenant_id="alpha",
             )
-            self.assertEqual(ds.update_priorities([17], [0.5]), {"updated_count": 1})
+            self.reply = {"updated_count": 1, "tenant_id": "alpha"}
+            self.assertEqual(ds.update_priorities([17], [0.5]), self.reply)
             path, _, body = self.requests[-1]
             self.assertEqual(path, "/gateway/api/v1/training/per/priorities")
             self.assertEqual(body["sample_ids"], [17])
@@ -87,6 +88,7 @@ class DeliveryTests(unittest.TestCase):
         custom = dlp.TrajectDbRlvrIterableDataset(
             endpoint=ds.endpoint, priority_endpoint=self.url + "/custom?x=1"
         )
+        self.reply = {"accepted": True, "tenant_id": "default"}
         self.assertEqual(custom.update_priorities([17], [0.5]), self.reply)
         self.assertEqual(self.requests[-1][0], "/custom?x=1")
 
