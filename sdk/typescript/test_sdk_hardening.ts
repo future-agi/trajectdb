@@ -9,12 +9,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   AmbiguousWriteError,
+  EmbeddedTrajectDb,
   TrajectClient,
   TrajectHttpError,
   type SpanPayload,
 } from "./trajectdb.ts";
 import {
   AmbiguousWriteError as DistAmbiguousWriteError,
+  EmbeddedTrajectDb as DistEmbeddedTrajectDb,
   TrajectClient as DistTrajectClient,
   TrajectHttpError as DistTrajectHttpError,
 } from "./dist/trajectdb.js";
@@ -1779,6 +1781,247 @@ async function testBatchProcessorByteCapAnd413Split(): Promise<void> {
   }
 }
 
+async function testBatchProcessorIsolates400RejectedSpan(): Promise<void> {
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  for (const [label, ClientCtor] of ctors) {
+    const received: SpanPayload[] = [];
+    const srv = await startServer(async (req, res) => {
+      const raw = await readBody(req);
+      const parsed = JSON.parse(raw.toString("utf8")) as { spans: SpanPayload[] };
+      if (parsed.spans.some((s) => (s as Record<string, unknown>).start_time === "yesterday")) {
+        const errBody = Buffer.from('{"error":"invalid start_time"}');
+        res.writeHead(400, { "Content-Type": "application/json", "Content-Length": errBody.length });
+        res.end(errBody);
+        return;
+      }
+      received.push(...parsed.spans);
+      const okBody = Buffer.from(JSON.stringify({ ingested: parsed.spans.length }));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": okBody.length });
+      res.end(okBody);
+    });
+
+    const reported: SpanPayload[][] = [];
+    const client = new ClientCtor({
+      baseUrl: srv.url,
+      maxRetries: 0,
+      batchExport: true,
+      batchSize: 16,
+      batchFlushMs: 60_000,
+      onExportError: (batch) => {
+        reported.push(batch);
+      },
+    });
+    try {
+      for (let i = 0; i < 9; i++) {
+        assert.equal(
+          client.enqueueSpan({ trace_id: "c".repeat(32), name: `valid_${i}` }),
+          true
+        );
+      }
+      assert.equal(
+        client.enqueueSpan({
+          trace_id: "c".repeat(32),
+          name: "bad_span",
+          start_time: "yesterday",
+        } as unknown as SpanPayload),
+        true
+      );
+      const flushed = await client.batchProcessor!.flush(5_000);
+      assert.equal(flushed, true, `${label}: flush after 400 isolation must finish`);
+      assert.deepEqual(
+        received.map((s) => s.name),
+        Array.from({ length: 9 }, (_, i) => `valid_${i}`),
+        `${label}: all 9 valid spans must be delivered despite 1 rejected span`
+      );
+      assert.equal(client.failedSpans, 1, `${label}: only the 1 rejected span must count as failed`);
+      assert.equal(reported.length, 1, `${label}: onExportError must be invoked once for the rejected span`);
+      assert.equal(reported[0].length, 1);
+      assert.equal(reported[0][0].name, "bad_span");
+    } finally {
+      await client.closeAsync(5_000);
+      await srv.close();
+    }
+  }
+}
+
+async function testWithSelectAndExplainAnalyzeClassification(): Promise<void> {
+  const ctors = [
+    ["src", TrajectClient, AmbiguousWriteError],
+    [
+      "dist",
+      DistTrajectClient as unknown as typeof TrajectClient,
+      DistAmbiguousWriteError as unknown as typeof AmbiguousWriteError,
+    ],
+  ] as const;
+
+  const hangingSockets = new Set<import("node:net").Socket>();
+  const srv = await startServer(async (req) => {
+    await readBody(req);
+    if (req.socket) hangingSockets.add(req.socket);
+    // Intentionally never reply so the client hits post-send timeout.
+  });
+
+  try {
+    for (const [label, ClientCtor, AmbigErrCtor] of ctors) {
+      const client = new ClientCtor({ baseUrl: srv.url, maxRetries: 0, timeoutMs: 120 });
+      try {
+        for (const roSql of [
+          "SELECT 1",
+          "WITH t AS (SELECT 1 AS a) SELECT a FROM t",
+          "/* c */ (SELECT 1) UNION ALL (SELECT 2)",
+          "MINE GRPO GROUPS FROM spans",
+          "EXPLAIN INSERT INTO t VALUES (1)",
+          "EXPLAIN ANALYZE SELECT 1",
+        ]) {
+          await assert.rejects(
+            () => client.query(roSql),
+            (err: unknown) => {
+              assert.equal(
+                err instanceof AmbigErrCtor,
+                false,
+                `${label}: read-only SQL '${roSql}' must not throw AmbiguousWriteError`
+              );
+              return true;
+            }
+          );
+        }
+
+        for (const mutSql of [
+          "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+          "EXPLAIN (ANALYZE, FORMAT JSON) DELETE FROM t",
+          "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+          "WITH t AS (SELECT 1) INSERT INTO x SELECT * FROM t",
+          "SELECT 1; INSERT INTO t VALUES (1)",
+        ]) {
+          await assert.rejects(
+            () => client.query(mutSql),
+            (err: unknown) => {
+              assert.ok(
+                err instanceof AmbigErrCtor,
+                `${label}: mutating SQL '${mutSql}' must throw AmbiguousWriteError`
+              );
+              return true;
+            }
+          );
+        }
+      } finally {
+        client.close();
+      }
+    }
+  } finally {
+    for (const s of hangingSockets) s.destroy();
+    await srv.close();
+  }
+}
+
+async function testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout(): Promise<void> {
+  const ctors = [
+    ["src", EmbeddedTrajectDb],
+    ["dist", DistEmbeddedTrajectDb as unknown as typeof EmbeddedTrajectDb],
+  ] as const;
+
+  for (const [label, DbCtor] of ctors) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-win-sess-"));
+    try {
+      // 1. Default sessionTimeoutMs (0) waits while child is alive and returns reply.
+      const db = new DbCtor(":memory:");
+      const anyDb = db as unknown as Record<string, unknown>;
+      anyDb.sessionControlDir = tmpDir;
+      const resFile = path.join(tmpDir, "res.1");
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const fs=require('fs'); setTimeout(()=>{ fs.writeFileSync(${JSON.stringify(resFile)}, 'OK:done'); }, 120);`,
+        ],
+        { stdio: "ignore" }
+      );
+      anyDb.sessionChild = child;
+      try {
+        const reply = (anyDb.waitForSessionRes as (seq: number, lbl: string) => string).call(
+          db,
+          1,
+          "embedded-pack"
+        );
+        assert.equal(reply, "OK:done", `${label}: waitForSessionRes must wait for live child`);
+      } finally {
+        anyDb.sessionChild = undefined;
+        anyDb.sessionControlDir = undefined;
+        child.kill();
+        db.close();
+      }
+
+      // 2. If child exits before replying, fail promptly instead of waiting forever.
+      const dbGone = new DbCtor(":memory:");
+      const anyGone = dbGone as unknown as Record<string, unknown>;
+      anyGone.sessionControlDir = tmpDir;
+      const deadChild = spawn(process.execPath, ["-e", "process.exit(1);"], { stdio: "ignore" });
+      await new Promise<void>((resolve) => deadChild.once("exit", () => resolve()));
+      anyGone.sessionChild = deadChild;
+      try {
+        assert.throws(
+          () =>
+            (anyGone.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbGone,
+              2,
+              "embedded-open"
+            ),
+          /exited before replying/,
+          `${label}: exited session must fail promptly`
+        );
+        // Also verify ESRCH probe path when exitCode has not been populated yet.
+        anyGone.sessionChild = { exitCode: null, pid: deadChild.pid };
+        assert.throws(
+          () =>
+            (anyGone.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbGone,
+              2,
+              "embedded-open"
+            ),
+          /exited before replying/,
+          `${label}: ESRCH-probed exited session must fail promptly`
+        );
+      } finally {
+        anyGone.sessionChild = undefined;
+        anyGone.sessionControlDir = undefined;
+        dbGone.close();
+      }
+
+      // 3. Explicit positive sessionTimeoutMs is honored.
+      const dbTimeout = new DbCtor(":memory:", { sessionTimeoutMs: 60 });
+      const anyTo = dbTimeout as unknown as Record<string, unknown>;
+      anyTo.sessionControlDir = tmpDir;
+      const slowChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000);"], {
+        stdio: "ignore",
+      });
+      anyTo.sessionChild = slowChild;
+      try {
+        assert.throws(
+          () =>
+            (anyTo.waitForSessionRes as (seq: number, lbl: string) => string).call(
+              dbTimeout,
+              3,
+              "embedded-pack"
+            ),
+          /timed out waiting for embedded session/,
+          `${label}: explicit sessionTimeoutMs must still time out`
+        );
+      } finally {
+        anyTo.sessionChild = undefined;
+        anyTo.sessionControlDir = undefined;
+        slowChild.kill();
+        dbTimeout.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -1802,6 +2045,9 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testShutdownReportsLargeUnsentQueueWithoutStackOverflow();
   await testServerReportedAmbiguousWriteAndRetriedDelete();
   await testBatchProcessorByteCapAnd413Split();
+  await testBatchProcessorIsolates400RejectedSpan();
+  await testWithSelectAndExplainAnalyzeClassification();
+  await testEmbeddedSessionWaitRespectsProcessLivenessAndOptionalTimeout();
 }
 
 const isMain =

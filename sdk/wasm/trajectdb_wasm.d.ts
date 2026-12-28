@@ -34,7 +34,6 @@ export interface EdgeSpanInput {
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;
-  prompt_head_hash?: string;
   output_text?: string;
   messages?: EdgeMessage[] | [string, string][];
   attrs?: Record<string, unknown>;
@@ -383,11 +382,11 @@ export interface EnableWalOptions {
 
 export interface OpenSnapshotOptions {
   encryptionKeyHex?: string;
-  autoFlushOnWrite?: boolean;
-  autoFlushOnPageHide?: boolean;
 }
 
 export interface OpenOpfsWithWalOptions extends OpenSnapshotOptions {
+  autoFlushOnWrite?: boolean;
+  autoFlushOnPageHide?: boolean;
   onFlushError?: ((error: unknown) => void) | null;
 }
 

@@ -125,6 +125,247 @@ const PRESEND_ERROR_CODES = new Set([
     "EHOSTUNREACH",
     "ENETUNREACH",
 ]);
+const READ_ONLY_SQL_START_WORDS = new Set([
+    "SELECT",
+    "SHOW",
+    "DESCRIBE",
+    "DESC",
+    "STATS",
+    "MINE",
+    "RECALL",
+    "HYBRID",
+    "VERIFY",
+    "PROVE",
+    "DIFF",
+    "CLUSTER",
+    "DETECT",
+    "SCAN",
+    "SEARCH",
+    "DISCOVER",
+    "SIMULATE",
+    "SYNC",
+    "SLICE",
+    "REHYDRATE",
+    "CHECK",
+]);
+const READ_ONLY_ANALYZE_TARGETS = new Set([
+    "CACHE",
+    "VOICE",
+    "KV",
+    "COHORT",
+    "DRIFT",
+    "CORRELATION",
+    "COMPACTION",
+]);
+function tokenizeSql(sql) {
+    const tokens = [];
+    let i = 0;
+    const n = sql.length;
+    while (i < n) {
+        const ch = sql[i];
+        if (/\s/.test(ch)) {
+            i += 1;
+            continue;
+        }
+        if (ch === "-" && i + 1 < n && sql[i + 1] === "-") {
+            const nl = sql.indexOf("\n", i + 2);
+            i = nl < 0 ? n : nl + 1;
+            continue;
+        }
+        if (ch === "/" && i + 1 < n && sql[i + 1] === "*") {
+            const end = sql.indexOf("*/", i + 2);
+            if (end < 0)
+                return null;
+            i = end + 2;
+            continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+            const quote = ch;
+            i += 1;
+            let closed = false;
+            while (i < n) {
+                if (sql[i] === quote) {
+                    if (i + 1 < n && sql[i + 1] === quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed)
+                return null;
+            tokens.push({ kind: "OTHER", value: quote });
+            continue;
+        }
+        if (ch === "$") {
+            let j = i + 1;
+            while (j < n && /[A-Za-z0-9_]/.test(sql[j]))
+                j += 1;
+            if (j < n && sql[j] === "$") {
+                const tag = sql.slice(i, j + 1);
+                const end = sql.indexOf(tag, j + 1);
+                if (end < 0)
+                    return null;
+                i = end + tag.length;
+                tokens.push({ kind: "OTHER", value: "$" });
+                continue;
+            }
+            i += 1;
+            tokens.push({ kind: "OTHER", value: "$" });
+            continue;
+        }
+        if (ch === "(") {
+            tokens.push({ kind: "LPAREN", value: "(" });
+            i += 1;
+            continue;
+        }
+        if (ch === ")") {
+            tokens.push({ kind: "RPAREN", value: ")" });
+            i += 1;
+            continue;
+        }
+        if (ch === ";") {
+            tokens.push({ kind: "SEMI", value: ";" });
+            i += 1;
+            continue;
+        }
+        if (ch === ",") {
+            tokens.push({ kind: "COMMA", value: "," });
+            i += 1;
+            continue;
+        }
+        if (/[A-Za-z_]/.test(ch)) {
+            let j = i + 1;
+            while (j < n && /[A-Za-z0-9_]/.test(sql[j]))
+                j += 1;
+            tokens.push({ kind: "WORD", value: sql.slice(i, j).toUpperCase() });
+            i = j;
+            continue;
+        }
+        let j = i + 1;
+        while (j < n && !/\s/.test(sql[j]) && !"();,'\"`$-/".includes(sql[j]))
+            j += 1;
+        tokens.push({ kind: "OTHER", value: sql.slice(i, j) });
+        i = j;
+    }
+    return tokens;
+}
+function findMatchingSqlRParen(tokens, openIdx) {
+    let depth = 0;
+    for (let idx = openIdx; idx < tokens.length; idx++) {
+        if (tokens[idx].kind === "LPAREN") {
+            depth += 1;
+        }
+        else if (tokens[idx].kind === "RPAREN") {
+            depth -= 1;
+            if (depth === 0)
+                return idx;
+        }
+    }
+    return -1;
+}
+function isReadOnlySqlStmtTokens(tokens, depth = 0) {
+    if (tokens.length === 0 || depth > 16)
+        return false;
+    const first = tokens[0];
+    if (first.kind === "LPAREN") {
+        const closeIdx = findMatchingSqlRParen(tokens, 0);
+        if (closeIdx < 0)
+            return false;
+        if (!isReadOnlySqlStmtTokens(tokens.slice(1, closeIdx), depth + 1))
+            return false;
+        const rest = tokens.slice(closeIdx + 1);
+        if (rest.length === 0)
+            return true;
+        if (rest[0].kind === "WORD" &&
+            (rest[0].value === "UNION" || rest[0].value === "INTERSECT" || rest[0].value === "EXCEPT")) {
+            let j = 1;
+            if (j < rest.length && rest[j].kind === "WORD" && (rest[j].value === "ALL" || rest[j].value === "DISTINCT")) {
+                j += 1;
+            }
+            return isReadOnlySqlStmtTokens(rest.slice(j), depth + 1);
+        }
+        return (rest[0].kind === "WORD" &&
+            (rest[0].value === "ORDER" ||
+                rest[0].value === "LIMIT" ||
+                rest[0].value === "OFFSET" ||
+                rest[0].value === "FETCH"));
+    }
+    if (first.kind !== "WORD")
+        return false;
+    if (READ_ONLY_SQL_START_WORDS.has(first.value))
+        return true;
+    if (first.value === "ANALYZE") {
+        return tokens.length >= 2 && tokens[1].kind === "WORD" && READ_ONLY_ANALYZE_TARGETS.has(tokens[1].value);
+    }
+    if (first.value === "EXPLAIN") {
+        if (tokens.length < 2)
+            return false;
+        const next = tokens[1];
+        if (next.kind === "LPAREN") {
+            const closeIdx = findMatchingSqlRParen(tokens, 1);
+            if (closeIdx < 0)
+                return false;
+            const hasAnalyze = tokens
+                .slice(2, closeIdx)
+                .some((t) => t.kind === "WORD" && t.value === "ANALYZE");
+            const rest = tokens.slice(closeIdx + 1);
+            if (rest.length === 0)
+                return false;
+            return hasAnalyze ? isReadOnlySqlStmtTokens(rest, depth + 1) : true;
+        }
+        if (next.kind === "WORD" && next.value === "ANALYZE") {
+            return isReadOnlySqlStmtTokens(tokens.slice(2), depth + 1);
+        }
+        return true;
+    }
+    if (first.value === "WITH") {
+        let i = 1;
+        const n = tokens.length;
+        if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "RECURSIVE")
+            i += 1;
+        let sawCte = false;
+        while (i < n) {
+            if (tokens[i].kind !== "WORD" && tokens[i].kind !== "OTHER")
+                return false;
+            i += 1;
+            if (i < n && tokens[i].kind === "LPAREN") {
+                const colEnd = findMatchingSqlRParen(tokens, i);
+                if (colEnd < 0)
+                    return false;
+                i = colEnd + 1;
+            }
+            if (i >= n || tokens[i].kind !== "WORD" || tokens[i].value !== "AS")
+                return false;
+            i += 1;
+            if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "NOT")
+                i += 1;
+            if (i < n && tokens[i].kind === "WORD" && tokens[i].value === "MATERIALIZED")
+                i += 1;
+            if (i >= n || tokens[i].kind !== "LPAREN")
+                return false;
+            const bodyEnd = findMatchingSqlRParen(tokens, i);
+            if (bodyEnd < 0)
+                return false;
+            if (!isReadOnlySqlStmtTokens(tokens.slice(i + 1, bodyEnd), depth + 1))
+                return false;
+            sawCte = true;
+            i = bodyEnd + 1;
+            if (i < n && tokens[i].kind === "COMMA") {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (!sawCte || i >= n)
+            return false;
+        return isReadOnlySqlStmtTokens(tokens.slice(i), depth + 1);
+    }
+    return false;
+}
 function isReadOnlySqlBody(body) {
     let sql;
     if (typeof body === "string") {
@@ -136,19 +377,36 @@ function isReadOnlySqlBody(body) {
     }
     if (typeof sql !== "string")
         return false;
-    let s = sql.trimStart();
-    while (s.startsWith("--") || s.startsWith("/*")) {
-        if (s.startsWith("--")) {
-            const nl = s.indexOf("\n");
-            s = nl < 0 ? "" : s.slice(nl + 1).trimStart();
+    const tokens = tokenizeSql(sql);
+    if (!tokens || tokens.length === 0)
+        return false;
+    const stmts = [];
+    let cur = [];
+    let parenDepth = 0;
+    for (const tok of tokens) {
+        if (tok.kind === "LPAREN") {
+            parenDepth += 1;
+            cur.push(tok);
+        }
+        else if (tok.kind === "RPAREN") {
+            parenDepth = Math.max(0, parenDepth - 1);
+            cur.push(tok);
+        }
+        else if (tok.kind === "SEMI" && parenDepth === 0) {
+            if (cur.length > 0) {
+                stmts.push(cur);
+                cur = [];
+            }
         }
         else {
-            const end = s.indexOf("*/");
-            s = end < 0 ? "" : s.slice(end + 2).trimStart();
+            cur.push(tok);
         }
     }
-    const first = (s.split(/\s+/, 1)[0] ?? "").toUpperCase();
-    return first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN";
+    if (cur.length > 0)
+        stmts.push(cur);
+    if (stmts.length === 0)
+        return false;
+    return stmts.every((stmt) => isReadOnlySqlStmtTokens(stmt));
 }
 function classifyPostRoute(reqPath, body) {
     const noQuery = reqPath.split("?", 1)[0];
@@ -1135,6 +1393,17 @@ export class BatchSpanProcessor {
                         });
                         continue;
                     }
+                    if (err instanceof TrajectHttpError &&
+                        (err.status === 400 || err.status === 422) &&
+                        items.length > 1 &&
+                        !this.aborted &&
+                        !controller.signal.aborted) {
+                        const isolatedOutage = await this.isolateRejectedBatch(items, err, controller.signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs);
+                        if (isolatedOutage || controller.signal.aborted || this.aborted) {
+                            break;
+                        }
+                        continue;
+                    }
                     if (allowRequeue &&
                         this.client._maxRetries > 0 &&
                         !this.closed &&
@@ -1178,6 +1447,106 @@ export class BatchSpanProcessor {
         });
         this.activeDrain = tracked;
         return tracked;
+    }
+    async isolateRejectedBatch(items, initialErr, signal, deadlineMs, allowRequeue, enforceRequestTimeout, batchRetainedAtMs) {
+        const mid = Math.floor(items.length / 2);
+        const stack = [items.slice(mid), items.slice(0, mid)];
+        const isolatedFailed = [];
+        let lastErr = initialErr;
+        let outagePaused = false;
+        while (stack.length > 0) {
+            const chunk = stack.pop();
+            if (chunk.length === 0)
+                continue;
+            if (this.aborted || signal.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+                const remaining = [chunk];
+                while (stack.length > 0) {
+                    remaining.push(stack.pop());
+                }
+                if (allowRequeue && !this.closed && !this.aborted && !signal.aborted) {
+                    const requeued = remaining.map((rChunk) => ({
+                        items: rChunk,
+                        idempotencyKey: crypto.randomUUID(),
+                        retainedAtMs: batchRetainedAtMs,
+                        lastErr,
+                    }));
+                    this.pendingBatches.unshift(...requeued);
+                }
+                else {
+                    for (const rChunk of remaining) {
+                        isolatedFailed.push(...rChunk);
+                    }
+                }
+                outagePaused = true;
+                break;
+            }
+            const remainingMs = enforceRequestTimeout && deadlineMs !== undefined
+                ? Math.max(20, deadlineMs - Date.now())
+                : undefined;
+            try {
+                const rawBody = `{"spans":[${chunk.map((item) => item.json).join(",")}]}`;
+                await this.client._ingestSpansRawInternal(rawBody, {
+                    idempotencyKey: crypto.randomUUID(),
+                    signal,
+                    timeoutMs: remainingMs,
+                });
+                this.exportedSpans += chunk.length;
+                this.markFinished(chunk.length);
+            }
+            catch (subErr) {
+                if (subErr instanceof TrajectHttpError &&
+                    (subErr.status === 400 || subErr.status === 422 || subErr.status === 413)) {
+                    lastErr = subErr;
+                    if (chunk.length > 1 && !this.aborted && !signal.aborted) {
+                        const subMid = Math.floor(chunk.length / 2);
+                        stack.push(chunk.slice(subMid), chunk.slice(0, subMid));
+                    }
+                    else {
+                        isolatedFailed.push(...chunk);
+                    }
+                    continue;
+                }
+                const nowMs = Date.now();
+                if (allowRequeue &&
+                    this.client._maxRetries > 0 &&
+                    !this.closed &&
+                    !this.aborted &&
+                    !signal.aborted &&
+                    isRetryableOutageError(subErr) &&
+                    nowMs - batchRetainedAtMs < this.maxBatchAgeMs) {
+                    const remaining = [chunk];
+                    while (stack.length > 0) {
+                        remaining.push(stack.pop());
+                    }
+                    const requeued = remaining.map((rChunk) => ({
+                        items: rChunk,
+                        idempotencyKey: crypto.randomUUID(),
+                        retainedAtMs: batchRetainedAtMs,
+                        lastErr: subErr,
+                    }));
+                    this.pendingBatches.unshift(...requeued);
+                    const backoffMs = Math.min(this.client._backoffMaxMs, this.client._backoffBaseMs * 2 ** Math.min(this.outageAttempt, 10));
+                    this.outageAttempt += 1;
+                    this.outageUntilMs = nowMs + backoffMs;
+                    outagePaused = true;
+                    break;
+                }
+                lastErr = subErr;
+                isolatedFailed.push(...chunk);
+                if (signal.aborted || this.aborted) {
+                    while (stack.length > 0) {
+                        isolatedFailed.push(...stack.pop());
+                    }
+                    break;
+                }
+            }
+        }
+        if (isolatedFailed.length > 0) {
+            this.failedSpans += isolatedFailed.length;
+            this.markFinished(isolatedFailed.length);
+            this.notifyExportErrorRaw(isolatedFailed, lastErr);
+        }
+        return outagePaused;
     }
     async flush(timeoutMs = 10_000) {
         const target = this.enqueuedCount;
@@ -2685,6 +3054,7 @@ export class EmbeddedTrajectDb {
     isSingleFile;
     workDir = "";
     bin;
+    sessionTimeoutMs;
     dirty = false;
     lockFd;
     sessionChild;
@@ -2697,6 +3067,10 @@ export class EmbeddedTrajectDb {
         this.targetPath = this.isMemory ? ":memory:" : path.resolve(targetPath);
         this.isSingleFile = !this.isMemory && this.targetPath.toLowerCase().endsWith(".tdb");
         this.bin = opts.binaryPath ?? process.env.TRAJECTDB_BIN ?? "trajectdb";
+        this.sessionTimeoutMs =
+            opts.sessionTimeoutMs !== undefined && Number.isFinite(opts.sessionTimeoutMs) && opts.sessionTimeoutMs > 0
+                ? opts.sessionTimeoutMs
+                : 0;
         if (this.isMemory) {
             this.workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trajectdb-tdb-"));
         }
@@ -2774,7 +3148,8 @@ export class EmbeddedTrajectDb {
     }
     waitForSessionRes(seq, label) {
         const resPath = path.join(this.sessionControlDir, `res.${seq}`);
-        const deadline = Date.now() + 60_000;
+        const startedAt = Date.now();
+        const deadline = this.sessionTimeoutMs > 0 ? startedAt + this.sessionTimeoutMs : Number.POSITIVE_INFINITY;
         while (Date.now() < deadline) {
             if (fs.existsSync(resPath)) {
                 const reply = fs.readFileSync(resPath, "utf8").trim();
@@ -2804,7 +3179,10 @@ export class EmbeddedTrajectDb {
                     continue;
                 throw new Error(`trajectdb ${label} failed: embedded session exited before replying`);
             }
-            this.sleepSync(5);
+            const elapsed = Date.now() - startedAt;
+            const pollMs = elapsed < 1_000 ? 5 : 25;
+            const waitMs = Number.isFinite(deadline) ? Math.max(1, Math.min(pollMs, deadline - Date.now())) : pollMs;
+            this.sleepSync(waitMs);
         }
         throw new Error(`trajectdb ${label} failed: timed out waiting for embedded session`);
     }

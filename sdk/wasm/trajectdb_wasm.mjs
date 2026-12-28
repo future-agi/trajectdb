@@ -97,15 +97,18 @@ function validateOpenOptions(methodName, options, { allowAutoFlush = false } = {
   }
   const allowed = allowAutoFlush
     ? new Set(["encryptionKeyHex", "autoFlushOnWrite", "autoFlushOnPageHide", "onFlushError"])
-    : new Set(["encryptionKeyHex", "autoFlushOnWrite", "autoFlushOnPageHide"]);
+    : new Set(["encryptionKeyHex"]);
   for (const key of Object.keys(options)) {
     if (!allowed.has(key)) {
-      if (!allowAutoFlush && key === "onFlushError") {
+      if (
+        !allowAutoFlush &&
+        (key === "autoFlushOnWrite" || key === "autoFlushOnPageHide" || key === "onFlushError")
+      ) {
         if (options[key] === undefined || options[key] === null || options[key] === false) {
           continue;
         }
         throw new TypeError(
-          `${methodName}() does not support '${key}'; use openFromOpfsWithWal() for automatic OPFS WAL flushing.`
+          `${methodName}() does not support enabling '${key}'; use openFromOpfsWithWal() for automatic OPFS WAL flushing.`
         );
       }
       const hint = /encrypt|key/i.test(key) ? " Did you mean 'encryptionKeyHex'?" : "";
@@ -1619,6 +1622,17 @@ export class TrajectEdgeInstance {
   }
 
   ingestSpan(span) {
+    if (
+      span &&
+      typeof span === "object" &&
+      !Array.isArray(span) &&
+      span.prompt_head_hash !== undefined &&
+      span.prompt_head_hash !== null
+    ) {
+      throw new TypeError(
+        "ingestSpan() does not accept 'prompt_head_hash'; pass 'messages' on the span or call ingestMessages() to link a prompt head."
+      );
+    }
     return this.exec({ op: "ingest_span", span });
   }
 
@@ -1682,6 +1696,16 @@ export class TrajectEdgeInstance {
   }
 
   remember(id, userId, content, { embedding = null, validFromMs = 0, importance = 0.7 } = {}) {
+    if (
+      typeof validFromMs !== "number" ||
+      !Number.isFinite(validFromMs) ||
+      !Number.isInteger(validFromMs) ||
+      validFromMs < 0
+    ) {
+      throw new RangeError(
+        `remember() validFromMs must be a non-negative integer, got ${validFromMs}`
+      );
+    }
     const req = { op: "remember", id, user_id: userId, content, wall_ms: Date.now(), valid_from_ms: validFromMs, importance };
     if (embedding !== null) req.embedding = Array.from(embedding);
     return this.exec(req);
@@ -1690,7 +1714,17 @@ export class TrajectEdgeInstance {
   recall(userId, query = "", { vector = null, asOfMs = null, topK = 5 } = {}) {
     const req = { op: "recall_memory", user_id: userId, query, top_k: topK };
     if (vector !== null) req.vector = Array.from(vector);
-    if (asOfMs !== null) req.as_of_ms = asOfMs;
+    if (asOfMs !== null && asOfMs !== undefined) {
+      if (
+        typeof asOfMs !== "number" ||
+        !Number.isFinite(asOfMs) ||
+        !Number.isInteger(asOfMs) ||
+        asOfMs < 0
+      ) {
+        throw new RangeError(`recall() asOfMs must be a non-negative integer, got ${asOfMs}`);
+      }
+      req.as_of_ms = asOfMs;
+    }
     return this.exec(req).hits;
   }
 

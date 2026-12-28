@@ -451,6 +451,7 @@ export declare class BatchSpanProcessor {
     enqueue(span: SpanPayload): boolean;
     private drainQueueBatch;
     private triggerDrain;
+    private isolateRejectedBatch;
     flush(timeoutMs?: number): Promise<boolean>;
     close(timeoutMs?: number): Promise<void>;
     shutdown(timeoutMs?: number): Promise<void>;
@@ -633,6 +634,12 @@ export declare const TrajectDB: typeof TrajectClient;
 export interface EmbeddedDbOptions {
     /** Path to `trajectdb` CLI binary (defaults to `TRAJECTDB_BIN` or `trajectdb` on PATH). */
     binaryPath?: string;
+    /**
+     * Optional maximum wait time in milliseconds for a Windows `embedded-session` command
+     * (`open`, `save`, `close`). Defaults to `0` (wait while the session child process remains
+     * alive, matching the Unix `spawnSync` path so multi-GiB `.tdb` bundles never hit a 60 s cap).
+     */
+    sessionTimeoutMs?: number;
 }
 export declare class EmbeddedTrajectDb {
     private readonly targetPath;
@@ -640,6 +647,7 @@ export declare class EmbeddedTrajectDb {
     private readonly isSingleFile;
     private workDir;
     private readonly bin;
+    private readonly sessionTimeoutMs;
     private dirty;
     private lockFd?;
     private sessionChild?;

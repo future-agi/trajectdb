@@ -344,22 +344,34 @@ export async function runWasmHardeningTests(rt) {
     "docs/playground/playground.js must request strict IndexedDB durability"
   );
 
-  // 1. Option validation: reject unknown/misspelled encryption keys and onFlushError on non-WAL
-  //    opens, while ignoring autoFlushOnWrite / autoFlushOnPageHide as in v1.13.2.
+  // 1. Option validation: reject unknown/misspelled encryption keys, onFlushError, and
+  //    enabling autoFlushOnWrite / autoFlushOnPageHide on non-WAL opens, while preserving
+  //    v1.13.2 false/null compat.
   assert.throws(() => rt.open({ encryptionKey: keyHex }), TypeError);
   assert.throws(() => rt.open({ onFlushError: () => {} }), TypeError);
+  assert.throws(() => rt.open({ encryptionKeyHex: keyHex, autoFlushOnWrite: true }), TypeError);
+  assert.throws(() => rt.open({ encryptionKeyHex: keyHex, autoFlushOnPageHide: true }), TypeError);
   assert.throws(() => rt.openBytes(new Uint8Array(0), { encryptionKey: keyHex }), TypeError);
   assert.throws(() => rt.openBytes(new Uint8Array(0), { onFlushError: () => {} }), TypeError);
 
-  const encDb = rt.open({ encryptionKeyHex: keyHex, autoFlushOnWrite: true, autoFlushOnPageHide: true });
+  const encDb = rt.open({ encryptionKeyHex: keyHex });
   assert.equal(encDb.isEncrypted(), true);
   const encSnap = encDb.saveBytes();
   encDb.close();
 
+  assert.throws(
+    () => rt.openBytes(encSnap, { encryptionKeyHex: keyHex, autoFlushOnWrite: true }),
+    TypeError
+  );
+  assert.throws(
+    () => rt.fromSnapshot(encSnap, { encryptionKeyHex: keyHex, autoFlushOnPageHide: true }),
+    TypeError
+  );
+
   const fromBytesCompat = rt.openBytes(encSnap, {
     encryptionKeyHex: keyHex,
-    autoFlushOnWrite: true,
-    autoFlushOnPageHide: true,
+    autoFlushOnWrite: false,
+    autoFlushOnPageHide: false,
   });
   assert.equal(fromBytesCompat.isEncrypted(), true);
   fromBytesCompat.close();
@@ -371,6 +383,54 @@ export async function runWasmHardeningTests(rt) {
   });
   assert.equal(fromSnapCompat.isEncrypted(), true);
   fromSnapCompat.close();
+
+  // Verify ingestSpan rejects prompt_head_hash instead of silently discarding it,
+  // and remember/recall reject negative timestamps.
+  const validCheckDb = rt.open();
+  const msgRes = validCheckDb.ingestMessages("t_prompt", [{ role: "user", content: "hi" }]);
+  assert.throws(
+    () =>
+      validCheckDb.ingestSpan({
+        span_id: "s_ph",
+        trace_id: "t_prompt",
+        kind: "tool",
+        prompt_head_hash: msgRes.head_hash,
+      }),
+    TypeError
+  );
+  assert.throws(
+    () =>
+      validCheckDb.ingestSpan({
+        span_id: "s_ph_bad",
+        trace_id: "t_prompt",
+        kind: "tool",
+        prompt_head_hash: "zz",
+      }),
+    TypeError
+  );
+  assert.throws(
+    () => validCheckDb.remember("m_neg", "u1", "pre-1970", { validFromMs: -1 }),
+    RangeError
+  );
+  assert.throws(
+    () => validCheckDb.recall("u1", "", { asOfMs: -157766400000 }),
+    RangeError
+  );
+  validCheckDb.close();
+
+  // Verify TypeScript definitions keep autoFlush options on OpenOpfsWithWalOptions only
+  // and omit prompt_head_hash from EdgeSpanInput.
+  const dtsSource = await readFile(path.join(__dirname, "trajectdb_wasm.d.ts"), "utf8");
+  const openSnapBlock = dtsSource.match(/export interface OpenSnapshotOptions \{[\s\S]*?\}/);
+  assert.ok(openSnapBlock, "OpenSnapshotOptions must exist in trajectdb_wasm.d.ts");
+  assert.equal(/autoFlushOnWrite|autoFlushOnPageHide/.test(openSnapBlock[0]), false);
+  const openWalBlock = dtsSource.match(/export interface OpenOpfsWithWalOptions[\s\S]*?\}/);
+  assert.ok(openWalBlock, "OpenOpfsWithWalOptions must exist in trajectdb_wasm.d.ts");
+  assert.match(openWalBlock[0], /autoFlushOnWrite/);
+  assert.match(openWalBlock[0], /autoFlushOnPageHide/);
+  const spanInputBlock = dtsSource.match(/export interface EdgeSpanInput \{[\s\S]*?\}/);
+  assert.ok(spanInputBlock, "EdgeSpanInput must exist in trajectdb_wasm.d.ts");
+  assert.equal(/prompt_head_hash/.test(spanInputBlock[0]), false);
 
   // null options and null field values behave like undefined.
   const nullOptDb = rt.open(null);
@@ -427,12 +487,16 @@ export async function runWasmHardeningTests(rt) {
     await assert.rejects(() => nonStrTargetDb.saveWalToOpfs(123), TypeError);
     nonStrTargetDb.close();
 
-    // autoFlushOnWrite and autoFlushOnPageHide are ignored on openFromOpfs as in v1.13.2.
-    const compatOpfsTrue = await rt.openFromOpfs("compat-true.tedge", {
-      autoFlushOnWrite: true,
-      autoFlushOnPageHide: true,
-    });
-    compatOpfsTrue.close();
+    // Enabling autoFlushOnWrite or autoFlushOnPageHide on non-WAL openFromOpfs rejects loudly;
+    // explicit false values stay accepted for v1.13.2 compatibility.
+    await assert.rejects(
+      () =>
+        rt.openFromOpfs("compat-true.tedge", {
+          autoFlushOnWrite: true,
+          autoFlushOnPageHide: true,
+        }),
+      TypeError
+    );
     const compatOpfsFalse = await rt.openFromOpfs("compat-false.tedge", {
       autoFlushOnWrite: false,
       autoFlushOnPageHide: false,
@@ -1295,12 +1359,16 @@ export async function runWasmHardeningTests(rt) {
       zeroKeyDb.close();
     }
 
-    // autoFlushOnWrite and autoFlushOnPageHide are ignored on openFromIndexedDb as in v1.13.2.
-    const idbCompatTrue = await rt.openFromIndexedDb("app", "compat_true", {
-      autoFlushOnWrite: true,
-      autoFlushOnPageHide: true,
-    });
-    idbCompatTrue.close();
+    // Enabling autoFlushOnWrite or autoFlushOnPageHide on openFromIndexedDb rejects loudly;
+    // explicit false values stay accepted for v1.13.2 compatibility.
+    await assert.rejects(
+      () =>
+        rt.openFromIndexedDb("app", "compat_true", {
+          autoFlushOnWrite: true,
+          autoFlushOnPageHide: true,
+        }),
+      TypeError
+    );
     const idbCompat = await rt.openFromIndexedDb("app", "compat", {
       autoFlushOnWrite: false,
       autoFlushOnPageHide: false,
