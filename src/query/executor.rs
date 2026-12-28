@@ -4999,7 +4999,7 @@ struct CustomTablesCompactionPass {
 
 fn compact_all_custom_tables(
     db: &TrajectDb,
-    stmt_name: &str,
+    err_prefix: &str,
     halt_on_node_fault: bool,
 ) -> Result<CustomTablesCompactionPass> {
     let mut compacted = 0i64;
@@ -5011,9 +5011,7 @@ fn compact_all_custom_tables(
             if is_compaction_non_halting_error(&e) {
                 e
             } else {
-                DbError::Storage(format!(
-                    "{stmt_name} failed to compact custom table(s): {e}"
-                ))
+                DbError::Storage(format!("{err_prefix}{e}"))
             }
         })?
     } else {
@@ -5031,7 +5029,7 @@ fn compact_all_custom_tables(
                     db.bump_data_generation();
                     let _ = db.mv_catalog().flush();
                     return Err(DbError::Storage(format!(
-                        "{stmt_name} failed to compact custom table(s): {}",
+                        "{err_prefix}{}",
                         errors.join("; ")
                     )));
                 }
@@ -18923,13 +18921,13 @@ fn execute_statement_inner_body(
         Statement::Vacuum => {
             let halt_on_node_fault = compaction_node_fault_halts_in_current_entry();
             let (mut res, custom_pass) = if halt_on_node_fault {
-                let custom_pass = compact_all_custom_tables(db, "VACUUM", true)?;
+                let custom_pass = compact_all_custom_tables(db, crate::error::VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX, true)?;
                 db.bump_data_generation();
                 let res = db.vacuum()?;
                 (res, custom_pass)
             } else {
                 let res = db.vacuum()?;
-                let custom_pass = compact_all_custom_tables(db, "VACUUM", false)?;
+                let custom_pass = compact_all_custom_tables(db, crate::error::VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX, false)?;
                 (res, custom_pass)
             };
             if let JsonValue::Object(fields) = &mut res {
@@ -19432,14 +19430,14 @@ fn execute_statement_inner_body(
                         let halt_on_node_fault = compaction_node_fault_halts_in_current_entry();
                         let (segs, custom_pass) = if halt_on_node_fault {
                             let custom_pass =
-                                compact_all_custom_tables(db, "SYSTEM COMPACT", true)?;
+                                compact_all_custom_tables(db, crate::error::SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX, true)?;
                             db.bump_data_generation();
                             let (segs, _) = db.compact()?;
                             (segs, custom_pass)
                         } else {
                             let (segs, _) = db.compact()?;
                             let custom_pass =
-                                compact_all_custom_tables(db, "SYSTEM COMPACT", false)?;
+                                compact_all_custom_tables(db, crate::error::SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX, false)?;
                             (segs, custom_pass)
                         };
                         compacted += segs as i64 + custom_pass.compacted;
