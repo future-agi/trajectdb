@@ -933,6 +933,9 @@ pub(crate) const KEYED_SNAPSHOT_PAGE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// One page of a keyed snapshot namespace and the cursor of the next page, if any.
 pub(crate) type KeyedSnapshotPage = (Vec<KeyedSnapshotRow>, Option<String>);
 
+/// One page of stored RL signals as key and payload, and the cursor of the next page, if any.
+pub(crate) type RlSignalPage = (Vec<(String, Vec<u8>)>, Option<String>);
+
 /// Shard-scoped snapshot page carrying both included rows and live overlay composite keys omitted
 /// because they belong exclusively to other shard groups.
 pub(crate) struct KeyedSnapshotShardPage {
@@ -2524,6 +2527,9 @@ pub struct EvalLsmStore {
     /// Generation-guarded exact entity inventory counts across all namespaces.
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
+    /// Moves with every change of the stored RL signals, and with nothing that is written often
+    /// besides them, so a list built from the signals can be kept while others write.
+    rl_signal_gen: AtomicU64,
     /// Fixed table of 256 per-dataset generation counters hashed by dataset name, incremented on
     /// dataset puts, deletes, and remote SST mounts (never on compaction or unrelated datasets),
     /// enabling O(1) lock-held staleness checks with zero SST reads.
@@ -2668,6 +2674,7 @@ impl EvalLsmStore {
             live_record_ids_calls: std::sync::atomic::AtomicUsize::new(0),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
+            rl_signal_gen: AtomicU64::new(0),
             dataset_mutation_gens: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             shard_ownership: ShardKeyOwnership {
                 configured_shared: shared_raft_store,
@@ -2797,6 +2804,7 @@ impl EvalLsmStore {
     pub(crate) fn invalidate_inventory_cache(&mut self) {
         self.invalidate_role_index();
         self.invalidate_policy_index();
+        self.rl_signal_gen.fetch_add(1, Ordering::AcqRel);
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
@@ -2911,6 +2919,9 @@ impl EvalLsmStore {
     }
 
     fn update_inventory_on_write(&mut self, ns: LsmNamespace, ck: &str, new_deleted: bool) {
+        if ns == LsmNamespace::RlSignal {
+            self.rl_signal_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let prev_in_mem = self.memtable.get(ck).map(|e| e.deleted);
         let new_gen = self.inventory_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let may_exist_sst = self.key_may_exist_in_ssts(ck);
@@ -3502,6 +3513,12 @@ impl EvalLsmStore {
             }
         }
         Ok(())
+    }
+
+    /// Store any bytes under `key`, for tests of records that do not decode.
+    #[cfg(test)]
+    pub(crate) fn put_raw_for_test(&mut self, ns: LsmNamespace, key: &str, payload: Vec<u8>) {
+        self.put_raw(ns, key, u64::MAX, payload).expect("store test bytes");
     }
 
     fn delete_raw(&mut self, ns: LsmNamespace, key: &str, version_ns: u64) -> Result<()> {
@@ -7331,6 +7348,30 @@ impl EvalLsmStore {
         rows.into_iter()
             .map(|(_, b)| RlSignal::decode_bin(&b))
             .collect()
+    }
+
+    /// Changes when a stored RL signal may have changed. Starts at 0 in every opened store.
+    pub(crate) fn rl_signal_generation(&self) -> u64 {
+        self.rl_signal_gen.load(Ordering::Acquire)
+    }
+
+    /// One page of stored RL signals after `start_after`, as key and payload in key order, and the
+    /// cursor of the next page if there is one. The page can end inside a trace.
+    pub(crate) fn rl_signals_page(
+        &self,
+        start_after: Option<&str>,
+    ) -> Result<RlSignalPage> {
+        let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+            LsmNamespace::RlSignal,
+            start_after,
+            KEYED_SNAPSHOT_PAGE_KEYS,
+            KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+        )?;
+        let rows = rows
+            .into_iter()
+            .filter_map(|row| Some((row.key, row.payload?)))
+            .collect();
+        Ok((rows, next))
     }
 
     pub fn put_memory(&mut self, mem: &MemoryRecord) -> Result<()> {
