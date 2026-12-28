@@ -3804,6 +3804,11 @@ pub struct BuiltinColumnExtension {
     /// by [`Self::to_json`].
     #[doc(hidden)]
     pub deterministic_uuid: bool,
+    /// Transient in-memory flag set only while executing a query inside a level-3+ Multi-Raft
+    /// log entry after a volatile `default_expr` was pinned into `default_value` or
+    /// `deterministic_uuid`. Never serialized by [`Self::to_json`].
+    #[doc(hidden)]
+    pub pinned_from_volatile_default: bool,
 }
 
 impl BuiltinColumnExtension {
@@ -3821,6 +3826,7 @@ impl BuiltinColumnExtension {
             cleared_raft_steps: BTreeMap::new(),
             nullable,
             deterministic_uuid: false,
+            pinned_from_volatile_default: false,
         }
     }
 
@@ -3932,6 +3938,7 @@ impl BuiltinColumnExtension {
             cleared_raft_steps,
             nullable,
             deterministic_uuid: false,
+            pinned_from_volatile_default: false,
         })
     }
 }
@@ -16069,7 +16076,7 @@ impl TrajectDb {
         if !lww_dedup || !db.has_active_lww_tombstones() {
             return None;
         }
-        let policy = if db.columnar.write_order() {
+        let policy = if !db.columnar.in_shard() {
             self.lww_tombstone_merge_policy()
         } else {
             if !Self::shard_compaction_uses_lww_tombstones(
@@ -16110,7 +16117,7 @@ impl TrajectDb {
         if !lww_dedup || !db.has_active_lww_tombstones() {
             return None;
         }
-        if !db.columnar.write_order()
+        if db.columnar.in_shard()
             && !Self::shard_compaction_uses_lww_tombstones(
                 raft_apply_level,
                 multi_raft_active_apply_level,
@@ -16149,7 +16156,7 @@ impl TrajectDb {
     /// read-time dedup on at Multi-Raft levels 1 and 2 to preserve `v1.13.2` behaviour.
     #[inline]
     pub(crate) fn allow_empty_store_lww_reconcile(&self, db: &DbInner) -> bool {
-        if db.columnar.write_order() {
+        if !db.columnar.in_shard() {
             return true;
         }
         Self::shard_compaction_uses_lww_tombstones(

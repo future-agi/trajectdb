@@ -12964,6 +12964,7 @@ fn execute_statement_inner_body(
                             cleared_at_epoch: 0,
                             cleared_raft_steps: BTreeMap::new(),
                             deterministic_uuid: false,
+                            pinned_from_volatile_default: false,
                         };
                         db.alter_builtin_add_column(builtin_tbl, ext, true, active_role)?;
                         registered += 1;
@@ -13922,6 +13923,7 @@ fn execute_statement_inner_body(
                                 cleared_at_epoch: 0,
                                 cleared_raft_steps: BTreeMap::new(),
                                 deterministic_uuid: false,
+                                pinned_from_volatile_default: false,
                             };
                             db.alter_builtin_add_column(
                                 builtin_tbl,
@@ -28621,6 +28623,7 @@ fn load_query_builtin_extensions(
         let Some(ref dexpr) = ext.default_expr else {
             continue;
         };
+        let was_volatile = crate::storage::custom_tables::is_volatile_default_expr(dexpr);
         if dexpr.trim().eq_ignore_ascii_case("generateuuidv4()") {
             ext.deterministic_uuid = true;
             ext.default_expr = None;
@@ -28630,6 +28633,9 @@ fn load_query_builtin_extensions(
                 entry_time_ns,
             ));
             ext.default_expr = None;
+        }
+        if was_volatile {
+            ext.pinned_from_volatile_default = true;
         }
     }
     exts
@@ -30778,6 +30784,8 @@ impl AddedDefaults {
                 }
                 let v = crate::storage::custom_tables::eval_default_expr(dexpr);
                 ext.col_type.coerce_value(&v)
+            } else if ext.pinned_from_volatile_default {
+                continue;
             } else if let Some(ref dval) = ext.default_value {
                 ext.col_type.coerce_value(dval)
             } else {
@@ -31658,6 +31666,7 @@ fn is_renamed_or_cleared_span_ext(ext: &BuiltinColumnExtension) -> bool {
 #[inline]
 fn is_log_entry_hint_blocker_ext(ext: &BuiltinColumnExtension) -> bool {
     (ext.cleared_at_epoch == 0 && ext.cleared_before_ns.is_some())
+        || ext.pinned_from_volatile_default
         || ext
             .default_expr
             .as_deref()
@@ -41407,7 +41416,28 @@ fn rewrite_span_meta_maps_inner(
         | Expr::Trajectory(_)
         | Expr::QualifiedTrajectory(_) => expr.clone(),
         Expr::Column(c) => {
-            if !exts.iter().any(|e| col_ref_matches_builtin_ext_name(c, &e.name))
+            let is_exact_added_col = exts.iter().any(|e| {
+                if c.eq_ignore_ascii_case(&e.name) {
+                    return true;
+                }
+                if let Some((prefix, rest)) = c.split_once('.')
+                    && is_spans_table_alias(prefix)
+                    && rest.eq_ignore_ascii_case(&e.name)
+                {
+                    return true;
+                }
+                if let Some((first, rest)) = c.split_once('.')
+                    && !first.is_empty()
+                    && !spans_known_columns_from_row().contains(&first.to_ascii_lowercase())
+                    && let Some((second, rest2)) = rest.split_once('.')
+                    && is_spans_table_alias(second)
+                    && rest2.eq_ignore_ascii_case(&e.name)
+                {
+                    return true;
+                }
+                false
+            });
+            if !is_exact_added_col
                 && let Some((idx, key)) = match_span_meta_map_dotted(c)
                 && !shadowed[idx]
             {

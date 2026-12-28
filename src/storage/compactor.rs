@@ -1389,7 +1389,14 @@ impl ManifestCatalog {
             {
                 return Ok(base);
             }
-            self.validate_new_segments_for_commit(&base, new_segments)?;
+            // On a fresh attempt (no ambiguous prior write), validate every candidate against
+            // `base.retired_segments` and object existence up front. After an `Unknown` round,
+            // a segment from round 1 may already have landed and been retired by compaction, so
+            // skip already-listed and already-retired keys first and validate only segments that
+            // will actually be appended.
+            if unknown_rounds.is_empty() {
+                self.validate_new_segments_for_commit(&base, new_segments)?;
+            }
             let next_epoch = base.epoch + 1;
             let mut merged = base.segments.clone();
             let mut existing_keys: HashSet<String> = base
@@ -1419,6 +1426,11 @@ impl ManifestCatalog {
                 }
                 next_seg_id = next_seg_id.max(ns.segment_id + 1);
                 max_lsn = max_lsn.max(ns.max_lsn);
+            }
+            if !unknown_rounds.is_empty() && !added_segments.is_empty() {
+                let to_validate: Vec<ManifestSegmentEntry> =
+                    added_segments.iter().map(|s| (*s).clone()).collect();
+                self.validate_new_segments_for_commit(&base, &to_validate)?;
             }
             let (inline_segs, seg_refs) = self.maybe_partition_segments(
                 next_epoch,
