@@ -51730,7 +51730,9 @@ fn validate_derived_outer_aggs(
 ) -> std::result::Result<(), (u16, String)> {
     use crate::query::ast::{Expr, SelectItem, TableRef};
     let derived_inner_cols: Option<Vec<String>> = if in_cols.is_none() {
-        if let TableRef::Subquery(sub) = &sel.from {
+        if !sel.from_column_aliases.is_empty() {
+            Some(sel.from_column_aliases.clone())
+        } else if let TableRef::Subquery(sub) = &sel.from {
             let mut names = Vec::new();
             let mut has_star = false;
             for item in &sub.projections {
@@ -52995,6 +52997,24 @@ fn eval_select_over_derived_table_with_dialect(
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
     use crate::query::ast::{Expr, SelectItem};
+    let aliased_in_cols = if sel.from_column_aliases.is_empty() {
+        None
+    } else {
+        if sel.from_column_aliases.len() != in_cols.len()
+            && !(in_cols.is_empty() && in_rows.is_empty())
+        {
+            return Err((
+                400,
+                format!(
+                    "derived table specifies {} column alias(es) but query returned {} column(s)",
+                    sel.from_column_aliases.len(),
+                    in_cols.len()
+                ),
+            ));
+        }
+        Some(sel.from_column_aliases.clone())
+    };
+    let in_cols = aliased_in_cols.as_deref().unwrap_or(in_cols);
     validate_derived_outer_aggs(sel, Some(in_cols))?;
     let from_alias = sel.from_alias.as_deref();
 

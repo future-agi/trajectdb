@@ -865,7 +865,20 @@ impl ShuffleExchange {
             return Err((400, "shuffle join query references no physical tables".into()));
         }
 
-        let has_wildcard = stmt_has_wildcard(sel);
+        let has_physical_alias = |tref: &TableRef, raw: Option<&str>, aliases: &[String]| {
+            if aliases.is_empty() || matches!(tref, TableRef::Subquery(_)) {
+                return false;
+            }
+            let name = raw
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| table_ref_canonical_name(tref).to_ascii_lowercase());
+            !sel.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
+        };
+        let has_wildcard = stmt_has_wildcard(sel)
+            || has_physical_alias(&sel.from, sel.from_raw_name.as_deref(), &sel.from_column_aliases)
+            || sel.joins.iter().any(|j| {
+                has_physical_alias(&j.table, j.table_raw_name.as_deref(), &j.column_aliases)
+            });
         let needed_cols: Option<Vec<String>> = if has_wildcard {
             None
         } else {
@@ -3971,42 +3984,99 @@ pub fn execute_multiway_shuffle_select(
         local_tables.insert(crate::query::namespace::cte_key(&cte.name), (cte_res.columns, rows));
     }
 
-    let resolve_tref = |tref: &TableRef, raw: Option<&str>, tmap: &ShuffleTableMap|
+    let resolve_tref = |tref: &TableRef,
+                        raw: Option<&str>,
+                        aliases: &[String],
+                        tmap: &ShuffleTableMap|
      -> std::result::Result<ShuffleTableData, (u16, String)> {
         if let TableRef::Subquery(sub) = tref {
             let sub_res =
                 execute_multiway_shuffle_select(sub, tmap, join_cfg, start, qctx)?;
+            if !aliases.is_empty() && aliases.len() != sub_res.columns.len() {
+                return Err((
+                    400,
+                    format!(
+                        "derived table specifies {} column alias(es) but query returned {} column(s)",
+                        aliases.len(),
+                        sub_res.columns.len()
+                    ),
+                ));
+            }
+            let columns = if aliases.is_empty() {
+                sub_res.columns.clone()
+            } else {
+                aliases.to_vec()
+            };
             let rows: Vec<BTreeMap<String, JsonValue>> = sub_res
                 .rows
                 .into_iter()
                 .map(|vals| {
                     let mut m = BTreeMap::new();
-                    for (c, v) in sub_res.columns.iter().zip(vals) {
+                    for (c, v) in columns.iter().zip(vals) {
                         m.insert(c.clone(), v);
                     }
                     m
                 })
                 .collect();
-            return Ok((sub_res.columns, rows));
+            return Ok((columns, rows));
         }
         let key = table_ref_canonical_name(tref);
         if key.eq_ignore_ascii_case("__dual__") {
             return Ok((Vec::new(), vec![BTreeMap::new()]));
         }
         let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
-        crate::query::executor::lookup_shuffle_source_in_db(tmap, &key, raw, active_db)
-            .cloned()
-            .ok_or_else(|| {
-                (
+        let (mut columns, mut rows) = crate::query::executor::lookup_shuffle_source_in_db(
+            tmap, &key, raw, active_db,
+        )
+        .cloned()
+        .ok_or_else(|| {
+            (
+                400,
+                format!("unknown table or materialized view '{key}'"),
+            )
+        })?;
+        if !aliases.is_empty() {
+            if aliases.len() != columns.len() {
+                return Err((
                     400,
-                    format!("unknown table or materialized view '{key}'"),
-                )
-            })
+                    format!(
+                        "table alias specifies {} column alias(es) but table returned {} column(s)",
+                        aliases.len(),
+                        columns.len()
+                    ),
+                ));
+            }
+            let old_columns = columns.clone();
+            columns = aliases.to_vec();
+            for row in &mut rows {
+                let mut renamed = BTreeMap::new();
+                for (old, new) in old_columns.iter().zip(aliases.iter()) {
+                    let value = row
+                        .remove(old)
+                        .or_else(|| {
+                            let key = row
+                                .keys()
+                                .find(|k| k.eq_ignore_ascii_case(old))
+                                .cloned()?;
+                            row.remove(&key)
+                        })
+                        .unwrap_or(JsonValue::Null);
+                    renamed.insert(new.clone(), value);
+                }
+                *row = renamed;
+            }
+        }
+        Ok((columns, rows))
     };
 
     let active_db = qctx.and_then(|q| q.active_database.as_deref()).unwrap_or("default");
     let (mut default_cols, mut source_rows) =
-        resolve_tref(&sel.from, sel.from_raw_name.as_deref(), &local_tables)?;
+        resolve_tref(
+            &sel.from,
+            sel.from_raw_name.as_deref(),
+            &sel.from_column_aliases,
+            &local_tables,
+        )?;
     let effective_implicit_alias = |tref: &TableRef, raw: Option<&str>| -> Option<String> {
         if let Some(name) = raw
             && !name.starts_with("system.")
@@ -4046,7 +4116,12 @@ pub fn execute_multiway_shuffle_select(
     }
 
     for jc in &sel.joins {
-        let (r_cols, r_rows) = resolve_tref(&jc.table, jc.table_raw_name.as_deref(), &local_tables)?;
+        let (r_cols, r_rows) = resolve_tref(
+            &jc.table,
+            jc.table_raw_name.as_deref(),
+            &jc.column_aliases,
+            &local_tables,
+        )?;
         let l_pad_cols = default_cols.clone();
         for c in &r_cols {
             if !default_cols.contains(c) {
