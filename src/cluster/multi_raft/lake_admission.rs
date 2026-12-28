@@ -23,16 +23,16 @@
 //! deadline. The second pass uses the values only at the same term, apply level and catalog.
 //!
 //! Other writes enter the log during the read and do not repeat it. Rows of a replicated table,
-//! a snapshot view or a built-in table could then be older than the entry with the values, so
-//! the source may only read external sources and live views over them.
+//! a snapshot view, a built-in table or a dictionary could then be older than the entry with the
+//! values, so the source may only read external sources and live views over them.
 use super::pending_catalog::{bare_name, parse_as_applied, PendingCatalog, ViewBody};
 use super::*;
 use crate::cluster::geo_replication::{
     collect_referenced_tables_from_select, collect_tables_from_expr, collect_tables_from_ref,
 };
 use crate::query::ast::{
-    AlterTableAction, ClickHouseColSpec, Expr, Literal, SelectItem, SelectStmt, Statement,
-    TableRef,
+    AlterTableAction, ClickHouseColSpec, Expr, Literal, OrderByItem, SelectItem, SelectStmt,
+    Statement, TableRef,
 };
 use crate::query::executor;
 use crate::query::lexer::{LegacyClickHouseEscapes, SqlDialect};
@@ -714,8 +714,118 @@ pub(super) enum Admission<T> {
     Frozen(T),
 }
 
+/// Whether an expression calls a dictionary lookup, also inside its subqueries. A dictionary has
+/// no table name in the query, so the collected names do not show it.
+fn expr_reads_dictionary(expr: &Expr) -> bool {
+    let any = |list: &[Expr]| list.iter().any(expr_reads_dictionary);
+    match expr {
+        Expr::Function { name, args } => executor::is_dict_lookup_function(name) || any(args),
+        Expr::Window {
+            func,
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            executor::is_dict_lookup_function(func)
+                || any(args)
+                || any(partition_by_exprs)
+                || order_by_reads_dictionary(order_by)
+        }
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Not(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => expr_reads_dictionary(body),
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_reads_dictionary(expr) || select_reads_dictionary(subquery)
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            select_reads_dictionary(subquery)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_reads_dictionary(left) || expr_reads_dictionary(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => [expr, low, high].into_iter().any(|e| expr_reads_dictionary(e)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            [operand, else_expr]
+                .into_iter()
+                .flatten()
+                .any(|e| expr_reads_dictionary(e))
+                || branches
+                    .iter()
+                    .any(|(when, then)| expr_reads_dictionary(when) || expr_reads_dictionary(then))
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+fn order_by_reads_dictionary(items: &[OrderByItem]) -> bool {
+    items.iter().filter_map(|item| item.expr.as_ref()).any(expr_reads_dictionary)
+}
+
+fn select_reads_dictionary(select: &SelectStmt) -> bool {
+    let table = |t: &TableRef| matches!(t, TableRef::Subquery(s) if select_reads_dictionary(s));
+    select.ctes.iter().any(|cte| select_reads_dictionary(&cte.query))
+        || table(&select.from)
+        || select
+            .joins
+            .iter()
+            .any(|j| table(&j.table) || j.on.as_ref().is_some_and(expr_reads_dictionary))
+        || select.array_joins.iter().any(|a| expr_reads_dictionary(&a.expr))
+        || select.projections.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expr, .. } if expr_reads_dictionary(expr))
+        })
+        || select.where_clause.as_ref().is_some_and(expr_reads_dictionary)
+        || select.group_by_exprs.iter().any(expr_reads_dictionary)
+        || select.having.as_ref().is_some_and(expr_reads_dictionary)
+        || order_by_reads_dictionary(&select.order_by)
+        || select
+            .limit_by
+            .as_ref()
+            .is_some_and(|(_, by)| by.iter().any(expr_reads_dictionary))
+        || select.set_ops.iter().any(|(_, s)| select_reads_dictionary(s))
+}
+
+/// A view body is a SELECT or a set operation of them.
+fn body_reads_dictionary(body: &Statement) -> bool {
+    match body {
+        Statement::Select(s) => select_reads_dictionary(s),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            body_reads_dictionary(left)
+                || body_reads_dictionary(right)
+                || order_by_reads_dictionary(order_by)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `source` and the live views behind it read nothing but external sources.
 fn reads_external_only(db: &TrajectDb, source: &SelectStmt) -> Result<bool> {
+    if select_reads_dictionary(source) {
+        return Ok(false);
+    }
     // The statement is the only one of its request, so no earlier one changes the catalog.
     let catalog = PendingCatalog::default();
     let mut names = BTreeSet::new();
@@ -730,7 +840,11 @@ fn reads_external_only(db: &TrajectDb, source: &SelectStmt) -> Result<bool> {
             return Ok(false);
         }
         for body in reads.bodies {
-            names.extend(source_names(&body.parse()?));
+            let body = body.parse()?;
+            if body_reads_dictionary(&body) {
+                return Ok(false);
+            }
+            names.extend(source_names(&body));
         }
     }
     Ok(true)
@@ -1678,14 +1792,32 @@ mod tests {
         ] {
             db.query(&sql).unwrap();
         }
+        // The rows of a dictionary are replicated too, and no table name shows the lookup.
+        let lookups = [
+            format!("SELECT p.id AS id FROM {lake} p WHERE dictHas('held', p.id) = 0"),
+            "SELECT m.id AS id FROM lookup_0 m".into(),
+            format!("SELECT p.id AS id FROM {lake} p JOIN moving m ON p.id = dictGetInt64('held', 'v', m.id)"),
+            format!("WITH c AS (SELECT p.id AS id FROM {lake} p WHERE dictHas('held', p.id) = 0) SELECT c.id AS id FROM c"),
+            format!("SELECT m.id AS id FROM moving m UNION ALL SELECT p.id AS id FROM {lake} p WHERE NOT dictHas('held', p.id)"),
+            format!("SELECT m.id AS id FROM moving m UNION ALL SELECT p.id AS id FROM {lake} p ORDER BY dictGetInt64('held', 'v', id)"),
+            format!("SELECT d.id AS id FROM (SELECT p.id AS id, CASE WHEN p.id > 1 THEN dictGetString('held', 'v', p.id) ELSE '' END AS tag FROM {lake} p) d"),
+            format!("SELECT p.id AS id FROM {lake} p WHERE arrayExists(x -> dictHas('held', x) = 1, [p.id])"),
+            format!("SELECT p.id AS id FROM {lake} p WHERE p.id BETWEEN 1 AND dictGetInt64('held', 'v', 7)"),
+            format!("SELECT p.id AS id FROM {lake} p GROUP BY p.id HAVING dictHas('held', p.id) = 1"),
+            format!("SELECT p.id AS id, row_number() OVER (PARTITION BY dictGetInt64('held', 'v', p.id) ORDER BY p.id) AS n FROM {lake} p"),
+        ];
+        for (i, body) in lookups.iter().enumerate() {
+            db.query(&format!("CREATE VIEW lookup_{i} AS {body}")).unwrap();
+        }
         let external = [
             format!("SELECT s.id FROM {lake} s"),
             "SELECT s.id FROM moving s".into(),
             "SELECT s.id FROM moving_twice s".into(),
             "SELECT s.id FROM registered s".into(),
             "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT o.id FROM registered o)".into(),
+            "SELECT s.id FROM moving s WHERE abs(s.id) > 1".into(),
         ];
-        let mixed = [
+        let mut mixed = vec![
             "SELECT s.id FROM kept s".to_owned(),
             "SELECT s.id FROM kept_twice s".into(),
             "SELECT s.id FROM joined s".into(),
@@ -1694,7 +1826,10 @@ mod tests {
             "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT t.step_index FROM spans t)".into(),
             format!("SELECT s.id FROM {lake} s WHERE s.id NOT IN (SELECT r.k FROM keep r)"),
             "SELECT r.k FROM keep r WHERE r.k IN (SELECT o.id FROM moving o)".into(),
+            format!("SELECT s.id FROM {lake} s WHERE dictGet('held', 'v', s.id) = 1"),
+            "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT o.id FROM moving o WHERE dictHas('held', o.id) = 1)".into(),
         ];
+        mixed.extend((0..lookups.len()).map(|i| format!("SELECT s.id FROM lookup_{i} s")));
         for level in 1..=3 {
             let admit = |source: &str| {
                 let sql = format!("DELETE FROM dst WHERE id IN ({source})");
