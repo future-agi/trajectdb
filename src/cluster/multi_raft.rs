@@ -140147,6 +140147,21 @@ mod routed_replication_tests {
             );
             assert_eq!(last(), before);
 
+            // A row that another write adds to `keep` during the read would not count.
+            propose("CREATE TABLE keep (k Int64) ENGINE = MergeTree ORDER BY k").unwrap();
+            propose(&format!(
+                "CREATE OR REPLACE VIEW src AS SELECT p.id AS id FROM parquet('{second}') p \
+                 WHERE p.id NOT IN (SELECT r.k FROM keep r)"
+            ))
+            .unwrap();
+            let before = last();
+            let refused = propose(delete).unwrap_err();
+            assert!(
+                matches!(&refused, DbError::InvalidArgument(m) if m.contains("external data only")),
+                "level {level}: {refused:?}"
+            );
+            assert_eq!(last(), before);
+
             let outdated = group.lake_source_outdated_refusal(before).to_string();
             assert!(matches!(
                 ProposeRefusalClass::of_refusal(&outdated),

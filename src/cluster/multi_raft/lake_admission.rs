@@ -20,6 +20,10 @@
 //!
 //! The read happens between two passes of the proposal, without any shard lock and with its own
 //! deadline. The second pass uses the values only at the same term, apply level and catalog.
+//!
+//! Other writes enter the log during the read and do not repeat it. Rows of a replicated table,
+//! a snapshot view or a built-in table could then be older than the entry with the values, so
+//! the source may only read external sources and live views over them.
 use super::pending_catalog::{bare_name, parse_as_applied, PendingCatalog, ViewBody};
 use super::*;
 use crate::cluster::geo_replication::{
@@ -50,7 +54,7 @@ const MAX_SOURCE_STARTS: usize = 64;
 /// Reads in progress per shard, including those that a proposal no longer waits for.
 const MAX_SOURCE_READS: usize = 4;
 const EMPTY_SOURCE: &str = "SELECT NULL WHERE 1 = 0";
-const REFUSAL: &str = "this replicated statement reads an external source, which every replica would read for itself; the leader resolves only a single DELETE or UPDATE with WHERE column [NOT] IN (SELECT column FROM source); otherwise SELECT the values first and pass them as literals, or insert them into a replicated table";
+const REFUSAL: &str = "this replicated statement reads an external source, which every replica would read for itself; the leader resolves only a single DELETE or UPDATE with WHERE column [NOT] IN (SELECT column FROM source) where the source reads external data only; otherwise SELECT the values first and pass them as literals, or insert them into a replicated table";
 const TOO_LARGE: &str = "the external source has too many values for one replicated statement (at most 64 KiB of distinct values from 65536 rows); split the statement, for example by key range, or insert the values into a replicated table and read that table";
 const TARGET_TOO_LARGE: &str = "the external source has too many values for a target table of this size, because every replica compares each row with all of them; split the statement, for example by key range, or insert the values into a replicated table and read that table";
 const READ_FAILED: &str = "the leader could not read the external source of this statement; check its location, its columns and the access of the leader";
@@ -703,6 +707,28 @@ pub(super) enum Admission<T> {
     Frozen(T),
 }
 
+/// Whether `source` and the live views behind it read nothing but external sources.
+fn reads_external_only(db: &TrajectDb, source: &SelectStmt) -> Result<bool> {
+    // The statement is the only one of its request, so no earlier one changes the catalog.
+    let catalog = PendingCatalog::default();
+    let mut names = BTreeSet::new();
+    collect_referenced_tables_from_select(source, &HashSet::new(), &mut names);
+    let mut visited = HashSet::new();
+    while let Some(name) = names.pop_first() {
+        if is_direct_uri(&name) || !visited.insert(name.clone()) {
+            continue;
+        }
+        let reads = catalog.resolve(db, &name, false)?;
+        if !reads.external && reads.bodies.is_empty() {
+            return Ok(false);
+        }
+        for body in reads.bodies {
+            names.extend(source_names(&body.parse()?));
+        }
+    }
+    Ok(true)
+}
+
 /// Check the shape and the rights of a statement that reads a source, without reading it.
 fn plan(
     db: &TrajectDb,
@@ -749,6 +775,9 @@ fn plan(
         DbError::PermissionDenied(_) => access_denied(),
         _ => refuse(),
     })?;
+    if !reads_external_only(db, source)? {
+        return Err(refuse());
+    }
     Ok(SourceRead {
         sql: sql.to_owned(),
         dialect,
@@ -1569,6 +1598,72 @@ mod tests {
             assert_refused(admit(&db, &undo, level), &format!("{level} down"));
             let undo = migration(&[&table("fresh")], &[&read("orders")]);
             assert!(matches!(admit(&db, &undo, level), Ok(false)));
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write admitted during the read does not repeat it, so a source with replicated rows
+    /// could give values that are older than their place in the log.
+    #[test]
+    fn source_that_also_reads_replicated_rows_is_refused() {
+        use crate::storage::external_lake::{ExternalAccessPolicy, ExternalTableFormat};
+        let (dir, db) = open_db("lake_mixed");
+        let root = dir.join("lake_root");
+        let file = root.join("ids.parquet");
+        routed_replication_tests::write_test_parquet_i64(&file, "id", &[1]);
+        let uri = crate::storage::iceberg::local_file_uri(&file);
+        db.set_external_access_policy(ExternalAccessPolicy::with_local_root(&root)).unwrap();
+        db.register_external_lake_table(
+            "acme", "registered", ExternalTableFormat::Parquet, &uri, false, BTreeMap::new(),
+        )
+        .unwrap();
+        let lake = format!("parquet('{uri}')");
+        for sql in [
+            "CREATE TABLE dst (id Int64) ENGINE = MergeTree ORDER BY id".to_owned(),
+            "CREATE TABLE keep (k Int64) ENGINE = MergeTree ORDER BY k".into(),
+            "CREATE MATERIALIZED VIEW stored_rows AS SELECT 1 AS k".into(),
+            format!("CREATE VIEW moving AS SELECT p.id AS id FROM {lake} p"),
+            "CREATE VIEW moving_twice AS SELECT m.id AS id FROM moving m WHERE m.id NOT IN (SELECT 7)".into(),
+            format!("CREATE VIEW kept AS SELECT p.id AS id FROM {lake} p WHERE p.id NOT IN (SELECT r.k FROM keep r)"),
+            "CREATE VIEW kept_twice AS SELECT m.id AS id FROM kept m".into(),
+            format!("CREATE VIEW joined AS SELECT p.id AS id FROM {lake} p JOIN stored_rows r ON p.id = r.k"),
+        ] {
+            db.query(&sql).unwrap();
+        }
+        let external = [
+            format!("SELECT s.id FROM {lake} s"),
+            "SELECT s.id FROM moving s".into(),
+            "SELECT s.id FROM moving_twice s".into(),
+            "SELECT s.id FROM registered s".into(),
+            "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT o.id FROM registered o)".into(),
+        ];
+        let mixed = [
+            "SELECT s.id FROM kept s".to_owned(),
+            "SELECT s.id FROM kept_twice s".into(),
+            "SELECT s.id FROM joined s".into(),
+            "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT r.k FROM keep r)".into(),
+            "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT r.k FROM stored_rows r)".into(),
+            "SELECT s.id FROM moving s WHERE s.id NOT IN (SELECT t.step_index FROM spans t)".into(),
+            format!("SELECT s.id FROM {lake} s WHERE s.id NOT IN (SELECT r.k FROM keep r)"),
+            "SELECT r.k FROM keep r WHERE r.k IN (SELECT o.id FROM moving o)".into(),
+        ];
+        for level in 1..=3 {
+            let admit = |source: &str| {
+                let sql = format!("DELETE FROM dst WHERE id IN ({source})");
+                ddl(&db, &sql, None, level, None)
+            };
+            for source in &external {
+                let result = admit(source);
+                assert!(matches!(result, Ok(Admission::Read(_))), "{level} {source}: {result:?}");
+            }
+            for source in &mixed {
+                let result = admit(source);
+                assert!(
+                    matches!(&result, Err(DbError::InvalidArgument(m)) if m == REFUSAL),
+                    "{level} {source}: {result:?}"
+                );
+            }
         }
         drop(db);
         let _ = fs::remove_dir_all(&dir);
