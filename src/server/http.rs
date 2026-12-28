@@ -4453,6 +4453,9 @@ fn append_server_prometheus_metrics_with_role(
     if !body.contains("trajectdb_raft_peer_term_refused_total") {
         body.push_str(&crate::cluster::multi_raft::raft_peer_trust_prometheus_metrics());
     }
+    if !body.contains("trajectdb_raft_listener_connections") {
+        body.push_str(&crate::cluster::raft_net::admission_prometheus_metrics());
+    }
     if !body.contains("trajectdb_multi_raft_peer_auth_mode")
         && let Some(mode) = crate::cluster::multi_raft::multi_raft_peer_auth_mode_metric()
     {
@@ -7419,6 +7422,25 @@ mod http_admission_limit_tests {
             value(&body, "trajectdb_http_admission_dropped_total")
                 > value(&before, "trajectdb_http_admission_dropped_total")
         );
+    }
+
+    /// `/metrics` carries the connection families of the Raft peer listeners once.
+    #[test]
+    fn raft_listener_metrics_render_once() {
+        use crate::cluster::raft_net::{NetworkedRaftNode, RaftNetConfig};
+        let node =
+            NetworkedRaftNode::spawn(RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new())).unwrap();
+        let mut body = String::new();
+        append_server_prometheus_metrics(&mut body, false);
+        append_server_prometheus_metrics(&mut body, false);
+        for family in
+            ["trajectdb_raft_listener_connections", "trajectdb_raft_listener_closed_total"]
+        {
+            let count = |start: String| body.lines().filter(|l| l.starts_with(&start)).count();
+            assert_eq!(count(format!("# TYPE {family} ")), 1, "{family}:\n{body}");
+            assert!(count(format!("{family}{{listener=\"catalog\",")) >= 2, "{family}:\n{body}");
+        }
+        node.stop();
     }
 
     /// A-3: closing the queue for shutdown closes waiting new connections at once and

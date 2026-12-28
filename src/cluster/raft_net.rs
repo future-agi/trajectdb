@@ -32,7 +32,9 @@ use crate::server::http::upload_time;
 
 pub(super) mod admission;
 
-pub use admission::{AdmissionCounts, DEFAULT_MAX_CONNECTIONS_PER_ADDRESS};
+pub use admission::{
+    admission_prometheus_metrics, AdmissionCounts, DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+};
 
 const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
@@ -701,6 +703,8 @@ impl NetworkedRaftNode {
         }
         let me = shared.clone();
         let limits = admission::Limits {
+            listener: admission::Listener::Catalog,
+            node_id: shared.node_id,
             readers: 16,
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,

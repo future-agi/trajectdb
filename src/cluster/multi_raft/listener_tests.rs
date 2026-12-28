@@ -426,6 +426,8 @@ fn a_full_consensus_queue_answers_that_nothing_was_processed() {
     let (consensus_tx, _consensus) = std::sync::mpsc::sync_channel(0);
     let (propose_tx, _propose) = std::sync::mpsc::sync_channel(0);
     let limits = admission::Limits {
+        listener: admission::Listener::Shard,
+        node_id: 1,
         readers: 1,
         waiting: 1,
         per_address: 1,

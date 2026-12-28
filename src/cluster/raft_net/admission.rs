@@ -3,11 +3,12 @@
 //! wait, TLS and the request headers. A request that passed the access check gets more time for
 //! its body. Only complete requests are sent to the consensus pool.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,83 @@ const CLOSING_TIME: Duration = Duration::from_secs(30);
 const CLOSING_SILENCE: Duration = Duration::from_secs(2);
 /// The same for a socket whose reading side was ended, where the peer's close is not visible.
 const CUT_SILENCE: Duration = Duration::from_millis(500);
+/// Shortest time between two log lines of a listener about connections it closed early.
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The peer listeners that run in this process, for `/metrics`.
+static RUNNING: Mutex<Vec<(Listener, Weak<Admission>)>> = Mutex::new(Vec::new());
+
+/// A kind of peer listener, as named in log lines and metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listener {
+    /// The control-plane Raft.
+    Catalog,
+    /// Multi-Raft.
+    Shard,
+}
+
+impl Listener {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Shard => "shard",
+        }
+    }
+}
+
+/// Prometheus text for the connections of the peer listeners in this process, by listener.
+/// Empty when there is none.
+pub fn admission_prometheus_metrics() -> String {
+    use std::fmt::Write as _;
+    let running: Vec<(Listener, Arc<Admission>)> = RUNNING.lock().map_or_else(
+        |_| Vec::new(),
+        |running| running.iter().filter_map(|(l, a)| Some((*l, a.upgrade()?))).collect(),
+    );
+    let (mut held, mut closed) = (String::new(), String::new());
+    for listener in [Listener::Catalog, Listener::Shard] {
+        let counts: Vec<AdmissionCounts> =
+            running.iter().filter(|(l, _)| *l == listener).map(|(_, a)| a.counts()).collect();
+        if counts.is_empty() {
+            continue;
+        }
+        let name = listener.name();
+        let sum = |value: fn(&AdmissionCounts) -> u64| counts.iter().map(value).sum::<u64>();
+        for (state, value) in
+            [("reading", sum(|c| c.reading as u64)), ("waiting", sum(|c| c.waiting as u64))]
+        {
+            let _ = writeln!(
+                held,
+                "trajectdb_raft_listener_connections{{listener=\"{name}\",state=\"{state}\"}} {value}"
+            );
+        }
+        for (reason, value) in [
+            ("refused", sum(|c| c.refused)),
+            ("reclaimed", sum(|c| c.reclaimed)),
+            ("denied", sum(|c| c.denied)),
+            ("timed_out", sum(|c| c.timed_out)),
+        ] {
+            let _ = writeln!(
+                closed,
+                "trajectdb_raft_listener_closed_total{{listener=\"{name}\",reason=\"{reason}\"}} {value}"
+            );
+        }
+    }
+    if held.is_empty() {
+        return held;
+    }
+    format!(
+        "# HELP trajectdb_raft_listener_connections Inbound connections of a Raft peer listener, by state\n\
+         # TYPE trajectdb_raft_listener_connections gauge\n\
+         {held}\
+         # HELP trajectdb_raft_listener_closed_total Inbound connections a Raft peer listener closed early, by reason\n\
+         # TYPE trajectdb_raft_listener_closed_total counter\n\
+         {closed}"
+    )
+}
 
 pub(crate) struct Limits {
+    pub(crate) listener: Listener,
+    pub(crate) node_id: u64,
     pub(crate) readers: usize,
     pub(crate) waiting: usize,
     /// Connections of one address, waiting and being read.
@@ -369,21 +445,26 @@ pub(crate) struct Readers {
     admission: Arc<Admission>,
     limits: Arc<Limits>,
     closing: mpsc::SyncSender<Closing>,
+    /// When the last log line was written, and the totals it covered.
+    reported: Cell<(Option<Instant>, [u64; 3])>,
 }
 
 impl Admission {
+    fn closed(&self, outcome: Outcome) -> u64 {
+        self.closed[outcome as usize].load(Ordering::Relaxed)
+    }
+
     pub(crate) fn counts(&self) -> AdmissionCounts {
-        let closed = |outcome: Outcome| self.closed[outcome as usize].load(Ordering::Relaxed);
         let (reading, waiting) = self.state.lock().map_or((0, 0), |state| {
             (state.slots.values().filter(|s| !s.stopped).count(), state.waiting.len())
         });
         AdmissionCounts {
             reading,
             waiting,
-            refused: closed(Outcome::Refused),
-            reclaimed: closed(Outcome::Reclaimed),
-            denied: closed(Outcome::Denied),
-            timed_out: closed(Outcome::TimedOut),
+            refused: self.closed(Outcome::Refused),
+            reclaimed: self.closed(Outcome::Reclaimed),
+            denied: self.closed(Outcome::Denied),
+            timed_out: self.closed(Outcome::TimedOut),
         }
     }
 
@@ -397,6 +478,10 @@ impl Admission {
         joins: &mut Vec<thread::JoinHandle<()>>,
         read: impl Fn(TcpStream, Permit) + Send + Sync + 'static,
     ) -> Readers {
+        if let Ok(mut running) = RUNNING.lock() {
+            running.retain(|(_, admission)| admission.strong_count() > 0);
+            running.push((limits.listener, Arc::downgrade(self)));
+        }
         let limits = Arc::new(limits);
         let read = Arc::new(read);
         let (closing, queue) = mpsc::sync_channel(MAX_CLOSING);
@@ -418,6 +503,7 @@ impl Admission {
             admission: self.clone(),
             limits,
             closing,
+            reported: Cell::default(),
         }
     }
 
@@ -557,6 +643,28 @@ impl Readers {
         for waiter in late {
             self.turn_away(waiter.socket);
         }
+        if let Some(line) = self.report(now) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// A log line about the connections closed early since the last one, unless that one is
+    /// recent. Denied connections are only counted, because every port probe of a TLS listener
+    /// is one.
+    fn report(&self, now: Instant) -> Option<String> {
+        let (last, before) = self.reported.get();
+        let total = [Outcome::Refused, Outcome::Reclaimed, Outcome::TimedOut]
+            .map(|outcome| self.admission.closed(outcome));
+        if total == before || last.is_some_and(|at| now.duration_since(at) < REPORT_INTERVAL) {
+            return None;
+        }
+        self.reported.set((Some(now), total));
+        let [refused, reclaimed, late]: [u64; 3] = std::array::from_fn(|i| total[i] - before[i]);
+        Some(format!(
+            "[trajectdb-raft-listener] node {} {} listener closed connections early: {refused} over a limit, {reclaimed} unfinished or idle for a waiting one, {late} too slow",
+            self.limits.node_id,
+            self.limits.listener.name()
+        ))
     }
 
     fn turn_away(&self, socket: TcpStream) {
@@ -708,6 +816,8 @@ mod tests {
         /// stopped before it is checked, unless `change` says otherwise.
         fn new(change: impl FnOnce(&mut Limits)) -> Self {
             let mut limits = Limits {
+                listener: Listener::Shard,
+                node_id: 1,
                 readers: 4,
                 waiting: 64,
                 per_address: 64,
@@ -969,6 +1079,40 @@ mod tests {
         let counts = rig.admission.counts();
         assert_eq!((counts.reading + counts.waiting, counts.refused), (admitted.len(), 2));
         drop(admitted);
+        rig.stop();
+    }
+
+    #[test]
+    fn early_closes_are_reported_at_intervals_and_exported() {
+        let rig = Rig::new(|limits| limits.per_address = 1);
+        let _held = rig.connect("192.0.2.1", b"pa");
+        let refuse = || assert_eq!(reply(&mut rig.connect("192.0.2.1", b"pa")), "busy");
+        let now = Instant::now();
+        assert_eq!(rig.readers.report(now), None);
+        refuse();
+        let line = rig.readers.report(now).expect("the first one is reported at once");
+        assert!(line.contains("node 1 shard listener") && line.contains("1 over"), "{line}");
+        refuse();
+        refuse();
+        assert_eq!(rig.readers.report(now + REPORT_INTERVAL / 2), None);
+        let line = rig.readers.report(now + REPORT_INTERVAL).expect("a later line");
+        assert!(line.contains("2 over"), "{line}");
+        assert_eq!(rig.readers.report(now + REPORT_INTERVAL * 3), None);
+
+        rig.until("the first connection is read", |c| c.reading == 1);
+        // Listeners of other tests in this process count in the same series.
+        let text = admission_prometheus_metrics();
+        for (series, least) in [
+            (r#"trajectdb_raft_listener_connections{listener="shard",state="reading"} "#, 1),
+            (r#"trajectdb_raft_listener_connections{listener="shard",state="waiting"} "#, 0),
+            (r#"trajectdb_raft_listener_closed_total{listener="shard",reason="refused"} "#, 3),
+            (r#"trajectdb_raft_listener_closed_total{listener="shard",reason="reclaimed"} "#, 0),
+            (r#"trajectdb_raft_listener_closed_total{listener="shard",reason="denied"} "#, 0),
+            (r#"trajectdb_raft_listener_closed_total{listener="shard",reason="timed_out"} "#, 0),
+        ] {
+            let value = text.lines().find_map(|l| l.strip_prefix(series)?.parse::<u64>().ok());
+            assert!(value.is_some_and(|value| value >= least), "{series}\n{text}");
+        }
         rig.stop();
     }
 

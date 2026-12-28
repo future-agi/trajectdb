@@ -2279,6 +2279,7 @@ fn simple_health_response(
         if let Some(ref mf) = h.extra_metrics_fn {
             prom.push_str(&mf());
         }
+        prom.push_str(&trajectdb::cluster::raft_net::admission_prometheus_metrics());
         (200, "OK", "text/plain; version=0.0.4", prom)
     } else {
         (

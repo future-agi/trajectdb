@@ -29052,6 +29052,8 @@ impl MultiRaftClusterNode {
         let me = shared.clone();
         let tls = cfg.tls_server.clone();
         let limits = admission::Limits {
+            listener: admission::Listener::Shard,
+            node_id: shared.node_id,
             readers: reader_count,
             waiting: admission::MAX_WAITING,
             per_address: cfg.max_connections_per_address,

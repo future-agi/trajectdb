@@ -4882,6 +4882,7 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
             u8::from(state.enable_query_cache)
         ),
     );
+    body.push_str(&crate::cluster::raft_net::admission_prometheus_metrics());
     // The process descriptor budget the coordinator listener takes its connections from.
     if let Some(budget) = crate::server::fd_budget_if_started() {
         body.push_str(&budget.prometheus_metrics());
