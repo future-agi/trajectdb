@@ -30,6 +30,8 @@ use crate::error::{DbError, Result};
 
 pub(super) mod admission;
 
+pub use admission::{AdmissionCounts, DEFAULT_MAX_CONNECTIONS_PER_ADDRESS};
+
 const FRAME_MAGIC: &[u8; 4] = b"TRFT";
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
 const LEADER_NOOP_CMD: &[u8] = br#"{"op":"noop"}"#;
@@ -403,6 +405,11 @@ pub struct RaftNetConfig {
     pub election_timeout_ms: u64,
     /// Auto-compact Raft log into a snapshot once uncompacted log reaches this entry count.
     pub snapshot_threshold: usize,
+    /// Most connections one address may hold on this listener, waiting and being read. IPv6
+    /// addresses count per /64 network.
+    pub max_connections_per_address: usize,
+    /// Time an inbound connection has from accept until its sender is checked.
+    admission_budget: Duration,
 }
 
 impl RaftNetConfig {
@@ -420,6 +427,8 @@ impl RaftNetConfig {
             heartbeat_ms: 40,
             election_timeout_ms: 180,
             snapshot_threshold: 128,
+            max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+            admission_budget: Duration::from_millis(1500),
         }
     }
 }
@@ -682,11 +691,24 @@ impl NetworkedRaftNode {
             }
         }
         let me = shared.clone();
+        let limits = admission::Limits {
+            readers: 16,
+            waiting: admission::MAX_WAITING,
+            per_address: cfg.max_connections_per_address,
+            budget: cfg.admission_budget,
+            // A control-plane peer gives up after 500 ms without a reply.
+            min_age: Duration::from_millis(500),
+            ready: if cfg.tls_server.is_some() {
+                admission::tls_hello_complete
+            } else {
+                frame_sender_arrived
+            },
+            refusal: Vec::new(),
+        };
         let readers = shared.admission.readers(
-            16,
-            Duration::from_millis(1500),
+            limits,
             &mut joins,
-            move |socket, permit| {
+            move |socket, mut permit| {
                 let _ = socket.set_write_timeout(Some(Duration::from_millis(1500)));
                 let mut stream = match &cfg.tls_server {
                     Some(tls) => match tls.accept_with_deadline(socket, permit.deadline) {
@@ -695,7 +717,7 @@ impl NetworkedRaftNode {
                     },
                     None => MaybeTlsStream::Plain(socket),
                 };
-                let Ok(request) = me.read_permitted_frame(&mut stream, permit.deadline) else {
+                let Ok(request) = me.read_permitted_frame(&mut stream, &mut permit) else {
                     return permit.reject();
                 };
                 if !permit.complete() {
@@ -725,7 +747,7 @@ impl NetworkedRaftNode {
             let mut last_err_log: Option<Instant> = None;
             let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
-                readers.expire();
+                readers.tick();
                 #[cfg(test)]
                 let inject_err = {
                     let mut injected = false;
@@ -1001,8 +1023,8 @@ impl NetworkedRaftNode {
         }
     }
 
-    /// Current inbound readers, cumulative refusals and read timeouts.
-    pub fn admission_counts(&self) -> (usize, u64, u64) {
+    /// Inbound connections held now and closed early since start.
+    pub fn admission_counts(&self) -> AdmissionCounts {
         self.admission.counts()
     }
 
@@ -1218,7 +1240,12 @@ impl NetworkedRaftNode {
             .any(|&pid| self.verify_peer_rpc_sender(stream, pid))
     }
 
-    fn read_permitted_frame(&self, stream: &mut MaybeTlsStream, deadline: Instant) -> Result<Inbound> {
+    fn read_permitted_frame(
+        &self,
+        stream: &mut MaybeTlsStream,
+        permit: &mut admission::Permit,
+    ) -> Result<Inbound> {
+        let deadline = permit.deadline;
         let mut header = [0u8; 9];
         stream.read_exact_with_deadline_cancel(&mut header, Some(deadline), Some(&self.shutdown))?;
         let kind = header[4];
@@ -1244,6 +1271,9 @@ impl NetworkedRaftNode {
                 return Err(DbError::PermissionDenied("unrecognized Raft sender".into()));
             }
             frame.extend_from_slice(&prefix);
+        }
+        if !permit.verified() {
+            return Err(DbError::Timeout("Raft frame was not read in time".into()));
         }
         // Grow with bytes received, never with an unconfirmed frame length.
         let mut scratch = [0u8; 16 * 1024];
@@ -1540,6 +1570,15 @@ pub static RAFT_RPC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ── Binary CRC32C-verified Wire Framing ────────────────────────────────────────────────────────────
 
+/// Whether `bytes` hold everything `read_permitted_frame` needs to check the sender.
+fn frame_sender_arrived(bytes: &[u8]) -> bool {
+    let needed = match bytes.get(4) {
+        Some(&(MSG_CLIENT_PROPOSE_REQ | MSG_STATUS_REQ)) => 9,
+        _ => 9 + 16,
+    };
+    bytes.len() >= needed
+}
+
 fn write_frame(stream: &mut MaybeTlsStream, msg_type: u8, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(DbError::InvalidArgument("Raft RPC frame exceeds 16 MiB".into()));
@@ -1832,11 +1871,12 @@ mod tests {
         let (kind, body) = send(2, term + 1).expect("roster vote");
         assert_eq!(kind, MSG_REQUEST_VOTE_RESP);
         assert!(decode_request_vote_resp(&body).unwrap().vote_granted);
-        let (active, denied, _) = node.admission_counts();
-        assert!(active <= 8);
-        assert!(denied > 0);
+        let counts = node.admission_counts();
+        assert!(counts.reading <= 16, "{counts:?}");
+        assert_eq!(counts.refused, 0, "waiting connections are not turned away: {counts:?}");
+        assert!(counts.reclaimed > 0 && counts.denied > 0, "{counts:?}");
         node.stop();
-        assert_eq!(node.admission_counts().0, 0);
+        assert_eq!(node.admission_counts().reading, 0);
     }
 
     /// The control-plane Raft runs the same `RaftNode` handlers as Multi-Raft, so its listener
