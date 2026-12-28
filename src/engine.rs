@@ -37925,7 +37925,18 @@ impl TrajectDb {
         &self,
         trace_id: &TraceId,
     ) -> Result<Vec<(SpanLwwKey, u64, bool)>> {
-        let describe = |sp: &Span| (sp.lww_key(), span_lww_version(sp), span_is_deleted(sp));
+        self.map_trace_rows(trace_id, |sp| {
+            (sp.lww_key(), span_lww_version(sp), span_is_deleted(sp))
+        })
+    }
+
+    /// Hashes of the long values that the stored rows of `trace_id` refer to.
+    pub(crate) fn trace_row_value_refs(&self, trace_id: &TraceId) -> Result<Vec<Hash256>> {
+        let refs = self.map_trace_rows(trace_id, crate::storage::merkle_dag::span_merkle_refs)?;
+        Ok(refs.into_iter().flatten().collect())
+    }
+
+    fn map_trace_rows<T>(&self, trace_id: &TraceId, describe: fn(&Span) -> T) -> Result<Vec<T>> {
         if self.is_stateless_s3() {
             return Ok(self.get_trace_spans(trace_id)?.iter().map(describe).collect());
         }

@@ -14782,7 +14782,7 @@ impl ShardRaftGroup {
                 let apply_result = (|| -> Result<_> {
                     clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
                     self.clear_delete_subquery_cache()?;
-                    ownership::claim_unpublished(self, &mut rt)?;
+                    ownership::claim_unpublished(self, &mut rt, req.last_included_index)?;
                     // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
                     // scores so traces imported by an interrupted attempt are reconciled on the
                     // next snapshot without ever touching unowned local traces.
@@ -14815,6 +14815,7 @@ impl ShardRaftGroup {
                             snap_apply_level,
                             snap_use_internal_floats,
                             rt.persisted_applied_index,
+                            &ownership::later_traces(&rt, req.last_included_index),
                         )?;
                     let shared_store = self.db.is_shared_raft_store()?;
                     let mut next_owned_keys = if install_ownership.has_explicit_keyed_ownership
@@ -14839,6 +14840,8 @@ impl ShardRaftGroup {
                     }
                     let ok = resp.success;
                     if ok {
+                        #[cfg(test)]
+                        ownership::fail_step(5)?;
                         let next_level = rt.active_apply_level.max(snap_apply_level);
                         ownership::carry_over(
                             &rt,
@@ -15305,7 +15308,8 @@ impl ShardRaftGroup {
             let replay_result = (|| -> Result<_> {
                 clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
                 self.clear_delete_subquery_cache()?;
-                ownership::claim_unpublished(self, &mut rt)?;
+                ownership::claim_unpublished(self, &mut rt, req.last_included_index)?;
+                let later_traces = ownership::later_traces(&rt, req.last_included_index);
                 // Every chunk is now staged and the term has been rechecked, so the payload is
                 // applied only from here on, from disk, one chunk at a time and in chunk order. A
                 // stream that stopped early or was restarted at chunk 0 left local reads untouched.
@@ -15514,6 +15518,9 @@ impl ShardRaftGroup {
                             rt.active_apply_level.max(session.apply_level),
                         );
                         for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                            if later_traces.contains(tid) {
+                                continue;
+                            }
                             self.db.purge_trace_for_shard_snapshot(
                                 self.shard_id,
                                 tid,
@@ -15521,9 +15528,12 @@ impl ShardRaftGroup {
                             )?;
                         }
                     }
-                    row_diff.drop_differing_spans(&self.db, |tid| {
+                    let reconciled = |tid: &TraceId| {
                         stale_full_traces.contains(tid) || partially_deleted_traces.contains(tid)
-                    })?;
+                    };
+                    let mut spans_only = later_traces;
+                    spans_only.retain(reconciled);
+                    row_diff.drop_differing_spans(&self.db, spans_only, reconciled)?;
                     drop(local_span_traces);
                     drop(seen_span_traces);
                     drop(seen_span_keys);
@@ -15837,6 +15847,8 @@ impl ShardRaftGroup {
                 }
                 let ok = resp.success;
                 if ok {
+                    #[cfg(test)]
+                    ownership::fail_step(5)?;
                     let next_level = rt.active_apply_level.max(session.apply_level);
                     let mut next_features = rt.active_features.clone();
                     let mut added_features = false;
@@ -16239,6 +16251,7 @@ impl ShardRaftGroup {
             crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
             false,
             applied_before,
+            &HashSet::new(),
         )
     }
 
@@ -16264,6 +16277,7 @@ impl ShardRaftGroup {
             snap_apply_level,
             false,
             applied_before,
+            &HashSet::new(),
         )
         .map(|o| (o.traces, o.tombstone_traces))
     }
@@ -16278,6 +16292,7 @@ impl ShardRaftGroup {
         snap_apply_level: u32,
         use_internal_floats: bool,
         applied_index_before: u64,
+        later_traces: &HashSet<TraceId>,
     ) -> Result<SnapshotInstallOwnership> {
         let _snapshot_install =
             crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(apply_level));
@@ -16410,14 +16425,19 @@ impl ShardRaftGroup {
             let _apply_level =
                 crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                if later_traces.contains(tid) {
+                    continue;
+                }
                 self.db
                     .purge_trace_for_shard_snapshot(self.shard_id, tid, &seen_eval_keys)?;
             }
         }
         // A trace that only needs its spans repaired keeps local scores the payload lacks.
-        let refilled_traces = row_diff.drop_differing_spans(&self.db, |tid| {
+        let reconciled = |tid: &TraceId| {
             stale_full_traces.contains(tid) || partially_deleted_traces.contains(tid)
-        })?;
+        };
+        let spans_only = later_traces.iter().copied().filter(|tid| reconciled(tid)).collect();
+        let refilled_traces = row_diff.drop_differing_spans(&self.db, spans_only, reconciled)?;
 
         // Install built-in schema extensions (including `span_clear_epoch`) before importing
         // spans so `import_stored_spans_for_snapshot` sees the snapshot's exact clear epoch.
@@ -177836,6 +177856,7 @@ mod shared_refusal_tests {
                 crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
                 false,
                 group.last_applied_index(),
+                &HashSet::new(),
             )
             .unwrap();
         let e1_after_buf = db

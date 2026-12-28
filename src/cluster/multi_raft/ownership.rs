@@ -503,34 +503,89 @@ fn added_traces(cmd: &MultiRaftCmd) -> Result<Vec<TraceId>> {
     })
 }
 
-/// Rows of unpublished entries can be stored here. Count them as this shard's own, so that a
-/// snapshot install removes the ones the leader no longer has. Call it once the install is
-/// durably pending; the journal stays until the install is complete.
-pub(super) fn claim_unpublished(group: &ShardRaftGroup, rt: &mut ShardRaftRuntime) -> Result<()> {
+/// Rows of unpublished entries can be stored here. Count those of entries that the snapshot
+/// covers as this shard's own, so that the install removes the ones the leader no longer has.
+/// Later entries run again after the install, so [`carry_over`] keeps their ownership instead.
+///
+/// Call it once the install is durably pending and before it changes the store. The claim is
+/// durable on return: the Raft snapshot replaces the log and outdates the journal, and after a
+/// stop behind that point nothing else names these rows.
+pub(super) fn claim_unpublished(
+    group: &ShardRaftGroup,
+    rt: &mut ShardRaftRuntime,
+    snapshot_index: u64,
+) -> Result<()> {
     let mut traces = HashSet::new();
     let mut keys = HashSet::new();
-    for effects in rt.ownership_unpublished.values() {
+    for (_, effects) in rt.ownership_unpublished.range(..=snapshot_index) {
         traces.extend(&effects.added);
         keys.extend(effects.keys.iter().cloned());
     }
+    let shared = group.db.is_shared_raft_store()?;
     // A pass that stopped before it wrote the journal left only its log entries. In a shared
     // store a trace known from the log alone could belong to another shard.
-    if !group.db.is_shared_raft_store()? {
-        let (applied, ran) = (rt.persisted_applied_index, rt.apply_results.attempted_through());
+    if !shared {
+        let applied = rt.persisted_applied_index;
+        let ran = rt.apply_results.attempted_through().min(snapshot_index);
+        let mut logged = HashSet::new();
         for entry in rt.node.log.iter().filter(|e| e.index > applied && e.index <= ran) {
             // An entry that cannot be decoded stopped apply before it stored anything.
             if let Ok((cmd, _)) = MultiRaftCmd::decode_log_entry(&entry.command) {
-                traces.extend(added_traces(&cmd).unwrap_or_default());
+                logged.extend(added_traces(&cmd).unwrap_or_default());
             }
         }
+        logged.retain(|id| !traces.contains(id) && !rt.owned_traces.contains(id));
+        traces.extend(with_local_rows(&group.db, logged)?);
     }
-    rt.tombstone_traces.extend(&traces);
-    rt.owned_traces.extend(traces);
-    if !keys.is_empty() {
-        rt.owned_keys.extend(keys);
+    if !traces.is_subset(&rt.owned_traces) {
+        let mut owned = rt.owned_traces.clone();
+        owned.extend(&traces);
+        let path = group.persist_dir.join(TRACES);
+        persist_owned_traces(&path, group.shard_id, &owned, group.key_ring.as_ref())?;
+        rt.owned_traces = owned;
+    }
+    // A reopened shard adds its owned traces to this set.
+    rt.tombstone_traces.extend(traces);
+    if shared && !rt.ownership_unpublished.is_empty() {
+        if !keys.is_subset(&rt.owned_keys) {
+            let mut owned = rt.owned_keys.clone();
+            owned.extend(keys);
+            let path = group.persist_dir.join(KEYS);
+            persist_owned_keys(&path, group.shard_id, &owned, group.key_ring.as_ref())?;
+            rt.owned_keys = owned;
+        }
+        // Until the install is complete, a purge must not reach keys of later entries.
         group.db.replace_raft_shard_keys(group.shard_id, &rt.owned_keys)?;
     }
     Ok(())
+}
+
+/// The traces that have a span or a score here. After a restart every entry above the watermark
+/// counts as possibly run, and a purge for one that never ran costs an index rebuild, or refuses
+/// the install while cold segments are detached.
+fn with_local_rows(db: &TrajectDb, mut traces: HashSet<TraceId>) -> Result<HashSet<TraceId>> {
+    if traces.is_empty() {
+        return Ok(traces);
+    }
+    let with_spans = db.local_span_trace_ids()?;
+    let mut without_rows = Vec::new();
+    for id in &traces {
+        if !with_spans.contains(id) && db.export_scores_for_trace(id)?.is_empty() {
+            without_rows.push(*id);
+        }
+    }
+    for id in &without_rows {
+        traces.remove(id);
+    }
+    Ok(traces)
+}
+
+/// Traces that unpublished entries above the snapshot add to. The whole pass ran here, so their
+/// scores and linked rows are as the replay leaves them. An install may purge only their spans: a
+/// full purge writes tombstones that are newer than the rows that the replay writes again.
+pub(super) fn later_traces(rt: &ShardRaftRuntime, snapshot_index: u64) -> HashSet<TraceId> {
+    let later = rt.ownership_unpublished.range(snapshot_index.saturating_add(1)..);
+    later.flat_map(|(_, effects)| effects.added.iter().copied()).collect()
 }
 
 /// Keep the ownership of unpublished entries above an installed snapshot. They run again after
@@ -603,7 +658,7 @@ std::thread_local! {
 }
 
 #[cfg(test)]
-fn fail_step(step: u8) -> Result<()> {
+pub(super) fn fail_step(step: u8) -> Result<()> {
     if FAIL_STEP.get() == step {
         FAIL_STEP.set(0);
         return Err(std::io::Error::from_raw_os_error(5).into());
@@ -703,6 +758,65 @@ mod tests {
         }
     }
 
+    pub(super) fn spans_of(term: u64, span: &Span) -> MultiRaftCmd {
+        MultiRaftCmd::from_spans(term, std::slice::from_ref(span))
+    }
+
+    pub(super) fn delete_of(term: u64, trace_id: TraceId) -> MultiRaftCmd {
+        MultiRaftCmd::DeleteByFilter {
+            fencing_term: term,
+            trace_id: Some(trace_id.to_hex()),
+            user_id: None,
+        }
+    }
+
+    fn score(trace_id: TraceId, id: &str) -> EvalScore {
+        let now = now_unix_nanos();
+        EvalScore {
+            score_id: id.into(),
+            trace_id,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Api,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        }
+    }
+
+    /// Store one span in a cold segment whose object store later opens do not attach.
+    fn detach_cold_segment(replica: &Replica) -> Result<()> {
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let mut cfg = DbConfig::new(replica.dir.join("db"));
+        cfg.cold_store = Some(Arc::new(crate::storage::object_store::InMemoryObjectStore::new()));
+        let db = TrajectDb::open(cfg)?;
+        db.ingest_span(Span {
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000,
+            ..span(TraceId::new_random())
+        })?;
+        db.flush()?;
+        db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "ownership_cold".into(),
+            warm_after_secs: Some(60),
+            cold_after_secs: Some(3600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: old_ns,
+        })?;
+        let moved = db.apply_retention(None, None, Some(old_ns + 7_200 * 1_000_000_000))?;
+        assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        Ok(())
+    }
+
     /// Send the leader's whole log and commit index to the follower without applying it there.
     pub(super) fn deliver(leader: &ShardRaftGroup, follower: &ShardRaftGroup) -> Result<()> {
         let rt = leader.runtime.lock().unwrap();
@@ -726,6 +840,19 @@ mod tests {
         stream: bool,
     ) -> Result<u64> {
         let at = leader.force_compact_snapshot()?;
+        assert_eq!(send_snapshot(leader, follower, stream)?, at);
+        Ok(at)
+    }
+
+    /// Install the snapshot that the leader already has. The leader must not have applied any
+    /// later entry, because the single payload is read from its store.
+    fn send_snapshot(
+        leader: &ShardRaftGroup,
+        follower: &ShardRaftGroup,
+        stream: bool,
+    ) -> Result<u64> {
+        let at = leader.runtime.lock().unwrap().node.snapshot_index;
+        assert_eq!(leader.last_applied_index(), at);
         if stream {
             let (manifest, term, chunks) = read_real_snapshot_chunks(leader)?;
             assert_eq!(manifest.applied_index, at);
@@ -897,42 +1024,193 @@ mod tests {
 
     #[test]
     fn install_below_a_failed_pass_keeps_the_later_effects() -> Result<()> {
-        let root = temp_dir("ownership_install_below");
-        let leader = Replica::new(&root, 1).open()?;
-        let term = lead(&leader)?;
-        let old = TraceId::new_random();
-        let new = TraceId::new_random();
-        let replica = Replica::new(&root, 2);
-        let follower = replica.open()?;
-        commit(&leader, &MultiRaftCmd::from_spans(term, &[span(old)]))?;
-        leader.apply_committed()?;
-        deliver(&leader, &follower)?;
-        let at = leader.force_compact_snapshot()?;
-        let through = commit(&leader, &MultiRaftCmd::from_spans(term, &[span(new)]))?;
-        deliver(&leader, &follower)?;
-        FAIL_STEP.set(1);
-        assert!(follower.apply_committed().is_err());
-        assert_eq!(follower.runtime.lock().unwrap().ownership_pending_through, through);
-        // The commit index starts again at the watermark, so the older snapshot still installs.
-        drop(follower);
-        let follower = replica.open()?;
-        let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
-        assert!(manifest.applied_index == at && at < through);
-        install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
-        assert_eq!(follower.last_applied_index(), at);
-        assert_eq!(follower.owned_traces(), HashSet::from([old, new]));
-        drop(follower);
-        let follower = replica.open()?;
-        assert_eq!(follower.owned_traces(), HashSet::from([old, new]));
-        deliver(&leader, &follower)?;
-        follower.apply_committed()?;
-        assert_eq!(follower.last_applied_index(), through);
-        for id in [old, new] {
-            assert_eq!(follower.db.get_trace_spans(&id)?.len(), 1);
+        for stream in [false, true] {
+            for shared in [false, true] {
+                for restart in [false, true] {
+                    let root = temp_dir("ownership_install_below");
+                    let mut first = Replica::new(&root, 1);
+                    let mut replica = Replica::new(&root, 2);
+                    first.shared = shared;
+                    replica.shared = shared;
+                    let leader = first.open()?;
+                    let term = lead(&leader)?;
+                    let mut follower = replica.open()?;
+                    // Above the snapshot, the first trace gets one more span and the last one, which
+                    // is stored and deleted below it, gets a score.
+                    let [old, new, mut again] = [(); 3].map(|()| span(TraceId::new_random()));
+                    again.output_text = "long value ".repeat(1_000);
+                    for cmd in [
+                        spans_of(term, &old),
+                        spans_of(term, &again),
+                        delete_of(term, again.trace_id),
+                    ] {
+                        commit(&leader, &cmd)?;
+                    }
+                    leader.apply_committed()?;
+                    deliver(&leader, &follower)?;
+                    let at = leader.force_compact_snapshot()?;
+                    commit(&leader, &spans_of(term, &new))?;
+                    commit(&leader, &spans_of(term, &span(old.trace_id)))?;
+                    let scores = [
+                        score(new.trace_id, "s1"),
+                        score(again.trace_id, "s2"),
+                        score(old.trace_id, "s3"),
+                    ];
+                    let through = commit(&leader, &MultiRaftCmd::from_scores(term, &scores))?;
+                    deliver(&leader, &follower)?;
+                    FAIL_STEP.set(1);
+                    assert!(follower.apply_committed().is_err());
+                    assert_eq!(FAIL_STEP.get(), 0);
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(follower.runtime.lock().unwrap().ownership_pending_through, through);
+                    // A retry can store the first entries again and stop before the delete.
+                    follower.db.ingest_spans(vec![again.clone()])?;
+                    let values = follower.db.trace_row_value_refs(&again.trace_id)?;
+                    assert!(!values.is_empty());
+                    if restart {
+                        // The commit index starts again at the watermark, so the older snapshot
+                        // still installs.
+                        drop(follower);
+                        follower = replica.open()?;
+                    } else {
+                        // A retry that stops in the engine halts apply, and the leader repairs a
+                        // halted replica with the snapshot it already has.
+                        follower.runtime.lock().unwrap().apply_halted = true;
+                    }
+                    assert_eq!(send_snapshot(&leader, &follower, stream)?, at);
+                    let queued = follower.db.test_reclaim_pending_hashes()?;
+                    assert!(values.iter().all(|hash| queued.contains(hash)));
+                    // Without a restart the commit index is known, so the install runs the later
+                    // entries again right away.
+                    let applied = if restart { at } else { through };
+                    let all = HashSet::from([old.trace_id, new.trace_id, again.trace_id]);
+                    for (reopened, applied) in [(false, applied), (true, applied), (false, through)] {
+                        if reopened {
+                            drop(follower);
+                            follower = replica.open()?;
+                        }
+                        if applied == through && follower.last_applied_index() < through {
+                            deliver(&leader, &follower)?;
+                            follower.apply_committed()?;
+                        }
+                        let case = format!("stream {stream} shared {shared} restart {restart}");
+                        assert_eq!(follower.last_applied_index(), applied, "{case}");
+                        assert_eq!(follower.owned_traces(), all, "{case}");
+                        let replayed = usize::from(applied == through);
+                        for (stored, spans) in [(&old, 1 + replayed), (&new, 1), (&again, 0)] {
+                            let id = stored.trace_id;
+                            assert_eq!(follower.db.get_trace_spans(&id)?.len(), spans, "{case}");
+                            assert_eq!(follower.db.export_scores_for_trace(&id)?.len(), 1, "{case}");
+                        }
+                    }
+                    drop((leader, follower));
+                    let _ = fs::remove_dir_all(root);
+                }
+            }
         }
-        assert_eq!(follower.owned_traces(), HashSet::from([old, new]));
-        drop((leader, follower));
-        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_claimed_trace_stays_known_after_a_stop_behind_the_raft_snapshot() -> Result<()> {
+        for stream in [false, true] {
+            // Step 1 leaves a journal, step 4 leaves only the log entries. A shared store reads
+            // the journal only.
+            for (fail, shared) in [(1, false), (4, false), (1, true)] {
+                let root = temp_dir("ownership_claim_stop");
+                let mut first = Replica::new(&root, 1);
+                let mut replica = Replica::new(&root, 2);
+                first.shared = shared;
+                replica.shared = shared;
+                let leader = first.open()?;
+                let term = lead(&leader)?;
+                let follower = replica.open()?;
+                let kept = span(TraceId::new_random());
+                let gone = span(TraceId::new_random());
+                commit(&leader, &spans_of(term, &kept))?;
+                leader.apply_committed()?;
+                deliver(&leader, &follower)?;
+                follower.apply_committed()?;
+                commit(&leader, &spans_of(term, &gone))?;
+                let mark = score(gone.trace_id, "s1");
+                commit(&leader, &MultiRaftCmd::from_scores(term, std::slice::from_ref(&mark)))?;
+                leader.apply_committed()?;
+                deliver(&leader, &follower)?;
+                FAIL_STEP.set(fail);
+                assert!(follower.apply_committed().is_err());
+                drop(follower);
+                let follower = replica.open()?;
+                assert_eq!(follower.owned_traces(), HashSet::from([kept.trace_id]));
+
+                // The snapshot still carries the trace, so the import adds no owned trace.
+                FAIL_STEP.set(5);
+                assert!(install(&leader, &follower, stream).is_err());
+                assert_eq!(FAIL_STEP.get(), 0);
+                drop(follower);
+                let follower = replica.open()?;
+                assert!(follower.is_snapshot_install_pending());
+                // The Raft snapshot covers the entries, so neither the journal nor the log names
+                // the trace any more.
+                assert!(!follower.persist_dir.join(PENDING).exists());
+                assert!(follower.runtime.lock().unwrap().node.log.is_empty());
+                let both = HashSet::from([kept.trace_id, gone.trace_id]);
+                assert_eq!(follower.owned_traces(), both, "stream {stream} step {fail}");
+                let key = format!("1:{}", mark.lsm_key());
+                assert_eq!(follower.runtime.lock().unwrap().owned_keys.contains(&key), shared);
+
+                commit(&leader, &delete_of(term, gone.trace_id))?;
+                leader.apply_committed()?;
+                let at = install(&leader, &follower, stream)?;
+                assert_eq!(follower.last_applied_index(), at);
+                assert!(!follower.is_snapshot_install_pending());
+                assert!(follower.db.get_trace_spans(&gone.trace_id)?.is_empty());
+                assert!(follower.db.export_scores_for_trace(&gone.trace_id)?.is_empty());
+                assert_eq!(follower.db.get_trace_spans(&kept.trace_id)?.len(), 1);
+                assert_eq!(follower.owned_traces(), HashSet::from([kept.trace_id]));
+                drop((leader, follower));
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn install_purges_no_trace_that_only_the_unapplied_log_names() -> Result<()> {
+        for stream in [false, true] {
+            let root = temp_dir("ownership_unapplied_tail");
+            let leader = Replica::new(&root, 1).open()?;
+            let term = lead(&leader)?;
+            let replica = Replica::new(&root, 2);
+            // A trace purge refuses while a cold segment is detached, so one that is not needed
+            // would stop the install.
+            detach_cold_segment(&replica)?;
+            let follower = replica.open()?;
+            assert!(follower.db.has_pending_cold_segments()?);
+            let gone = span(TraceId::new_random());
+            let kept = span(TraceId::new_random());
+            commit(&leader, &spans_of(term, &gone))?;
+            commit(&leader, &MultiRaftCmd::from_scores(term, &[score(gone.trace_id, "s1")]))?;
+            leader.apply_committed()?;
+            // The follower stores the entries and stops before it applies them. After the restart
+            // it cannot tell whether they ran.
+            let tail = leader.last_applied_index();
+            deliver(&leader, &follower)?;
+            drop(follower);
+            let follower = replica.open()?;
+            assert_eq!(follower.last_applied_index(), 0);
+            assert_eq!(follower.runtime.lock().unwrap().apply_results.attempted_through(), tail);
+            for cmd in [delete_of(term, gone.trace_id), spans_of(term, &kept)] {
+                commit(&leader, &cmd)?;
+            }
+            leader.apply_committed()?;
+            let at = install(&leader, &follower, stream)?;
+            assert_eq!(follower.last_applied_index(), at);
+            assert!(!follower.is_snapshot_install_pending());
+            assert!(follower.db.has_pending_cold_segments()?);
+            assert_eq!(follower.owned_traces(), HashSet::from([kept.trace_id]));
+            drop((leader, follower));
+            let _ = fs::remove_dir_all(root);
+        }
         Ok(())
     }
 

@@ -86,24 +86,31 @@ impl SnapshotRowDiff {
 
     /// Drop the local spans of every differing trace so the snapshot rows replace them, and
     /// return those traces. A trace with a kept span stays, and one in `reconciled` was already
-    /// purged. All traces go in one call, so views rebuild once and local scores stay untouched.
+    /// purged. The spans of the traces in `also` go in any case. All traces go in one call, so
+    /// views rebuild once and local scores stay untouched.
     pub(super) fn drop_differing_spans(
         self,
         db: &TrajectDb,
+        also: HashSet<TraceId>,
         reconciled: impl Fn(&TraceId) -> bool,
     ) -> Result<HashSet<TraceId>> {
         let kept_traces: HashSet<TraceId> = self.kept.into_values().collect();
         let mut dropped: HashSet<TraceId> = HashSet::new();
         let mut reclaim_hashes: Vec<crate::Hash256> = Vec::new();
         for (tid, hashes) in self.refill.into_values() {
-            if kept_traces.contains(&tid)
-                || self.uncompared_traces.contains(&tid)
-                || reconciled(&tid)
+            if !also.contains(&tid)
+                && (kept_traces.contains(&tid)
+                    || self.uncompared_traces.contains(&tid)
+                    || reconciled(&tid))
             {
                 continue;
             }
             dropped.insert(tid);
             reclaim_hashes.extend(hashes);
+        }
+        for tid in also {
+            reclaim_hashes.extend(db.trace_row_value_refs(&tid)?);
+            dropped.insert(tid);
         }
         db.queue_merkle_reclaim_hashes(reclaim_hashes)?;
         if !dropped.is_empty() {
