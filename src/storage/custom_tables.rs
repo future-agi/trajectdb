@@ -9127,6 +9127,381 @@ fn variant_matching_member<'a>(
     })
 }
 
+/// Inclusive range of the whole numbers that a column of type `ty` can hold, or `None` for a
+/// type that stores none. `DateTime` columns hold epoch numbers. A `Decimal` column keeps a whole
+/// number with many digits as an integer, whatever its precision is.
+fn held_int_range(ty: &CustomColType) -> Option<(i128, i128)> {
+    Some(match ty {
+        CustomColType::Int8 => (i8::MIN.into(), i8::MAX.into()),
+        CustomColType::Int16 => (i16::MIN.into(), i16::MAX.into()),
+        CustomColType::Int32 => (i32::MIN.into(), i32::MAX.into()),
+        CustomColType::Int64
+        | CustomColType::Date
+        | CustomColType::Date32
+        | CustomColType::DateTime(_)
+        | CustomColType::DateTime64(_)
+        | CustomColType::DateTime64Tz(_, _)
+        | CustomColType::Decimal { .. } => (i64::MIN.into(), i64::MAX.into()),
+        CustomColType::UInt8 => (0, u8::MAX.into()),
+        CustomColType::UInt16 => (0, u16::MAX.into()),
+        CustomColType::UInt32 => (0, u32::MAX.into()),
+        CustomColType::UInt64 => (0, u64::MAX.into()),
+        CustomColType::UInt128 => (0, i128::MAX),
+        CustomColType::Int128 | CustomColType::Json | CustomColType::Dynamic => {
+            (i128::MIN, i128::MAX)
+        }
+        _ => return None,
+    })
+}
+
+/// Longest text in bytes that a column of type `ty` can hold (`usize::MAX` without a limit), or
+/// `None` for a type that stores no text. Numbers that do not fit a JSON number and `Decimal`
+/// values with more than 15 digits are stored as text, and dates can be.
+fn held_text_len(ty: &CustomColType) -> Option<usize> {
+    match ty {
+        CustomColType::FixedString(n) => Some(*n),
+        CustomColType::Enum8(entries) => entries.iter().map(|(name, _)| name.len()).max(),
+        CustomColType::Enum16(entries) => entries.iter().map(|(name, _)| name.len()).max(),
+        CustomColType::UInt64 => Some(20),
+        CustomColType::UInt128 => Some(39),
+        CustomColType::Int128 => Some(40),
+        CustomColType::String
+        | CustomColType::Decimal { .. }
+        | CustomColType::Uuid
+        | CustomColType::IPv4
+        | CustomColType::IPv6
+        | CustomColType::Date
+        | CustomColType::Date32
+        | CustomColType::DateTime(_)
+        | CustomColType::DateTime64(_)
+        | CustomColType::DateTime64Tz(_, _)
+        | CustomColType::Json
+        | CustomColType::Dynamic
+        | CustomColType::AggregateFunction(_)
+        | CustomColType::SimpleAggregateFunction(_) => Some(usize::MAX),
+        _ => None,
+    }
+}
+
+/// Whether a column of type `ty` holds text of any content, which a number, list or map type
+/// decodes when it reads it.
+fn holds_free_text(ty: &CustomColType) -> bool {
+    matches!(
+        ty,
+        CustomColType::String
+            | CustomColType::FixedString(_)
+            | CustomColType::Uuid
+            | CustomColType::IPv4
+            | CustomColType::IPv6
+            | CustomColType::Enum8(_)
+            | CustomColType::Enum16(_)
+            | CustomColType::Json
+            | CustomColType::Dynamic
+            | CustomColType::AggregateFunction(_)
+            | CustomColType::SimpleAggregateFunction(_)
+    )
+}
+
+/// Whether reading the fractional numbers of a column of type `old` as `new` can lose digits.
+fn float_type_change_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Float64) => false,
+        (CustomColType::Float32, CustomColType::Float32) => false,
+        (
+            CustomColType::Decimal { precision: old_p, scale: old_s },
+            CustomColType::Decimal { precision, scale },
+        ) => old_p > precision || old_s > scale,
+        (
+            CustomColType::Float32
+            | CustomColType::Float64
+            | CustomColType::Decimal { .. }
+            | CustomColType::Json
+            | CustomColType::Dynamic,
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Types that together hold what a `Variant` of `members` can hold. A value of a kind without a
+/// member is stored unchanged, so for each such kind any value of it can be there.
+fn variant_held_types(members: &[CustomColType]) -> Vec<CustomColType> {
+    let any = || Box::new(CustomColType::Dynamic);
+    let mut held = members.to_vec();
+    for (value, ty) in [
+        (JsonValue::Int(0), CustomColType::Int64),
+        (JsonValue::Float(0.5), CustomColType::Float64),
+        (JsonValue::String(String::new()), CustomColType::String),
+        (JsonValue::Array(Vec::new()), CustomColType::Array(any())),
+        (
+            JsonValue::Object(BTreeMap::new()),
+            CustomColType::Map(Box::new(CustomColType::String), any()),
+        ),
+    ] {
+        if variant_matching_member(members, &value).is_none() {
+            held.push(ty);
+        }
+    }
+    held
+}
+
+/// Whether a list or map type has fractional numbers in it. As text, such a list loses `NaN` and
+/// infinity.
+fn holds_floats_in_container(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            holds_floats_in_container(inner)
+        }
+        CustomColType::Vector(_) => true,
+        CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Map(_, _) => {
+            contains_ieee_float_col(ty) || any_list_element(ty, holds_floats_in_container)
+        }
+        _ => false,
+    }
+}
+
+fn any_list_element(ty: &CustomColType, test: fn(&CustomColType) -> bool) -> bool {
+    match ty {
+        CustomColType::Map(_, value) => test(value),
+        _ => held_list_elements(ty).iter().any(test),
+    }
+}
+
+/// The names of an enum type.
+fn enum_names(ty: &CustomColType) -> Option<Vec<&str>> {
+    match ty {
+        CustomColType::Enum8(entries) => Some(entries.iter().map(|(n, _)| n.as_str()).collect()),
+        CustomColType::Enum16(entries) => Some(entries.iter().map(|(n, _)| n.as_str()).collect()),
+        _ => None,
+    }
+}
+
+/// Element types of the lists that a column of type `ty` can hold.
+fn held_list_elements(ty: &CustomColType) -> &[CustomColType] {
+    match ty {
+        CustomColType::Array(elem) => std::slice::from_ref(&**elem),
+        CustomColType::Tuple(elems) => elems,
+        CustomColType::Vector(_) => &[CustomColType::Float64],
+        _ if holds_free_text(ty) => &[CustomColType::Dynamic],
+        _ => &[],
+    }
+}
+
+/// Value type of the maps that a column of type `ty` can hold. Map keys are stored unchanged.
+fn held_map_value(ty: &CustomColType) -> Option<&CustomColType> {
+    match ty {
+        CustomColType::Map(_, value) => Some(value),
+        _ if holds_free_text(ty) => Some(&CustomColType::Dynamic),
+        _ => None,
+    }
+}
+
+/// Whether the element types of a list, taken position by position for a tuple, satisfy `cuts`.
+fn any_list_element_pair(
+    old: &CustomColType,
+    new: &CustomColType,
+    cuts: fn(&CustomColType, &CustomColType) -> bool,
+) -> bool {
+    match (old, new) {
+        (CustomColType::Tuple(olds), CustomColType::Tuple(news)) => {
+            olds.iter().zip(news).any(|(o, n)| cuts(o, n))
+        }
+        _ => held_list_elements(old)
+            .iter()
+            .any(|o| held_list_elements(new).iter().any(|n| cuts(o, n))),
+    }
+}
+
+/// Whether [`CustomColType::coerce_value_for_segment_evolution`] of `new` can cut a value that a
+/// column of type `old` holds. Used inside a `Variant` member, where the caller did not ask for
+/// a narrower type.
+fn read_as_type_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Nullable(n) | CustomColType::LowCardinality(n)) => {
+            read_as_type_can_cut(old, n)
+        }
+        (_, CustomColType::Variant(members)) => variant_members_can_cut(old, members),
+        (CustomColType::Nullable(o) | CustomColType::LowCardinality(o), _) => {
+            read_as_type_can_cut(o, new)
+        }
+        (CustomColType::Variant(members), _) => {
+            variant_held_types(members).iter().any(|o| read_as_type_can_cut(o, new))
+        }
+        (_, CustomColType::FixedString(max)) => {
+            // Any other value is written out as text first.
+            held_text_len(old).is_none_or(|len| len > *max)
+                || held_int_range(old).is_some()
+        }
+        // An enum value is stored by its name, so more names change nothing.
+        (_, CustomColType::Enum8(_) | CustomColType::Enum16(_)) => {
+            match (enum_names(old), enum_names(new)) {
+                (Some(old), Some(new)) => !old.iter().all(|name| new.contains(name)),
+                _ => true,
+            }
+        }
+        (_, CustomColType::Bool) => !matches!(old, CustomColType::Bool),
+        (
+            _,
+            CustomColType::Array(_) | CustomColType::Tuple(_) | CustomColType::Vector(_),
+        ) => any_list_element_pair(old, new, read_as_type_can_cut),
+        (_, CustomColType::Map(_, n)) => {
+            held_map_value(old).is_some_and(|o| read_as_type_can_cut(o, n))
+        }
+        // JSON keeps every value. Text keeps numbers and lists, except `NaN` and infinity in a list.
+        (_, CustomColType::Json | CustomColType::Dynamic) => false,
+        (_, CustomColType::String) => holds_floats_in_container(old),
+        // A `Decimal` value can be a text with any number of digits, which a number type rounds.
+        (CustomColType::Decimal { .. }, _) => held_int_range(new).is_some() || is_float_type(new),
+        _ if is_float_type(new) || matches!(new, CustomColType::Decimal { .. }) => {
+            // Whole numbers up to this limit are exact as a fractional number.
+            let limit: i128 = match new {
+                CustomColType::Float32 => 1 << 24,
+                CustomColType::Decimal { precision, scale } => {
+                    let digits = 10i128
+                        .checked_pow(u32::from(precision.saturating_sub(*scale)))
+                        .unwrap_or(i128::MAX);
+                    let rounded = if *scale <= 12 { 10i128.pow(u32::from(*scale)) } else { 1 };
+                    ((1 << 53) / rounded).min(digits)
+                }
+                _ => 1 << 53,
+            };
+            holds_free_text(old)
+                || held_int_range(old).is_some_and(|(lo, hi)| lo < -limit || hi > limit)
+                || float_type_change_can_cut(old, new)
+        }
+        _ => held_int_range(new).is_some_and(|(new_lo, new_hi)| {
+            holds_free_text(old)
+                || held_int_range(old).is_some_and(|(lo, hi)| lo < new_lo || hi > new_hi)
+                || float_type_change_can_cut(old, new)
+        }),
+    }
+}
+
+fn is_float_type(ty: &CustomColType) -> bool {
+    matches!(ty, CustomColType::Float32 | CustomColType::Float64)
+}
+
+/// Whether a `Variant` of `members` can cut a value that a column of type `old` holds. The read
+/// takes the first member of the value's kind ([`variant_matching_member`]); a kind without a
+/// member is kept as it is.
+fn variant_members_can_cut(old: &CustomColType, members: &[CustomColType]) -> bool {
+    match old {
+        CustomColType::Nullable(o) | CustomColType::LowCardinality(o) => {
+            return variant_members_can_cut(o, members);
+        }
+        CustomColType::Variant(old_members) => {
+            return variant_held_types(old_members)
+                .iter()
+                .any(|o| variant_members_can_cut(o, members));
+        }
+        _ => {}
+    }
+    // One value of each kind finds the member that takes that kind.
+    let first = |probe: JsonValue| variant_matching_member(members, &probe);
+    let int_cut = held_int_range(old).is_some_and(|(lo, hi)| {
+        // A number above `i64::MAX` is no `JsonValue::Int`, so it matches no member.
+        let (lo, hi) = (lo.max(i64::MIN.into()), hi.min(i64::MAX.into()));
+        first(JsonValue::Int(0))
+            .and_then(held_int_range)
+            .is_some_and(|(new_lo, new_hi)| lo < new_lo || hi > new_hi)
+    });
+    let float_cut = first(JsonValue::Float(0.5))
+        .is_some_and(|member| float_type_change_can_cut(old, member));
+    let text_cut = held_text_len(old).is_some_and(|len| {
+        matches!(
+            first(JsonValue::String(String::new())),
+            Some(CustomColType::FixedString(max)) if len > *max
+        )
+    });
+    // Text stays text in a `Variant`, so only a type that holds real lists and maps counts here.
+    let holds_containers =
+        !holds_free_text(old) || matches!(old, CustomColType::Json | CustomColType::Dynamic);
+    let list_cut = holds_containers
+        && first(JsonValue::Array(Vec::new()))
+            .is_some_and(|member| any_list_element_pair(old, member, read_as_type_can_cut));
+    let map_cut = holds_containers
+        && matches!(
+            (held_map_value(old), first(JsonValue::Object(BTreeMap::new()))),
+            (Some(o), Some(CustomColType::Map(_, n))) if read_as_type_can_cut(o, n)
+        );
+    int_cut || float_cut || text_cut || list_cut || map_cut
+}
+
+/// Whether changing a column from `old` to `new` can cut stored values because a `Variant` in
+/// `new` lists a member that is too narrow before one that fits. Only the two types decide. A
+/// narrower type outside a `Variant` is what the statement asks for, so it does not count.
+fn declared_variant_rule_can_cut(old: &CustomColType, new: &CustomColType) -> bool {
+    match (old, new) {
+        (_, CustomColType::Nullable(n) | CustomColType::LowCardinality(n)) => {
+            declared_variant_rule_can_cut(old, n)
+        }
+        (_, CustomColType::Variant(members)) => variant_members_can_cut(old, members),
+        (CustomColType::Nullable(o) | CustomColType::LowCardinality(o), _) => {
+            declared_variant_rule_can_cut(o, new)
+        }
+        (CustomColType::Variant(members), _) => {
+            variant_held_types(members).iter().any(|o| declared_variant_rule_can_cut(o, new))
+        }
+        (_, CustomColType::Array(_) | CustomColType::Tuple(_)) => {
+            any_list_element_pair(old, new, declared_variant_rule_can_cut)
+        }
+        (_, CustomColType::Map(_, n)) => {
+            held_map_value(old).is_some_and(|o| declared_variant_rule_can_cut(o, n))
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a type change after which a `Variant` column would cut values it already holds
+/// ([`declared_variant_rule_can_cut`]). `held` is the current type of the column, followed by the
+/// other types under which its values are stored: `MODIFY COLUMN` rewrites nothing, and a read
+/// converts a value straight from the type it was written with. Called for a direct `ALTER` and by
+/// the shard leader before the statement enters the Raft log, never for a committed entry.
+pub(crate) fn reject_cutting_variant_type_change(
+    table: &str,
+    column: &str,
+    held: &[CustomColType],
+    new: &CustomColType,
+) -> Result<()> {
+    if held.first() == Some(new) {
+        return Ok(());
+    }
+    let Some(position) = held.iter().position(|old| declared_variant_rule_can_cut(old, new)) else {
+        return Ok(());
+    };
+    let earlier = if position == 0 {
+        String::new()
+    } else {
+        format!(
+            "; rows written before an earlier type change are still stored as that type until \
+             OPTIMIZE TABLE {table} FINAL rewrites them"
+        )
+    };
+    Err(DbError::InvalidArgument(format!(
+        "cannot change column '{column}' of table '{table}' from {} to {}: stored values are read \
+         as the first Variant member of their kind, and a member listed first is too narrow for \
+         values this column can hold; put the widest member first, for example \
+         Variant(Int64, UInt8, String), and use Dynamic as the element type of a list or map of \
+         mixed values{earlier}",
+        held[position].to_ch_type_str(),
+        new.to_ch_type_str()
+    )))
+}
+
+/// The type of column `idx` of `state`, followed by the other types its segments store it as.
+fn stored_types_of_column(state: &TableState, idx: usize) -> Vec<CustomColType> {
+    let column = &state.schema.columns[idx];
+    let mut held = vec![column.col_type.clone()];
+    for segment in &state.segments {
+        if let Some(entry) = segment.cols_by_id.get(&column.col_id)
+            && !held.contains(&entry.col_type)
+        {
+            held.push(entry.col_type.clone());
+        }
+    }
+    held
+}
+
 #[inline]
 fn contains_ieee_float_col(ty: &CustomColType) -> bool {
     match ty {
@@ -18663,6 +19038,22 @@ impl CustomTableStore {
     /// Describe a single custom table schema.
     pub fn describe_table(&self, table: &str) -> Result<CustomTableSchema> {
         Ok(self.tables.get(table)?.schema.clone())
+    }
+
+    /// Every column of a table with its type, followed by the other types under which segments
+    /// still store its values.
+    pub(crate) fn stored_column_types(
+        &self,
+        table: &str,
+    ) -> Result<HashMap<String, Vec<CustomColType>>> {
+        let state = self.tables.get(table)?;
+        Ok(state
+            .schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.name.clone(), stored_types_of_column(&state, idx)))
+            .collect())
     }
 
     /// O(1) by-name temporal-column lookup (exact or ASCII case-insensitive, without cloning
@@ -35786,6 +36177,18 @@ impl CustomTableStore {
             )));
         };
 
+        // A committed entry still applies as before at every level: the leader refuses the
+        // statement before the log, and an entry that is already in a log must give the same
+        // table on every replica.
+        if crate::cluster::apply_level::forwarded_apply_level().is_none() {
+            reject_cutting_variant_type_change(
+                table,
+                col_name,
+                &stored_types_of_column(state, idx),
+                &new_type,
+            )?;
+        }
+
         self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let col = &mut state.schema.columns[idx];
@@ -37502,10 +37905,19 @@ impl CustomTableStore {
                         || !schema_text_index_specs(&state.schema)
                             .iter()
                             .all(|spec| state.segments[0].text_indexes.contains_key(&spec.col_id)));
+                // A segment written under an earlier type limits the next type change
+                // ([`stored_types_of_column`]), so a direct compaction rewrites it even when it
+                // is the only one. A replica keeps the layout that every build gives an entry.
+                let holds_earlier_type = crate::cluster::apply_level::forwarded_apply_level()
+                    .is_none()
+                    && !self.is_multi_raft_member()
+                    && (0..state.schema.columns.len())
+                        .any(|idx| stored_types_of_column(state, idx).len() > 1);
                 let needs_order_sort = (!state.schema.order_by.is_empty()
                     && state.segments.len() == 1
                     && state.segments[0].row_count >= 2)
-                    || needs_seg_id_or_idx;
+                    || needs_seg_id_or_idx
+                    || holds_earlier_type;
                 if state.segments.is_empty()
                     || (state.segments.len() == 1
                         && !needs_order_sort
@@ -153651,6 +154063,262 @@ mod maintenance_io_concurrency_tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn variant_test_store(tag: &str) -> (PathBuf, CustomTableStore) {
+        let dir = std::env::temp_dir()
+            .join(format!("trajectdb_variant_{tag}_{}", generate_table_uuid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = CustomTableStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn create_variant_test_table(store: &CustomTableStore, table: &str, col_type: &str) {
+        let schema = CustomTableSchema::new(
+            table,
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::parse_ch_type(col_type).unwrap()),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+    }
+
+    fn insert_variant_test_value(store: &CustomTableStore, table: &str, id: i64, v: JsonValue) {
+        let row = CustomRow::from([("id".into(), JsonValue::Int(id)), ("v".into(), v)]);
+        store.insert_rows(table, vec![row]).unwrap();
+    }
+
+    fn read_variant_test_value(store: &CustomTableStore, table: &str, id: i64) -> JsonValue {
+        store
+            .read_rows_filtered(table, &[], None, None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.get("id") == Some(&JsonValue::Int(id)))
+            .and_then(|row| row.get("v").cloned())
+            .unwrap_or_else(|| panic!("no row {id} in {table}"))
+    }
+
+    fn change_variant_test_type(
+        store: &CustomTableStore,
+        table: &str,
+        new_type: &str,
+        new_default: Option<JsonValue>,
+    ) -> Result<()> {
+        let ty = CustomColType::parse_ch_type(new_type).unwrap();
+        store.modify_column(table, "v", ty, new_default, None, false, None, true, None)
+    }
+
+    /// `MODIFY COLUMN` to a `Variant` whose first fitting member is too narrow for the stored
+    /// values is refused for a direct statement and changes nothing. A committed entry still
+    /// applies it at every level.
+    #[test]
+    fn variant_type_change_that_could_cut_values_is_refused() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let (dir, store) = variant_test_store("type_change");
+        create_variant_test_table(&store, "wide_first", "Variant(Int64, UInt8)");
+        insert_variant_test_value(&store, "wide_first", 1, JsonValue::Int(300));
+
+        let err = change_variant_test_type(
+            &store,
+            "wide_first",
+            "Variant(UInt8, Int64, String)",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, DbError::InvalidArgument(m) if m.contains("put the widest member first")),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.describe_table("wide_first").unwrap().columns[1].col_type,
+            CustomColType::Variant(vec![CustomColType::Int64, CustomColType::UInt8])
+        );
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+
+        change_variant_test_type(&store, "wide_first", "Variant(Int64, UInt8, String)", None)
+            .unwrap();
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+        insert_variant_test_value(&store, "wide_first", 2, JsonValue::String("text".into()));
+        store.flush_table("wide_first").unwrap();
+        store.compact_table("wide_first").unwrap();
+        assert_eq!(read_variant_test_value(&store, "wide_first", 1), JsonValue::Int(300));
+        assert_eq!(
+            read_variant_test_value(&store, "wide_first", 2),
+            JsonValue::String("text".into())
+        );
+
+        for (n, (old, new)) in [
+            ("Int64", "Variant(UInt8, Int64)"),
+            ("Float64", "Variant(Float32, Float64)"),
+            ("String", "Variant(FixedString(4), String)"),
+            ("Array(Int64)", "Variant(Array(UInt8), Array(Int64))"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = format!("refused_{n}");
+            create_variant_test_table(&store, &table, old);
+            change_variant_test_type(&store, &table, new, None).unwrap_err();
+            for level in [1, 2, 3] {
+                let table = format!("entry_{n}_{level}");
+                create_variant_test_table(&store, &table, old);
+                let _level = ApplyLevelScope::enter(level);
+                change_variant_test_type(&store, &table, new, None)
+                    .unwrap_or_else(|e| panic!("level {level}: {old} to {new}: {e}"));
+            }
+        }
+
+        // A type change in two steps: the rows are still stored as whole numbers after the first
+        // one, until the table is rewritten.
+        create_variant_test_table(&store, "two_steps", "Int64");
+        insert_variant_test_value(&store, "two_steps", 1, JsonValue::Int(300));
+        change_variant_test_type(&store, "two_steps", "String", None).unwrap();
+        let text = JsonValue::String("300".into());
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+        let err = change_variant_test_type(&store, "two_steps", "Variant(UInt8, String)", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("OPTIMIZE TABLE two_steps FINAL"), "{err}");
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+        store.compact_table("two_steps").unwrap();
+        change_variant_test_type(&store, "two_steps", "Variant(UInt8, String)", None).unwrap();
+        assert_eq!(read_variant_test_value(&store, "two_steps", 1), text);
+
+        // A Variant keeps a value that no member takes, and a new member must not cut it.
+        for (n, (old, value, new)) in [
+            ("Variant(Int64, String)", "[300]", "Variant(Int64, String, Array(UInt8))"),
+            ("Variant(UInt128, String)", "-5", "Variant(UInt128, UInt64, String)"),
+            ("Variant(Int64, String)", "1.1", "Variant(Int64, String, Float32)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = format!("no_member_{n}");
+            let value = crate::codec::json::parse(value).unwrap();
+            create_variant_test_table(&store, &table, old);
+            insert_variant_test_value(&store, &table, 1, value.clone());
+            change_variant_test_type(&store, &table, new, None).unwrap_err();
+            assert_eq!(read_variant_test_value(&store, &table, 1), value, "{old}");
+        }
+
+        // The same type with a new DEFAULT is no type change.
+        create_variant_test_table(&store, "same_type", "Variant(UInt8, Int64)");
+        change_variant_test_type(
+            &store,
+            "same_type",
+            "Variant(UInt8, Int64)",
+            Some(JsonValue::Int(7)),
+        )
+        .unwrap();
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_variant_rule_can_cut_compares_only_the_types() {
+        let can_cut = |old: &str, new: &str| {
+            declared_variant_rule_can_cut(
+                &CustomColType::parse_ch_type(old).unwrap(),
+                &CustomColType::parse_ch_type(new).unwrap(),
+            )
+        };
+        for (old, new) in [
+            // Whole numbers: the first whole-number member, skipping 128-bit ones.
+            ("Int64", "Variant(UInt64, Int64)"),
+            ("Int32", "Variant(String, UInt32, Int64)"),
+            ("Int128", "Variant(Int32, Int128)"),
+            ("Int64", "Variant(Int128, UInt8)"),
+            ("DateTime", "Variant(Int32, Int64)"),
+            ("Date", "Variant(FixedString(4), String)"),
+            ("Decimal(10, 2)", "Variant(UInt8, Decimal(10, 2))"),
+            // Fractional numbers and text.
+            ("Decimal(18, 4)", "Variant(Decimal(18, 2), Float64)"),
+            ("Float64", "Variant(Decimal(38, 10), Float64)"),
+            ("Float64", "Variant(Float32)"),
+            ("FixedString(8)", "Variant(FixedString(4), String)"),
+            ("UInt64", "Variant(UInt64, FixedString(8))"),
+            // Wrappers, and values that an old Variant, Dynamic or JSON column holds.
+            ("Nullable(Int64)", "LowCardinality(Nullable(Variant(Int8, Int64)))"),
+            ("Variant(UInt8, Int64)", "Variant(UInt8, Int64, String)"),
+            ("Variant(UInt8, Int64)", "Nullable(Variant(UInt8, Int64))"),
+            ("Dynamic", "Variant(Int32, String)"),
+            ("JSON", "Variant(Map(String, Int64), String)"),
+            // Lists, tuples and maps.
+            ("Array(Int64)", "Array(Variant(UInt8, Int64))"),
+            ("String", "Array(Variant(UInt8, Int64))"),
+            ("Array(Float64)", "Variant(Array(Int64), Array(Float64))"),
+            ("Array(Int64)", "Variant(Array(Float64), Array(Int64))"),
+            ("Array(UInt64)", "Variant(Array(Int64), Array(UInt64))"),
+            ("Tuple(UInt8, Int64)", "Variant(Tuple(UInt8, UInt8), Tuple(UInt8, Int64))"),
+            ("Tuple(UInt8, Int64)", "Tuple(UInt8, Variant(Int8, Int64))"),
+            ("Map(String, Int64)", "Map(String, Variant(Int32, Int64))"),
+            ("Map(String, Int64)", "Variant(Map(String, UInt8), Map(String, Int64))"),
+            // A Decimal value can be a text with more digits than a number holds.
+            ("Array(Decimal(38, 20))", "Variant(Array(Decimal(38, 20)))"),
+            ("Array(Decimal(38, 30))", "Variant(Array(Decimal(38, 30)), String)"),
+            ("Array(Decimal(20, 18))", "Variant(Array(Float64))"),
+            ("Decimal(10, 2)", "Variant(FixedString(8), Decimal(10, 2))"),
+            ("Decimal(10, 2)", "Variant(Int32, Decimal(10, 2))"),
+            // Whole numbers that the scale rounds.
+            ("Array(Int64)", "Variant(Array(Decimal(38, 12)))"),
+            // Kinds that an old Variant has no member for.
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(Int64))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Map(String, Int64))"),
+            ("Variant(String, Float64)", "Variant(String, Float64, Int32)"),
+            ("Variant(UInt128, String)", "Variant(UInt128, UInt64, String)"),
+            ("Variant(Int64)", "Variant(Int64, FixedString(4))"),
+            // As text, a list loses NaN.
+            ("Map(String, Array(Float64))", "Variant(Map(String, String), JSON)"),
+            ("Array(Enum8('a' = 1, 'b' = 2))", "Variant(Array(Enum8('a' = 1)), String)"),
+        ] {
+            assert!(can_cut(old, new), "{old} to {new} can cut");
+        }
+        for (old, new) in [
+            ("Int64", "Variant(Int64, UInt8, String)"),
+            ("UInt8", "Variant(Int32, Int64)"),
+            // A number above the Int64 range is kept as it is, whatever the members are.
+            ("UInt64", "Variant(Int64, UInt64)"),
+            // No member of the kind keeps the value too.
+            ("Int64", "Variant(String, Float64)"),
+            ("Int64", "Variant(Int128, String)"),
+            ("Bool", "Variant(UInt8, Bool)"),
+            ("Float32", "Variant(Float32, Float64)"),
+            ("Decimal(10, 2)", "Variant(Decimal(12, 2), Int64)"),
+            ("Decimal(10, 2)", "Variant(Float64, Int64)"),
+            ("String", "Variant(String, FixedString(4))"),
+            // Text stays text in a Variant.
+            ("String", "Variant(Array(UInt8), String)"),
+            ("FixedString(4)", "Variant(FixedString(8), String)"),
+            ("Enum8('ok' = 1, 'err' = 2)", "Variant(FixedString(3), String)"),
+            ("Variant(UInt8, Int64)", "Variant(Int64, UInt8, String)"),
+            ("Dynamic", "Variant(Int64, Float64, String)"),
+            ("JSON", "Variant(JSON, String)"),
+            ("Array(Int32)", "Variant(Array(Float64), Array(Int64))"),
+            ("Array(Date)", "Variant(Array(Int64), String)"),
+            ("Tuple(UInt8, Int64)", "Variant(Tuple(UInt8, Int64), Array(UInt8))"),
+            ("Map(String, UInt8)", "Variant(Map(String, Int64), String)"),
+            ("Array(Enum8('a' = 1))", "Variant(Array(Enum16('a' = 1, 'b' = 2)), String)"),
+            ("Array(Int32)", "Variant(Array(Decimal(18, 2)), String)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Float64)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Bool)"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(Dynamic))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, Array(String))"),
+            ("Variant(Int64, String)", "Variant(Int64, String, JSON)"),
+            // A number in a list becomes text without losing a digit.
+            ("Map(String, Int64)", "Variant(Map(String, String), Map(String, Int64))"),
+            // A narrower type outside a Variant is what the statement asks for.
+            ("Int64", "UInt8"),
+            ("Array(Int64)", "Array(UInt8)"),
+            ("Variant(Int64, String)", "UInt8"),
+            ("Tuple(Int64, Int64)", "Tuple(UInt8, Variant(Int64, UInt8))"),
+        ] {
+            assert!(!can_cut(old, new), "{old} to {new} cannot cut");
+        }
     }
 
     #[test]

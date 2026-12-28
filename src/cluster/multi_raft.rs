@@ -21143,6 +21143,30 @@ impl ShardRaftGroup {
             })
         };
 
+        // Every form of the statement that apply runs: as it is, with EXECUTE and with EXPLAIN
+        // ANALYZE, and with the table name read as apply reads it. A caller who may not alter the
+        // table gets the answer of the checks below, which names no column type.
+        if matches!(
+            crate::query::executor::unwrap_explain_analyze(stmt),
+            Statement::AlterTable { .. } | Statement::ExecutePrepared { .. }
+        ) && let Some(Statement::AlterTable { database, table, actions }) =
+            resolve_executed_statement(&self.db, stmt, active_role, apply_level)
+            && let Some(table) = self.db.custom_tables().sql_table_name(&table)
+            && let Ok(schema) = self.db.custom_tables().describe_table(&table)
+            && self
+                .db
+                .custom_tables()
+                .check_table_database(
+                    &table,
+                    database.as_deref().or(active_database).unwrap_or("default"),
+                )
+                .is_ok()
+            && schema.check_owner_access(active_role, is_admin, tenant_scope.as_deref()).is_ok()
+        {
+            let held = self.db.custom_tables().stored_column_types(&table)?;
+            refuse_cutting_variant_type_changes(&table, held, &actions)?;
+        }
+
         match stmt {
             Statement::AnalyzeTable { .. }
             | Statement::ExecutePrepared { .. }
@@ -34264,6 +34288,76 @@ fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool 
         dialect,
     )
     .is_ok_and(|stmt| crate::query::executor::replicated_write_evaluates_volatile_function(&stmt))
+}
+
+/// The statement that `stmt` runs: without `EXPLAIN ANALYZE`, and with `EXECUTE` replaced by the
+/// prepared statement, also when that executes another one. `None` when it cannot be resolved here.
+/// Reads the stored text in the dialect that the replicas use at `apply_level`.
+fn resolve_executed_statement(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    active_role: Option<&str>,
+    apply_level: u32,
+) -> Option<crate::query::ast::Statement> {
+    use crate::query::ast::Statement;
+    use crate::query::executor::unwrap_explain_analyze;
+    let mut current = unwrap_explain_analyze(stmt).clone();
+    for _ in 0..MAX_PROMOTE_EXECUTE_CHAIN_DEPTH {
+        let Statement::ExecutePrepared { name, params } = &current else {
+            return Some(current);
+        };
+        let (template, stored_dialect) =
+            db.get_prepared_statement_with_dialect(active_role, name).ok().flatten()?;
+        let bound = crate::security::bind_prepared_params(&template, params).ok()?;
+        let dialect = if apply_level
+            < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+        {
+            crate::query::lexer::SqlDialect::Standard
+        } else {
+            stored_dialect
+        };
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+        let parsed = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect).ok()?;
+        current = unwrap_explain_analyze(&parsed).clone();
+    }
+    None
+}
+
+/// Leader check, before the log, for an `ALTER TABLE` on a custom table: refuse a
+/// `MODIFY COLUMN` after which a `Variant` would cut stored values. `held` has the types under
+/// which each column is stored now. Follows the actions in order: a changed column can hold values
+/// of its earlier types as well, because nothing is rewritten. A column that the same statement
+/// adds holds no stored values and is skipped. A type that does not parse is left to the statement
+/// itself.
+fn refuse_cutting_variant_type_changes(
+    table: &str,
+    mut held: HashMap<String, Vec<crate::storage::custom_tables::CustomColType>>,
+    actions: &[crate::query::ast::AlterTableAction],
+) -> Result<()> {
+    use crate::query::ast::AlterTableAction;
+    use crate::storage::custom_tables::{CustomColType, reject_cutting_variant_type_change};
+    for action in actions {
+        match action {
+            AlterTableAction::ModifyColumn { name, ch_type, .. } => {
+                if let Some(types) = held.get_mut(name)
+                    && let Ok(new) = CustomColType::parse_ch_type(ch_type)
+                {
+                    reject_cutting_variant_type_change(table, name, types, &new)?;
+                    types.insert(0, new);
+                }
+            }
+            AlterTableAction::RenameColumn { old_name, new_name, .. } => {
+                if let Some(types) = held.remove(old_name) {
+                    held.insert(new_name.clone(), types);
+                }
+            }
+            AlterTableAction::DropColumn { name, .. } => {
+                held.remove(name);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `true` for a statement that erases user data on every replica: `DELETE USER` or
@@ -83234,6 +83328,169 @@ mod tests {
         assert_eq!(healthy, (1, 1));
         assert_eq!(failing, healthy, "a follower's audit state must not change apply");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The check follows the actions of one statement in order, and skips a column that the
+    /// statement itself adds or that does not exist, because it holds no stored values.
+    #[test]
+    fn variant_type_change_check_follows_the_actions_of_the_statement() {
+        use crate::storage::custom_tables::CustomColType;
+        let held = || {
+            let ty = |s: &str| CustomColType::parse_ch_type(s).unwrap();
+            HashMap::from([
+                ("id".to_string(), vec![ty("Int64")]),
+                ("v".to_string(), vec![ty("Variant(Int64, UInt8)")]),
+                // Rows from before an earlier type change.
+                ("s".to_string(), vec![ty("String"), ty("Int64")]),
+            ])
+        };
+        for (actions, allowed) in [
+            ("MODIFY COLUMN v Variant(UInt8, Int64)", false),
+            ("MODIFY COLUMN v Variant(Int64, UInt8, String)", true),
+            ("RENAME COLUMN v TO w, MODIFY COLUMN w Variant(UInt8, Int64)", false),
+            // Nothing is rewritten between two actions, so the older type still counts.
+            ("MODIFY COLUMN v String, MODIFY COLUMN v Variant(UInt8, String)", false),
+            ("MODIFY COLUMN v String, MODIFY COLUMN v Variant(Int64, String)", true),
+            ("ADD COLUMN x Int64, MODIFY COLUMN x Variant(UInt8, Int64)", true),
+            ("DROP COLUMN v, ADD COLUMN v Int64, MODIFY COLUMN v Variant(UInt8, Int64)", true),
+            ("MODIFY COLUMN IF EXISTS missing Variant(UInt8, Int64)", true),
+            ("MODIFY COLUMN s Variant(UInt8, String)", false),
+            ("MODIFY COLUMN s Variant(Int64, String)", true),
+        ] {
+            let sql = format!("ALTER TABLE vt {actions}");
+            let crate::query::ast::Statement::AlterTable { actions, .. } =
+                crate::query::parser::parse_query(&sql).unwrap()
+            else {
+                panic!("{sql}");
+            };
+            let checked = refuse_cutting_variant_type_changes("vt", held(), &actions);
+            assert_eq!(checked.is_ok(), allowed, "{sql}: {checked:?}");
+        }
+    }
+
+    /// The leader refuses a `MODIFY COLUMN` after which a `Variant` would cut stored values, at
+    /// every level and on both SQL routes, before anything enters the log. An entry that already
+    /// holds the statement still applies.
+    #[test]
+    fn leader_refuses_variant_type_change_before_the_log() -> Result<()> {
+        let http_sql = |sql: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(sql.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        for level in [2, 3] {
+            let dir = temp_dir(&format!("variant_type_change_{level}"));
+            let (db, group, term) = open_test_leader_at_level(&dir, level)?;
+            let ddl = |sql: &str| MultiRaftCmd::execute_ddl(term, sql.into(), None);
+            commit_cmd_at_level(
+                &group,
+                level,
+                ddl(
+                    "CREATE TABLE vt (id Int64, v Variant(Int64, UInt8), n Int64) \
+                     ENGINE = MergeTree ORDER BY id",
+                ),
+            )?;
+            commit_cmd_at_level(&group, level, ddl("INSERT INTO vt VALUES (1, 300, 300)"))?;
+            for prepare in [
+                "PREPARE cut_v AS ALTER TABLE vt MODIFY COLUMN v Variant(UInt8, Int64)",
+                "PREPARE cut_v_upper AS ALTER TABLE VT MODIFY COLUMN v Variant(UInt8, Int64)",
+                "PREPARE cut_v_analyze AS \
+                 EXPLAIN ANALYZE ALTER TABLE vt MODIFY COLUMN v Variant(UInt8, Int64)",
+            ] {
+                commit_cmd_at_level(&group, level, ddl(prepare))?;
+            }
+            // Apply finds a table of another database without regard to case.
+            commit_cmd_at_level(&group, level, ddl("CREATE DATABASE db2"))?;
+            commit_cmd_at_level(
+                &group,
+                level,
+                ddl(
+                    "CREATE TABLE db2.other (id Int64, v Variant(Int64, UInt8)) \
+                     ENGINE = MergeTree ORDER BY id",
+                ),
+            )?;
+            for table in ["db2.other", "db2.OTHER"] {
+                let sql = format!("ALTER TABLE {table} MODIFY COLUMN v Variant(UInt8, Int64)");
+                let err = group.propose_cmd_local(ddl(&sql), None).unwrap_err();
+                assert!(err.to_string().contains("put the widest member first"), "{sql}: {err}");
+            }
+            // A role that does not own the table learns nothing about its columns.
+            let owner = db
+                .custom_tables()
+                .describe_table("vt")
+                .unwrap()
+                .check_owner_access(Some("someone"), false, None);
+            assert!(owner.is_err());
+            let answer = group.pre_check_leader_sql_objects_at_level(
+                &crate::query::parser::parse_query("EXECUTE cut_v").unwrap(),
+                Some("someone"),
+                Some(false),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                level,
+                None,
+            );
+            assert!(!format!("{answer:?}").contains("Variant"), "{answer:?}");
+
+            let log_len = || group.runtime.lock().unwrap().node.log.len();
+            let column_type = |name: &str| {
+                let schema = db.custom_tables().describe_table("vt").unwrap();
+                schema.columns.iter().find(|c| c.name == name).map(|c| c.col_type.to_ch_type_str())
+            };
+            let before = log_len();
+            for sql in [
+                "ALTER TABLE vt MODIFY COLUMN v Variant(UInt8, Int64, String)",
+                // The actions are followed in order.
+                "ALTER TABLE vt RENAME COLUMN v TO w, MODIFY COLUMN w Variant(UInt8, Int64)",
+                "ALTER TABLE vt MODIFY COLUMN v Variant(Int64, String), \
+                 MODIFY COLUMN n Variant(Int8, Int64)",
+                "EXECUTE cut_v",
+                "EXECUTE cut_v_upper",
+                "EXECUTE cut_v_analyze",
+                "EXPLAIN ANALYZE EXECUTE cut_v",
+                "EXPLAIN ANALYZE ALTER TABLE vt MODIFY COLUMN v Variant(UInt8, Int64)",
+            ] {
+                for cmd in [ddl(sql), http_sql(sql)] {
+                    let err = group.propose_cmd_local(cmd, None).unwrap_err();
+                    assert!(
+                        matches!(&err, DbError::InvalidArgument(m)
+                            if m.contains("put the widest member first")),
+                        "level {level}: {sql}: {err:?}"
+                    );
+                }
+            }
+            assert_eq!(log_len(), before, "level {level}: nothing is appended to the log");
+            assert_eq!(column_type("v").as_deref(), Some("Variant(Int64, UInt8)"));
+
+            // A safe change enters the log and applies.
+            let safe = "ALTER TABLE vt MODIFY COLUMN v Variant(Int64, UInt8, String)";
+            assert!(group.propose_cmd_local(ddl(safe), None)?.is_ok(), "level {level}");
+            {
+                let mut rt = group.runtime.lock().unwrap();
+                rt.node.commit_index = rt.node.last_log_index();
+            }
+            group.apply_committed()?;
+            assert_eq!(column_type("v").as_deref(), Some("Variant(Int64, UInt8, String)"));
+
+            // An entry from a leader without the check applies as before.
+            commit_cmd_at_level(
+                &group,
+                level,
+                ddl("ALTER TABLE vt MODIFY COLUMN n Variant(UInt8, Int64)"),
+            )?;
+            assert!(!db.is_multi_raft_apply_halted(), "level {level}");
+            assert_eq!(column_type("n").as_deref(), Some("Variant(UInt8, Int64)"));
+
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
     }
 
     #[test]
