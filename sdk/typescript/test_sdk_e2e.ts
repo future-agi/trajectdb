@@ -194,6 +194,30 @@ async function main(): Promise<void> {
     await runRetryAndBatchSafetyTests();
     await runSdkHardeningTests();
 
+    // Omitted fields on an update must be left to the server's merge rules.
+    for (const Client of [TrajectClient, DistTrajectClient]) {
+      const writer = new Client({ baseUrl: "http://127.0.0.1:" + port });
+      try {
+        const trace_id = newTraceId();
+        const span_id = "ab".repeat(8);
+        const span = { trace_id, span_id, name: "timed" };
+        await writer.ingestSpan({ ...span, duration_ms: 1450 });
+        const sql = "SELECT duration_ms, start_ns, end_ns, status FROM spans WHERE trace_id = '" + trace_id + "'";
+        assert.equal(Number((await writer.query(sql)).rows[0].duration_ms), 1450);
+
+        const start = 1766000000123456789n;
+        await writer.ingestSpan({ ...span, start_ns: start, end_ns: start + 50n, status: "ERROR" });
+        await writer.ingestSpan({ ...span, attributes: { reviewed: true } });
+        const result = await writer.query(sql);
+        assert.equal(result.rows.length, 1);
+        assert.equal(result.rows[0].start_ns, start);
+        assert.equal(result.rows[0].end_ns, start + 50n);
+        assert.equal(result.rows[0].status, "ERROR");
+      } finally {
+        writer.close();
+      }
+    }
+
     // Exact 64-bit integer write, read, and re-filter round-trip (ns timestamps + Int64/UInt64 extremes)
     const exactNs = 1766000000123456789n;
     const aboveSafe = 9007199254740993n;

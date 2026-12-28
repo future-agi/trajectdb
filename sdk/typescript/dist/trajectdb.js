@@ -1564,14 +1564,11 @@ export class TrajectClient {
         return parseJsonLossless(r.data.toString("utf8"));
     }
     async ingestSpan(span, opts) {
-        const nowNs = BigInt(Date.now()) * 1000000n;
-        const enriched = normalizeSpanPayload({
-            span_id: newSpanId(),
-            start_ns: nowNs,
-            end_ns: nowNs,
-            status: "OK",
-            ...span,
-        });
+        // Let the server derive timing and preserve omitted fields on updates.
+        const enriched = normalizeSpanPayload(span);
+        if (enriched.span_id == null && enriched.id == null) {
+            enriched.span_id = newSpanId();
+        }
         const r = await this.requestRaw("POST", "/api/v1/spans", enriched, undefined, opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined);
         return parseJsonLossless(r.data.toString("utf8"));
     }
