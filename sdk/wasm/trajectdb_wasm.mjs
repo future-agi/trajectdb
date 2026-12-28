@@ -2409,7 +2409,7 @@ export class TrajectEdgeInstance {
     );
   }
 
-  /** Return the `< 1 KiB` Prolly-Tree root summary over the compaction ledger (`cturn:`, `cedge:`). */
+  /** Return the `< 1 KiB` Prolly-Tree root summary over the compaction ledger (turns, edges, trace heads and owners). */
   compactionProllySummary() {
     return this.exec({ op: "compaction_prolly_summary" });
   }

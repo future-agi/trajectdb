@@ -9808,7 +9808,8 @@ impl TrajectEdgeDb {
         Ok(JsonValue::Object(m))
     }
 
-    /// Return deterministic Prolly-Tree `(key, hash)` entries (`cturn:`, `cedge:`) for compaction sync.
+    /// Return deterministic Prolly-Tree `(key, hash)` entries (`cturn:`, `cedge:`, `ctrace:`,
+    /// `cowner:`) for compaction sync.
     pub fn compaction_prolly_entries(&self) -> Vec<(String, [u8; 32])> {
         self.compaction_ledger.prolly_entries()
     }

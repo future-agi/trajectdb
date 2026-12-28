@@ -12,13 +12,14 @@
 //! - Deterministic pure-Rust entity extractor & dropped-entity recall forensics (file paths,
 //!   error codes/exceptions, identifiers, URLs, numeric constants, tool names, explicit constraints).
 //! - Deterministic CRC32C-verified binary wire encoding/decoding with strict length guardrails.
-//! - History-independent Prolly-Tree `(key, hash)` sync entries (`cturn:`, `cedge:`) and delta merge.
+//! - History-independent Prolly-Tree `(key, hash)` sync entries (`cturn:`, `cedge:`, `ctrace:`, `cowner:`)
+//!   and delta merge.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::codec::base64::hex_encode;
 use crate::codec::json::JsonValue;
-use crate::crypto::blake3::Blake3Hasher;
+use crate::crypto::blake3::{self, Blake3Hasher};
 use crate::crypto::crc32c::crc32c;
 use crate::edge::{hash_len_str, Hash32Set};
 #[cfg(test)]
@@ -57,6 +58,10 @@ pub const EDGE_MAX_SHORT_STR_BYTES: usize = 65_536;
 pub const EDGE_PROLLY_NAMESPACE_TURN: &str = "cturn:";
 /// Prolly-Tree sync key namespace for edge compaction edges.
 pub const EDGE_PROLLY_NAMESPACE_EDGE: &str = "cedge:";
+/// Prolly-Tree namespace prefix for the owner and head of a trace, keyed by the trace id hash.
+pub const EDGE_PROLLY_NAMESPACE_TRACE: &str = "ctrace:";
+/// Prolly-Tree namespace prefix for the owners of a turn.
+pub const EDGE_PROLLY_NAMESPACE_OWNER: &str = "cowner:";
 
 // ================================================================================================
 // 1. Deterministic Pure-Rust Entity Extraction & Dropped-Entity Recall Forensics
@@ -2179,28 +2184,50 @@ impl EdgeCompactionLedger {
         ))
     }
 
-    /// Build deterministic, history-independent Prolly-Tree `(key, value_hash)` entries across
-    /// both namespaces (`cturn:<hex>` and `cedge:<hex>`) for `O(d log N)` delta sync.
+    /// Build deterministic, history-independent Prolly-Tree `(key, value_hash)` entries across the
+    /// four namespaces `cturn:<hex>`, `cedge:<hex>`, `ctrace:<hex>` (owner and head of a trace)
+    /// and `cowner:<hex>` (owners of a turn) for `O(d log N)` delta sync.
     #[inline(never)]
     pub fn prolly_entries(&self) -> Vec<(String, [u8; 32])> {
-        let mut entries = Vec::with_capacity(self.turns.len() + self.edges.len());
+        let mut entries = Vec::with_capacity(
+            2 * self.turns.len() + self.edges.len() + self.trace_owners.len(),
+        );
+        let mut push = |namespace: &str, id: &[u8; 32], value: [u8; 32]| {
+            entries.push((crate::edge::concat2(namespace, &hex_encode(id)), value));
+        };
         for edge in &self.edges {
-            let mut k = String::with_capacity(EDGE_PROLLY_NAMESPACE_EDGE.len() + 64);
-            k.push_str(EDGE_PROLLY_NAMESPACE_EDGE);
-            k.push_str(&hex_encode(&edge.edge_id));
-            entries.push((k, edge.edge_id));
+            push(EDGE_PROLLY_NAMESPACE_EDGE, &edge.edge_id, edge.edge_id);
         }
-        for turn in &self.turns {
-            let mut k = String::with_capacity(EDGE_PROLLY_NAMESPACE_TURN.len() + 64);
-            k.push_str(EDGE_PROLLY_NAMESPACE_TURN);
-            k.push_str(&hex_encode(&turn.turn_hash));
-            entries.push((k, turn.turn_hash));
+        for (turn, owners) in self.turns.iter().zip(&self.turn_owners) {
+            push(EDGE_PROLLY_NAMESPACE_TURN, &turn.turn_hash, turn.turn_hash);
+            if !owners.is_empty() {
+                let mut h = Blake3Hasher::new();
+                h.update(b"trajectdb:edge:turn-owners:v1\0");
+                for owner in owners {
+                    hash_len_str(&mut h, owner);
+                }
+                push(EDGE_PROLLY_NAMESPACE_OWNER, &turn.turn_hash, h.finalize());
+            }
+        }
+        for (trace_id, owner) in &self.trace_owners {
+            let mut h = Blake3Hasher::new();
+            h.update(b"trajectdb:edge:trace-state:v1\0");
+            hash_len_str(&mut h, trace_id);
+            hash_len_str(&mut h, owner);
+            let head = self.trace_heads.get(trace_id);
+            h.update(&[head.is_some().into()]);
+            if let Some(head) = head {
+                hash_len_str(&mut h, head);
+            }
+            // A trace id can be 64 KiB, too long for a key.
+            push(EDGE_PROLLY_NAMESPACE_TRACE, &blake3::hash(trace_id.as_bytes()), h.finalize());
         }
         crate::edge::heapsort_by(&mut entries, |a, b| a.0.cmp(&b.0));
         entries
     }
 
-    /// Deterministic history-independent Prolly-Tree root digest over all turns and compaction edges.
+    /// Deterministic history-independent Prolly-Tree root digest over all turns, compaction edges,
+    /// trace heads and owners.
     pub fn prolly_root_hash(&self) -> [u8; 32] {
         let entries = self.prolly_entries();
         let mut h = Blake3Hasher::new();

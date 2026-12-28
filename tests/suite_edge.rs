@@ -66,3 +66,5 @@ mod edge_cli_regression;
 mod edge_recorder_wal_regression;
 #[path = "edge_camera_regression.rs"]
 mod edge_camera_regression;
+#[path = "edge_sync_regression.rs"]
+mod edge_sync_regression;
