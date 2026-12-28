@@ -480,7 +480,7 @@ fn authenticate_http_request_with_policy_oidc_and_audit(
                     let fmt = resolve_clickhouse_default_format(req);
                     clickhouse_http_error(
                         503,
-                        crate::server::clickhouse_tcp::CH_ERR_UNKNOWN_EXCEPTION,
+                        CH_HTTP_ERR_UNKNOWN_EXCEPTION,
                         &e.to_string(),
                         &qid,
                         canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),

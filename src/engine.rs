@@ -29167,13 +29167,13 @@ impl TrajectDb {
                 // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
                 // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
                 let mut hidden_eval_ctx: Option<crate::query::executor::EvalContext> = None;
-                #[cfg(test)]
-                self.pause_maintenance("span_delete_visible_selection");
                 let maybe_selection = visible_delete::select_visible(
                     &self.storage_root,
                     &db,
                     local_scan,
                     |sp, under_delete_mark| {
+                        #[cfg(test)]
+                        self.pause_maintenance("span_delete_visible_selection");
                         if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
                             return Ok(false);
                         }

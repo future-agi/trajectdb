@@ -708,10 +708,18 @@ fn level_three_visible_delete_ignores_local_cancel_with_duplicates_and_tombstone
             )
         })
     });
-    entered.recv_timeout(Duration::from_secs(5)).expect("level-3 delete should enter visible selection");
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("level-3 delete should enter visible selection");
     cancel.store(true, Ordering::Release);
     release.send(()).expect("release visible selection");
-    delete.join().expect("join level-3 delete").expect("replicated visible delete must ignore local cancellation");
+    let removed = delete
+        .join()
+        .expect("join level-3 delete")
+        .expect("replicated visible delete must ignore local cancellation");
+    assert_eq!(removed, 5);
+    assert_eq!(db.visible_delete_pass2_runs.load(Ordering::Relaxed), 1);
+    assert!(db.visible_delete_buffered_rows.load(Ordering::Relaxed) >= 2);
     assert_eq!(span_count(&db, "SELECT count() FROM spans"), 0);
     drop(db);
     let _ = fs::remove_dir_all(dir);
@@ -820,6 +828,122 @@ fn pgwire_process_control_completes_before_held_delete_is_released() {
 }
 
 #[test]
+fn pgwire_named_admin_describes_kill_before_executing_it_during_delete() {
+    use crate::server::pgwire::{PgAuthMode, PgWireConfig, spawn_pgwire_server_with_config};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn send(client: &mut TcpStream, tag: u8, body: &[u8]) {
+        if tag != 0 {
+            client.write_all(&[tag]).unwrap();
+        }
+        client
+            .write_all(&((4 + body.len()) as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(body).unwrap();
+    }
+    fn receive(client: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0; 5];
+        client.read_exact(&mut head).unwrap();
+        let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+        let mut body = vec![0; len - 4];
+        client.read_exact(&mut body).unwrap();
+        assert_ne!(head[0], b'E', "{}", String::from_utf8_lossy(&body));
+        (head[0], body)
+    }
+    let (dir, db) = open_test_db("pg_extended");
+    setup_roles(&db);
+    let total = seed_delete_spans(&db);
+    let mut cfg = PgWireConfig::new("127.0.0.1:0");
+    cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config((*db).clone(), cfg).unwrap();
+    let mut client = TcpStream::connect(&pg.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    send(&mut client, 0, b"\0\x03\0\0user\0ops_admin\0\0");
+    assert_eq!(receive(&mut client), (b'R', 3u32.to_be_bytes().to_vec()));
+    send(&mut client, b'p', b"ops-admin-secret-key\0");
+    while receive(&mut client).0 != b'Z' {}
+
+    let (entered, release) = db.maintenance_hook("span_delete_first_pass");
+    let worker = db.clone();
+    let delete = std::thread::spawn(move || worker.query("DELETE FROM spans WHERE name = 'x'"));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = db
+        .list_active_queries()
+        .into_iter()
+        .find(|q| q.query.starts_with("DELETE"))
+        .unwrap()
+        .query_id;
+    let cancelled = || {
+        db.list_active_queries()
+            .into_iter()
+            .find(|q| q.query_id == id)
+            .unwrap()
+            .is_cancelled
+    };
+
+    // Unknown OID forces inference during Parse. Flush lets us observe the portal
+    // metadata before sending Execute, while DELETE still holds the write lock.
+    send(
+        &mut client,
+        b'P',
+        b"stop\0KILL QUERY WHERE query_id = $1\0\0\x01\0\0\0\0",
+    );
+    let mut bind = b"p\0stop\0\0\0\0\x01".to_vec();
+    bind.extend_from_slice(&(id.len() as u32).to_be_bytes());
+    bind.extend_from_slice(id.as_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    send(&mut client, b'B', &bind);
+    send(&mut client, b'D', b"Pp\0");
+    send(&mut client, b'H', &[]);
+    assert_eq!(receive(&mut client).0, b'1');
+    assert_eq!(receive(&mut client).0, b'2');
+    let (tag, description) = receive(&mut client);
+    assert_eq!(tag, b'T');
+    let mut columns = description.strip_prefix(b"\0\x02").unwrap();
+    for name in ["query_id", "status"] {
+        let rest = columns
+            .strip_prefix(name.as_bytes())
+            .unwrap()
+            .strip_prefix(&[0])
+            .unwrap();
+        assert_eq!(&rest[6..10], &25u32.to_be_bytes());
+        columns = &rest[18..];
+    }
+    assert!(columns.is_empty());
+    assert!(!cancelled(), "Describe may only return metadata");
+
+    send(&mut client, b'E', b"p\0\0\0\0\0");
+    send(&mut client, b'S', &[]);
+    let (tag, data) = receive(&mut client);
+    assert_eq!(tag, b'D');
+    let mut row = data.strip_prefix(b"\0\x02").unwrap();
+    for expected in [id.as_str(), "CANCELLED"] {
+        row = row
+            .strip_prefix(&(expected.len() as u32).to_be_bytes())
+            .unwrap()
+            .strip_prefix(expected.as_bytes())
+            .unwrap();
+    }
+    assert!(row.is_empty());
+    assert_eq!(receive(&mut client).0, b'C');
+    assert_eq!(receive(&mut client), (b'Z', vec![b'I']));
+    assert!(cancelled());
+    release.send(()).unwrap();
+    assert!(matches!(
+        delete.join().unwrap(),
+        Err(DbError::QueryCancelled(_))
+    ));
+    assert_eq!(span_count(&db, "SELECT count() FROM spans"), total as i64);
+    drop(client);
+    pg.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn process_http_auth_uses_a_bounded_wait_only_for_control_sql() {
     use crate::server::http::HttpRequest;
     use crate::server::routes::authenticate_http_request;
@@ -843,12 +967,39 @@ fn process_http_auth_uses_a_bounded_wait_only_for_control_sql() {
     let ordinary = std::thread::spawn(move || authenticate_http_request(&client, &normal).is_ok());
     for sql in ["SHOW PROCESSES", "KILL QUERY WHERE query_id = 'absent'"] {
         let started = Instant::now();
-        let err = authenticate_http_request(&db, &req(sql))
-            .err()
-            .expect("busy");
+        let err = authenticate_http_request(&db, &req(sql)).expect_err("busy");
         assert_eq!(err.status, 503);
         assert!(String::from_utf8_lossy(&err.body).contains("busy, try again"));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    for method in ["GET", "POST"] {
+        let mut ch = req("SHOW PROCESSLIST");
+        ch.path = "/".into();
+        ch.method = method.into();
+        ch.query = "query_id=q-test&default_format=JSONEachRow".into();
+        if method == "GET" {
+            ch.query.push_str("&query=SHOW%20PROCESSLIST");
+            ch.body.clear();
+        } else {
+            ch.body = b"SHOW PROCESSLIST".to_vec();
+        }
+        let response = authenticate_http_request(&db, &ch).expect_err("busy");
+        assert_eq!(response.status, 503);
+        assert!(response.body.starts_with(b"Code: 1002. DB::Exception: "));
+        for (key, value) in [
+            ("X-ClickHouse-Query-Id", "q-test"),
+            ("X-ClickHouse-Format", "JSONEachRow"),
+            ("X-ClickHouse-Exception-Code", "1002"),
+            ("Retry-After", "1"),
+        ] {
+            assert!(
+                response
+                    .extra_headers
+                    .iter()
+                    .any(|(k, v)| k == key && v == value),
+                "{key}"
+            );
+        }
     }
     assert!(!ordinary.is_finished());
     drop(guard);

@@ -2841,12 +2841,12 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
             target_tables.push(t.to_ascii_lowercase());
         }
     }
-    let access = (!target_tables.is_empty()).then(|| PgCatalogAccess::resolve(db, role));
+    // Only a table lookup (including the INSERT target below) needs role metadata.
+    // In particular, parsing a parameterized KILL must not wait for the store lock.
+    let access = std::cell::LazyCell::new(|| PgCatalogAccess::resolve(db, role));
     let mut cols = HashMap::new();
     for tbl in target_tables {
-        if let Some(access) = access.as_ref()
-            && let Some(schema) = resolve_table_pg_columns(db, &tbl, access, false)
-        {
+        if let Some(schema) = resolve_table_pg_columns(db, &tbl, &access, false) {
             for (name, ty) in schema {
                 let oid = ty.oid;
                 let name = name.to_ascii_lowercase();
@@ -2915,8 +2915,7 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     }
     if kw(0, "INSERT")
         && kw(1, "INTO")
-        && let Some(access) = access.as_ref()
-        && let Some(schema) = resolve_table_pg_columns(db, tok(2), access, false)
+        && let Some(schema) = resolve_table_pg_columns(db, tok(2), &access, false)
     {
         let mut order = Vec::new();
         let mut j = 3;
@@ -16618,32 +16617,6 @@ fn sql_text_joins_tables(sql: &str) -> bool {
 
 #[cfg(test)]
 #[test]
-fn process_control_extended_parse_and_describe_never_executes_or_waits() {
-    assert!(!portal_safe_to_eager_describe(
-        "KILL QUERY WHERE query_id = $1"
-    ));
-    assert!(!portal_safe_to_eager_describe(
-        "KILL QUERY WHERE query_id = 'q-1'"
-    ));
-
-    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
-    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
-    let _guard = db.inner.write().unwrap();
-    let mut oids = [0u32];
-    infer_pg_param_oids_from_sql(
-        &db,
-        "KILL QUERY WHERE query_id = $1",
-        Some("ops_admin"),
-        &mut oids,
-    );
-    assert_eq!(oids, [OID_TEXT]);
-    drop(_guard);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(test)]
-#[test]
 fn describe_reads_the_joins_of_statements_with_placeholders() {
     use crate::query::ast::JoinKind;
     // `NULL` parses wherever an expression does; `LIMIT` and `OFFSET` need the `1` retry.
@@ -16777,6 +16750,10 @@ fn qualified_stars_keep_the_from_table_and_type_joins_by_name() {
     let mut oids = [0u32];
     infer_pg_param_oids_from_sql(&db, sql, None, &mut oids);
     assert_eq!(oids, [OID_INT8], "{sql}");
+    let sql = "INSERT INTO js_b (id, b) VALUES ($1, $2)";
+    let mut oids = [0u32; 2];
+    infer_pg_param_oids_from_sql(&db, sql, None, &mut oids);
+    assert_eq!(oids, [OID_INT8, OID_FLOAT8], "{sql}");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
