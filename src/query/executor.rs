@@ -3492,6 +3492,52 @@ impl ResolvedSourceSchema {
             unresolved_wildcard_from: h.unresolved_wildcard_from,
         }
     }
+
+    /// Apply a declared column list (`CREATE VIEW v (a, b)`, `FROM t AS x (a, b)`). Execution
+    /// renames the columns by position, so each type moves with its position and no type may stay
+    /// under its old name. A position behind an unexpanded `*` is not certain, and a repeated
+    /// name does not say which column it reads: those get no type here, so the returned values
+    /// decide it.
+    fn renamed(self, names: &[String]) -> Self {
+        if names.is_empty() {
+            return self;
+        }
+        let known = match self.unresolved_wildcard_from {
+            Some(from) => from.min(self.ordered.len()),
+            None if self.ordered.len() == names.len() => names.len(),
+            None => 0,
+        };
+        let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(names.len());
+        for name in names {
+            *name_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        let mut out = Self::default();
+        for (i, name) in names.iter().enumerate() {
+            let low = name.to_ascii_lowercase();
+            if i >= known || name_counts.get(&low).copied().unwrap_or(0) > 1 {
+                out.ordered.push((name.clone(), None, false));
+                continue;
+            }
+            let (_, ty_opt, is_computed) = &self.ordered[i];
+            out.ordered.push((name.clone(), ty_opt.clone(), *is_computed));
+            if self.null_lit_positional.contains(&i) {
+                out.null_lit_positional.insert(i);
+            }
+            if let Some(ty) = ty_opt {
+                out.map.insert(name.clone(), ty.clone());
+                out.map.insert(low, ty.clone());
+            } else if let Some(az) = self.array_zip_positional.get(&i) {
+                out.array_zip_positional.insert(i, az.clone());
+                out.array_zip_by_name.insert(name.clone(), az.clone());
+                out.array_zip_by_name.insert(low, az.clone());
+            } else if let Some(tup) = self.tuple_positional.get(&i) {
+                out.tuple_positional.insert(i, tup.clone());
+                out.tuple_by_name.insert(name.clone(), tup.clone());
+                out.tuple_by_name.insert(low, tup.clone());
+            }
+        }
+        out
+    }
 }
 
 fn lookup_table_schema_columns(
@@ -3592,17 +3638,20 @@ fn lookup_table_schema_columns(
     if let Some(view) = view
         && let Ok(_nested) = LiveViewDepthGuard::enter(&low)
     {
-        let raw = view
-            .query_sql
-            .strip_prefix(LIVE_VIEW_PREFIX)
-            .unwrap_or(&view.query_sql);
-        let (clean, _) = strip_view_dialect_prefix(raw);
+        let live_body = view.query_sql.strip_prefix(LIVE_VIEW_PREFIX);
+        let (clean, _) = strip_view_dialect_prefix(live_body.unwrap_or(&view.query_sql));
         let vhints = extract_sql_column_type_hints_with_db(Some(db), Some(clean));
         let mut res = ResolvedSourceSchema::from_hints(&vhints);
         if res.ordered.is_empty() {
             res.unresolved_wildcard_from = Some(0);
         }
-        return res;
+        // Only a live view has a declared list. A snapshot view records the names that its body
+        // returned, which are the names already found here.
+        return if live_body.is_some() {
+            res.renamed(&view.columns)
+        } else {
+            res
+        };
     }
     out.unresolved_wildcard_from = Some(0);
     out
@@ -3836,6 +3885,11 @@ fn extract_select_column_type_hints(
                 )
             }
         };
+    // Some built-in tables ignore a column list (`FROM users AS u (a, b)`), so they keep the types
+    // of their own names.
+    if !table_hint.as_deref().is_some_and(is_known_builtin_table) {
+        source = source.renamed(&sel.from_column_aliases);
+    }
 
     // Also index columns from JOINed tables so qualified/unqualified source column references work,
     // and track per-relation qualified maps so `b.col` never inherits `a.col`'s type when both
@@ -3870,10 +3924,11 @@ fn extract_select_column_type_hints(
                 &visible_ctes,
                 depth + 1,
             );
+            let jh = ResolvedSourceSchema::from_hints(&jh).renamed(&j.column_aliases);
             if let Some(ref alias) = j.alias {
-                register_qual_map(alias, &jh.expr_types);
+                register_qual_map(alias, &jh.map);
             }
-            for (k, v) in jh.expr_types {
+            for (k, v) in jh.map {
                 join_map.entry(k).or_insert(v);
             }
             for (k, v) in jh.array_zip_by_name {
@@ -3885,11 +3940,13 @@ fn extract_select_column_type_hints(
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
             let jlow = jtbl.to_ascii_lowercase();
             if let Some(cte_hints) = visible_ctes.get(&jlow) {
+                let cte_hints =
+                    ResolvedSourceSchema::from_hints(cte_hints).renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
-                    register_qual_map(alias, &cte_hints.expr_types);
+                    register_qual_map(alias, &cte_hints.map);
                 }
-                register_qual_map(&jtbl, &cte_hints.expr_types);
-                for (k, v) in &cte_hints.expr_types {
+                register_qual_map(&jtbl, &cte_hints.map);
+                for (k, v) in &cte_hints.map {
                     join_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
                 for (k, v) in &cte_hints.array_zip_by_name {
@@ -3899,7 +3956,8 @@ fn extract_select_column_type_hints(
                     join_tup_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             } else {
-                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl);
+                let jschema = lookup_table_schema_columns(db, schema_override, &jtbl)
+                    .renamed(&j.column_aliases);
                 if let Some(ref alias) = j.alias {
                     register_qual_map(alias, &jschema.map);
                 }

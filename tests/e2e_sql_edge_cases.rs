@@ -1778,3 +1778,131 @@ mod wire_types_of_cyclic_snapshot_views {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+mod wire_types_of_renamed_columns {
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::query::executor::QueryResult;
+    use trajectdb::{DbConfig, SpanId, TrajectDb};
+
+    fn with_db(test: impl FnOnce(&TrajectDb)) {
+        let dir = std::env::temp_dir().join(format!("sql-edge-renamed-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE t (id Int64, label String, f Float64) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO t VALUES (1, 'one', 1.5), (2, 'two', 2.5)",
+            "CREATE TABLE orders (id Int64, amount Float64) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO orders VALUES (1, 2.75), (2, 3.5)",
+            "CREATE VIEW v (id, label) AS SELECT label, id FROM t",
+        ] {
+            db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        test(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn check(db: &TrajectDb, sql: &str, expected: &[&str]) -> QueryResult {
+        let res = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(res.clickhouse_column_types_with_db(db, Some(sql)), expected, "{sql}");
+        res
+    }
+
+    fn text(s: &str) -> JsonValue {
+        JsonValue::String(s.to_owned())
+    }
+
+    #[test]
+    fn view_column_list_types_follow_positions() {
+        with_db(|db| {
+            // `v.id` holds the text of `t.label`; `Int64` would write 0 for it.
+            let res = check(db, "SELECT id FROM v ORDER BY id", &["String"]);
+            assert_eq!(res.rows, vec![vec![text("one")], vec![text("two")]]);
+            check(db, "SELECT * FROM v ORDER BY id", &["String", "Int64"]);
+            check(db, "SELECT x.id FROM v AS x", &["String"]);
+            check(db, "SELECT v.id FROM orders JOIN v ON orders.id = v.label", &["String"]);
+            // Without rows only the declared types can answer.
+            check(db, "SELECT id, label FROM v WHERE 1 = 0", &["String", "Int64"]);
+            check(db, "SELECT * FROM v WHERE 1 = 0", &["String", "Int64"]);
+
+            // Arrow, Parquet and Flight SQL use the same lookup.
+            let sql = "SELECT id, label FROM v";
+            assert_eq!(
+                db.query(sql).unwrap().declared_arrow_type_hints_with_db(db, Some(sql)),
+                [Some("String".to_owned()), Some("Int64".to_owned())]
+            );
+        });
+    }
+
+    #[test]
+    fn view_on_view_renames_types_at_each_level() {
+        with_db(|db| {
+            for ddl in [
+                "CREATE VIEW again (label, id) AS SELECT label, id FROM v",
+                "CREATE VIEW fresh (n, name) AS SELECT label, id FROM again",
+                "CREATE MATERIALIZED VIEW snap AS SELECT * FROM again",
+                "CREATE VIEW both (id, label) AS SELECT label, id FROM t UNION ALL SELECT 'x', 9",
+            ] {
+                db.query(ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            }
+            for filter in ["", " WHERE 1 = 0"] {
+                check(db, &format!("SELECT label, id FROM again{filter}"), &["Int64", "String"]);
+                check(db, &format!("SELECT * FROM fresh{filter}"), &["Int64", "String"]);
+                check(db, &format!("SELECT * FROM snap{filter}"), &["Int64", "String"]);
+                check(db, &format!("SELECT * FROM both{filter}"), &["String", "Int64"]);
+            }
+        });
+    }
+
+    #[test]
+    fn view_column_list_over_join_star_uses_returned_values() {
+        with_db(|db| {
+            // The body returns f, t.id, t.label, orders.amount. Only the first position is known
+            // before the query runs, and no type may stay under its name in the body.
+            db.query(
+                "CREATE VIEW joined (id, label, f, amount) AS \
+                 SELECT f, * FROM t JOIN orders ON t.id = orders.id",
+            )
+            .unwrap();
+            let res = check(
+                db,
+                "SELECT * FROM joined ORDER BY id",
+                &["Float64", "Int64", "String", "Float64"],
+            );
+            assert_eq!(res.rows[0][2], text("one"));
+            check(db, "SELECT f FROM joined", &["String"]);
+
+            // The later of two equal names is the one that a query reads.
+            db.query("CREATE VIEW twice (a, a) AS SELECT id, label FROM t").unwrap();
+            check(db, "SELECT a FROM twice", &["String"]);
+        });
+    }
+
+    #[test]
+    fn alias_column_list_types_follow_positions() {
+        with_db(|db| {
+            let star = "SELECT * FROM t AS x (label, id, f) ORDER BY f";
+            let res = check(db, star, &["Int64", "String", "Float64"]);
+            assert_eq!(res.rows[0][1], text("one"));
+            for sql in [
+                "SELECT id FROM (SELECT label, id FROM t) AS x (id, label)",
+                "WITH c AS (SELECT label, id FROM t) SELECT id FROM c AS x (id, label)",
+                "SELECT x.id FROM orders AS o JOIN (SELECT label, id FROM t) AS x (id, label) \
+                 ON o.id = x.label",
+                "WITH c AS (SELECT label, id FROM t) SELECT x.id FROM orders AS o \
+                 JOIN c AS x (id, label) ON o.id = x.label",
+            ] {
+                let res = check(db, sql, &["String"]);
+                assert_eq!(res.rows.len(), 2, "{sql}");
+            }
+
+            // The coordinator reads the table's types from a shard and applies the same list.
+            let schema: Vec<(String, String)> = [("id", "Int64"), ("label", "String"), ("f", "Float64")]
+                .map(|(name, ty)| (name.to_owned(), ty.to_owned()))
+                .to_vec();
+            assert_eq!(
+                res.clickhouse_column_types_with_table_schema(Some(star), "t", &schema),
+                ["Int64", "String", "Float64"]
+            );
+        });
+    }
+}
