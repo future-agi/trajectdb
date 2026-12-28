@@ -3156,7 +3156,8 @@ fn copy_dir_without_lock(src: &std::path::Path, dst: &std::path::Path) {
     for entry in fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == ".trajectdb.lock" {
+        // Lock files are held without sharing on Windows, and an open creates them again.
+        if name.to_string_lossy().ends_with(".lock") {
             continue;
         }
         let from = entry.path();
@@ -9778,7 +9779,8 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
         for entry in fs::read_dir(src).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
-            if name == ".trajectdb.lock" {
+            // Lock files are held without sharing on Windows, and an open creates them again.
+            if name.to_string_lossy().ends_with(".lock") {
                 continue;
             }
             let from = entry.path();

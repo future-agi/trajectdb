@@ -88,6 +88,10 @@ impl Drop for TempDir {
     }
 }
 
+fn sql_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn post_http(db: &TrajectDb, path: &str, body: &str) -> (u16, String, JsonValue) {
     let mut headers = HashMap::new();
     headers.insert("content-type".into(), "application/json".into());
@@ -358,7 +362,7 @@ fn vector_search_300_taped_spans_bounded_reads_and_single_track_index_scan() {
         let tape = dir.path().join("backups").join("t300.ttape");
         db.query(&format!(
             "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-            tape.display(),
+            sql_path(&tape),
             ts_mid
         ))
         .unwrap();
@@ -651,7 +655,7 @@ fn vector_search_time_limit_stops_before_longer_list_and_reports_rows_unreadable
     let tape = dir.path().join("backups").join("t_limit.ttape");
     db.query(&format!(
         "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-        tape.display(),
+        sql_path(&tape),
         ts_mid
     ))
     .unwrap();
@@ -787,7 +791,7 @@ fn slow_store_record_reads_and_track_index_respect_deadline_and_release_lock() {
             let tape = dir.path().join("backups").join("slow_offload.ttape");
             db.query(&format!(
                 "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-                tape.display(),
+                sql_path(&tape),
                 ts_mid
             ))
             .unwrap();
@@ -1079,7 +1083,7 @@ fn tenant_search_600_dead_spans_finds_live_span_with_zero_live_record_ids_calls(
     let tape = dir.path().join("backups").join("dead_600.ttape");
     db.query(&format!(
         "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-        tape.display(),
+        sql_path(&tape),
         ts_mid
     ))
     .unwrap();
@@ -1159,7 +1163,7 @@ fn tenant_voice_turn_naming_offloaded_other_tenant_span_is_isolated_before_and_a
         let tape = dir.path().join("backups").join("span_q_offload.ttape");
         db.query(&format!(
             "ARCHIVE TO TAPE '{}' BEFORE {} OFFLOAD",
-            tape.display(),
+            sql_path(&tape),
             ts_mid
         ))
         .unwrap();

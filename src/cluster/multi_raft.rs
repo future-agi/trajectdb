@@ -171736,7 +171736,10 @@ mod shared_refusal_tests {
                 Arc::clone(&db),
             ))?;
 
-            let tape_sql = format!("RESTORE FROM TAPE '{}'", tape_path.display());
+            let tape_sql = format!(
+                "RESTORE FROM TAPE '{}'",
+                tape_path.to_string_lossy().replace('\\', "/")
+            );
             let body = format!(
                 "{{\"query\":{}}}",
                 crate::codec::json::JsonValue::String(tape_sql.clone()).to_canonical_string()
