@@ -8795,7 +8795,7 @@ fn resend_stale_refused_span_batches(
     let had_dual_jobs = jobs.iter().any(|(_, _, is_dual, _)| *is_dual);
     let mut out = Vec::with_capacity(outcomes.len());
     let mut by_shard: BTreeMap<(u32, bool), (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
-    let mut resent_primary_span_ids: HashSet<String> = HashSet::new();
+    let mut resent_primary_spans: HashSet<(String, String)> = HashSet::new();
     let mut refused_dual_jobs: Vec<(&[JsonValue], SpanBatchOutcome)> = Vec::new();
     for ((_, _, is_dual, batch), outcome) in jobs.iter().zip(outcomes) {
         if *is_dual {
@@ -8841,11 +8841,7 @@ fn resend_stale_refused_span_batches(
                             if !has_tid {
                                 map.insert("trace_id".into(), JsonValue::String(key.clone()));
                             }
-                            let has_sid = map
-                                .get("span_id")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| !s.is_empty());
-                            if !has_sid {
+                            if !has_nonzero_span_id(map, &["span_id", "id"]) {
                                 map.insert(
                                     "span_id".into(),
                                     JsonValue::String(SpanId::new_random().to_hex()),
@@ -8856,10 +8852,8 @@ fn resend_stale_refused_span_batches(
                             }
                         }
                     }
-                    if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
-                        && !span_id.is_empty()
-                    {
-                        resent_primary_span_ids.insert(span_id.to_string());
+                    if let Some(span_id) = span_json_id(&sp) {
+                        resent_primary_spans.insert((key.clone(), span_id.to_string()));
                     }
                     if needs_dual && let Some((new_sid, ref new_eps, _)) = dual_write_target {
                         by_shard
@@ -8886,13 +8880,12 @@ fn resend_stale_refused_span_batches(
         let mut pending: Vec<(u32, Vec<String>, JsonValue)> = Vec::new();
         let mut unroutable = false;
         for sp in batch {
-            if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
-                && !span_id.is_empty()
-                && resent_primary_span_ids.contains(span_id)
+            let key = extract_span_json_partition_key(sp);
+            if span_json_id(sp)
+                .is_some_and(|id| resent_primary_spans.contains(&(key.clone(), id.to_string())))
             {
                 continue;
             }
-            let key = extract_span_json_partition_key(sp);
             let target_opt = if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
                 && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
             {
@@ -12629,6 +12622,14 @@ fn has_nonzero_trace_id(fields: &BTreeMap<String, JsonValue>) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_some_and(|s| !TraceId::parse_lossless(s).0.is_zero())
+}
+
+/// The first non-blank string of `span_id` and `id`, which is the span ID [`Span::from_json`] reads.
+fn span_json_id(span: &JsonValue) -> Option<&str> {
+    ["span_id", "id"]
+        .into_iter()
+        .filter_map(|k| span.get(k).and_then(JsonValue::as_str).map(str::trim))
+        .find(|s| !s.is_empty())
 }
 
 /// Return `true` when the first non-blank string among `keys` in `fields` parses losslessly to a
@@ -64203,6 +64204,7 @@ mod tests {
             r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcdef","name":"dw_retry"}}"#
         ))
         .unwrap();
+        let id_only_src_ep = src_ep.clone();
         let jobs = vec![(0u32, vec![src_ep], false, vec![sp])];
         let refusal = br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#
             .to_vec();
@@ -64235,6 +64237,72 @@ mod tests {
                 .any(|r| r.starts_with("POST /api/v1/spans/batch?dedup_span_id=1")),
             "target shard must receive dual-write batch with dedup_span_id=1"
         );
+
+        // A span that has only `id`: both copies were refused, and the target gets one copy with
+        // the client's ID.
+        src_seen.lock().unwrap().clear();
+        target_seen.lock().unwrap().clear();
+        let id_only = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","id":"00000000000000c1","name":"dw_id_only"}}"#
+        ))
+        .unwrap();
+        let jobs = vec![
+            (0u32, vec![id_only_src_ep.clone()], false, vec![id_only.clone()]),
+            (3u32, vec![target_ep.clone()], true, vec![id_only]),
+        ];
+        let refusal = || br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#.to_vec();
+        let outcomes: Vec<SpanBatchOutcome> = vec![
+            (0, false, 1, Ok((409, refusal()))),
+            (3, true, 1, Ok((409, refusal()))),
+        ];
+        resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
+        for (name, seen) in [("source", &src_seen), ("target", &target_seen)] {
+            let posts: Vec<String> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("POST /api/v1/spans/batch"))
+                .cloned()
+                .collect();
+            let copies: usize = posts.iter().map(|r| r.matches("dw_id_only").count()).sum();
+            assert_eq!(copies, 1, "{name} shard must receive one copy: {posts:?}");
+            assert!(
+                posts.iter().all(|r| r.contains("00000000000000c1") && !r.contains("\"span_id\"")),
+                "{name} shard must keep the client's ID: {posts:?}"
+            );
+        }
+
+        // Two moving traces use the same span ID and only the first trace's source copy was
+        // refused: the target still gets the second trace's copy.
+        target_seen.lock().unwrap().clear();
+        let other_tid = (1000..4000u32)
+            .map(|i| format!("{i:032x}"))
+            .find(|tid| {
+                target_ring.route(&canonical_shard_key(tid)).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("find second migrating trace_id");
+        let span = |tid: &str, name: &str| {
+            json::parse(&format!(
+                r#"{{"trace_id":"{tid}","id":"00000000000000c1","name":"{name}"}}"#
+            ))
+            .unwrap()
+        };
+        let (a, b) = (span(&migrating_tid, "dw_trace_a"), span(&other_tid, "dw_trace_b"));
+        let jobs = vec![
+            (0u32, vec![id_only_src_ep], false, vec![a.clone()]),
+            (1u32, Vec::new(), false, vec![b.clone()]),
+            (3u32, vec![target_ep], true, vec![a, b]),
+        ];
+        let outcomes: Vec<SpanBatchOutcome> = vec![
+            (0, false, 1, Ok((409, refusal()))),
+            (1, false, 1, Ok((201, b"{}".to_vec()))),
+            (3, true, 2, Ok((409, refusal()))),
+        ];
+        resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
+        let got = target_seen.lock().unwrap().join(" ");
+        for name in ["dw_trace_a", "dw_trace_b"] {
+            assert_eq!(got.matches(name).count(), 1, "target shard must receive one {name}: {got}");
+        }
         drop(coord);
     }
 
@@ -82181,4 +82249,3 @@ tb_writer:KB:project_id=tb
         }
     }
 }
-
