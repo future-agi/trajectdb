@@ -97859,6 +97859,22 @@ impl VjIntDistinctAcc {
         VjIntDistinctAcc::Small(Vec::new())
     }
 
+    // Merging moves entries already charged to the source worker. Include the
+    // spare capacity of the hash table used after the small vector fills.
+    fn insert_charged(&mut self, v: i64, budget: &VjBudget<'_>) -> Result<()> {
+        if !budget.exempt && budget.ctx.max_memory_bytes > 0 {
+            let exists = match self {
+                Self::Small(vec) => vec.contains(&v),
+                Self::Large(set) => set.contains(&v),
+            };
+            if exists {
+                return Ok(());
+            }
+            budget.reserve(40)?;
+        }
+        self.insert(v);
+        Ok(())
+    }
     #[inline(always)]
     fn insert(&mut self, v: i64) {
         match self {
@@ -98283,8 +98299,9 @@ impl VjAcc {
         probe_rel: usize,
         tile: &crate::storage::custom_tables::CtJoinTileBatch<'_>,
         dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+        budget: &VjBudget<'_>,
         rows: &[usize],
-    ) {
+    ) -> Result<()> {
         match (self, spec) {
             (VjAcc::Count(c), VjAggSpec::CountStar) => *c += 1,
             (VjAcc::Count(c), VjAggSpec::CountCol(col)) => {
@@ -98304,7 +98321,7 @@ impl VjAcc {
                     dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
                 };
                 if let Some(v) = v_opt {
-                    acc.insert(v);
+                    acc.insert_charged(v, budget)?;
                 }
             }
             (VjAcc::Sum { sum, any }, VjAggSpec::SumExpr(expr)) => {
@@ -98546,6 +98563,7 @@ impl VjAcc {
                 if let Some(s) = s_opt
                     && cur.as_deref().is_none_or(|c| s < c)
                 {
+                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -98560,11 +98578,13 @@ impl VjAcc {
                 if let Some(s) = s_opt
                     && cur.as_deref().is_none_or(|c| s > c)
                 {
+                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
                     *cur = Some(s.to_string());
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn new_empty_for_spec(spec: &VjAggSpec) -> Self {
@@ -98616,8 +98636,9 @@ impl VjAcc {
         &mut self,
         spec: &VjAggSpec,
         tables: &[crate::storage::custom_tables::CtTypedColumnarTable],
+        budget: &VjBudget<'_>,
         rows: &[usize],
-    ) {
+    ) -> Result<()> {
         match (self, spec) {
             (VjAcc::Count(c), VjAggSpec::CountStar) => *c += 1,
             (VjAcc::Count(c), VjAggSpec::CountCol(col)) => {
@@ -98627,7 +98648,7 @@ impl VjAcc {
             }
             (VjAcc::CountDistinctInt(acc), VjAggSpec::CountDistinctInt(col)) => {
                 if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel]) {
-                    acc.insert(v);
+                    acc.insert_charged(v, budget)?;
                 }
             }
             (VjAcc::Sum { sum, any }, VjAggSpec::SumExpr(expr)) => {
@@ -98806,6 +98827,7 @@ impl VjAcc {
                 if let Some(s) = tables[col.rel].cols[col.col].str_at(rows[col.rel])
                     && cur.as_deref().is_none_or(|c| s < c)
                 {
+                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
                     *cur = Some(s.to_string());
                 }
             }
@@ -98813,11 +98835,13 @@ impl VjAcc {
                 if let Some(s) = tables[col.rel].cols[col.col].str_at(rows[col.rel])
                     && cur.as_deref().is_none_or(|c| s > c)
                 {
+                    budget.reserve(s.len().saturating_sub(cur.as_ref().map_or(0, String::len)))?;
                     *cur = Some(s.to_string());
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn merge(&mut self, other: Self) {
@@ -99126,20 +99150,21 @@ struct FlatSlotSumMap {
 }
 
 impl FlatSlotSumMap {
-    fn with_capacity(est: usize) -> Self {
+    fn with_capacity(est: usize, budget: &VjBudget<'_>) -> Result<Self> {
         let cap = est.saturating_mul(2).max(1024).next_power_of_two();
-        Self {
+        budget.reserve(cap.saturating_mul(std::mem::size_of::<(u32, u32, f64)>()))?;
+        Ok(Self {
             slots: vec![(0, 0, 0.0); cap],
             mask: cap - 1,
             len: 0,
-        }
+        })
     }
 
     #[inline(always)]
-    fn add(&mut self, slot: usize, val_opt: Option<f64>) {
+    fn add(&mut self, slot: usize, val_opt: Option<f64>, budget: &VjBudget<'_>) -> Result<()> {
         use crate::storage::custom_tables::ct_mul_hash_u64;
         if (self.len + 1) * 3 >= self.slots.len() * 2 {
-            self.grow();
+            self.grow(budget)?;
         }
         let target = (slot as u32) + 1;
         let mut idx = (ct_mul_hash_u64(slot as u64) as usize) & self.mask;
@@ -99155,26 +99180,31 @@ impl FlatSlotSumMap {
                     s.2 = 0.0;
                 }
                 self.len += 1;
-                return;
+                return Ok(());
             }
             if s.0 == target {
                 if let Some(v) = val_opt {
                     s.1 = 1;
                     s.2 += v;
                 }
-                return;
+                return Ok(());
             }
             idx = (idx + 1) & self.mask;
         }
     }
 
     #[cold]
-    fn grow(&mut self) {
+    fn grow(&mut self, budget: &VjBudget<'_>) -> Result<()> {
         use crate::storage::custom_tables::ct_mul_hash_u64;
         let new_cap = (self.slots.len() * 2).max(1024);
         let new_mask = new_cap - 1;
+        let old_bytes = std::mem::size_of_val(self.slots.as_slice());
+        budget.reserve(new_cap.saturating_mul(std::mem::size_of::<(u32, u32, f64)>()))?;
         let mut new_slots = vec![(0u32, 0u32, 0.0f64); new_cap];
-        for &(sp1, any, sum) in &self.slots {
+        for (idx, &(sp1, any, sum)) in self.slots.iter().enumerate() {
+            if idx & 1023 == 0 {
+                budget.check()?;
+            }
             if sp1 != 0 {
                 let slot = (sp1 - 1) as u64;
                 let mut idx = (ct_mul_hash_u64(slot) as usize) & new_mask;
@@ -99186,6 +99216,11 @@ impl FlatSlotSumMap {
         }
         self.slots = new_slots;
         self.mask = new_mask;
+        if !budget.exempt && budget.ctx.max_memory_bytes > 0 {
+            budget.held.fetch_sub(old_bytes, AtomicOrdering::Relaxed);
+            budget.ctx.release_memory(old_bytes);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -101834,7 +101869,7 @@ fn try_execute_copart_ctseg_join_agg(
                 shard_mem.absorb(bytes);
                 shard_mem.reserve(c_tbl.row_count.saturating_mul(48usize.saturating_add(n_rels.saturating_mul(4))))?;
                 if c_tbl.row_count == 0 {
-                    return Ok(Some(FlatSlotSumMap::with_capacity(16)));
+                    return Ok(Some(FlatSlotSumMap::with_capacity(16, budget)?));
                 }
                 let mut shard_dims: Vec<Option<&crate::storage::custom_tables::CtTypedColumnarTable>> =
                     global_dims.to_vec();
@@ -101878,7 +101913,7 @@ fn try_execute_copart_ctseg_join_agg(
                     c_keys.push(pk_val);
                 }
                 if key_to_slot.is_empty() {
-                    return Ok(Some(FlatSlotSumMap::with_capacity(16)));
+                    return Ok(Some(FlatSlotSumMap::with_capacity(16, budget)?));
                 }
                 // Shard-local: size the lookup by this shard's keys, not by its key range.
                 let c_lkp = CtJoinLookup::build_int_pairs_sized(&key_to_slot, false, true);
@@ -101897,7 +101932,8 @@ fn try_execute_copart_ctseg_join_agg(
                 }
                 let map_cell = std::sync::Mutex::new(FlatSlotSumMap::with_capacity(
                     key_to_slot.len().clamp(64, 16_384),
-                ));
+                    budget,
+                )?);
                 let streamed = db.custom_tables().scan_segment_tiles_for_join_segs(
                     probe_table_name,
                     probe_apply_final,
@@ -101949,7 +101985,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     }
                                     let v_opt =
                                         fast_sum.eval_probe_only(probe_rel, &tile, &shard_dims, r);
-                                    map.add(slot, v_opt);
+                                    map.add(slot, v_opt, budget)?;
                                 }
                             }
                             other => {
@@ -101976,7 +102012,7 @@ fn try_execute_copart_ctseg_join_agg(
                                     }
                                     let v_opt =
                                         fast_sum.eval_probe_only(probe_rel, &tile, &shard_dims, r);
-                                    map.add(slot, v_opt);
+                                    map.add(slot, v_opt, budget)?;
                                 }
                             }
                         }
@@ -102779,8 +102815,9 @@ fn try_execute_copart_ctseg_join_agg(
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
+                                            budget,
                                             row_buf,
-                                        );
+                                        )?;
                                     }
                                 }
                                 ShardAccState::FlatSums {
@@ -102920,8 +102957,9 @@ fn try_execute_copart_ctseg_join_agg(
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
+                                            budget,
                                             row_buf,
-                                        );
+                                        )?;
                                     }
                                 }
                                 ShardAccState::Map(map, key_buf, probe_yr_cache) => {
@@ -102994,8 +103032,9 @@ fn try_execute_copart_ctseg_join_agg(
                                             probe_rel,
                                             &tile,
                                             &shard_dims,
+                                            budget,
                                             row_buf,
-                                        );
+                                        )?;
                                     }
                                 }
                             }
@@ -103600,7 +103639,10 @@ fn try_stream_probe_ctseg_join_rows(
                                 let mut g = pool
                                     .lock()
                                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                                g.pop().unwrap_or_else(|| FlatSlotSumMap::with_capacity(4096))
+                                match g.pop() {
+                                    Some(map) => map,
+                                    None => FlatSlotSumMap::with_capacity(4096, budget)?,
+                                }
                             };
                             let mut cur_rows_res = if residual_preds.is_empty() {
                                 Vec::new()
@@ -103636,7 +103678,7 @@ fn try_stream_probe_ctseg_join_rows(
                                         }
                                         let v_opt =
                                             fast_sum.eval_probe_only(probe_rel, &tile, dims, r);
-                                        map.add(slot, v_opt);
+                                        map.add(slot, v_opt, budget)?;
                                     }
                                 }
                                 other => {
@@ -103658,7 +103700,7 @@ fn try_stream_probe_ctseg_join_rows(
                                         }
                                         let v_opt =
                                             fast_sum.eval_probe_only(probe_rel, &tile, dims, r);
-                                        map.add(slot, v_opt);
+                                        map.add(slot, v_opt, budget)?;
                                     }
                                 }
                             }
@@ -104343,8 +104385,9 @@ fn try_stream_probe_ctseg_join_rows(
                                     probe_rel,
                                     &tile,
                                     dims,
+                                    budget,
                                     &cur_rows,
-                                );
+                                )?;
                             }
                         }
                         let mut g = pool
@@ -104634,8 +104677,9 @@ fn try_stream_probe_ctseg_join_rows(
                             probe_rel,
                             &tile,
                             dims,
+                            budget,
                             &cur_rows,
-                        );
+                        )?;
                     }
                 }
                 let mut g = pool
@@ -104762,8 +104806,9 @@ fn try_stream_probe_ctseg_join_rows(
                             probe_rel,
                             &tile,
                             dims,
+                            budget,
                             &cur_rows,
-                        );
+                        )?;
                     }
                 }
                 let mut g = pool
@@ -105062,8 +105107,9 @@ fn try_stream_probe_ctseg_join_rows(
                                 probe_rel,
                                 &tile,
                                 dims,
+                                budget,
                                 &cur_rows,
-                            );
+                            )?;
                         }
                     }
                     let mut g = pool
@@ -105593,15 +105639,16 @@ fn try_stream_probe_ctseg_join_rows(
                             let mut g = pool
                                 .lock()
                                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                            g.pop().unwrap_or_else(|| {
-                                (
-                                    FlatSlotSumMap::with_capacity(span_u.min(8192)),
+                            match g.pop() {
+                                Some(buf) => buf,
+                                None => (
+                                    FlatSlotSumMap::with_capacity(span_u.min(8192), budget)?,
                                     false,
                                     0.0,
                                     false,
                                     vec![0usize; n_rels],
-                                )
-                            })
+                                ),
+                            }
                         };
                         for r in 0..tile.row_count {
                             if r & 1023 == 0 { budget.check()?; }
@@ -105642,7 +105689,7 @@ fn try_stream_probe_ctseg_join_rows(
                             }
                             let v_opt = fast_sum.eval_streaming(probe_rel, &tile, dims, &cur_rows);
                             if let Some(gk) = tile.cols[gcol.col].i64_at(r) {
-                                map.add((gk - g_min) as usize, v_opt);
+                                map.add((gk - g_min) as usize, v_opt, budget)?;
                             } else {
                                 n_seen = true;
                                 if let Some(v) = v_opt {
@@ -105946,8 +105993,9 @@ fn try_stream_probe_ctseg_join_rows(
                         probe_rel,
                         &tile,
                         dims,
+                        budget,
                         &cur_rows,
-                    );
+                    )?;
                 }
             }
             let mut g = pool
@@ -110492,7 +110540,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                         .collect()
                                 });
                                 for (ai, sp) in specs_ref.iter().enumerate() {
-                                    accs[ai].add_row(sp, tables_ref, &cur_rows);
+                                    accs[ai].add_row(sp, tables_ref, &budget, &cur_rows)?;
                                 }
                             }
                         }
@@ -110708,7 +110756,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 continue;
                             }
                             for (ai, sp) in specs_ref.iter().enumerate() {
-                                accs[ai].add_row(sp, tables_ref, &cur_rows);
+                                accs[ai].add_row(sp, tables_ref, &budget, &cur_rows)?;
                             }
                         }
                     }
@@ -110794,7 +110842,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                     .collect()
                             });
                             for (ai, sp) in specs_ref.iter().enumerate() {
-                                accs[ai].add_row(sp, tables_ref, &cur_rows);
+                                accs[ai].add_row(sp, tables_ref, &budget, &cur_rows)?;
                             }
                         }
                     }
@@ -110895,7 +110943,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             })
                         };
                         for (ai, sp) in specs_ref.iter().enumerate() {
-                            accs[ai].add_row(sp, tables_ref, &cur_rows);
+                            accs[ai].add_row(sp, tables_ref, &budget, &cur_rows)?;
                         }
                     }
                 }
@@ -111034,7 +111082,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             &mut |rows| {
                                 if res_preds_ref.iter().all(|p| p.is_true(tables_ref, rows)) {
                                     for (ai, sp) in specs_ref.iter().enumerate() {
-                                        accs[ai].add_row(sp, tables_ref, rows);
+                                        accs[ai].add_row(sp, tables_ref, &budget, rows)?;
                                     }
                                 }
                                 Ok(())
@@ -111109,7 +111157,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 })
                             };
                             for (ai, sp) in specs_ref.iter().enumerate() {
-                                accs[ai].add_row(sp, tables_ref, rows);
+                                accs[ai].add_row(sp, tables_ref, &budget, rows)?;
                             }
                             Ok(())
                         },
@@ -181740,6 +181788,39 @@ SQL: {stmt}"));
         (dir, db)
     }
 
+    #[test]
+    fn vectorized_join_governs_accumulator_growth() {
+        let qc = QueryExecutionContext::new(None, 16 * 1024, None);
+        {
+            let budget = VjBudget::new(&qc);
+            let mut map = FlatSlotSumMap::with_capacity(16, &budget).unwrap();
+            for slot in 0..682 {
+                map.add(slot, Some(1.0), &budget).unwrap();
+            }
+            assert!(matches!(
+                map.add(682, Some(1.0), &budget),
+                Err(DbError::ResourceExhausted(_))
+            ));
+            assert_eq!(map.len, 682);
+        }
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+
+        let qc = QueryExecutionContext::new(None, 40 * 33, None);
+        {
+            let budget = VjBudget::new(&qc);
+            let mut acc = VjIntDistinctAcc::new();
+            for v in 0..33 {
+                acc.insert_charged(v, &budget).unwrap();
+                acc.insert_charged(v, &budget).unwrap();
+            }
+            assert!(matches!(
+                acc.insert_charged(33, &budget),
+                Err(DbError::ResourceExhausted(_))
+            ));
+            assert_eq!(acc.len(), 33);
+        }
+        assert_eq!(qc.used_bytes.load(AtomicOrdering::Relaxed), 0);
+    }
     #[test]
     fn vectorized_join_governs_columns_groups_and_workers() {
         let (dir, db) = setup_custom_join_ab_db("vectorized_join_limits");
