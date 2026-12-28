@@ -3933,6 +3933,124 @@ const MCAP_SPEC_DECODE_ENVELOPE_KEY: &str = "mcap_spec_decode";
 /// replicated apply reads only these stamped values and never consults node-local caches or storage.
 const RESOLVED_TRACE_TENANTS_ENVELOPE_KEY: &str = "resolved_trace_tenants";
 
+/// Log envelope key, next to `resolved_trace_tenants`, carrying leader-stamped prepared-statement
+/// templates and dialect flags (and `null` for missing migration `down` names) from
+/// [`crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY`] onward. Never written at apply
+/// levels 1 or 2, and never contains bound parameter values.
+const PREPARED_STATEMENTS_ENVELOPE_KEY: &str = "prepared_statements";
+
+/// Leader-stamped prepared-statement definition carried inside a level-3+ Multi-Raft log envelope.
+/// Carries only the unbound SQL template and dialect flags (never bound parameter values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StampedPreparedStatement {
+    sql_template: String,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    pg_dialect: bool,
+}
+
+impl StampedPreparedStatement {
+    fn from_entry(entry: &crate::engine::PreparedStatementEntry) -> Self {
+        Self {
+            sql_template: entry.sql_template.clone(),
+            sql_dialect: entry.sql_dialect,
+            pg_dialect: entry.pg_dialect,
+        }
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        let dialect = match self.sql_dialect {
+            crate::query::lexer::SqlDialect::Standard => "standard",
+            crate::query::lexer::SqlDialect::ClickHouse => "clickhouse",
+        };
+        m.insert("dialect".into(), JsonValue::String(dialect.into()));
+        m.insert("pg_dialect".into(), JsonValue::Bool(self.pg_dialect));
+        m.insert("sql".into(), JsonValue::String(self.sql_template.clone()));
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let Some(obj) = v.as_object() else {
+            return Err(DbError::InvalidArgument(format!(
+                "Multi-Raft entry has a malformed '{PREPARED_STATEMENTS_ENVELOPE_KEY}' item"
+            )));
+        };
+        let Some(sql_template) = obj.get("sql").and_then(JsonValue::as_str) else {
+            return Err(DbError::InvalidArgument(format!(
+                "Multi-Raft entry '{PREPARED_STATEMENTS_ENVELOPE_KEY}' item missing string 'sql'"
+            )));
+        };
+        let sql_dialect = match obj.get("dialect").and_then(JsonValue::as_str) {
+            Some("standard") => crate::query::lexer::SqlDialect::Standard,
+            Some("clickhouse") => crate::query::lexer::SqlDialect::ClickHouse,
+            _ => {
+                return Err(DbError::InvalidArgument(format!(
+                    "Multi-Raft entry '{PREPARED_STATEMENTS_ENVELOPE_KEY}' item has invalid 'dialect'"
+                )));
+            }
+        };
+        let Some(pg_dialect) = obj.get("pg_dialect").and_then(JsonValue::as_bool) else {
+            return Err(DbError::InvalidArgument(format!(
+                "Multi-Raft entry '{PREPARED_STATEMENTS_ENVELOPE_KEY}' item missing boolean 'pg_dialect'"
+            )));
+        };
+        Ok(Self {
+            sql_template: sql_template.to_string(),
+            sql_dialect,
+            pg_dialect,
+        })
+    }
+}
+
+/// Prepared-statement collection produced by [`pre_check_sql_nested_first_arg`] and
+/// [`pre_check_http_write_nested_first_arg`] on a Multi-Raft leader.
+#[derive(Debug, Default, Clone)]
+struct CollectedPreparedStatements {
+    /// Lowercase prepared-statement name -> `Some(definition)` read from `db.prepared_stmts`, or
+    /// `None` (`null` on wire) for a missing or post-snapshot stale migration `down` name.
+    entries: BTreeMap<String, Option<StampedPreparedStatement>>,
+    /// First missing or post-snapshot stale prepared-statement name referenced by an executing
+    /// non-`down` `EXECUTE` (refused at level 3+ with `DbError::NotFound`).
+    first_missing: Option<String>,
+    /// `true` if any `EXECUTE` statement was encountered (pins `pre_check_apply_level`).
+    saw_execute: bool,
+}
+
+fn apply_stamped_prepared_statements(
+    db: &TrajectDb,
+    role: Option<&str>,
+    stamped: &BTreeMap<String, Option<StampedPreparedStatement>>,
+) -> Result<()> {
+    for (name, entry_opt) in stamped {
+        match entry_opt {
+            Some(entry) => {
+                db.prepare_statement_as_role_with_dialect(
+                    name,
+                    &entry.sql_template,
+                    role,
+                    entry.sql_dialect,
+                    entry.pg_dialect,
+                )?;
+            }
+            None => {
+                db.deallocate_prepared_as_role(name, role)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn migration_record_version(body: &[u8]) -> Option<String> {
+    let body_text = std::str::from_utf8(body).ok()?;
+    let body_json = json::parse(body_text).ok()?;
+    body_json
+        .get("version")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Log envelope key, next to `apply_level`, carrying the five defining values of referenced
 /// OIDC-scoped roles (and optional row-level security policies) from
 /// [`crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY`] onward. Never written at apply
@@ -6231,6 +6349,29 @@ impl MultiRaftCmd {
                     JsonValue::Object(m),
                 );
             }
+            if apply_level >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+                && let Some(ref prepared_stmts) = flags.prepared_statements
+                && !prepared_stmts.is_empty()
+                && matches!(
+                    self,
+                    Self::ExecuteDdl { .. } | Self::ApplyLocalHttpWrite { .. }
+                )
+            {
+                let mut m = BTreeMap::new();
+                for (name, entry_opt) in prepared_stmts {
+                    m.insert(
+                        name.clone(),
+                        match entry_opt {
+                            Some(entry) => entry.to_json(),
+                            None => JsonValue::Null,
+                        },
+                    );
+                }
+                fields.insert(
+                    PREPARED_STATEMENTS_ENVELOPE_KEY.into(),
+                    JsonValue::Object(m),
+                );
+            }
             if apply_level >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY {
                 let encoded_roles: Vec<JsonValue> = flags
                     .oidc_roles
@@ -6399,6 +6540,31 @@ impl MultiRaftCmd {
                 )));
             }
         };
+        let prepared_statements = match v.get(PREPARED_STATEMENTS_ENVELOPE_KEY) {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Object(obj))
+                if matches!(
+                    cmd,
+                    Self::ExecuteDdl { .. } | Self::ApplyLocalHttpWrite { .. }
+                ) =>
+            {
+                let mut map = BTreeMap::new();
+                for (k, val) in obj {
+                    let entry = match val {
+                        JsonValue::Null => None,
+                        other => Some(StampedPreparedStatement::from_json(other)?),
+                    };
+                    map.insert(k.to_ascii_lowercase(), entry);
+                }
+                Some(map)
+            }
+            Some(JsonValue::Object(_)) => None,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "Multi-Raft entry has a malformed '{PREPARED_STATEMENTS_ENVELOPE_KEY}' value"
+                )));
+            }
+        };
         Ok((
             cmd,
             LogEnvelope {
@@ -6411,6 +6577,7 @@ impl MultiRaftCmd {
                 strict_write_values,
                 iceberg_table_uuid,
                 resolved_trace_tenants,
+                prepared_statements,
                 oidc_roles: match v.get(OIDC_ROLES_ENVELOPE_KEY) {
                     None => Vec::new(),
                     Some(raw) => parse_oidc_roles_envelope_value(raw)?,
@@ -6446,6 +6613,7 @@ struct LogEnvelopeFlags {
     mcap_spec_decode: bool,
     iceberg_table_uuid: Option<String>,
     resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
+    prepared_statements: Option<BTreeMap<String, Option<StampedPreparedStatement>>>,
     oidc_roles: Vec<crate::engine::OidcRoleValues>,
     any_policy: Option<EntryAnyPolicy>,
 }
@@ -6477,6 +6645,8 @@ struct LogEnvelope {
     iceberg_table_uuid: Option<String>,
     /// Leader-resolved trace tenants stamped under [`RESOLVED_TRACE_TENANTS_ENVELOPE_KEY`].
     resolved_trace_tenants: Option<BTreeMap<TraceId, StampedTraceTenant>>,
+    /// Leader-stamped prepared-statement definitions under [`PREPARED_STATEMENTS_ENVELOPE_KEY`].
+    prepared_statements: Option<BTreeMap<String, Option<StampedPreparedStatement>>>,
     /// Leader-stamped OIDC role and optional policy values under [`OIDC_ROLES_ENVELOPE_KEY`].
     oidc_roles: Vec<crate::engine::OidcRoleValues>,
     /// Leader-stamped row-policy existence state under [`ANY_POLICY_ENVELOPE_KEY`].
@@ -15886,6 +16056,7 @@ impl ShardRaftGroup {
                 Err(e) => return Err(e),
             }
         }
+        self.db.mark_prepared_statements_stale_after_snapshot()?;
         Ok(geo_kept_diff)
     }
 
@@ -16135,6 +16306,7 @@ impl ShardRaftGroup {
                 applied_index_before,
             )?;
         }
+        self.db.mark_prepared_statements_stale_after_snapshot()?;
         Ok(SnapshotInstallOwnership {
             traces: snap_all_traces,
             tombstone_traces: snap_tombstone_traces,
@@ -17571,6 +17743,12 @@ impl ShardRaftGroup {
                     }
                     Some(r) => Some(r),
                 };
+                if envelope.apply_level
+                    >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+                    && let Some(ref stamped) = envelope.prepared_statements
+                {
+                    apply_stamped_prepared_statements(&self.db, effective_role, stamped)?;
+                }
                 // Replicated apply: `OPTIMIZE TABLE <span table> FINAL` (including entries already
                 // in an older log) runs the ordinary compaction here, never the full LWW
                 // reconcile, so it can neither stall every replica at once nor halt apply.
@@ -17775,6 +17953,23 @@ impl ShardRaftGroup {
                         #[cfg(test)]
                         group_migration_hook: Arc::clone(&self.test_migration_hook),
                     }));
+                }
+                if envelope.apply_level
+                    >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+                    && let Some(ref stamped) = envelope.prepared_statements
+                {
+                    let already_applied_mig = is_mig_record
+                        && migration_record_version(&local_req.body).is_some_and(|ver| {
+                            matches!(self.db.migrations().get_applied(&ver), Ok(Some(_)))
+                        });
+                    if !already_applied_mig {
+                        let prep_role = crate::server::routes::http_write_prepared_stmt_role(
+                            &self.db,
+                            &local_req,
+                            &principal_for_apply,
+                        );
+                        apply_stamped_prepared_statements(&self.db, prep_role, stamped)?;
+                    }
                 }
                 let resp = crate::server::routes::handle_request_with_principal(
                     &self.db,
@@ -20169,6 +20364,11 @@ impl ShardRaftGroup {
                         match cur {
                             Statement::ExplainAnalyze(inner) => cur = inner,
                             Statement::ExecutePrepared { name, .. } => {
+                                if apply_level
+                                    >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+                                {
+                                    break;
+                                }
                                 if self.db.get_prepared_statement(active_role, name)?.is_none() {
                                     let is_superuser = match active_role {
                                         Some(rn) => self
@@ -21520,7 +21720,8 @@ impl ShardRaftGroup {
         // `effective_apply_level()` passed to the leader-side migration SQL readers so that if
         // `adopt_apply_level` advances `effective_apply_level()` before the append lock is taken,
         // those readers are re-run at the exact `stamp_level` written on the log entry.
-        let mut migration_precheck: Option<(u32, HttpRequest, Option<String>, bool)> = None;
+        let mut migration_precheck: Option<(u32, HttpRequest, crate::engine::AuthenticatedPrincipal)> =
+            None;
         // Incoming LWW spans checked against stored/unapplied equal-`_version` live rows
         // while this shard is below `LEVEL_EQUAL_VERSION_SPAN_REPLACE`, so changed equal-`_version`
         // replacements are refused before the log instead of silently dropped at apply.
@@ -21548,6 +21749,7 @@ impl ShardRaftGroup {
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
         let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
         let mut needs_promote_scan: Option<(String, String, u32, bool, Vec<TraceId>)> = None;
+        let mut collected_prepared = CollectedPreparedStatements::default();
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -21558,10 +21760,11 @@ impl ShardRaftGroup {
                     sql,
                     crate::query::lexer::SqlDialect::Standard,
                     caller_role.as_deref(),
-                    caller_role.is_none(),
                     kms_level,
                     None,
                     None,
+                    false,
+                    Some(&mut collected_prepared),
                 )?;
                 pre_check_apply_level = Some(kms_level);
                 let stmt = {
@@ -22239,9 +22442,9 @@ impl ShardRaftGroup {
                 if pre_check_http_write_nested_first_arg(
                     &self.db,
                     &auth_req,
-                    verified.resolved_role.as_deref(),
-                    verified.is_superuser,
+                    &verified,
                     effective_level,
+                    &mut collected_prepared,
                 )? {
                     pre_check_apply_level = Some(effective_level);
                 }
@@ -22798,8 +23001,7 @@ impl ShardRaftGroup {
                     migration_precheck = Some((
                         effective_level,
                         auth_req.clone(),
-                        verified.resolved_role.clone(),
-                        verified.is_admin,
+                        verified.clone(),
                     ));
                 } else {
                     erasure = replicated_request_is_erasure(&auth_req, effective_level);
@@ -23631,18 +23833,29 @@ impl ShardRaftGroup {
             // ran above, re-run those checks at `stamp_level` outside the lock so the leader-side
             // readers always see the exact statements replicas will run.
             let stamp_level = rt.effective_apply_level();
-            if let Some((checked_level, mig_req, mig_role, mig_is_admin)) =
+            if let Some((checked_level, mig_req, mig_principal)) =
                 migration_precheck.as_mut()
                 && *checked_level != stamp_level
             {
                 let req_copy = mig_req.clone();
-                let role_copy = mig_role.clone();
-                let is_admin = *mig_is_admin;
+                let principal_copy = mig_principal.clone();
+                let role_copy = principal_copy.resolved_role.clone();
+                let is_admin = principal_copy.is_admin;
                 drop(rt);
                 drop(_apply_guard);
                 self.wait_catalog_changes_applied(
                     catalog_deadline.saturating_duration_since(Instant::now()),
                 )?;
+                collected_prepared = CollectedPreparedStatements::default();
+                if pre_check_http_write_nested_first_arg(
+                    &self.db,
+                    &req_copy,
+                    &principal_copy,
+                    stamp_level,
+                    &mut collected_prepared,
+                )? {
+                    pre_check_apply_level = Some(stamp_level);
+                }
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
@@ -23676,7 +23889,7 @@ impl ShardRaftGroup {
                         &self.db,
                         &texts,
                         role_copy.as_deref(),
-                        is_admin,
+                        principal_copy.is_superuser,
                         stamp_level,
                         is_migration_path(&req_copy.path),
                         &mut sql_oidc_roles,
@@ -24206,6 +24419,28 @@ impl ShardRaftGroup {
             } else {
                 None
             };
+            let prepared_statements = if stamp_level
+                >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+            {
+                if (collected_prepared.first_missing.is_some()
+                    || !collected_prepared.entries.is_empty())
+                    && catalog_wait_term != Some(cur_term)
+                {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                        self.shard_id, rt.last_catalog_change_index
+                    )));
+                }
+                if let Some(ref missing_name) = collected_prepared.first_missing {
+                    return Err(DbError::NotFound(format!(
+                        "prepared statement '{missing_name}' not found"
+                    )));
+                }
+                let entries = std::mem::take(&mut collected_prepared.entries);
+                (!entries.is_empty()).then_some(entries)
+            } else {
+                None
+            };
             let cmd_bytes = stamped.to_log_bytes_issued(
                 stamp_level,
                 issuer,
@@ -24222,6 +24457,7 @@ impl ShardRaftGroup {
                     } else {
                         None
                     },
+                    prepared_statements,
                     oidc_roles,
                     any_policy,
                 },
@@ -35922,7 +36158,24 @@ fn unwrap_explain_stmt(stmt: &crate::query::ast::Statement) -> &crate::query::as
     }
 }
 
-/// Leader pre-check for nested `POSITION`/`SUBSTRING`/`SUBSTR` calls in a replicated SQL text:
+/// Unwrap only `EXPLAIN ANALYZE` wrappers (which actually execute their inner statement).
+/// Returns `None` if plain `EXPLAIN` or `EXPLAIN ESTIMATE` appears anywhere in the wrapper chain.
+fn unwrap_explain_analyze_stmt(
+    stmt: &crate::query::ast::Statement,
+) -> Option<&crate::query::ast::Statement> {
+    let mut cur = stmt;
+    loop {
+        match cur {
+            crate::query::ast::Statement::ExplainAnalyze(child) => cur = child,
+            crate::query::ast::Statement::Explain(_)
+            | crate::query::ast::Statement::ExplainEstimate(_) => return None,
+            other => return Some(other),
+        }
+    }
+}
+
+/// Leader pre-check for nested `POSITION`/`SUBSTRING`/`SUBSTR` calls and level-3 prepared
+/// statement collection in a replicated SQL text:
 /// - Fast path: non-`COPY` texts with `<= 12` raw word occurrences of
 ///   `position`/`substring`/`substr` pass without lexing.
 /// - Otherwise: checks exact nesting over the whole text, parser-extracted inner SQL
@@ -35935,18 +36188,25 @@ fn unwrap_explain_stmt(stmt: &crate::query::ast::Statement) -> &crate::query::as
 /// - Unwraps `EXPLAIN`, `EXPLAIN ANALYZE`, and `EXPLAIN ESTIMATE` around `EXECUTE` on both the
 ///   initial statement and each chained hop, following chained `EXECUTE` up to
 ///   `TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH` and refusing deeper chains below level 3.
+/// - Looks up prepared statements strictly under `apply_role` (the exact role replicated apply
+///   uses) and, at level >= `LEVEL_PREPARED_TEXT_IN_ENTRY`, collects each map entry read (excluding
+///   entries satisfied from `pending_prepared`) and records missing or post-snapshot stale names
+///   into `collector` when the `EXECUTE` actually runs (not under plain `EXPLAIN` or
+///   `EXPLAIN ESTIMATE`, and recording `null` rather than a refusal for migration `down` entries).
+/// - Signals `pre_check_apply_level` pinning (`Ok(true)`) whenever any `EXECUTE` is encountered.
 #[allow(clippy::too_many_arguments)]
 fn pre_check_sql_nested_first_arg(
     db: &TrajectDb,
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
-    resolved_role: Option<&str>,
-    is_superuser: bool,
+    apply_role: Option<&str>,
     effective_level: u32,
     parsed_stmt: Option<&crate::query::ast::Statement>,
     mut pending_prepared: Option<
         &mut HashMap<String, Option<(String, crate::query::lexer::SqlDialect)>>,
     >,
+    is_down: bool,
+    mut collector: Option<&mut CollectedPreparedStatements>,
 ) -> Result<bool> {
     let check_raw = |text: &str, d: crate::query::lexer::SqlDialect| -> Result<bool> {
         match crate::query::parser::nested_first_arg_call_depth_exceeds(
@@ -35981,6 +36241,7 @@ fn pre_check_sql_nested_first_arg(
     };
 
     let parse_stmt_for_exec = |text: &str, d: crate::query::lexer::SqlDialect| {
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
         crate::query::parser::parse_query_with_dialect(text, d).or_else(|e| {
             if d == crate::query::lexer::SqlDialect::ClickHouse {
                 let _legacy = crate::query::lexer::LegacyClickHouseEscapes::enter();
@@ -35991,28 +36252,40 @@ fn pre_check_sql_nested_first_arg(
         })
     };
 
-    let mut needs_level3 = check_raw(sql, dialect)?;
+    let mut needs_pin = check_raw(sql, dialect)?;
 
-    let initial_exec: Option<(String, Vec<String>)> = match parsed_stmt.map(unwrap_explain_stmt) {
-        Some(crate::query::ast::Statement::ExecutePrepared { name, params }) => {
-            Some((name.clone(), params.clone()))
-        }
-        Some(_) => None,
+    let (initial_exec, mut will_execute): (Option<(String, Vec<String>)>, bool) = match parsed_stmt
+    {
+        Some(stmt) => match unwrap_explain_stmt(stmt) {
+            crate::query::ast::Statement::ExecutePrepared { name, params } => (
+                Some((name.clone(), params.clone())),
+                unwrap_explain_analyze_stmt(stmt).is_some(),
+            ),
+            _ => (None, false),
+        },
         None if sql_starts_with_kw(strip_leading_explain_wrappers(sql), "EXECUTE") => {
             match parse_stmt_for_exec(sql, dialect) {
                 Ok(ref stmt) => match unwrap_explain_stmt(stmt) {
-                    crate::query::ast::Statement::ExecutePrepared { name, params } => {
-                        Some((name.clone(), params.clone()))
-                    }
-                    _ => None,
+                    crate::query::ast::Statement::ExecutePrepared { name, params } => (
+                        Some((name.clone(), params.clone())),
+                        unwrap_explain_analyze_stmt(stmt).is_some(),
+                    ),
+                    _ => (None, false),
                 },
-                Err(_) => None,
+                Err(_) => (None, false),
             }
         }
-        None => None,
+        None => (None, false),
     };
 
+    let collect_level3 =
+        effective_level >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY;
+
     if let Some((mut cur_name, mut cur_params)) = initial_exec {
+        needs_pin = true;
+        if let Some(ref mut col) = collector {
+            col.saw_execute = true;
+        }
         let mut depth: usize = 0;
         loop {
             if depth >= TrajectDb::MAX_PREPARED_EXECUTE_PREVIEW_DEPTH {
@@ -36025,29 +36298,52 @@ fn pre_check_sql_nested_first_arg(
                         effective_level
                     )));
                 }
-                needs_level3 = true;
+                needs_pin = true;
                 break;
             }
 
             let key = cur_name.to_ascii_lowercase();
-            let entry = match pending_prepared.as_deref().and_then(|m| m.get(&key)) {
-                Some(Some(pair)) => Some(pair.clone()),
-                Some(None) => None,
-                None => db
-                    .get_prepared_statement_with_dialect(resolved_role, &cur_name)
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        if is_superuser && resolved_role.is_some() {
-                            db.get_prepared_statement_with_dialect(None, &cur_name)
-                                .ok()
-                                .flatten()
-                        } else {
+            let resolved: Option<(String, crate::query::lexer::SqlDialect)> =
+                match pending_prepared.as_deref().and_then(|m| m.get(&key)) {
+                    Some(Some(pair)) => Some(pair.clone()),
+                    Some(None) => {
+                        if collect_level3
+                            && will_execute
+                            && !is_down
+                            && let Some(ref mut col) = collector
+                        {
+                            col.first_missing.get_or_insert_with(|| cur_name.clone());
+                        }
+                        None
+                    }
+                    None => match db.get_prepared_statement_entry(apply_role, &cur_name)? {
+                        Some(entry) if !collect_level3 || !entry.stale_after_snapshot => {
+                            if collect_level3
+                                && will_execute
+                                && let Some(ref mut col) = collector
+                            {
+                                col.entries
+                                    .entry(key.clone())
+                                    .or_insert_with(|| Some(StampedPreparedStatement::from_entry(&entry)));
+                            }
+                            Some((entry.sql_template, entry.sql_dialect))
+                        }
+                        Some(_) | None => {
+                            if collect_level3
+                                && will_execute
+                                && let Some(ref mut col) = collector
+                            {
+                                if is_down {
+                                    col.entries.entry(key.clone()).or_insert(None);
+                                } else {
+                                    col.first_missing.get_or_insert_with(|| cur_name.clone());
+                                }
+                            }
                             None
                         }
-                    }),
-            };
-            let Some((template, tpl_dialect)) = entry else {
+                    },
+                };
+            let Some((template, tpl_dialect)) = resolved else {
                 break;
             };
 
@@ -36062,10 +36358,10 @@ fn pre_check_sql_nested_first_arg(
                 tpl_dialect
             };
             if check_raw(trimmed_bound, apply_dialect)? {
-                needs_level3 = true;
+                needs_pin = true;
             }
             if tpl_dialect != apply_dialect && check_raw(trimmed_bound, tpl_dialect)? {
-                needs_level3 = true;
+                needs_pin = true;
             }
 
             let unwrapped_bound = strip_leading_explain_wrappers(trimmed_bound);
@@ -36074,17 +36370,20 @@ fn pre_check_sql_nested_first_arg(
                     && let crate::query::ast::Statement::ExecutePrepared { name, params } =
                         unwrap_explain_stmt(stmt)
                 {
+                    will_execute = will_execute && unwrap_explain_analyze_stmt(stmt).is_some();
                     cur_name = name.clone();
                     cur_params = params.clone();
                     depth += 1;
                     continue;
                 }
-            } else if let Some(pending) = pending_prepared.as_deref_mut()
+            } else if will_execute
+                && let Some(pending) = pending_prepared.as_deref_mut()
                 && (sql_starts_with_kw(unwrapped_bound, "PREPARE")
                     || sql_starts_with_kw(unwrapped_bound, "DEALLOCATE"))
                 && let Ok(ref stmt) = parse_stmt_for_exec(trimmed_bound, apply_dialect)
+                && let Some(inner) = unwrap_explain_analyze_stmt(stmt)
             {
-                match unwrap_explain_stmt(stmt) {
+                match inner {
                     crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
                         pending.insert(
                             name.to_ascii_lowercase(),
@@ -36101,7 +36400,7 @@ fn pre_check_sql_nested_first_arg(
         }
     }
 
-    Ok(needs_level3)
+    Ok(needs_pin)
 }
 
 /// Leader pre-check for `ApplyLocalHttpWrite` SQL texts (covering `replicated_http_write_sql_texts`,
@@ -36110,30 +36409,32 @@ fn pre_check_sql_nested_first_arg(
 fn pre_check_http_write_nested_first_arg(
     db: &TrajectDb,
     req: &HttpRequest,
-    resolved_role: Option<&str>,
-    is_superuser: bool,
+    principal: &crate::engine::AuthenticatedPrincipal,
     effective_level: u32,
+    collector: &mut CollectedPreparedStatements,
 ) -> Result<bool> {
     use crate::query::lexer::SqlDialect;
 
-    let mut texts_with_dialect: Vec<(String, SqlDialect)> = Vec::new();
-    if req.path == "/" {
+    let apply_role = crate::server::routes::http_write_prepared_stmt_role(db, req, principal);
+    let mut texts_with_dialect: Vec<(String, SqlDialect, bool)> = Vec::new();
+    let norm_path = req.path.trim_end_matches('/');
+    if norm_path.is_empty() {
         let legacy_param_binding =
             effective_level < crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING;
         if let Some(Ok(prepared)) =
             crate::server::routes::clickhouse_http_substituted_sql(req, legacy_param_binding)
         {
-            texts_with_dialect.push((prepared, SqlDialect::ClickHouse));
+            texts_with_dialect.push((prepared, SqlDialect::ClickHouse, false));
         }
     } else {
         let (http_texts, http_dialect) =
-            replicated_http_write_sql_texts(db, req, effective_level)?;
-        for t in http_texts {
-            texts_with_dialect.push((t, http_dialect));
+            replicated_http_write_sql_texts_tagged(db, req, effective_level)?;
+        for (t, is_down) in http_texts {
+            texts_with_dialect.push((t, http_dialect, is_down));
         }
     }
     if req.method.eq_ignore_ascii_case("POST")
-        && req.path.trim_end_matches('/') == "/mcp"
+        && norm_path == "/mcp"
         && let Ok(body_text) = std::str::from_utf8(&req.body)
         && let Ok(body_json) = json::parse(body_text)
         && body_json.get("method").and_then(|v| v.as_str()) == Some("tools/call")
@@ -36144,42 +36445,54 @@ fn pre_check_http_write_nested_first_arg(
             .and_then(|a| a.get("query").or_else(|| a.get("sql")))
             .and_then(|v| v.as_str())
     {
-        texts_with_dialect.push((sql.to_string(), SqlDialect::Standard));
+        texts_with_dialect.push((sql.to_string(), SqlDialect::Standard, false));
     }
 
-    let mut needs_level3 = false;
+    let mut needs_pin = false;
     let mut pending_prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
-    for (text, dialect) in &texts_with_dialect {
+    for (text, dialect, is_down) in &texts_with_dialect {
         if pre_check_sql_nested_first_arg(
             db,
             text,
             *dialect,
-            resolved_role,
-            is_superuser,
+            apply_role,
             effective_level,
             None,
             Some(&mut pending_prepared),
+            *is_down,
+            Some(collector),
         )? {
-            needs_level3 = true;
+            needs_pin = true;
         }
+        let unwrapped = strip_leading_explain_wrappers(text);
         if texts_with_dialect.len() > 1
-            && (sql_starts_with_kw(text, "PREPARE") || sql_starts_with_kw(text, "DEALLOCATE"))
-            && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(text, *dialect)
+            && (sql_starts_with_kw(unwrapped, "PREPARE")
+                || sql_starts_with_kw(unwrapped, "DEALLOCATE"))
         {
-            match stmt {
-                crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
-                    pending_prepared
-                        .insert(name.to_ascii_lowercase(), Some((sql_template, *dialect)));
+            let parsed_p = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(text, *dialect)
+            };
+            if let Ok(ref stmt) = parsed_p
+                && let Some(inner) = unwrap_explain_analyze_stmt(stmt)
+            {
+                match inner {
+                    crate::query::ast::Statement::PrepareStmt { name, sql_template } => {
+                        pending_prepared.insert(
+                            name.to_ascii_lowercase(),
+                            Some((sql_template.clone(), *dialect)),
+                        );
+                    }
+                    crate::query::ast::Statement::DeallocatePrepared { name } => {
+                        // Apply removes only the statement literally named `name` (never clearing all).
+                        pending_prepared.insert(name.to_ascii_lowercase(), None);
+                    }
+                    _ => {}
                 }
-                crate::query::ast::Statement::DeallocatePrepared { name } => {
-                    // Apply removes only the statement literally named `name` (never clearing all).
-                    pending_prepared.insert(name.to_ascii_lowercase(), None);
-                }
-                _ => {}
             }
         }
     }
-    Ok(needs_level3)
+    Ok(needs_pin)
 }
 
 /// the SQL texts and dialect of a replicated HTTP write, read the way its apply-time
@@ -36192,6 +36505,17 @@ fn replicated_http_write_sql_texts(
     req: &HttpRequest,
     apply_level: u32,
 ) -> Result<(Vec<String>, crate::query::lexer::SqlDialect)> {
+    let (tagged, dialect) = replicated_http_write_sql_texts_tagged(db, req, apply_level)?;
+    Ok((tagged.into_iter().map(|(s, _)| s).collect(), dialect))
+}
+
+/// Like [`replicated_http_write_sql_texts`], tagging each SQL text with `is_down` (`true` for
+/// migration `down` entries, `false` for all other statements).
+fn replicated_http_write_sql_texts_tagged(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    apply_level: u32,
+) -> Result<(Vec<(String, bool)>, crate::query::lexer::SqlDialect)> {
     use crate::query::lexer::SqlDialect;
     let json_strings = |v: Option<&JsonValue>| -> Vec<String> {
         v.and_then(|v| v.as_array())
@@ -36205,15 +36529,16 @@ fn replicated_http_write_sql_texts(
             })
             .unwrap_or_default()
     };
-    match req.path.as_str() {
+    match req.path.trim_end_matches('/') {
         "/api/v1/query" => Ok(match replicated_query_body_sql(req) {
-            Some((sql, dialect)) => (vec![sql], dialect),
+            Some((sql, dialect)) => (vec![(sql, false)], dialect),
             None => (Vec::new(), SqlDialect::Standard),
         }),
         // The text the handler runs: the `query` parameter joined with the body.
-        "/" => Ok((
+        "" => Ok((
             crate::server::routes::clickhouse_http_handler_sql(req)
                 .into_iter()
+                .map(|s| (s, false))
                 .collect(),
             SqlDialect::ClickHouse,
         )),
@@ -36235,26 +36560,38 @@ fn replicated_http_write_sql_texts(
             if matches!(db.migrations().get_applied(version), Ok(Some(_))) {
                 return Ok((Vec::new(), SqlDialect::Standard));
             }
-            let mut texts = if parsed.get("statements").and_then(|v| v.as_array()).is_some() {
-                json_strings(parsed.get("statements"))
-            } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
-                crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
-            } else {
-                Vec::new()
-            };
+            let mut texts: Vec<(String, bool)> =
+                if parsed.get("statements").and_then(|v| v.as_array()).is_some() {
+                    json_strings(parsed.get("statements"))
+                        .into_iter()
+                        .map(|s| (s, false))
+                        .collect()
+                } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+                    crate::storage::migrations::split_migration_sql_at(apply_level, sql)?
+                        .into_iter()
+                        .map(|s| (s, false))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             // The user's `down` statements run with the same role when a later statement fails,
             // after the statements before it and in reverse order, so they follow the statements
             // in that order. Empty entries (no inverse) are left out.
             let mut down = json_strings(parsed.get("down"));
             down.reverse();
-            texts.extend(down);
+            texts.extend(down.into_iter().map(|s| (s, true)));
             Ok((texts, SqlDialect::Standard))
         }
         "/api/v1/admin/migrations/rollback" => {
             let parsed = std::str::from_utf8(&req.body)
                 .ok()
                 .and_then(|s| json::parse(s).ok());
-            let texts = parsed.map_or_else(Vec::new, |p| json_strings(p.get("inverse_sqls")));
+            let texts = parsed.map_or_else(Vec::new, |p| {
+                json_strings(p.get("inverse_sqls"))
+                    .into_iter()
+                    .map(|s| (s, false))
+                    .collect()
+            });
             Ok((texts, SqlDialect::Standard))
         }
         "/api/v1/iceberg/export" | "/api/v1/iceberg/schedules" => {
@@ -36268,7 +36605,7 @@ fn replicated_http_write_sql_texts(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            Ok((sql.into_iter().collect(), SqlDialect::Standard))
+            Ok((sql.into_iter().map(|s| (s, false)).collect(), SqlDialect::Standard))
         }
         _ => Ok((Vec::new(), SqlDialect::Standard)),
     }
@@ -174311,5 +174648,746 @@ mod shared_refusal_tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn prepared_statements_envelope_roundtrip_level_gate_and_malformed_rejection() {
+        let mut stamped = BTreeMap::new();
+        stamped.insert(
+            "p_std".to_string(),
+            Some(StampedPreparedStatement {
+                sql_template: "DELETE FROM audit WHERE label = $1".to_string(),
+                sql_dialect: crate::query::lexer::SqlDialect::Standard,
+                pg_dialect: false,
+            }),
+        );
+        stamped.insert(
+            "p_ch".to_string(),
+            Some(StampedPreparedStatement {
+                sql_template: "DELETE FROM audit WHERE label = 'ch'".to_string(),
+                sql_dialect: crate::query::lexer::SqlDialect::ClickHouse,
+                pg_dialect: true,
+            }),
+        );
+        stamped.insert("p_down_missing".to_string(), None);
+
+        let ddl = MultiRaftCmd::execute_ddl(1, "EXECUTE p_std('secret_param')".into(), None);
+
+        // Levels 1 and 2 must never write `prepared_statements` into the log envelope.
+        for lvl in [1u32, 2u32] {
+            let bytes = ddl.to_log_bytes_issued(
+                lvl,
+                None,
+                LogEnvelopeFlags {
+                    prepared_statements: Some(stamped.clone()),
+                    ..LogEnvelopeFlags::default()
+                },
+            );
+            let parsed = json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert!(
+                parsed.get(PREPARED_STATEMENTS_ENVELOPE_KEY).is_none(),
+                "level {lvl} must not write '{PREPARED_STATEMENTS_ENVELOPE_KEY}' key"
+            );
+            let (_, env) = MultiRaftCmd::decode_log_entry(&bytes).unwrap();
+            assert!(env.prepared_statements.is_none());
+        }
+
+        // Level 3 roundtrips both definitions and `null` markers, without parameter values.
+        let bytes_l3 = ddl.to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+            None,
+            LogEnvelopeFlags {
+                prepared_statements: Some(stamped.clone()),
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let parsed_l3 = json::parse(std::str::from_utf8(&bytes_l3).unwrap()).unwrap();
+        let ps_json = parsed_l3
+            .get(PREPARED_STATEMENTS_ENVELOPE_KEY)
+            .expect("level 3 entry must include prepared_statements key");
+        let ps_text = ps_json.to_canonical_string();
+        assert!(
+            !ps_text.contains("secret_param"),
+            "prepared_statements envelope must hold unbound templates, never bound parameter values: {ps_text}"
+        );
+        let (_, env_l3) = MultiRaftCmd::decode_log_entry(&bytes_l3).unwrap();
+        assert_eq!(env_l3.prepared_statements, Some(stamped.clone()));
+
+        // Non-SQL commands never carry `prepared_statements`.
+        let noop_bytes = MultiRaftCmd::Noop.to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+            None,
+            LogEnvelopeFlags {
+                prepared_statements: Some(stamped),
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let parsed_noop = json::parse(std::str::from_utf8(&noop_bytes).unwrap()).unwrap();
+        assert!(parsed_noop.get(PREPARED_STATEMENTS_ENVELOPE_KEY).is_none());
+
+        // Empty name `""` and untrimmed names decode verbatim (lowercased only, never trimmed).
+        let base_obj = parsed_l3.as_object().unwrap();
+        {
+            let mut mutated = base_obj.clone();
+            mutated.insert(
+                PREPARED_STATEMENTS_ENVELOPE_KEY.into(),
+                json::parse(
+                    r#"{"":{"sql":"SELECT 1","dialect":"standard","pg_dialect":false},"P ":{"sql":"SELECT 2","dialect":"standard","pg_dialect":false}}"#,
+                )
+                .unwrap(),
+            );
+            let raw = JsonValue::Object(mutated).to_canonical_string().into_bytes();
+            let (_, env_empty) = MultiRaftCmd::decode_log_entry(&raw)
+                .expect("empty and trailing-space prepared statement names must decode cleanly");
+            let decoded = env_empty
+                .prepared_statements
+                .expect("decoded prepared_statements map");
+            assert_eq!(
+                decoded.get(""),
+                Some(&Some(StampedPreparedStatement {
+                    sql_template: "SELECT 1".to_string(),
+                    sql_dialect: crate::query::lexer::SqlDialect::Standard,
+                    pg_dialect: false,
+                }))
+            );
+            assert_eq!(
+                decoded.get("p "),
+                Some(&Some(StampedPreparedStatement {
+                    sql_template: "SELECT 2".to_string(),
+                    sql_dialect: crate::query::lexer::SqlDialect::Standard,
+                    pg_dialect: false,
+                }))
+            );
+            assert!(!decoded.contains_key("p"));
+        }
+
+        // Malformed `prepared_statements` payloads fail decode with InvalidArgument.
+        let bad_payloads: Vec<JsonValue> = vec![
+            JsonValue::String("not-an-object".into()),
+            json::parse(r#"{"p":123}"#).unwrap(),
+            json::parse(r#"{"p":{"dialect":"standard","pg_dialect":false}}"#).unwrap(),
+            json::parse(r#"{"p":{"sql":"SELECT 1","dialect":"unknown","pg_dialect":false}}"#).unwrap(),
+            json::parse(r#"{"p":{"sql":"SELECT 1","dialect":"standard"}}"#).unwrap(),
+        ];
+        for bad in bad_payloads {
+            let mut mutated = base_obj.clone();
+            mutated.insert(PREPARED_STATEMENTS_ENVELOPE_KEY.into(), bad);
+            let raw = JsonValue::Object(mutated).to_canonical_string().into_bytes();
+            let err = MultiRaftCmd::decode_log_entry(&raw)
+                .expect_err("malformed prepared_statements must fail decode");
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_statements_stale_flag_both_snapshot_paths_and_level3_refusal() {
+        let dir = sr_temp_dir("prep_stale_paths");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        );
+        cfg.heartbeat_ms = 40;
+        cfg.election_timeout_ms = 600;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        let _ = group.trigger_election().unwrap();
+        let noop_idx = group.status().unwrap().commit_index;
+        group.apply_committed().unwrap();
+        assert!(group.last_applied_index() >= noop_idx);
+
+        // Adopt level 3 on this single-node shard.
+        assert!(group.maybe_propose_apply_level_adoption().unwrap());
+        group.apply_committed().unwrap();
+        let a_term = group.status().unwrap().current_term;
+        assert_eq!(
+            group.status().unwrap().apply_level,
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+        );
+
+        let (c_idx, c_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE audit_stale (id Int64, label String) ENGINE = MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(c_idx, c_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        // Store `p1` via prepare_statement_* -> starts non-stale.
+        db.prepare_statement_as_role_with_dialect(
+            "p1",
+            "DELETE FROM audit_stale WHERE label = 'old'",
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+        let e1 = db.get_prepared_statement_entry(None, "p1").unwrap().unwrap();
+        assert!(!e1.stale_after_snapshot);
+
+        // Path 1: buffered `install_snapshot_into_db` marks existing entries stale without removing them.
+        let empty_snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: group.last_applied_index(),
+            fencing_term: a_term,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
+        };
+        group
+            .install_snapshot_into_db_at_level_with_internal_floats(
+                &empty_snap,
+                &HashSet::new(),
+                &HashSet::new(),
+                crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+                crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+                false,
+                group.last_applied_index(),
+            )
+            .unwrap();
+        let e1_after_buf = db
+            .get_prepared_statement_entry(None, "p1")
+            .unwrap()
+            .expect("snapshot install must not empty prepared_stmts map");
+        assert!(
+            e1_after_buf.stale_after_snapshot,
+            "buffered snapshot install must mark existing prepared statements stale"
+        );
+
+        // At level 3, leader refuses executing a stale entry without advancing log_len.
+        let log_len_before = group.status().unwrap().log_len;
+        let err = group
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, "EXECUTE p1".into(), None), None)
+            .expect_err("level 3 leader must refuse stale prepared statement");
+        assert!(
+            matches!(err, DbError::NotFound(ref m) if m == "prepared statement 'p1' not found"),
+            "expected NotFound for stale p1, got {err:?}"
+        );
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "refused stale EXECUTE must not append to Raft log"
+        );
+
+        // Re-storing clears `stale_after_snapshot`.
+        db.prepare_statement_as_role_with_dialect(
+            "p1",
+            "DELETE FROM audit_stale WHERE label = 'new'",
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !db.get_prepared_statement_entry(None, "p1")
+                .unwrap()
+                .unwrap()
+                .stale_after_snapshot
+        );
+
+        // Path 2: streaming `finish_stream_snapshot_catalog` marks existing entries stale without removing them.
+        group
+            .finish_stream_snapshot_catalog(
+                StreamCatalogImport::default(),
+                false,
+                group.last_applied_index(),
+            )
+            .unwrap();
+        let e1_after_stream = db
+            .get_prepared_statement_entry(None, "p1")
+            .unwrap()
+            .expect("streaming snapshot install must not empty prepared_stmts map");
+        assert!(
+            e1_after_stream.stale_after_snapshot,
+            "streaming snapshot install must mark existing prepared statements stale"
+        );
+
+        // Replicated apply itself never reads `stale_after_snapshot`: below level 3 (e.g. level 2)
+        // an unstamped `EXECUTE p1` still runs cleanly on a replica with a stale-marked entry.
+        db.query("INSERT INTO audit_stale (id, label) VALUES (1, 'old'), (2, 'new')")
+            .unwrap();
+        let entry_idx = group.last_applied_index() + 1;
+        let l2_exec = MultiRaftCmd::execute_ddl(0, "EXECUTE p1".into(), None).to_log_bytes(2);
+        let outcome = group
+            .apply_single_entry(
+                &RaftLogEntry {
+                    index: entry_idx,
+                    term: a_term,
+                    command: l2_exec,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(
+            outcome.apply_error.is_none(),
+            "level-2 unstamped apply must keep running stale-marked map entry: {:?}",
+            outcome.apply_error
+        );
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_stale WHERE label = 'new'"),
+            0
+        );
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_stale WHERE label = 'old'"),
+            1
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_statements_bound_params_not_stamped_8mib_cap_and_down_null_removal() {
+        let cluster = SrCluster::spawn("prep_unit_cap_down", [None, None, None], None, 60_000);
+        cluster.wait_settled(Duration::from_secs(10));
+        let hdrs = sr_admin_headers();
+
+        let rec = cluster.propose_sql_http(
+            "CREATE TABLE audit_cap (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+            hdrs.clone(),
+        );
+        assert_eq!(rec.http_status, Some(200));
+        cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+
+        let rec = cluster.propose_sql_http(
+            "INSERT INTO audit_cap (id, label) VALUES (1, 'old'), (2, 'SECRET_BOUND_VAL_777')",
+            hdrs.clone(),
+        );
+        assert_eq!(rec.http_status, Some(200));
+        cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+
+        // 1. Bound parameter values are never written into `prepared_statements`.
+        let rec = cluster.propose_sql_http(
+            "PREPARE p_param AS DELETE FROM audit_cap WHERE label = $1",
+            hdrs.clone(),
+        );
+        assert_eq!(rec.http_status, Some(200));
+        cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+
+        let exec_rec = cluster.propose_sql_http(
+            "EXECUTE p_param('SECRET_BOUND_VAL_777')",
+            hdrs.clone(),
+        );
+        assert_eq!(exec_rec.http_status, Some(200));
+        cluster.wait_all_applied(exec_rec.index, Duration::from_secs(10));
+
+        let leader_idx = cluster.leader_idx();
+        let leader_group = cluster.group(leader_idx);
+        let exec_cmd_bytes = {
+            let rt = leader_group.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .find(|e| e.index == exec_rec.index)
+                .expect("committed execute entry in leader log")
+                .command
+                .clone()
+        };
+        let env_json = json::parse(std::str::from_utf8(&exec_cmd_bytes).unwrap()).unwrap();
+        let stamped_ps = env_json
+            .get(PREPARED_STATEMENTS_ENVELOPE_KEY)
+            .expect("level-3 EXECUTE must stamp prepared_statements");
+        assert_eq!(
+            stamped_ps
+                .get("p_param")
+                .and_then(|v| v.get("sql"))
+                .and_then(JsonValue::as_str),
+            Some("DELETE FROM audit_cap WHERE label = $1")
+        );
+        assert!(
+            !stamped_ps.to_canonical_string().contains("SECRET_BOUND_VAL_777"),
+            "bound parameter value must never appear in prepared_statements: {}",
+            stamped_ps.to_canonical_string()
+        );
+
+        // 2. Migration `down` with a missing prepared name is NOT refused by Step 1/3, collects
+        // `null` in `prepared_statements`, and `null` removes a stale copy on followers at apply.
+        let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+        cluster
+            .db(follower_idx)
+            .prepare_statement_as_role_with_dialect(
+                "down_missing",
+                "DELETE FROM audit_cap WHERE label = 'old'",
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            )
+            .unwrap();
+        assert!(
+            cluster
+                .db(follower_idx)
+                .get_prepared_statement(None, "down_missing")
+                .unwrap()
+                .is_some()
+        );
+        let mig_body = br#"{
+            "version": "mig_down_null_v1",
+            "statements": [
+                "INSERT INTO audit_cap (id, label) VALUES (10, 'tmp')",
+                "DELETE FROM nonexistent_table_trigger_down WHERE id = 1"
+            ],
+            "down": [
+                "EXECUTE down_missing",
+                ""
+            ]
+        }"#;
+        let mig_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: mig_body.to_vec(),
+        };
+        let sr_principal = crate::engine::AuthenticatedPrincipal {
+            actor: "sr_admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let mut down_collected = CollectedPreparedStatements::default();
+        let pinned = pre_check_http_write_nested_first_arg(
+            cluster.db(leader_idx),
+            &mig_req,
+            &sr_principal,
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+            &mut down_collected,
+        )
+        .unwrap();
+        assert!(pinned, "migration with EXECUTE in down must pin apply level");
+        assert!(
+            down_collected.first_missing.is_none(),
+            "missing migration down name must not be refused: {:?}",
+            down_collected.first_missing
+        );
+        assert_eq!(
+            down_collected.entries.get("down_missing"),
+            Some(&None),
+            "missing migration down name must collect null entry: {:?}",
+            down_collected.entries
+        );
+        // Apply a level-3 stamped entry carrying `"down_missing": null` on the follower:
+        // Step 5 must remove the stale follower entry before running the SQL handler.
+        let stamped_down_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"SELECT 1"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal::from_principal(&sr_principal)),
+        };
+        let stamped_down_bytes = stamped_down_cmd.to_log_bytes_issued(
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY,
+            None,
+            LogEnvelopeFlags {
+                prepared_statements: Some(down_collected.entries.clone()),
+                ..LogEnvelopeFlags::default()
+            },
+        );
+        let mig_env = json::parse(std::str::from_utf8(&stamped_down_bytes).unwrap()).unwrap();
+        assert_eq!(
+            mig_env
+                .get(PREPARED_STATEMENTS_ENVELOPE_KEY)
+                .and_then(|ps| ps.get("down_missing")),
+            Some(&JsonValue::Null),
+            "missing migration down name must stamp null: {mig_env:?}"
+        );
+        let f_group = cluster.group(follower_idx);
+        let f_status = f_group.status().unwrap();
+        let outcome = f_group
+            .apply_single_entry(
+                &RaftLogEntry {
+                    index: f_status.last_applied + 100,
+                    term: f_status.current_term,
+                    command: stamped_down_bytes,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(outcome.apply_error.is_none());
+        assert!(
+            cluster
+                .db(follower_idx)
+                .get_prepared_statement(None, "down_missing")
+                .unwrap()
+                .is_none(),
+            "null-marked down name must be removed from follower prepared_stmts on apply"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                sr_query_count(cluster.db(i), "SELECT count() FROM audit_cap WHERE label = 'old'"),
+                1,
+                "node {i}: stale down_missing must not delete 'old' row"
+            );
+        }
+
+        // 3. Stamped prepared texts count toward the 8 MiB AppendEntries encoded cap.
+        let pad_3_5m = "a".repeat(3_600_000);
+        let p_big1 = format!("PREPARE p_big1 AS DELETE FROM audit_cap WHERE label = 'none' /* {pad_3_5m} */");
+        let q_big2 = format!("PREPARE q_big2 AS EXECUTE p_big1 /* {pad_3_5m} */");
+        let r1 = cluster
+            .router
+            .propose_ddl_quorum(0, p_big1, None, Duration::from_secs(15))
+            .expect("3.5 MiB PREPARE p_big1 must fit");
+        cluster.wait_all_applied(r1.index, Duration::from_secs(15));
+        let r2 = cluster
+            .router
+            .propose_ddl_quorum(0, q_big2, None, Duration::from_secs(15))
+            .expect("3.5 MiB PREPARE q_big2 must fit");
+        cluster.wait_all_applied(r2.index, Duration::from_secs(15));
+
+        let log_len_before = cluster.group(leader_idx).status().unwrap().log_len;
+        let big_err = cluster
+            .router
+            .propose_ddl_quorum(0, "EXECUTE q_big2".into(), None, Duration::from_secs(15))
+            .expect_err("chained ~7 MiB stamped prepared_statements must exceed 8 MiB encoded cap");
+        assert!(
+            matches!(big_err, DbError::PayloadTooLarge(_)),
+            "expected PayloadTooLarge when stamped prepared texts exceed 8 MiB, got {big_err:?}"
+        );
+        assert_eq!(
+            cluster.group(leader_idx).status().unwrap().log_len,
+            log_len_before,
+            "oversized stamped EXECUTE must not append to Raft log"
+        );
+    }
+
+    #[test]
+    fn prepared_statements_migration_term_change_refused_before_append() {
+        let dir = sr_temp_dir("prep_mig_term_flip");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        );
+        cfg.heartbeat_ms = 40;
+        cfg.election_timeout_ms = 600;
+        let group = Arc::new(ShardRaftGroup::open(cfg).unwrap());
+        let _ = group.trigger_election().unwrap();
+        let noop_idx = group.status().unwrap().commit_index;
+        group.apply_committed().unwrap();
+        assert!(group.last_applied_index() >= noop_idx);
+
+        assert!(group.maybe_propose_apply_level_adoption().unwrap());
+        group.apply_committed().unwrap();
+        assert_eq!(
+            group.status().unwrap().apply_level,
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+        );
+
+        let (c_idx, c_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE audit_mig_term (id Int64, label String) ENGINE = MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(c_idx, c_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let (i_idx, i_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO audit_mig_term (id, label) VALUES (1, 'old'), (2, 'new')".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(i_idx, i_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let (p_idx, p_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PREPARE p_mig AS DELETE FROM audit_mig_term WHERE label = 'old'".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(p_idx, p_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"version":"mig_term_flip_v1","statements":["EXECUTE p_mig"]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        // 1. Term advances between collecting `p_mig` and appending the migration:
+        //    must refuse with retryable CATALOG_CHANGE_NOT_APPLIED_MSG without appending.
+        let term_before = group.runtime.lock().unwrap().node.current_term;
+        let log_len_before = group.runtime.lock().unwrap().node.log.len();
+        {
+            let grp_clone = group.clone();
+            let db_clone = db.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    // Simulate another leader committing a newer definition of `p_mig` in between.
+                    db_clone
+                        .prepare_statement_as_role_with_dialect(
+                            "p_mig",
+                            "DELETE FROM audit_mig_term WHERE label = 'new'",
+                            None,
+                            crate::query::lexer::SqlDialect::Standard,
+                            false,
+                        )
+                        .unwrap();
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before,
+                        "re-election must advance term"
+                    );
+                }));
+            });
+        }
+        let err = group
+            .propose_cmd_local(mig_cmd.clone(), None)
+            .expect_err("migration carrying prepared text across term flip must be refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "refusal must classify as retryable Unavailable: {msg}"
+        );
+        {
+            let rt = group.runtime.lock().unwrap();
+            assert!(
+                !rt.node.log[log_len_before..]
+                    .iter()
+                    .any(|e| String::from_utf8_lossy(&e.command).contains("mig_term_flip_v1")),
+                "refused migration must not have been appended to the Raft log"
+            );
+        }
+
+        // 2. Missing prepared statement in a migration also yields retryable refusal (before
+        //    `first_missing` NotFound) when the term changes before append.
+        let missing_mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"version":"mig_term_flip_missing_v1","statements":["EXECUTE p_mig_missing"]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let term_before_missing = group.runtime.lock().unwrap().node.current_term;
+        {
+            let grp_clone = group.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before_missing,
+                        "re-election must advance term"
+                    );
+                }));
+            });
+        }
+        let missing_err = group
+            .propose_cmd_local(missing_mig_cmd, None)
+            .expect_err("missing prepared name across term flip must fail retryably");
+        let missing_msg = missing_err.to_string();
+        assert!(
+            matches!(missing_err, DbError::ResourceExhausted(_))
+                && missing_msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "term-change guard must run before first_missing NotFound, got: {missing_err}"
+        );
+
+        // 3. Retry in the current term succeeds and stamps the newer `p_mig` text (deleting 'new').
+        group.apply_committed().unwrap();
+        let (m_idx, m_term, _) = group
+            .propose_cmd_local(mig_cmd, None)
+            .expect("retry in stable term must succeed")
+            .expect("leader must append migration");
+        group
+            .wait_for_commit(m_idx, m_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_mig_term WHERE label = 'old'"),
+            1,
+            "retry must run the newer p_mig definition and keep 'old'"
+        );
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_mig_term WHERE label = 'new'"),
+            0,
+            "retry must run the newer p_mig definition and delete 'new'"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

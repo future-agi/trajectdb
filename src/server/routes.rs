@@ -14210,6 +14210,76 @@ fn clickhouse_http_effective_sql(db: &TrajectDb, req: &HttpRequest) -> Option<St
     substitute_clickhouse_params(&effective, &ch_params).ok()
 }
 
+/// Exact role namespace that replicated HTTP apply uses for prepared statements (`PREPARE`,
+/// `EXECUTE`, `DEALLOCATE`), matching `handle_query_impl`, `handle_clickhouse_http`,
+/// `handle_mcp_rpc`, and the migration handlers:
+/// - ClickHouse `POST /` (`""`) always executes through `execute_sql_with_database_*`, which maps
+///   superusers to `None`.
+/// - `POST /api/v1/query` maps superusers to `None` whenever a non-default option selects
+///   `execute_sql_with_database_*` (read-only request or narrowed token, non-main branch,
+///   ClickHouse SQL dialect header, rebalance-exclude header, or explicit non-default database),
+///   and uses `principal.resolved_role.as_deref()` directly on the plain default path.
+/// - `POST /mcp` maps superusers to `None` only when `db.token_narrows_role(principal)` is set,
+///   and uses `principal.resolved_role.as_deref()` directly otherwise.
+/// - Migration and other SQL routes pass `principal.resolved_role.as_deref()` directly.
+pub(crate) fn http_write_prepared_stmt_role<'a>(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &'a AuthenticatedPrincipal,
+) -> Option<&'a str> {
+    let query_role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    let raw_role = principal.resolved_role.as_deref();
+    match req.path.trim_end_matches('/') {
+        "" => query_role,
+        "/api/v1/query" => {
+            let clickhouse_dialect = req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                    && v.trim().eq_ignore_ascii_case("clickhouse")
+            });
+            let scoped_db_some = resolve_clickhouse_http_database(req).is_ok_and(
+                |(active_db, has_explicit_db)| {
+                    has_explicit_db && !active_db.eq_ignore_ascii_case("default")
+                },
+            );
+            let parsed_json_opt = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| json::parse(s).ok());
+            let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
+            let eff_branch_some = branch_opt
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|b| !b.is_empty() && b != crate::storage::branching::MAIN_BRANCH);
+            let exclude_migrated_some = req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-exclude-migrated-to")
+                    && crate::query::executor::RebalanceExcludeFilter::parse_header(v).is_some()
+            });
+            let read_only = request_is_read_only(req) || db.token_narrows_role(principal);
+            if read_only
+                || eff_branch_some
+                || clickhouse_dialect
+                || exclude_migrated_some
+                || scoped_db_some
+            {
+                query_role
+            } else {
+                raw_role
+            }
+        }
+        "/mcp" => {
+            if db.token_narrows_role(principal) {
+                query_role
+            } else {
+                raw_role
+            }
+        }
+        _ => raw_role,
+    }
+}
+
 /// Extract ordered branch operations (`CREATE BRANCH`, `DROP BRANCH`, `MERGE BRANCH`, including
 /// via `EXECUTE <prepared>`) triggered by an HTTP request across REST `/api/v1/branches/merge`,
 /// MCP `manage_branch` / `trajectdb_query_sql` (Standard SQL), `/api/v1/query` (honoring

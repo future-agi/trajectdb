@@ -12566,3 +12566,1375 @@ fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_mai
     drop(dbs);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+struct PreparedStmtCoordCluster {
+    dir: PathBuf,
+    nodes: Vec<Arc<MultiRaftClusterNode>>,
+    dbs: Vec<Arc<TrajectDb>>,
+    _servers: Vec<trajectdb::server::http::ServerHandle>,
+    router: Arc<ShardLeaderRouter>,
+    coord: trajectdb::cluster::coordinator::CoordinatorHandle,
+}
+
+impl Drop for PreparedStmtCoordCluster {
+    fn drop(&mut self) {
+        for n in &self.nodes {
+            n.stop();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const PREP_E2E_SUPER_KEY: &str = "key_prep_e2e_super";
+const PREP_E2E_SUPER_ROLE: &str = "su_prep_role";
+
+fn spawn_prepared_stmt_coord_cluster(
+    tag: &str,
+    target_level: u32,
+    auto_snapshot_repair_delay_ms: u64,
+) -> PreparedStmtCoordCluster {
+    use std::collections::HashSet;
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::RoleDef;
+    use trajectdb::server::http::spawn_server;
+
+    let dir = make_temp_dir(tag);
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        let _ = db.create_role(RoleDef {
+            role_name: PREP_E2E_SUPER_ROLE.into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(PREP_E2E_SUPER_KEY.into()),
+            created_ns: now_ns,
+        });
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn shard http");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}/shard_0", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.apply_level_max_override = Some(target_level);
+        scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == target_level && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_dl,
+            "shard did not settle at apply level {target_level}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .zip(servers.iter())
+        .map(|(n, srv)| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: format!("http://{}", srv.addr),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = Arc::new(ShardLeaderRouter::new(tracker, transport));
+    let _ = router.discover_leader(0);
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(
+        0,
+        servers
+            .iter()
+            .map(|srv| format!("http://{}", srv.addr))
+            .collect(),
+    );
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone());
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coordinator");
+
+    PreparedStmtCoordCluster {
+        dir,
+        nodes,
+        dbs,
+        _servers: servers,
+        router,
+        coord,
+    }
+}
+
+fn prep_query_json_body(sql: &str) -> Vec<u8> {
+    let mut m = BTreeMap::new();
+    m.insert("query".into(), JsonValue::String(sql.into()));
+    JsonValue::Object(m).to_canonical_string().into_bytes()
+}
+
+fn prep_mcp_query_body(sql: &str) -> Vec<u8> {
+    let mut args = BTreeMap::new();
+    args.insert("query".into(), JsonValue::String(sql.into()));
+    let mut params = BTreeMap::new();
+    params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+    params.insert("arguments".into(), JsonValue::Object(args));
+    let mut root = BTreeMap::new();
+    root.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    root.insert("id".into(), JsonValue::Int(1));
+    root.insert("method".into(), JsonValue::String("tools/call".into()));
+    root.insert("params".into(), JsonValue::Object(params));
+    JsonValue::Object(root).to_canonical_string().into_bytes()
+}
+
+fn prep_mig_body(version: &str, stmts: &[&str]) -> Vec<u8> {
+    let mut m = BTreeMap::new();
+    m.insert("version".into(), JsonValue::String(version.into()));
+    m.insert(
+        "statements".into(),
+        JsonValue::Array(
+            stmts
+                .iter()
+                .map(|s| JsonValue::String((*s).to_string()))
+                .collect(),
+        ),
+    );
+    JsonValue::Object(m).to_canonical_string().into_bytes()
+}
+
+fn prep_coord_sql(addr: &str, sql: &str) -> (u16, String) {
+    coord_http_request(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &[("X-API-Key", PREP_E2E_SUPER_KEY)],
+        &prep_query_json_body(sql),
+    )
+}
+
+fn prep_coord_ch(addr: &str, sql: &str) -> (u16, String) {
+    coord_http_request(
+        addr,
+        "POST",
+        "/",
+        &[
+            ("X-API-Key", PREP_E2E_SUPER_KEY),
+            ("Content-Type", "text/plain"),
+        ],
+        sql.as_bytes(),
+    )
+}
+
+fn prep_coord_mcp(addr: &str, sql: &str) -> (u16, String) {
+    coord_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[("X-API-Key", PREP_E2E_SUPER_KEY)],
+        &prep_mcp_query_body(sql),
+    )
+}
+
+fn prep_coord_mig(addr: &str, version: &str, stmts: &[&str]) -> (u16, String) {
+    coord_http_request(
+        addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &[("X-API-Key", PREP_E2E_SUPER_KEY)],
+        &prep_mig_body(version, stmts),
+    )
+}
+
+fn prep_sorted_labels(db: &TrajectDb, table: &str) -> Vec<String> {
+    let res = db
+        .query(&format!("SELECT label FROM {table} ORDER BY label"))
+        .expect("query labels");
+    res.rows
+        .iter()
+        .map(|row| match &row[0] {
+            JsonValue::String(s) => s.clone(),
+            other => other.to_canonical_string(),
+        })
+        .collect()
+}
+
+fn prep_wait_all_caught_up(nodes: &[Arc<MultiRaftClusterNode>], timeout: Duration) -> u64 {
+    let leader_commit = nodes
+        .iter()
+        .filter_map(|n| n.shard_status(0).ok())
+        .filter(|s| s.role == RaftRole::Leader)
+        .map(|s| s.commit_index)
+        .max()
+        .expect("active leader commit_index");
+    wait_all_replicas_applied(nodes, leader_commit, timeout);
+    leader_commit
+}
+
+fn prep_read_raft_log_entries(shard_dir: &std::path::Path) -> Vec<(u64, u64, Vec<u8>)> {
+    let log_path = shard_dir.join("multi_raft").join("shard_0").join("raft_log.bin");
+    let raw = std::fs::read(&log_path)
+        .unwrap_or_else(|e| panic!("read raft_log.bin at {}: {e}", log_path.display()));
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= raw.len() {
+        let rec_len = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 8; // skip rec_len + crc32c
+        if off + rec_len > raw.len() || rec_len < 20 {
+            break;
+        }
+        let rec = &raw[off..off + rec_len];
+        off += rec_len;
+        let index = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let term = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let plen = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+        if 20 + plen <= rec.len() {
+            out.push((index, term, rec[20..20 + plen].to_vec()));
+        }
+    }
+    out
+}
+
+#[test]
+fn test_level3_prepared_statement_snapshot_divergence_all_routes() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_all_routes", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create audit failed: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    let routes = ["query", "ch_root", "mcp", "migration", "explain_analyze", "nested_q"];
+    for (round, route) in routes.iter().enumerate() {
+        let old_lbl = format!("old_{route}");
+        let new_lbl = format!("new_{route}");
+        let base_id = (round as i64) * 10 + 1;
+        let (st, body) = prep_coord_sql(
+            &addr,
+            &format!(
+                "INSERT INTO audit (id, label) VALUES ({base_id}, '{old_lbl}'), ({}, '{new_lbl}')",
+                base_id + 1
+            ),
+        );
+        assert_eq!(st, 200, "{route}: seed rows failed: {body}");
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+        let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+        // Step 1: PREPARE p AS DELETE FROM audit WHERE label = 'old_<route>'
+        let prep_old = format!("PREPARE p AS DELETE FROM audit WHERE label = '{old_lbl}'");
+        let (st, body) = match *route {
+            "ch_root" => prep_coord_ch(&addr, &prep_old),
+            "mcp" => prep_coord_mcp(&addr, &prep_old),
+            _ => prep_coord_sql(&addr, &prep_old),
+        };
+        assert_eq!(st, 200, "{route}: step 1 PREPARE old failed: {body}");
+        if *route == "nested_q" {
+            let (st_q, body_q) = prep_coord_sql(&addr, "PREPARE q AS EXECUTE p");
+            assert_eq!(st_q, 200, "nested_q: PREPARE q failed: {body_q}");
+        }
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        // Step 2: Cut C off while keeping it running.
+        c.nodes[f2_idx].set_partitioned(true);
+
+        // Step 3: Replace p with DELETE ... 'new_<route>'.
+        let prep_new = format!("PREPARE p AS DELETE FROM audit WHERE label = '{new_lbl}'");
+        let (st, body) = match *route {
+            "ch_root" => prep_coord_ch(&addr, &prep_new),
+            "mcp" => prep_coord_mcp(&addr, &prep_new),
+            _ => prep_coord_sql(&addr, &prep_new),
+        };
+        assert_eq!(st, 200, "{route}: step 3 PREPARE new failed: {body}");
+        let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+        // Steps 4 & 5: Compact leader/B log and reconnect C so C receives a snapshot.
+        compact_and_catchup_partitioned_follower(
+            &c.nodes,
+            f2_idx,
+            target_applied,
+            Duration::from_secs(15),
+            &format!("prep_l3_route_{route}"),
+        );
+
+        // Step 6: Execute p through this route.
+        let (st, body) = match *route {
+            "query" => prep_coord_sql(&addr, "EXECUTE p"),
+            "ch_root" => prep_coord_ch(&addr, "EXECUTE p"),
+            "mcp" => prep_coord_mcp(&addr, "EXECUTE p"),
+            "migration" => prep_coord_mig(&addr, &format!("mig_exec_{round}"), &["EXECUTE p"]),
+            "explain_analyze" => prep_coord_sql(&addr, "EXPLAIN ANALYZE EXECUTE p"),
+            "nested_q" => prep_coord_sql(&addr, "EXECUTE q"),
+            _ => unreachable!(),
+        };
+        assert_eq!(st, 200, "{route}: step 6 EXECUTE failed: {body}");
+        if *route == "mcp" {
+            assert!(
+                !body.contains("\"isError\":true"),
+                "mcp: EXECUTE p returned MCP tool error: {body}"
+            );
+        }
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        // Verify: `old` stays and `new` is deleted on ALL 3 servers!
+        for (i, db) in c.dbs.iter().enumerate() {
+            let labels = prep_sorted_labels(db, "audit");
+            assert!(
+                labels.contains(&old_lbl),
+                "{route}: replica {i} wrongly deleted {old_lbl}; labels={labels:?}"
+            );
+            assert!(
+                !labels.contains(&new_lbl),
+                "{route}: replica {i} failed to delete {new_lbl}; labels={labels:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_level3_prepared_statement_deallocate_and_stale_leader_c_refusal() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_dealloc_stale_c", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create audit: {body}");
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "INSERT INTO audit (id, label) VALUES (1, 'old'), (2, 'new')",
+    );
+    assert_eq!(st, 200, "seed audit: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower C");
+
+    // --- Part A: DEALLOCATE p as step 3 ---
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "PREPARE p AS DELETE FROM audit WHERE label = 'old'",
+    );
+    assert_eq!(st, 200, "PREPARE p: {body}");
+    let (st, body) = prep_coord_ch(
+        &addr,
+        "PREPARE p_ch AS DELETE FROM audit WHERE label = 'old'",
+    );
+    assert_eq!(st, 200, "PREPARE p_ch: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    c.nodes[f2_idx].set_partitioned(true);
+    let (st, body) = prep_coord_sql(&addr, "DEALLOCATE p");
+    assert_eq!(st, 200, "DEALLOCATE p: {body}");
+    let (st, body) = prep_coord_ch(&addr, "DEALLOCATE p_ch");
+    assert_eq!(st, 200, "DEALLOCATE p_ch: {body}");
+    let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    compact_and_catchup_partitioned_follower(
+        &c.nodes,
+        f2_idx,
+        target_applied,
+        Duration::from_secs(15),
+        "prep_l3_dealloc_c",
+    );
+
+    let log_len_before = c.nodes[leader_idx].shard_status(0).unwrap().log_len;
+
+    // /api/v1/query, /, migration -> HTTP 404; ExecuteDdl via router -> DbError::NotFound.
+    let (st_q, body_q) = prep_coord_sql(&addr, "EXECUTE p");
+    assert_eq!(st_q, 404, "/api/v1/query EXECUTE deallocated p must return 404: {body_q}");
+    let (st_ch, body_ch) = prep_coord_ch(&addr, "EXECUTE p_ch");
+    assert_eq!(st_ch, 404, "/ EXECUTE deallocated p_ch must return 404: {body_ch}");
+    let (st_mig, body_mig) = prep_coord_mig(&addr, "mig_dealloc_p", &["EXECUTE p"]);
+    assert_eq!(st_mig, 404, "migration EXECUTE deallocated p must return 404: {body_mig}");
+    let ddl_err = c
+        .router
+        .propose_ddl_quorum(0, "EXECUTE p".into(), None, Duration::from_secs(10))
+        .expect_err("ExecuteDdl EXECUTE deallocated p must return NotFound");
+    assert!(
+        matches!(ddl_err, DbError::NotFound(ref m) if m.contains("prepared statement 'p' not found")),
+        "expected DbError::NotFound, got {ddl_err:?}"
+    );
+    assert_eq!(
+        c.nodes[leader_idx].shard_status(0).unwrap().log_len,
+        log_len_before,
+        "refused EXECUTE after DEALLOCATE must not append to leader log"
+    );
+    for (i, db) in c.dbs.iter().enumerate() {
+        assert_eq!(
+            prep_sorted_labels(db, "audit"),
+            vec!["new".to_string(), "old".to_string()],
+            "replica {i} rows must remain intact after DEALLOCATE refusal"
+        );
+    }
+
+    // --- Part B: Promote snapshot-repaired C as leader ---
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "PREPARE p2 AS DELETE FROM audit WHERE label = 'old'",
+    );
+    assert_eq!(st, 200, "PREPARE p2: {body}");
+    let r_ddl = c
+        .router
+        .propose_ddl_quorum(
+            0,
+            "PREPARE p2_ddl AS DELETE FROM audit WHERE label = 'old'".into(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("PREPARE p2_ddl");
+    wait_all_replicas_applied(&c.nodes, r_ddl.index, Duration::from_secs(10));
+
+    c.nodes[f2_idx].set_partitioned(true);
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "PREPARE p2 AS DELETE FROM audit WHERE label = 'new'",
+    );
+    assert_eq!(st, 200, "replace p2: {body}");
+    let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    compact_and_catchup_partitioned_follower(
+        &c.nodes,
+        f2_idx,
+        target_applied,
+        Duration::from_secs(15),
+        "prep_l3_promote_c",
+    );
+
+    // Promote C to leader by partitioning the previous leader and triggering election on C.
+    c.nodes[leader_idx].set_partitioned(true);
+    let promote_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        if c.nodes[f2_idx]
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader)
+        {
+            break;
+        }
+        if let Some(g) = c.nodes[f2_idx].shard_group(0) {
+            let _ = g.trigger_election();
+        }
+        assert!(
+            Instant::now() < promote_dl,
+            "snapshot-repaired follower C did not become leader"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = c.router.discover_leader(0);
+    // Wait for C's new-term no-op to apply so C is ready for proposals.
+    let c_commit = c.nodes[f2_idx].shard_status(0).unwrap().commit_index;
+    let ready_dl = Instant::now() + Duration::from_secs(10);
+    while c.nodes[f2_idx].shard_status(0).unwrap().last_applied < c_commit {
+        assert!(Instant::now() < ready_dl, "leader C did not apply term no-op");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let c_log_len_before = c.nodes[f2_idx].shard_status(0).unwrap().log_len;
+
+    let (st_c, body_c) = prep_coord_sql(&addr, "EXECUTE p2");
+    assert_eq!(
+        st_c, 404,
+        "promoted leader C must return 404 for stale pre-snapshot p2: {body_c}"
+    );
+    let ddl_err_c = c
+        .router
+        .propose_ddl_quorum(0, "EXECUTE p2_ddl".into(), None, Duration::from_secs(10))
+        .expect_err("promoted leader C must return DbError::NotFound for stale p2_ddl");
+    assert!(
+        matches!(ddl_err_c, DbError::NotFound(ref m) if m.contains("prepared statement 'p2_ddl' not found")),
+        "expected DbError::NotFound on promoted leader C, got {ddl_err_c:?}"
+    );
+    assert_eq!(
+        c.nodes[f2_idx].shard_status(0).unwrap().log_len,
+        c_log_len_before,
+        "promoted leader C log_len must remain unchanged on stale EXECUTE refusal"
+    );
+
+    c.nodes[leader_idx].set_partitioned(false);
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+    for (i, db) in c.dbs.iter().enumerate() {
+        assert_eq!(
+            prep_sorted_labels(db, "audit"),
+            vec!["new".to_string(), "old".to_string()],
+            "replica {i} must keep equal untouched rows after stale leader C refusal"
+        );
+    }
+}
+
+#[test]
+fn test_level3_prepared_statement_superuser_role_isolation_query_vs_root() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_su_role_iso", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create audit: {body}");
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "INSERT INTO audit (id, label) VALUES (1, 'q_old'), (2, 'q_new'), (3, 'ch_old'), (4, 'ch_new')",
+    );
+    assert_eq!(st, 200, "seed audit: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Superuser key with role name `su_prep_role`: `/api/v1/query` stores under `Some("su_prep_role")`
+    // while ClickHouse `/` stores under `None`.
+    assert_eq!(
+        prep_coord_sql(&addr, "PREPARE p AS DELETE FROM audit WHERE label = 'q_old'").0,
+        200
+    );
+    assert_eq!(
+        prep_coord_ch(&addr, "PREPARE p AS DELETE FROM audit WHERE label = 'ch_old'").0,
+        200
+    );
+    assert_eq!(
+        prep_coord_ch(&addr, "PREPARE only_root AS DELETE FROM audit WHERE label = 'ch_old'").0,
+        200
+    );
+    assert_eq!(
+        prep_coord_sql(&addr, "PREPARE only_query AS DELETE FROM audit WHERE label = 'q_old'").0,
+        200
+    );
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Cross-route isolation: each route refuses statements prepared only in the other namespace.
+    let log_len_before = c.nodes[leader_idx].shard_status(0).unwrap().log_len;
+    assert_eq!(
+        prep_coord_sql(&addr, "EXECUTE only_root").0,
+        404,
+        "/api/v1/query must not fall back to `/` superuser statement"
+    );
+    assert_eq!(
+        prep_coord_ch(&addr, "EXECUTE only_query").0,
+        404,
+        "`/` must not read `/api/v1/query` role-scoped statement"
+    );
+    assert_eq!(
+        c.nodes[leader_idx].shard_status(0).unwrap().log_len,
+        log_len_before,
+        "cross-namespace 404 refusals must not append to leader log"
+    );
+
+    // Cut C off, update both `p` definitions, snapshot-repair C, then execute each route.
+    c.nodes[f2_idx].set_partitioned(true);
+    assert_eq!(
+        prep_coord_sql(&addr, "PREPARE p AS DELETE FROM audit WHERE label = 'q_new'").0,
+        200
+    );
+    assert_eq!(
+        prep_coord_ch(&addr, "PREPARE p AS DELETE FROM audit WHERE label = 'ch_new'").0,
+        200
+    );
+    let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    compact_and_catchup_partitioned_follower(
+        &c.nodes,
+        f2_idx,
+        target_applied,
+        Duration::from_secs(15),
+        "prep_l3_su_role_snap",
+    );
+
+    // Execute on `/api/v1/query` -> deletes ONLY `q_new` everywhere.
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE p");
+    assert_eq!(st, 200, "EXECUTE p on /api/v1/query failed: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+    for (i, db) in c.dbs.iter().enumerate() {
+        assert_eq!(
+            prep_sorted_labels(db, "audit"),
+            vec!["ch_new".to_string(), "ch_old".to_string(), "q_old".to_string()],
+            "replica {i}: /api/v1/query EXECUTE p must delete only q_new"
+        );
+    }
+
+    // Execute on `/` -> deletes ONLY `ch_new` everywhere.
+    let (st, body) = prep_coord_ch(&addr, "EXECUTE p");
+    assert_eq!(st, 200, "EXECUTE p on / failed: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+    for (i, db) in c.dbs.iter().enumerate() {
+        assert_eq!(
+            prep_sorted_labels(db, "audit"),
+            vec!["ch_old".to_string(), "q_old".to_string()],
+            "replica {i}: / EXECUTE p must delete only ch_new"
+        );
+    }
+}
+
+#[test]
+fn test_level3_prepared_statement_migration_reprepare_applied_twice() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_mig_twice", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE mig_order (id Int64, step1 String, step2 String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create mig_order: {body}");
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "INSERT INTO mig_order (id, step1, step2) VALUES (1, '', '')",
+    );
+    assert_eq!(st, 200, "seed mig_order: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Prepare initial `p` (sets step1 = 'old' only while step2 = ''), cut C off and update `p`
+    // so C has stale pre-snapshot text before the migration runs.
+    assert_eq!(
+        prep_coord_sql(
+            &addr,
+            "PREPARE p AS UPDATE mig_order SET step1 = 'wrong_stale' WHERE id = 1",
+        )
+        .0,
+        200
+    );
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    c.nodes[f2_idx].set_partitioned(true);
+    let old_sql = "UPDATE mig_order SET step1 = 'old' WHERE id = 1 AND step2 = ''";
+    let new_sql = "UPDATE mig_order SET step2 = 'new' WHERE id = 1 AND step1 = 'old'";
+    assert_eq!(
+        prep_coord_sql(&addr, &format!("PREPARE p AS {old_sql}")).0,
+        200
+    );
+    let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    compact_and_catchup_partitioned_follower(
+        &c.nodes,
+        f2_idx,
+        target_applied,
+        Duration::from_secs(15),
+        "prep_l3_mig_twice_snap",
+    );
+
+    // Apply #1: migration `EXECUTE p; PREPARE p AS <new>; EXECUTE p`.
+    let prep_new_stmt = format!("PREPARE p AS {new_sql}");
+    let (st, body) = prep_coord_mig(
+        &addr,
+        "mig_reprepare_v1",
+        &["EXECUTE p", &prep_new_stmt, "EXECUTE p"],
+    );
+    assert_eq!(st, 200, "migration apply #1 failed: {body}");
+    let mig_idx = prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    let read_steps = |db: &TrajectDb| -> (String, String) {
+        let res = db
+            .query("SELECT step1, step2 FROM mig_order WHERE id = 1")
+            .expect("query mig_order");
+        let row = &res.rows[0];
+        let s1 = match &row[0] {
+            JsonValue::String(s) => s.clone(),
+            other => other.to_canonical_string(),
+        };
+        let s2 = match &row[1] {
+            JsonValue::String(s) => s.clone(),
+            other => other.to_canonical_string(),
+        };
+        (s1, s2)
+    };
+
+    for (i, db) in c.dbs.iter().enumerate() {
+        assert_eq!(
+            read_steps(db),
+            ("old".to_string(), "new".to_string()),
+            "apply #1 replica {i}: older text must run first, then new text"
+        );
+        // Verify `p` now holds `new_sql` by resetting step2 and executing `p` locally.
+        db.query("UPDATE mig_order SET step2 = '' WHERE id = 1").unwrap();
+        db.query_as_role("EXECUTE p", Some(PREP_E2E_SUPER_ROLE)).unwrap();
+        assert_eq!(
+            read_steps(db),
+            ("old".to_string(), "new".to_string()),
+            "apply #1 replica {i}: p must hold new text after migration"
+        );
+    }
+
+    // Grab the exact committed Raft log entry bytes of `mig_reprepare_v1` from leader's log.
+    let leader_node_id = c.nodes[leader_idx].node_id();
+    let leader_shard_dir = c.dir.join(format!("node_{leader_node_id}/shard_0"));
+    let entries = prep_read_raft_log_entries(&leader_shard_dir);
+    let (_, _, mig_cmd_bytes) = entries
+        .into_iter()
+        .find(|(idx, _, _)| *idx == mig_idx)
+        .expect("committed migration entry in leader raft_log.bin");
+
+    // Verify stamped envelope holds ONLY the pre-migration `old_sql` (never `pending_prepared`).
+    let mig_env = trajectdb::codec::json::parse(std::str::from_utf8(&mig_cmd_bytes).unwrap()).unwrap();
+    assert_eq!(
+        mig_env
+            .get("prepared_statements")
+            .and_then(|ps| ps.get("p"))
+            .and_then(|v| v.get("sql"))
+            .and_then(JsonValue::as_str),
+        Some(old_sql),
+        "stamped migration entry must carry pre-migration text, not pending PREPARE text"
+    );
+
+    // Apply #2: apply the exact same committed migration entry a second time on a live node
+    // whose in-memory `p` ALREADY holds `new_sql` (simulating a second execution after clearing
+    // the migration record and resetting the table, before applying the entry again).
+    let replay_dir = make_temp_dir("prep_l3_mig_apply_twice_replay");
+    let replay_db = Arc::new(TrajectDb::open(DbConfig::new(replay_dir.join("db"))).unwrap());
+    replay_db
+        .create_role(trajectdb::security::RoleDef {
+            role_name: PREP_E2E_SUPER_ROLE.into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(PREP_E2E_SUPER_KEY.into()),
+            created_ns: 1,
+        })
+        .unwrap();
+    replay_db
+        .query("CREATE TABLE mig_order (id Int64, step1 String, step2 String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    replay_db
+        .query("INSERT INTO mig_order (id, step1, step2) VALUES (1, '', '')")
+        .unwrap();
+    let mut r_peers = HashMap::new();
+    r_peers.insert(1u64, "127.0.0.1:1".to_string());
+    let mut r_cfg = trajectdb::cluster::multi_raft::ShardRaftConfig::new(
+        0,
+        2,
+        "127.0.0.1:0",
+        r_peers,
+        replay_dir.join("raft"),
+        replay_db.clone(),
+    );
+    r_cfg.apply_level_max_override = Some(3);
+    let replay_group = trajectdb::cluster::multi_raft::ShardRaftGroup::open(r_cfg).unwrap();
+    let adopt_bytes = br#"{"op":"adopt_apply_level","level":3,"apply_level":3}"#.to_vec();
+    let resp = replay_group
+        .handle_append_entries(&trajectdb::cluster::raft::AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                trajectdb::cluster::raft::RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: adopt_bytes,
+                },
+                trajectdb::cluster::raft::RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: mig_cmd_bytes.clone(),
+                },
+            ],
+            leader_commit: 2,
+        })
+        .unwrap();
+    assert!(resp.success);
+    replay_group.apply_committed().unwrap();
+    assert_eq!(read_steps(&replay_db), ("old".to_string(), "new".to_string()));
+    // Confirm `p` now holds `new_sql` in memory on `replay_db`.
+    replay_db.query("UPDATE mig_order SET step2 = '' WHERE id = 1").unwrap();
+    replay_db.query_as_role("EXECUTE p", Some(PREP_E2E_SUPER_ROLE)).unwrap();
+    assert_eq!(read_steps(&replay_db), ("old".to_string(), "new".to_string()));
+
+    // Now `p` is `new_sql` in memory! Clear `mig_order`, remove migration record, and apply the
+    // exact same stamped migration entry a second time at index 3: older text must run first,
+    // then new text.
+    replay_db
+        .query("UPDATE mig_order SET step1 = '', step2 = '' WHERE id = 1")
+        .unwrap();
+    assert!(
+        replay_db
+            .migrations()
+            .remove_applied("mig_reprepare_v1")
+            .unwrap()
+    );
+    let resp2 = replay_group
+        .handle_append_entries(&trajectdb::cluster::raft::AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 2,
+            prev_log_term: 1,
+            entries: vec![trajectdb::cluster::raft::RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: mig_cmd_bytes.clone(),
+            }],
+            leader_commit: 3,
+        })
+        .unwrap();
+    assert!(resp2.success);
+    replay_group.apply_committed().unwrap();
+    assert_eq!(
+        read_steps(&replay_db),
+        ("old".to_string(), "new".to_string()),
+        "apply #2 (with p already holding new_sql in memory): older text must run first, then new"
+    );
+    replay_db.query("UPDATE mig_order SET step2 = '' WHERE id = 1").unwrap();
+    replay_db.query_as_role("EXECUTE p", Some(PREP_E2E_SUPER_ROLE)).unwrap();
+    assert_eq!(read_steps(&replay_db), ("old".to_string(), "new".to_string()));
+
+    // Apply #3 while `mig_reprepare_v1` IS already recorded: must no-op without clobbering `p` back to `old_sql`.
+    let resp3 = replay_group
+        .handle_append_entries(&trajectdb::cluster::raft::AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 3,
+            prev_log_term: 1,
+            entries: vec![trajectdb::cluster::raft::RaftLogEntry {
+                index: 4,
+                term: 1,
+                command: mig_cmd_bytes,
+            }],
+            leader_commit: 4,
+        })
+        .unwrap();
+    assert!(resp3.success);
+    replay_group.apply_committed().unwrap();
+    replay_db.query("UPDATE mig_order SET step2 = '' WHERE id = 1").unwrap();
+    replay_db.query_as_role("EXECUTE p", Some(PREP_E2E_SUPER_ROLE)).unwrap();
+    assert_eq!(
+        read_steps(&replay_db),
+        ("old".to_string(), "new".to_string()),
+        "already-applied migration replay must keep p at new_sql"
+    );
+
+    drop(replay_group);
+    drop(replay_db);
+    let _ = std::fs::remove_dir_all(&replay_dir);
+}
+
+#[test]
+fn test_level3_prepared_statement_restarted_follower_long_repair_delay() {
+    use std::collections::HashSet;
+    use trajectdb::cluster::coordinator::{CoordinatorConfig, spawn_coordinator_with_config};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::RoleDef;
+
+    // Very long auto_snapshot_repair_delay_ms (5 minutes): restarted follower must apply
+    // `EXECUTE p` directly from the stamped log entry with no halt and no snapshot copy.
+    let dir = make_temp_dir("prep_l3_restart_f");
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(Some(MultiRaftClusterNode::spawn(cfg).expect("spawn node")));
+    }
+    let addrs: Vec<String> = nodes
+        .iter()
+        .map(|n| n.as_ref().unwrap().addr().to_string())
+        .collect();
+    let peer_map = |self_id: u64| -> HashMap<u64, String> {
+        addrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let pid = (i + 1) as u64;
+                (pid != self_id).then_some((pid, a.clone()))
+            })
+            .collect()
+    };
+
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for (idx, n_opt) in nodes.iter().enumerate() {
+        let node = n_opt.as_ref().unwrap();
+        let node_id = (idx + 1) as u64;
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{node_id}_s0")))).expect("open db"),
+        );
+        let _ = db.create_role(RoleDef {
+            role_name: PREP_E2E_SUPER_ROLE.into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(PREP_E2E_SUPER_KEY.into()),
+            created_ns: 1,
+        });
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node_id,
+            addrs[idx].clone(),
+            peer_map(node_id),
+            dir.join(format!("node_{node_id}/shard_0")),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.apply_level_max_override = Some(3);
+        scfg.auto_snapshot_repair_delay_ms = 300_000;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(Some(db));
+    }
+
+    let live_nodes: Vec<Arc<MultiRaftClusterNode>> =
+        nodes.iter().map(|n| n.as_ref().unwrap().clone()).collect();
+    let (leader_idx, _) = wait_for_shard_leader(&live_nodes, 0, Duration::from_secs(6));
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = live_nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let lc = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = lc
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == 3 && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(Instant::now() < settle_dl, "shard did not settle at level 3");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(live_nodes);
+
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = addrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ShardReplicaEndpoint {
+            node_id: (i + 1) as u64,
+            shard_id: 0,
+            http_addr: "http://127.0.0.1:1".into(),
+            raft_addr: a.clone(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = Arc::new(ShardLeaderRouter::new(tracker, transport));
+    let _ = router.discover_leader(0);
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router.clone()),
+    )
+    .expect("spawn coordinator");
+    let addr = coord.addr.to_string();
+
+    assert_eq!(
+        prep_coord_sql(
+            &addr,
+            "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        prep_coord_sql(
+            &addr,
+            "INSERT INTO audit (id, label) VALUES (1, 'old'), (2, 'new')",
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        prep_coord_sql(
+            &addr,
+            "PREPARE p AS DELETE FROM audit WHERE label = 'new'",
+        )
+        .0,
+        200
+    );
+    {
+        let ln: Vec<Arc<MultiRaftClusterNode>> =
+            nodes.iter().map(|n| n.as_ref().unwrap().clone()).collect();
+        prep_wait_all_caught_up(&ln, Duration::from_secs(10));
+    }
+
+    let f_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+    let f_node_id = (f_idx + 1) as u64;
+    let f_addr = addrs[f_idx].clone();
+    let snap_idx_before = nodes[f_idx]
+        .as_ref()
+        .unwrap()
+        .shard_status(0)
+        .unwrap()
+        .snapshot_index;
+
+    // Stop and completely drop follower node + db handle so disk locks & TCP socket are freed.
+    if let Some(old_node) = nodes[f_idx].take() {
+        old_node.stop();
+        drop(old_node);
+    }
+    drop(dbs[f_idx].take());
+
+    let reopened_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.join(format!("db_n{f_node_id}_s0"))))
+            .expect("reopen follower db"),
+    );
+    let _ = reopened_db.create_role(RoleDef {
+        role_name: PREP_E2E_SUPER_ROLE.into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(PREP_E2E_SUPER_KEY.into()),
+        created_ns: 1,
+    });
+    assert!(
+        matches!(
+            reopened_db.query_as_role("EXECUTE p", Some(PREP_E2E_SUPER_ROLE)),
+            Err(DbError::NotFound(_))
+        ),
+        "restarted follower must start with empty in-memory prepared_stmts map"
+    );
+
+    let bind_dl = Instant::now() + Duration::from_secs(5);
+    let restarted_node = loop {
+        let mut cfg = MultiRaftNodeConfig::new(
+            f_node_id,
+            &f_addr,
+            dir.join(format!("node_{f_node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        match MultiRaftClusterNode::spawn(cfg) {
+            Ok(n) => break n,
+            Err(_) if Instant::now() < bind_dl => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => panic!("rebind restarted follower {f_node_id} on {f_addr}: {e}"),
+        }
+    };
+    let mut scfg = ShardRaftConfig::new(
+        0,
+        f_node_id,
+        f_addr,
+        peer_map(f_node_id),
+        dir.join(format!("node_{f_node_id}/shard_0")),
+        reopened_db.clone(),
+    );
+    scfg.heartbeat_ms = 35;
+    scfg.election_timeout_ms = 260;
+    scfg.apply_level_max_override = Some(3);
+    scfg.auto_snapshot_repair_delay_ms = 300_000;
+    restarted_node
+        .add_shard_with_config(scfg)
+        .expect("re-add shard 0 on restarted follower");
+    nodes[f_idx] = Some(restarted_node);
+    dbs[f_idx] = Some(reopened_db);
+
+    // Leader runs EXECUTE p; restarted follower must apply cleanly with no halt and no snapshot.
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE p");
+    assert_eq!(st, 200, "EXECUTE p with restarted follower failed: {body}");
+    {
+        let ln: Vec<Arc<MultiRaftClusterNode>> =
+            nodes.iter().map(|n| n.as_ref().unwrap().clone()).collect();
+        prep_wait_all_caught_up(&ln, Duration::from_secs(10));
+    }
+
+    let f_status = nodes[f_idx].as_ref().unwrap().shard_status(0).unwrap();
+    assert!(
+        !dbs[f_idx].as_ref().unwrap().is_multi_raft_apply_halted(),
+        "restarted follower must not halt on EXECUTE p"
+    );
+    assert!(
+        f_status.last_apply_error.is_none(),
+        "restarted follower must record no apply error: {:?}",
+        f_status.last_apply_error
+    );
+    assert_eq!(
+        f_status.snapshot_index, snap_idx_before,
+        "restarted follower must apply EXECUTE p directly without snapshot repair"
+    );
+    for (i, db_opt) in dbs.iter().enumerate() {
+        assert_eq!(
+            prep_sorted_labels(db_opt.as_ref().unwrap(), "audit"),
+            vec!["old".to_string()],
+            "replica {i}: 'new' must be deleted and 'old' preserved"
+        );
+    }
+
+    drop(coord);
+    for n in nodes.iter_mut() {
+        if let Some(node) = n.take() {
+            node.stop();
+        }
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_level3_prepared_statement_explain_nosuch_4mib_and_levels_1_2_no_key() {
+    // --- Part A: Level 3: EXPLAIN EXECUTE nosuch (200) and 4 MiB prepared text ---
+    {
+        let c = spawn_prepared_stmt_coord_cluster("prep_l3_explain_4mib", 3, 60_000);
+        let addr = c.coord.addr.to_string();
+
+        let (st, body) = prep_coord_sql(
+            &addr,
+            "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "create audit: {body}");
+        let (st, body) = prep_coord_sql(
+            &addr,
+            "INSERT INTO audit (id, label) VALUES (1, 'old'), (2, 'big_new')",
+        );
+        assert_eq!(st, 200, "seed audit: {body}");
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        // EXPLAIN EXECUTE nosuch and EXPLAIN ESTIMATE EXECUTE nosuch -> 200 (both coordinator
+        // and direct replicated ApplyLocalHttpWrite / ExecuteDdl paths).
+        let (st_e1, body_e1) = prep_coord_sql(&addr, "EXPLAIN EXECUTE nosuch");
+        assert_eq!(st_e1, 200, "EXPLAIN EXECUTE nosuch via /api/v1/query must return 200: {body_e1}");
+        let (st_e2, body_e2) = prep_coord_sql(&addr, "EXPLAIN ESTIMATE EXECUTE nosuch");
+        assert_eq!(
+            st_e2, 200,
+            "EXPLAIN ESTIMATE EXECUTE nosuch via /api/v1/query must return 200: {body_e2}"
+        );
+        let (st_e3, body_e3) = prep_coord_ch(&addr, "EXPLAIN EXECUTE nosuch");
+        assert_eq!(st_e3, 200, "EXPLAIN EXECUTE nosuch via / must return 200: {body_e3}");
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-API-Key".into(), PREP_E2E_SUPER_KEY.into());
+        let direct_rec = c
+            .router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                &prep_query_json_body("EXPLAIN EXECUTE nosuch"),
+                hdrs,
+                None,
+                Duration::from_secs(10),
+            )
+            .expect("replicated EXPLAIN EXECUTE nosuch must not be refused");
+        assert_eq!(direct_rec.http_status, Some(200));
+        wait_all_replicas_applied(&c.nodes, direct_rec.index, Duration::from_secs(10));
+
+        // 4 MiB prepared statement text runs cleanly across all 3 servers after snapshot repair.
+        let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+        let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+        assert_eq!(
+            prep_coord_sql(&addr, "PREPARE p_4m AS DELETE FROM audit WHERE label = 'old'").0,
+            200
+        );
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        c.nodes[f2_idx].set_partitioned(true);
+        let pad_4mib = "x".repeat(4 * 1024 * 1024);
+        let big_prep = format!(
+            "PREPARE p_4m AS DELETE FROM audit WHERE label = 'big_new' /* {pad_4mib} */"
+        );
+        let (st_p, body_p) = prep_coord_sql(&addr, &big_prep);
+        assert_eq!(st_p, 200, "4 MiB PREPARE failed: {body_p}");
+        let target_applied = c.nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+        compact_and_catchup_partitioned_follower(
+            &c.nodes,
+            f2_idx,
+            target_applied,
+            Duration::from_secs(20),
+            "prep_l3_4mib_snap",
+        );
+
+        let (st_exec, body_exec) = prep_coord_sql(&addr, "EXECUTE p_4m");
+        assert_eq!(st_exec, 200, "4 MiB EXECUTE failed: {body_exec}");
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(20));
+
+        for (i, db) in c.dbs.iter().enumerate() {
+            assert_eq!(
+                prep_sorted_labels(db, "audit"),
+                vec!["old".to_string()],
+                "replica {i}: 4 MiB EXECUTE must delete 'big_new' and keep 'old'"
+            );
+        }
+    }
+
+    // --- Part B: Levels 1 and 2 write NO `prepared_statements` key to the Raft log entry ---
+    for legacy_level in [1u32, 2u32] {
+        let c = spawn_prepared_stmt_coord_cluster(
+            &format!("prep_legacy_l{legacy_level}_no_key"),
+            legacy_level,
+            60_000,
+        );
+        let addr = c.coord.addr.to_string();
+
+        assert_eq!(
+            prep_coord_sql(
+                &addr,
+                "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            prep_coord_sql(&addr, "INSERT INTO audit (id, label) VALUES (1, 'old'), (2, 'new')").0,
+            200
+        );
+        assert_eq!(
+            prep_coord_sql(&addr, "PREPARE p AS DELETE FROM audit WHERE label = 'new'").0,
+            200
+        );
+        prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        let (st, body) = prep_coord_sql(&addr, "EXECUTE p");
+        assert_eq!(st, 200, "level {legacy_level}: EXECUTE p failed: {body}");
+        let exec_idx = prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+        let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+        let leader_node_id = c.nodes[leader_idx].node_id();
+        let shard_dir = c.dir.join(format!("node_{leader_node_id}/shard_0"));
+        let entries = prep_read_raft_log_entries(&shard_dir);
+        let (_, _, cmd_bytes) = entries
+            .into_iter()
+            .find(|(idx, _, _)| *idx == exec_idx)
+            .expect("committed EXECUTE entry at legacy level");
+        let env = trajectdb::codec::json::parse(std::str::from_utf8(&cmd_bytes).unwrap()).unwrap();
+        assert!(
+            env.get("prepared_statements").is_none(),
+            "level {legacy_level} must not write 'prepared_statements' key into log entry: {env:?}"
+        );
+        for (i, db) in c.dbs.iter().enumerate() {
+            assert_eq!(
+                prep_sorted_labels(db, "audit"),
+                vec!["old".to_string()],
+                "level {legacy_level} replica {i}: EXECUTE p must still apply cleanly"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_level3_prepared_statement_empty_name_three_servers() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_empty_name", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create audit: {body}");
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "INSERT INTO audit (id, label) VALUES (1, 'keep'), (2, 'drop_me')",
+    );
+    assert_eq!(st, 200, "seed audit: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Empty prepared statement name `''`: PREPARE '' AS SELECT 1 and EXECUTE '' both answer 200.
+    let (st, body) = prep_coord_sql(&addr, "PREPARE '' AS SELECT 1");
+    assert_eq!(st, 200, "PREPARE '' AS SELECT 1 must answer 200: {body}");
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE ''");
+    assert_eq!(st, 200, "EXECUTE '' (SELECT 1) must answer 200: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Re-prepare `''` as a mutating statement and execute it across all 3 servers at level 3.
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "PREPARE '' AS DELETE FROM audit WHERE label = 'drop_me'",
+    );
+    assert_eq!(st, 200, "PREPARE '' AS DELETE must answer 200: {body}");
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE ''");
+    assert_eq!(st, 200, "EXECUTE '' (DELETE) must answer 200: {body}");
+    let exec_idx = prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Confirm the committed level-3 Raft log entry stamped the empty key `""` and decoded cleanly.
+    let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+    let leader_node_id = c.nodes[leader_idx].node_id();
+    let shard_dir = c.dir.join(format!("node_{leader_node_id}/shard_0"));
+    let entries = prep_read_raft_log_entries(&shard_dir);
+    let (_, _, cmd_bytes) = entries
+        .into_iter()
+        .find(|(idx, _, _)| *idx == exec_idx)
+        .expect("committed EXECUTE '' entry in leader log");
+    let env = trajectdb::codec::json::parse(std::str::from_utf8(&cmd_bytes).unwrap()).unwrap();
+    let stamped_empty = env
+        .get("prepared_statements")
+        .and_then(|ps| ps.get(""))
+        .and_then(|entry| entry.get("sql"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(
+        stamped_empty,
+        Some("DELETE FROM audit WHERE label = 'drop_me'"),
+        "level-3 EXECUTE '' must stamp empty key in prepared_statements: {env:?}"
+    );
+
+    // Nobody stops and all three replicas hold equal rows.
+    for i in 0..3 {
+        assert!(
+            !c.dbs[i].is_multi_raft_apply_halted(),
+            "replica {i}: must not halt on empty prepared statement name"
+        );
+        let status = c.nodes[i].shard_status(0).unwrap();
+        assert!(
+            status.last_apply_error.is_none(),
+            "replica {i}: must record no apply error: {:?}",
+            status.last_apply_error
+        );
+        assert_eq!(
+            prep_sorted_labels(&c.dbs[i], "audit"),
+            vec!["keep".to_string()],
+            "replica {i}: EXECUTE '' must leave identical rows across all 3 servers"
+        );
+    }
+}
