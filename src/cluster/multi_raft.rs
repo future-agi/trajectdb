@@ -12173,13 +12173,16 @@ impl ShardRaftGroup {
         }
         // Activated replicated-entry features survive restarts, whatever the peers' liveness.
         let active_features = load_active_features(&persist_dir.join("features.state"))?;
+        let pending_install_target =
+            load_install_pending(&persist_dir.join(INSTALL_PENDING_STATE_FILE));
         let ownership_pending_through = ownership::recover(
             &persist_dir,
             cfg.shard_id,
             load_key_ring.as_ref(),
             persisted_applied,
         )?;
-        if ownership_pending_through > max_known {
+        // An unfinished install may already have replaced the log that held these entries.
+        if ownership_pending_through > max_known && pending_install_target.is_none() {
             return Err(DbError::Corruption(
                 "ownership recovery requires unavailable committed log entries".into(),
             ));
@@ -12466,8 +12469,6 @@ impl ShardRaftGroup {
             .last_log_index()
             .max(raft_snapshot_index)
             .max(persisted_applied);
-        let pending_install_target =
-            load_install_pending(&persist_dir.join(INSTALL_PENDING_STATE_FILE));
         let install_pending_floor = pending_install_target
             .map(|target| persisted_applied.max(raft_snapshot_index).max(target));
         let install_pending = install_pending_floor.is_some();
@@ -12558,9 +12559,12 @@ impl ShardRaftGroup {
         record_applied(persisted_applied);
         // A lagging peer learns about deletes only from the keyed snapshot, so local SST
         // compaction must keep the delete markers, and shared-DB shard snapshots need
-        // this group's key ownership registered before any compaction or install runs.
+        // this group's key ownership registered before any compaction or install runs. Keys of
+        // unpublished entries count too, so no other shard treats their rows as unowned.
+        let mut registered_keys = owned_keys;
+        registered_keys.extend(ownership::unpublished_keys(&rt.ownership_unpublished));
         cfg.db
-            .register_raft_shard_keys(cfg.shard_id, &owned_keys, effective_shared_db)?;
+            .register_raft_shard_keys(cfg.shard_id, &registered_keys, effective_shared_db)?;
         set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
         if active_apply_level
             >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP
@@ -14694,6 +14698,7 @@ impl ShardRaftGroup {
                 let apply_result = (|| -> Result<_> {
                     clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
                     self.clear_delete_subquery_cache()?;
+                    ownership::claim_unpublished(self, &mut rt)?;
                     // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
                     // scores so traces imported by an interrupted attempt are reconciled on the
                     // next snapshot without ever touching unowned local traces.
@@ -14717,7 +14722,7 @@ impl ShardRaftGroup {
                     // atomically under both locks BEFORE committing Raft snapshot metadata.
                     let mut prev_tomb_traces = rt.owned_traces.clone();
                     prev_tomb_traces.extend(rt.tombstone_traces.iter().copied());
-                    let install_ownership =
+                    let mut install_ownership =
                         self.install_snapshot_into_db_at_level_with_internal_floats(
                             &parsed,
                             &rt.owned_traces,
@@ -14728,7 +14733,7 @@ impl ShardRaftGroup {
                             rt.persisted_applied_index,
                         )?;
                     let shared_store = self.db.is_shared_raft_store()?;
-                    let next_owned_keys = if install_ownership.has_explicit_keyed_ownership
+                    let mut next_owned_keys = if install_ownership.has_explicit_keyed_ownership
                         || !shared_store
                         || !install_ownership.had_keyed_payload
                     {
@@ -14751,6 +14756,13 @@ impl ShardRaftGroup {
                     let ok = resp.success;
                     if ok {
                         let next_level = rt.active_apply_level.max(snap_apply_level);
+                        ownership::carry_over(
+                            &rt,
+                            req.last_included_index,
+                            &mut install_ownership.traces,
+                            &mut install_ownership.tombstone_traces,
+                            &mut next_owned_keys,
+                        );
                         // Crash-safe ordering while holding `rt`: persist metadata, shard keys,
                         // `owned_traces.state`, `tombstone_traces.state`, `owned_keys.state`, and
                         // `applied_index.state`, then clear `install_pending.state` and unhalt
@@ -14787,8 +14799,7 @@ impl ShardRaftGroup {
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
                         )?;
-                        ownership::clear(&self.persist_dir)?;
-                        rt.ownership_pending_through = 0;
+                        ownership::finish_install(&self.persist_dir, &mut rt)?;
                         self.clear_delete_subquery_cache()?;
                         clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                         rt.active_apply_level = next_level;
@@ -15210,6 +15221,7 @@ impl ShardRaftGroup {
             let replay_result = (|| -> Result<_> {
                 clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
                 self.clear_delete_subquery_cache()?;
+                ownership::claim_unpublished(self, &mut rt)?;
                 // Every chunk is now staged and the term has been rechecked, so the payload is
                 // applied only from here on, from disk, one chunk at a time and in chunk order. A
                 // stream that stopped early or was restarted at chunk 0 left local reads untouched.
@@ -15614,7 +15626,7 @@ impl ShardRaftGroup {
                     }
                 }
 
-                let next_owned_keys = if saw_explicit_keyed_ownership
+                let mut next_owned_keys = if saw_explicit_keyed_ownership
                     || !shared_store
                     || session.keyed_chunks.is_empty()
                 {
@@ -15749,6 +15761,13 @@ impl ShardRaftGroup {
                             added_features = true;
                         }
                     }
+                    ownership::carry_over(
+                        &rt,
+                        req.last_included_index,
+                        &mut seen_traces,
+                        &mut next_tomb_traces,
+                        &mut next_owned_keys,
+                    );
                     // Crash-safe ordering while holding `rt`: persist traces, apply level,
                     // shard keys, features, and `applied_index.state`, then clear
                     // `install_pending.state` and unhalt BEFORE releasing `rt` so no observer
@@ -15791,8 +15810,7 @@ impl ShardRaftGroup {
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
                     )?;
-                    ownership::clear(&self.persist_dir)?;
-                    rt.ownership_pending_through = 0;
+                    ownership::finish_install(&self.persist_dir, &mut rt)?;
                     self.clear_delete_subquery_cache()?;
                     clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                     rt.active_apply_level = next_level;
@@ -49107,7 +49125,7 @@ mod tests {
 
     type RealSnapshotChunk = (usize, SnapshotStreamChunk, Vec<u8>);
 
-    fn read_real_snapshot_chunks(
+    pub(super) fn read_real_snapshot_chunks(
         leader: &ShardRaftGroup,
     ) -> Result<(SnapshotStreamManifest, u64, Vec<RealSnapshotChunk>)> {
         let (manifest, snap_term) = {
@@ -49136,7 +49154,7 @@ mod tests {
         Ok((manifest, snap_term, out))
     }
 
-    fn install_real_chunks_onto(
+    pub(super) fn install_real_chunks_onto(
         follower: &ShardRaftGroup,
         manifest: &SnapshotStreamManifest,
         snap_term: u64,
