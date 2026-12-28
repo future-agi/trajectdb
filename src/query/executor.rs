@@ -55764,6 +55764,14 @@ fn execute_select_leaf_inner(
     } else {
         Vec::new()
     };
+    let mut stmt = stmt;
+    let has_deferred_span_where_alias = normalize_direct_span_where_aliases(
+        &mut stmt,
+        &span_extensions,
+        &rls_policies,
+        ctx.has_correlated_subqueries,
+        qctx,
+    )?;
     let span_raw_attr_map_mask = if !span_extensions.is_empty() {
         ctx.span_alter_step_covered = db.builtin_alter_raft_step_covered();
         ctx.added_defaults = AddedDefaults::build(db, &span_extensions, &rls_policies);
@@ -55998,10 +56006,10 @@ fn execute_select_leaf_inner(
         && stmt.sample.is_none()
         && !stmt.with_rollup
         && !stmt_has_window(&stmt)
+        && !has_deferred_span_where_alias
         && rls_fast_compatible
         && traj_rls_fast_ok
         && ctx.exists_flags.is_empty();
-    let mut stmt = stmt;
     if use_span_fast_path && !rls_policies.is_empty() {
         stmt.where_clause = policy_first_where(
             &rls_policies,
@@ -57156,6 +57164,7 @@ fn execute_select_leaf_inner(
                 && ctx.exists_flags.is_empty()
                 && !has_hybrid_order
                 && !has_rrf
+                && !has_deferred_span_where_alias
                 && stmt.projections.iter().all(|p| match p {
                     SelectItem::Wildcard => true,
                     SelectItem::Expr { expr, .. } => {
@@ -57674,6 +57683,7 @@ fn execute_select_leaf_inner(
             && matches!(stmt.from, TableRef::Spans)
             && stmt.array_joins.is_empty()
             && stmt.from_column_aliases.is_empty()
+            && !has_deferred_span_where_alias
             && !ctx.has_correlated_subqueries;
         let can_stream_spans_limit = can_stream_spans
             && !stmt_uses_bm25
@@ -59215,7 +59225,7 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready {
+            let fb_where_owned: Option<Expr> = if non_main_branch.is_none() && is_span_table && !lww_active && !stmt_uses_bm25 && traj_filter_ready && !has_deferred_span_where_alias {
                 if stmt.joins.is_empty() {
                     stmt.where_clause.clone()
                 } else if stmt
@@ -59770,6 +59780,7 @@ fn execute_select_leaf_inner(
                             .any(expr_needs_payload_hydration);
                     let can_prefilter_where = stmt.joins.is_empty()
                         && !stmt_uses_bm25
+                        && !has_deferred_span_where_alias
                         && bare_row_where
                         && (ranking.is_none()
                             || (stmt.from_alias.is_none() && stmt.array_joins.is_empty()));
@@ -65789,6 +65800,225 @@ fn substitute_select_aliases_bounded_default(
 ) -> Result<Expr> {
     let (max_nodes, max_bytes) = effective_where_alias_budget();
     substitute_select_aliases_bounded(expr, alias_map, source_cols, qctx, max_nodes, max_bytes)
+}
+
+fn expr_contains_index_predicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => true,
+        Expr::Binary { left, right, .. } => {
+            expr_contains_index_predicate(left) || expr_contains_index_predicate(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+        | Expr::Lambda { body: e, .. } => expr_contains_index_predicate(e),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_index_predicate(expr)
+                || expr_contains_index_predicate(low)
+                || expr_contains_index_predicate(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_index_predicate)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_index_predicate(c) || expr_contains_index_predicate(v)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_contains_index_predicate)
+        }
+        Expr::Function { args, .. } | Expr::Window { args, .. } => {
+            args.iter().any(expr_contains_index_predicate)
+        }
+        _ => false,
+    }
+}
+
+fn expr_references_any_unshadowed_bare_name(
+    expr: &Expr,
+    names: &HashSet<String>,
+    shadowed: &mut HashMap<String, usize>,
+) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            let low = c.to_ascii_lowercase();
+            !shadowed.contains_key(&low) && names.contains(&low)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_references_any_unshadowed_bare_name(left, names, shadowed)
+                || expr_references_any_unshadowed_bare_name(right, names, shadowed)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => {
+            expr_references_any_unshadowed_bare_name(e, names, shadowed)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_any_unshadowed_bare_name(expr, names, shadowed)
+                || expr_references_any_unshadowed_bare_name(low, names, shadowed)
+                || expr_references_any_unshadowed_bare_name(high, names, shadowed)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_any_unshadowed_bare_name(e, names, shadowed))
+                || branches.iter().any(|(c, v)| {
+                    expr_references_any_unshadowed_bare_name(c, names, shadowed)
+                        || expr_references_any_unshadowed_bare_name(v, names, shadowed)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_unshadowed_bare_name(e, names, shadowed))
+        }
+        Expr::Function { args, .. } | Expr::Window { args, .. } => args
+            .iter()
+            .any(|a| expr_references_any_unshadowed_bare_name(a, names, shadowed)),
+        Expr::Lambda { params, body } => {
+            let lows: Vec<String> = params.iter().map(|p| p.to_ascii_lowercase()).collect();
+            for lp in &lows {
+                *shadowed.entry(lp.clone()).or_insert(0) += 1;
+            }
+            let found = expr_references_any_unshadowed_bare_name(body, names, shadowed);
+            for lp in &lows {
+                if let Some(cnt) = shadowed.get_mut(lp) {
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        shadowed.remove(lp);
+                    }
+                }
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+/// Normalize unambiguous non-volatile SELECT aliases in `stmt.where_clause` once on direct
+/// single-table `spans` reads before pushdown hinting, fast-path analysis, streaming LIMIT,
+/// and page scans. Stored span columns, extensions, and RLS policy columns stay authoritative.
+/// Returns `Ok(true)` when `WHERE` still references a deferred/ambiguous alias so raw-span
+/// prefilters must defer filtering to `finish_select_with_scratch`.
+fn normalize_direct_span_where_aliases(
+    stmt: &mut SelectStmt,
+    span_extensions: &[BuiltinColumnExtension],
+    rls_policies: &[RlsPolicy],
+    has_correlated_subqueries: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<bool> {
+    if !matches!(stmt.from, TableRef::Spans)
+        || !stmt.joins.is_empty()
+        || !stmt.array_joins.is_empty()
+        || !stmt.from_column_aliases.is_empty()
+        || has_correlated_subqueries
+        || !is_direct_read_context()
+    {
+        return Ok(false);
+    }
+    let Some(ref where_expr) = stmt.where_clause else {
+        return Ok(false);
+    };
+    let source_cols = span_authoritative_source_cols(span_extensions, rls_policies);
+    let mut normalizable: HashMap<String, Expr> = HashMap::new();
+    let mut deferred: HashSet<String> = HashSet::new();
+    for p in &stmt.projections {
+        let SelectItem::Expr {
+            expr,
+            alias: Some(al),
+        } = p
+        else {
+            continue;
+        };
+        let al_low = al.to_ascii_lowercase();
+        if source_cols.contains(&al_low) {
+            continue;
+        }
+        if deferred.contains(&al_low) {
+            continue;
+        }
+        let is_deferred_expr = expr_contains_agg(expr)
+            || expr_contains_window(expr)
+            || expr_contains_subquery_or_volatile(expr)
+            || expr_contains_row_multiplying_func(expr)
+            || expr_contains_index_predicate(expr);
+        if is_deferred_expr {
+            normalizable.remove(&al_low);
+            deferred.insert(al_low);
+            continue;
+        }
+        if let Some(prev) = normalizable.get(&al_low) {
+            if prev != expr {
+                normalizable.remove(&al_low);
+                deferred.insert(al_low);
+            }
+        } else {
+            normalizable.insert(al_low, expr.clone());
+        }
+    }
+    if !deferred.is_empty() && !normalizable.is_empty() {
+        let max_iters = normalizable.len();
+        for _ in 0..max_iters {
+            let mut newly_deferred: Vec<String> = Vec::new();
+            let mut shadowed = HashMap::new();
+            for (k, v) in &normalizable {
+                if expr_references_any_unshadowed_bare_name(v, &deferred, &mut shadowed) {
+                    newly_deferred.push(k.clone());
+                }
+            }
+            if newly_deferred.is_empty() {
+                break;
+            }
+            for k in newly_deferred {
+                normalizable.remove(&k);
+                deferred.insert(k);
+            }
+        }
+    }
+    let normalized = if normalizable.is_empty() {
+        where_expr.clone()
+    } else {
+        substitute_select_aliases_bounded_default(
+            where_expr,
+            &normalizable,
+            &source_cols,
+            Some(qctx),
+        )?
+    };
+    let mut shadowed = HashMap::new();
+    let has_deferred_ref =
+        expr_references_any_unshadowed_bare_name(&normalized, &deferred, &mut shadowed);
+    if !has_deferred_ref && normalized != *where_expr {
+        stmt.where_clause = Some(normalized);
+    }
+    Ok(has_deferred_ref)
 }
 
 fn collect_agg_subexprs_in_window(expr: &Expr, out: &mut Vec<Expr>) {
