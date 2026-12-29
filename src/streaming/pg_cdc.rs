@@ -4533,6 +4533,10 @@ pub struct PgMirrorCheckpoint {
     /// changes for `ATTACH PARTITION` and `DETACH PARTITION`, so the mirror compares this list
     /// with the catalog.
     pub partition_leaves: BTreeMap<String, BTreeMap<u32, PgPartitionLeaf>>,
+    /// Tables (`schema.table`) that ordinary transactions have changed since their layout was last
+    /// compared with the catalog. Saved with the position after those transactions, because
+    /// PostgreSQL does not send them again when the comparison fails or the mirror stops before it.
+    pub layout_checks_due: BTreeSet<String>,
 }
 
 impl PgMirrorCheckpoint {
@@ -4643,6 +4647,10 @@ impl PgMirrorCheckpoint {
                 (table.clone(), JsonValue::Object(leaves.collect()))
             });
             m.insert("partition_leaves".into(), JsonValue::Object(tables.collect()));
+        }
+        if !self.layout_checks_due.is_empty() {
+            let tables = self.layout_checks_due.iter().cloned().map(JsonValue::String);
+            m.insert("layout_checks_due".into(), JsonValue::Array(tables.collect()));
         }
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
@@ -4771,6 +4779,13 @@ impl PgMirrorCheckpoint {
                 Ok((table.clone(), leaves.collect::<Result<_>>()?))
             })
             .collect::<Result<_>>()?;
+        let layout_checks_due = v
+            .get("layout_checks_due")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
         Ok(Self {
             slot_name,
             publication_name,
@@ -4793,6 +4808,7 @@ impl PgMirrorCheckpoint {
             position_is_final: flag("position_is_final"),
             timeline_from_primary: flag("timeline_from_primary"),
             partition_leaves,
+            layout_checks_due,
         })
     }
 
@@ -10156,6 +10172,7 @@ impl PgMirrorRunner {
                 ck.backfill_snapshots.clear();
                 ck.pub_membership_ids.clear();
                 ck.partition_leaves.clear();
+                ck.layout_checks_due.clear();
                 ck.table_column_ddl.clear();
                 ck.table_metadata_cols.clear();
                 ck.snapshot_consistent_lsn = 0;
@@ -10999,6 +11016,9 @@ impl PgMirrorRunner {
         );
         ck.confirmed_flush_lsn = slot_lsn;
         ck.backfill_snapshots.retain(|_, snap| snap.wal_lsn > 0 && slot_lsn < snap.wal_lsn);
+        // The copy does not know which tables the transactions in between have changed.
+        let copied = ck.tables.iter().filter(|(_, meta)| meta.snapshot_completed);
+        ck.layout_checks_due.extend(copied.map(|(key, _)| key.clone()));
         self.save_checkpoint_opts(ck, true)?;
         self.metrics.slot_position_adoptions_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -13643,9 +13663,8 @@ impl PgMirrorRunner {
         };
 
         let mut xlog_frames_since_status: u64 = 0;
-        // Tables that ordinary transactions have changed since their layout was last compared with
-        // the catalog, and the last of these transactions with the end of its commit.
-        let mut layout_checks_due: BTreeSet<String> = BTreeSet::new();
+        // The last transaction that changed a table in `ck.layout_checks_due`, with the end of its
+        // commit. None yet for tables from an earlier session, which no copy covers then.
         let mut last_layout_tx = (0u32, 0u64);
         let mut layout_checks_due_since = Instant::now();
         let mut last_layout_check: Option<Instant> = None;
@@ -13696,7 +13715,7 @@ impl PgMirrorRunner {
             // would be slow.
             if !cur_tx.active
                 && active_stream_xid.is_none()
-                && !layout_checks_due.is_empty()
+                && !ck.layout_checks_due.is_empty()
                 && (stream_is_quiet || layout_checks_due_since.elapsed() >= Duration::from_secs(1))
                 && last_layout_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
             {
@@ -13704,7 +13723,7 @@ impl PgMirrorRunner {
                 let (xid, end_lsn) = last_layout_tx;
                 let mut changed = InFlightTx::default();
                 changed.xid = xid;
-                changed.touched_sources = std::mem::take(&mut layout_checks_due);
+                changed.touched_sources = ck.layout_checks_due.clone();
                 self.reconcile_committed_deferred_tx(
                     &mut changed,
                     end_lsn,
@@ -13727,6 +13746,12 @@ impl PgMirrorRunner {
                     &mut last_status_sent,
                     true,
                 )?;
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                // The next save of the checkpoint stores this. Until then, a restart only makes the
+                // comparison once more.
+                ck.layout_checks_due.clear();
                 continue;
             }
             if !cur_tx.active
@@ -14854,12 +14879,12 @@ impl PgMirrorRunner {
                             if shutdown.load(Ordering::Acquire) {
                                 break;
                             }
-                            if layout_checks_due.is_empty() {
+                            if ck.layout_checks_due.is_empty() {
                                 layout_checks_due_since = Instant::now();
                             }
                             for source in &cur_tx.touched_sources {
-                                if !layout_checks_due.contains(source) {
-                                    layout_checks_due.insert(source.clone());
+                                if !ck.layout_checks_due.contains(source) {
+                                    ck.layout_checks_due.insert(source.clone());
                                 }
                             }
                             last_layout_tx = (cur_tx.xid, effective_end);
@@ -30492,11 +30517,13 @@ mod tests {
                 "public.ev".to_string(),
                 BTreeMap::from([(4_294_967_295, leaf)]),
             )]),
+            layout_checks_due: BTreeSet::from(["public.a".to_string(), "public.ev".to_string()]),
             ..PgMirrorCheckpoint::default()
         };
         let json = String::from_utf8(ck.to_json_bytes()).unwrap();
         let loaded = PgMirrorCheckpoint::from_json_bytes(json.as_bytes()).unwrap();
         assert_eq!(loaded.partition_leaves, ck.partition_leaves);
+        assert_eq!(loaded.layout_checks_due, ck.layout_checks_due);
         for oid in ["", "-1", "ev_a", "4294967296", "1); DROP TABLE t; --"] {
             let bad = json.replace("4294967295", oid);
             let err = PgMirrorCheckpoint::from_json_bytes(bad.as_bytes()).unwrap_err();

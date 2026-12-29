@@ -613,3 +613,40 @@ fn prepared_truncate_during_the_initial_copy_is_applied_once() {
     fx.wait_live("b", "id", &["2", "3", "4", "5"]);
     mirror.stop().unwrap();
 }
+
+/// The mirror stores a transaction before it looks in the catalog for a rewrite of its tables. When
+/// that check fails, the next session makes it, although PostgreSQL does not send the transaction
+/// again.
+#[test]
+fn failed_check_for_a_rewritten_table_is_made_again() {
+    let Some(fx) = Fixture::start("layout_check_retry") else {
+        return;
+    };
+    fx.each(&[
+        "CREATE TABLE t(id int PRIMARY KEY, amount numeric(12, 2))",
+        "INSERT INTO t VALUES (1, 1), (2, 1)",
+        "CREATE PUBLICATION p FOR TABLE t",
+        "CREATE ROLE cdc LOGIN REPLICATION PASSWORD 'cdc_password'",
+        "GRANT SELECT ON t TO cdc",
+    ]);
+    let (psql, streaming) = (fx.psql(), Arc::new(AtomicBool::new(false)));
+    let refuse = Arc::clone(&streaming);
+    let sink = HookedSink::wrap(fx.sink(), move |call| {
+        // The mirror's open connections stay, and new ones are refused.
+        if matches!(call, SinkCall::Insert("t", _)) && refuse.swap(false, Ordering::SeqCst) {
+            psql.sql("ALTER ROLE cdc CONNECTION LIMIT 0");
+        }
+        Ok(())
+    });
+    let mirror = Mirror::start(fx.config_as("s", "p", "cdc", "cdc_password"), sink);
+    mirror.wait_ready();
+    streaming.store(true, Ordering::SeqCst);
+    fx.sql(
+        "BEGIN; UPDATE t SET amount = 2 WHERE id = 1; \
+         ALTER TABLE t ALTER amount TYPE numeric(14, 2) USING amount * 100; COMMIT",
+    );
+    mirror.wait_reported("too many connections for role");
+    fx.sql("ALTER ROLE cdc CONNECTION LIMIT -1");
+    fx.wait_live("t", "id, amount", &["1|200.00", "2|100.00"]);
+    mirror.stop().unwrap();
+}
