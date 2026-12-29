@@ -11523,7 +11523,7 @@ impl MediaAclState {
                     return Err(DbError::Corruption("truncated media grant journal".into()));
                 }
                 if len > self.valid_bytes {
-                    file.set_len(self.valid_bytes)?;
+                    crate::storage::kernel_io::truncate_and_sync(&self.journal, self.valid_bytes)?;
                 }
                 file
             }
@@ -12121,6 +12121,30 @@ mod tests {
         let acl = MediaAclStore::open(&path).unwrap();
         assert!(!acl.can_read(&hash, "one", false));
         assert!(acl.can_read(&hash, "two", false));
+        drop(acl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_grant_replaces_the_torn_end_of_the_journal() {
+        let dir = std::env::temp_dir().join(format!("media_grants_torn_{}", SpanId::new_random()));
+        let path = dir.join("media_acl.json");
+        let journal = path.with_extension("grants.0");
+        let hash = "b".repeat(64);
+        MediaAclStore::open(&path).unwrap().grant_owner(&hash, "one").unwrap();
+        let complete = fs::read(&journal).unwrap();
+        let mut torn = complete.clone();
+        torn.extend_from_slice(&complete[..complete.len() / 2]);
+        fs::write(&journal, torn).unwrap();
+
+        let acl = MediaAclStore::open(&path).unwrap();
+        acl.grant_owner(&hash, "two").unwrap();
+        drop(acl);
+        let lines = fs::read_to_string(&journal).unwrap();
+        assert_eq!(lines.as_bytes()[..complete.len()], complete[..]);
+        assert_eq!(lines.lines().count(), 2);
+        let acl = MediaAclStore::open(&path).unwrap();
+        assert!(acl.can_read(&hash, "one", false) && acl.can_read(&hash, "two", false));
         drop(acl);
         fs::remove_dir_all(dir).unwrap();
     }
