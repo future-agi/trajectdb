@@ -16,6 +16,7 @@
 //! - `[32..32+comp]` Zstd-LDM compressed stream of `[u16 rel_path_len][utf8_posix_path][u64 data_len][raw_bytes]`
 //! - `[last 36 bytes]` `blake3_digest[32]` (BLAKE3 over header + compressed payload) + `b"TDB1"`
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -29,6 +30,11 @@ pub const TDB1_VERSION: u32 = 1;
 pub const TDB1_HEADER_BYTES: usize = 32;
 pub const TDB1_TRAILER_BYTES: usize = 36;
 const MAX_TDB1_RAW_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB safety cap
+/// Framing bytes of every archive entry besides its path and data: `u16` path length and
+/// `u64` data length.
+const TDB1_ENTRY_FRAMING_BYTES: u64 = 10;
+/// Leftover temporary files a pack steps over before it gives up.
+const MAX_PACK_TEMP_ATTEMPTS: usize = 1024;
 
 static TDB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -684,11 +690,48 @@ pub fn pack_dir_to_tdb(src_dir: impl AsRef<Path>, out_tdb: impl AsRef<Path>) -> 
     LockedBundle::acquire(out_tdb.as_ref(), None)?.pack(src_dir)
 }
 
+/// Refuse a sorted file list that would store two files under one archive path.
+fn refuse_duplicate_paths(sorted: &[(String, PathBuf)]) -> Result<()> {
+    match sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        Some(pair) => Err(DbError::InvalidArgument(format!(
+            "'{}' and '{}' would share the archive path '{}'",
+            pair[0].1.display(),
+            pair[1].1.display(),
+            pair[0].0
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Create the temporary file a pack writes before renaming it over `out_tdb`.
+///
+/// The file is always new: an existing entry with the same name, including a symlink, is never
+/// opened, truncated or removed. A file left by a killed process can carry this process's ID
+/// (process IDs repeat across container restarts), so a taken name moves on to the next one.
+fn create_pack_temp(out_tdb: &Path, seq: &AtomicU64) -> Result<(PathBuf, File)> {
+    for _ in 0..MAX_PACK_TEMP_ATTEMPTS {
+        let n = seq.fetch_add(1, Ordering::Relaxed);
+        let mut name = out_tdb.as_os_str().to_os_string();
+        name.push(format!(".tmp.{}.{n}", std::process::id()));
+        let path = PathBuf::from(name);
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(DbError::Storage(format!(
+        "no free temporary file name next to '{}' after {MAX_PACK_TEMP_ATTEMPTS} attempts; remove its leftover .tmp files",
+        out_tdb.display()
+    )))
+}
+
 fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
     let out_tdb = bundle.target();
     let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
     collect_files_sorted(src_dir, src_dir, &mut rel_files)?;
     rel_files.sort_by(|a, b| a.0.cmp(&b.0));
+    refuse_duplicate_paths(&rel_files)?;
 
     // Preflight the complete archive, before reading any file or touching a prior
     // bundle. Even sparse input must fit the exact uncompressed limit used by unpack.
@@ -705,7 +748,7 @@ fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
         }
         let len = fs::metadata(path)?.len();
         raw_archive_bytes = raw_archive_bytes
-            .checked_add(10 + rel.len() as u64)
+            .checked_add(TDB1_ENTRY_FRAMING_BYTES + rel.len() as u64)
             .and_then(|n| n.checked_add(len))
             .ok_or_else(|| DbError::PayloadTooLarge("TDB1 archive length overflow".into()))?;
         lengths.push(len);
@@ -759,22 +802,20 @@ fn pack_locked(src_dir: &Path, bundle: &LockedBundle) -> Result<BundleStats> {
     hasher.update(&compressed);
     let digest = hasher.finalize();
 
-    let seq = TDB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = out_tdb.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-    let write_res: Result<()> = (|| {
-        {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&header)?;
-            f.write_all(&compressed)?;
-            f.write_all(&digest)?;
-            f.write_all(TDB1_MAGIC)?;
-            f.sync_data()?;
-        }
-        fs::rename(&tmp_path, out_tdb)?;
+    let (tmp_path, mut f) = create_pack_temp(out_tdb, &TDB_TMP_SEQ)?;
+    let mut write_res: Result<()> = (|| {
+        f.write_all(&header)?;
+        f.write_all(&compressed)?;
+        f.write_all(&digest)?;
+        f.write_all(TDB1_MAGIC)?;
+        f.sync_data()?;
         Ok(())
     })();
+    // Windows cannot replace a file through a path that is still open here.
+    drop(f);
+    if write_res.is_ok() {
+        write_res = fs::rename(&tmp_path, out_tdb).map_err(Into::into);
+    }
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -912,6 +953,14 @@ fn unpack_into(tdb_path: &Path, dst_dir: &Path, durable: bool) -> Result<BundleS
         ));
     }
 
+    // The digest carries no key, so the header is still untrusted here. Refuse an entry count
+    // the declared payload cannot hold before anything is decompressed, sized or written.
+    if file_count as u64 > raw_archive_bytes / TDB1_ENTRY_FRAMING_BYTES {
+        return Err(DbError::Corruption(format!(
+            ".tdb header claims {file_count} entries, more than its {raw_archive_bytes} byte payload can hold"
+        )));
+    }
+
     let raw_archive_usize = usize::try_from(raw_archive_bytes)
         .map_err(|_| DbError::Corruption(".tdb raw_archive_bytes exceeds usize".into()))?;
     let raw_stream = if raw_archive_usize == 0 {
@@ -943,6 +992,8 @@ fn unpack_into(tdb_path: &Path, dst_dir: &Path, durable: bool) -> Result<BundleS
     let mut pos = 0usize;
     let mut extracted = 0usize;
     let mut created_dirs = Vec::new();
+    // Grows with the entries actually read, never with the count the header claims.
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     for _ in 0..file_count {
         let plen_end = pos
             .checked_add(2)
@@ -974,6 +1025,11 @@ fn unpack_into(tdb_path: &Path, dst_dir: &Path, durable: bool) -> Result<BundleS
             return Err(DbError::Corruption("truncated .tdb entry data".into()));
         }
         let safe_rel = sanitize_relative_path(rel_str)?;
+        if seen_paths.contains(&safe_rel) {
+            return Err(DbError::Corruption(format!(
+                "duplicate path in .tdb archive: '{rel_str}'"
+            )));
+        }
         // Reject any pre-existing symlink at any ancestor directory or final destination file!
         let mut cur = dst_dir.to_path_buf();
         let comps: Vec<_> = safe_rel.components().collect();
@@ -1012,6 +1068,7 @@ fn unpack_into(tdb_path: &Path, dst_dir: &Path, durable: bool) -> Result<BundleS
         }
         pos = data_end;
         extracted += 1;
+        seen_paths.insert(safe_rel);
     }
     if pos != raw_stream.len() {
         return Err(DbError::Corruption(format!(
@@ -1075,7 +1132,15 @@ fn collect_files_sorted(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)
             let mut parts = Vec::new();
             for comp in rel.components() {
                 if let Component::Normal(os) = comp {
-                    parts.push(os.to_string_lossy().into_owned());
+                    // A lossy name could collide with another file or restore under a
+                    // different name.
+                    let name = os.to_str().ok_or_else(|| {
+                        DbError::InvalidArgument(format!(
+                            "file name is not valid UTF-8 and cannot be stored in a .tdb archive: '{}'",
+                            p.display()
+                        ))
+                    })?;
+                    parts.push(name.to_owned());
                 }
             }
             if !parts.is_empty() {
@@ -1820,6 +1885,152 @@ mod tests {
         let dst_tampered = root.join("dst_tampered");
         assert!(unpack_tdb_to_dir(&tdb, &dst_tampered).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Archive entries as `(path, data)`.
+    type Entries<'a> = &'a [(&'a str, &'a [u8])];
+
+    /// A `.tdb` file with a valid digest whose header claims `file_count` entries.
+    fn craft_tdb(file_count: u32, entries: Entries<'_>) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (path, data) in entries {
+            raw.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            raw.extend_from_slice(path.as_bytes());
+            raw.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            raw.extend_from_slice(data);
+        }
+        let compressed = if raw.is_empty() {
+            Vec::new()
+        } else {
+            zstd::bulk::compress(&raw, 1).unwrap()
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(TDB1_MAGIC);
+        out.extend_from_slice(&TDB1_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&file_count.to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(&out);
+        let digest = hasher.finalize();
+        out.extend_from_slice(&digest);
+        out.extend_from_slice(TDB1_MAGIC);
+        out
+    }
+
+    #[test]
+    fn test_unpack_refuses_entry_count_the_payload_cannot_hold() {
+        let root = recover_root("entry_count");
+        let tdb = root.join("crafted.tdb");
+        // One 12-byte entry: the payload has room for one entry, never two.
+        let one: Entries<'_> = &[("a", b"x")];
+        let cases: [(u32, Entries<'_>); 4] =
+            [(u32::MAX, one), (2, one), (u32::MAX, &[]), (1, &[])];
+        for (i, (count, entries)) in cases.into_iter().enumerate() {
+            let bytes = craft_tdb(count, entries);
+            assert!(bytes.len() < 128, "the crafted file must stay tiny");
+            fs::write(&tdb, bytes).unwrap();
+            let dst = root.join(format!("dst_{i}"));
+            match unpack_tdb_to_dir(&tdb, &dst) {
+                Err(DbError::Corruption(msg)) => {
+                    assert!(msg.contains(&format!("claims {count} entries")), "{msg}")
+                }
+                other => panic!("count {count} must be refused as corruption, got {other:?}"),
+            }
+            assert!(!dst.exists(), "a refused header must not create the destination");
+        }
+
+        // The same bytes with a true count unpack.
+        fs::write(&tdb, craft_tdb(1, one)).unwrap();
+        let dst = root.join("dst_ok");
+        assert_eq!(unpack_tdb_to_dir(&tdb, &dst).unwrap().file_count, 1);
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_unpack_refuses_duplicate_archive_path() {
+        let root = recover_root("dup_unpack");
+        let tdb = root.join("crafted.tdb");
+        fs::write(
+            &tdb,
+            craft_tdb(3, &[("d/a", b"first"), ("d/b", b"other"), ("d/a", b"second")]),
+        )
+        .unwrap();
+        let dst = root.join("dst");
+        match unpack_tdb_to_dir(&tdb, &dst) {
+            Err(DbError::Corruption(msg)) => {
+                assert!(msg.contains("duplicate path in .tdb archive: 'd/a'"), "{msg}")
+            }
+            other => panic!("a duplicate path must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(dst.join("d").join("a")).unwrap(),
+            b"first",
+            "a duplicate entry must not replace the first copy"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pack_refuses_two_files_under_one_archive_path() {
+        let entry = |rel: &str, path: &str| (rel.to_string(), PathBuf::from(path));
+        refuse_duplicate_paths(&[]).unwrap();
+        refuse_duplicate_paths(&[entry("a", "/s/a"), entry("b", "/s/b")]).unwrap();
+        match refuse_duplicate_paths(&[entry("a", "/s/a1"), entry("a", "/s/a2")]) {
+            Err(DbError::InvalidArgument(msg)) => {
+                assert!(msg.contains("/s/a1") && msg.contains("/s/a2"), "{msg}")
+            }
+            other => panic!("a shared archive path must be refused, got {other:?}"),
+        }
+    }
+
+    // Linux only: APFS and NTFS cannot store these names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pack_refuses_non_utf8_name_and_keeps_prior_bundle() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (root, src, tdb) = synthetic_bundle("non_utf8");
+        let before = fs::read(&tdb).unwrap();
+        // Both names become the same text once their invalid byte is replaced.
+        fs::write(src.join(OsStr::from_bytes(b"seg_\xfe.tseg")), b"one").unwrap();
+        fs::write(src.join(OsStr::from_bytes(b"seg_\xff.tseg")), b"two").unwrap();
+        match pack_dir_to_tdb(&src, &tdb) {
+            Err(DbError::InvalidArgument(msg)) => {
+                assert!(msg.contains("not valid UTF-8"), "{msg}")
+            }
+            other => panic!("a non-UTF-8 name must be refused, got {other:?}"),
+        }
+        assert_eq!(fs::read(&tdb).unwrap(), before, "a refused pack must keep the prior bundle");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pack_temp_file_is_always_new() {
+        let root = recover_root("pack_temp");
+        let tdb = root.join("agent.tdb");
+        let named = |n: u64| root.join(format!("agent.tdb.tmp.{}.{n}", std::process::id()));
+        fs::write(named(0), b"left by an earlier process").unwrap();
+        let outside = root.join("outside");
+        fs::write(&outside, b"unrelated file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, named(1)).unwrap();
+        #[cfg(not(unix))]
+        fs::write(named(1), b"left by an earlier process").unwrap();
+
+        let (path, mut file) = create_pack_temp(&tdb, &AtomicU64::new(0)).unwrap();
+        file.write_all(b"new bundle").unwrap();
+        drop(file);
+        assert_eq!(path, named(2));
+        assert_eq!(fs::read(&path).unwrap(), b"new bundle");
+        assert_eq!(fs::read(named(0)).unwrap(), b"left by an earlier process");
+        assert!(named(1).symlink_metadata().is_ok());
+        assert_eq!(fs::read(&outside).unwrap(), b"unrelated file");
         let _ = fs::remove_dir_all(&root);
     }
 
