@@ -226,7 +226,25 @@ impl Slot {
     fn stop(&mut self) {
         self.stopped = true;
         self.cut = true;
-        let _ = self.socket.shutdown(if cfg!(unix) { Shutdown::Read } else { Shutdown::Both });
+        end_reads(&self.socket, if cfg!(unix) { Shutdown::Read } else { Shutdown::Both });
+    }
+}
+
+/// Shut `socket` down and wake the thread that is blocked in a read on it.
+fn end_reads(socket: &TcpStream, how: Shutdown) {
+    let _ = socket.shutdown(how);
+    // On Windows a read that already waits does not notice the shutdown. It is cancelled after
+    // it, so that a read which starts in between ends as well.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelIoEx(file: RawHandle, overlapped: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: `socket` is open during the call, and a null pointer selects all of its
+        // pending operations. The call only marks them as cancelled.
+        let _ = unsafe { CancelIoEx(socket.as_raw_socket() as RawHandle, std::ptr::null_mut()) };
     }
 }
 
@@ -713,7 +731,7 @@ impl Drop for Readers {
             state.closed = true;
             state.waiting.clear();
             for slot in state.slots.values().filter(|s| s.phase != Phase::Dispatching) {
-                let _ = slot.socket.shutdown(Shutdown::Both);
+                end_reads(&slot.socket, Shutdown::Both);
             }
         }
         self.admission.wake.notify_all();
