@@ -137339,6 +137339,59 @@ fn materialized_vec_row_mem_bytes(row: &[JsonValue]) -> usize {
     )
 }
 
+/// Memory charge for the output rows of [`try_vectorized_span_scan`].
+///
+/// Direct reads charge the bytes each row owns and release them when the scan ends. Every other
+/// scope charges a flat 256 bytes per row until the statement ends: a replicated entry over the
+/// memory limit must fail on every replica, whichever release it runs.
+struct SpanRowCharge<'a> {
+    qctx: &'a QueryExecutionContext,
+    /// Exact accounting; `None` outside direct reads.
+    exact: Option<QueryScratch<'a>>,
+}
+
+impl<'a> SpanRowCharge<'a> {
+    const FLAT_ROW_BYTES: usize = 256;
+
+    fn new(qctx: &'a QueryExecutionContext) -> Self {
+        Self {
+            qctx,
+            exact: is_direct_read_context().then(|| QueryScratch::new_scan(qctx)),
+        }
+    }
+
+    /// Charge one row, by its `estimate` before `build` allocates it. Returns the row and the
+    /// bytes charged for it.
+    fn build_row(
+        &mut self,
+        estimate: impl FnOnce() -> usize,
+        build: impl FnOnce() -> Vec<JsonValue>,
+    ) -> Result<(Vec<JsonValue>, usize)> {
+        let Some(scratch) = self.exact.as_mut() else {
+            self.qctx.reserve_memory(Self::FLAT_ROW_BYTES)?;
+            return Ok((build(), Self::FLAT_ROW_BYTES));
+        };
+        let est_bytes = estimate();
+        scratch.reserve(est_bytes)?;
+        let row = build();
+        let actual_bytes = materialized_vec_row_mem_bytes(&row);
+        if actual_bytes > est_bytes {
+            scratch.reserve(actual_bytes - est_bytes)?;
+        } else {
+            scratch.release_partial(est_bytes - actual_bytes);
+        }
+        Ok((row, actual_bytes))
+    }
+
+    /// Release the charge of one row that was dropped before the scan ended.
+    fn release_row(&mut self, bytes: usize) {
+        match self.exact.as_mut() {
+            Some(scratch) => scratch.release_partial(bytes),
+            None => self.qctx.release_memory(bytes),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_vectorized_span_scan(
     stmt: &SelectStmt,
@@ -138190,7 +138243,7 @@ fn try_vectorized_span_scan(
 
         let mut heap: std::collections::BinaryHeap<HeapItem> =
             std::collections::BinaryHeap::with_capacity(spec.target_k.min(4096) + 1);
-        let mut heap_scratch = QueryScratch::new_scan(qctx);
+        let mut heap_charge = SpanRowCharge::new(qctx);
         let mut seq = 0u64;
 
         // 1. Seed Top-K heap from in-memory memtable using TWO-PASS LATE MATERIALIZATION:
@@ -138244,15 +138297,10 @@ fn try_vectorized_span_scan(
             for item in mem_heap {
                 qctx.check()?;
                 let sp = &memtable[item.seq as usize];
-                let est_bytes = preflight_span_row_bytes(sp);
-                heap_scratch.reserve(est_bytes)?;
-                let row = materialize_span_row(sp);
-                let actual_bytes = materialized_vec_row_mem_bytes(&row);
-                if actual_bytes > est_bytes {
-                    heap_scratch.reserve(actual_bytes - est_bytes)?;
-                } else if est_bytes > actual_bytes {
-                    heap_scratch.release_partial(est_bytes - actual_bytes);
-                }
+                let (row, reserved_bytes) = heap_charge.build_row(
+                    || preflight_span_row_bytes(sp),
+                    || materialize_span_row(sp),
+                )?;
                 seq += 1;
                 heap.push(HeapItem {
                     key: item.key,
@@ -138260,13 +138308,13 @@ fn try_vectorized_span_scan(
                     desc: spec.desc,
                     tie_desc,
                     seq,
-                    reserved_bytes: actual_bytes,
+                    reserved_bytes,
                     row,
                 });
                 if heap.len() > spec.target_k
                     && let Some(evicted) = heap.pop()
                 {
-                    heap_scratch.release_partial(evicted.reserved_bytes);
+                    heap_charge.release_row(evicted.reserved_bytes);
                 }
             }
         }
@@ -138657,15 +138705,10 @@ fn try_vectorized_span_scan(
                 {
                     continue;
                 }
-                let est_bytes = preflight_proj_row_bytes(&proj_out, &shredded_out, row_idx);
-                heap_scratch.reserve(est_bytes)?;
-                let row = materialize_proj_row(&proj_out, &shredded_out, row_idx);
-                let actual_bytes = materialized_vec_row_mem_bytes(&row);
-                if actual_bytes > est_bytes {
-                    heap_scratch.reserve(actual_bytes - est_bytes)?;
-                } else if est_bytes > actual_bytes {
-                    heap_scratch.release_partial(est_bytes - actual_bytes);
-                }
+                let (row, reserved_bytes) = heap_charge.build_row(
+                    || preflight_proj_row_bytes(&proj_out, &shredded_out, row_idx),
+                    || materialize_proj_row(&proj_out, &shredded_out, row_idx),
+                )?;
                 seq += 1;
                 heap.push(HeapItem {
                     key: k,
@@ -138673,13 +138716,13 @@ fn try_vectorized_span_scan(
                     desc: spec.desc,
                     tie_desc,
                     seq,
-                    reserved_bytes: actual_bytes,
+                    reserved_bytes,
                     row,
                 });
                 if heap.len() > spec.target_k
                     && let Some(evicted) = heap.pop()
                 {
-                    heap_scratch.release_partial(evicted.reserved_bytes);
+                    heap_charge.release_row(evicted.reserved_bytes);
                 }
             }
         }
@@ -138711,7 +138754,7 @@ fn try_vectorized_span_scan(
     // ── BRANCH 2: LATE-MATERIALIZED UNORDERED SCAN WITH EARLY-STOP LIMIT ──
     let target_limit = stmt.limit.map(|l| stmt.offset.saturating_add(l));
     let mut rows: Vec<Vec<JsonValue>> = Vec::with_capacity(target_limit.unwrap_or(1024).min(4096));
-    let mut rows_scratch = QueryScratch::new_scan(qctx);
+    let mut rows_charge = SpanRowCharge::new(qctx);
     let mut scanned_segs = 0usize;
     let mut early_pruned_segs = 0usize;
     let mut all_out_attrs = filter_attrs.clone();
@@ -138834,15 +138877,10 @@ fn try_vectorized_span_scan(
                 s.push(&mut materialize_proj_row(&proj_out, &shredded_out, idx), qctx)?;
                 continue;
             }
-            let est_bytes = preflight_proj_row_bytes(&proj_out, &shredded_out, idx);
-            rows_scratch.reserve(est_bytes)?;
-            let row = materialize_proj_row(&proj_out, &shredded_out, idx);
-            let actual_bytes = materialized_vec_row_mem_bytes(&row);
-            if actual_bytes > est_bytes {
-                rows_scratch.reserve(actual_bytes - est_bytes)?;
-            } else if est_bytes > actual_bytes {
-                rows_scratch.release_partial(est_bytes - actual_bytes);
-            }
+            let (row, _) = rows_charge.build_row(
+                || preflight_proj_row_bytes(&proj_out, &shredded_out, idx),
+                || materialize_proj_row(&proj_out, &shredded_out, idx),
+            )?;
             rows.push(row);
         }
     }
@@ -138861,15 +138899,10 @@ fn try_vectorized_span_scan(
                 s.push(&mut materialize_span_row(sp), qctx)?;
                 continue;
             }
-            let est_bytes = preflight_span_row_bytes(sp);
-            rows_scratch.reserve(est_bytes)?;
-            let row = materialize_span_row(sp);
-            let actual_bytes = materialized_vec_row_mem_bytes(&row);
-            if actual_bytes > est_bytes {
-                rows_scratch.reserve(actual_bytes - est_bytes)?;
-            } else if est_bytes > actual_bytes {
-                rows_scratch.release_partial(est_bytes - actual_bytes);
-            }
+            let (row, _) = rows_charge.build_row(
+                || preflight_span_row_bytes(sp),
+                || materialize_span_row(sp),
+            )?;
             rows.push(row);
             if let Some(lim) = target_limit
                 && rows.len() >= lim
