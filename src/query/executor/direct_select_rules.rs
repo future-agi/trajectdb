@@ -5,6 +5,7 @@ use super::*;
 use crate::cluster::apply_level::ApplyLevelScope;
 use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
 use crate::engine::DbConfig;
+use crate::model::span::SpanKind;
 use crate::query::parser::parse_query;
 use crate::storage::external_lake::{ExternalAccessPolicy, ExternalPredicate};
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
@@ -651,4 +652,66 @@ fn exists_over_an_aggregate_is_always_true() {
     );
     let denied = as_role("outer_only", &exists("", "count()", "")).unwrap_err();
     assert!(denied.to_string().contains("permission denied"), "{denied}");
+}
+
+#[test]
+fn span_joins_read_the_stored_text_of_an_added_column() {
+    let db = open("span_join_ext");
+    db.query("ALTER TABLE spans ADD COLUMN observation_type String")
+        .unwrap();
+    db.query("CREATE TABLE ct (name String, status String) ENGINE = MergeTree ORDER BY name")
+        .unwrap();
+    db.query("INSERT INTO ct VALUES ('step_0', 'x')").unwrap();
+    let parent = trace_span(TraceId([9; 16]), 0);
+    let mut child = trace_span(TraceId([9; 16]), 1);
+    child.parent_span_id = Some(parent.span_id);
+    let mut spans = vec![parent, child];
+    for span in &mut spans {
+        span.kind = SpanKind::Llm;
+        span.attributes.insert(
+            "observation_type".into(),
+            JsonValue::String("my_step".into()),
+        );
+    }
+    db.ingest_spans(spans).unwrap();
+    let exts = db.builtin_table_extensions("spans");
+    // Added, lossy, and neither renamed nor cleared: the older level-3 check does not see it.
+    assert!(!exts.iter().any(is_renamed_or_cleared_span_ext));
+
+    let left = "SELECT s.observation_type FROM spans s JOIN ct c ON s.name = c.name";
+    let filtered = format!("{left} WHERE s.observation_type = 'my_step'");
+    let paired = "SELECT p.observation_type, count() FROM spans p \
+                  JOIN spans k ON k.parent_span_id = p.span_id GROUP BY p.observation_type";
+    for flushed in [false, true] {
+        if flushed {
+            db.flush().unwrap();
+        }
+        for sql in [left, &filtered, paired] {
+            assert_eq!(
+                firsts(&rows(&db, sql)),
+                ["my_step"],
+                "flushed={flushed}: {sql}"
+            );
+        }
+        // Replicated entries at every level still store the core `kind` text.
+        for level in LEVELS {
+            let got = at_level(Some(level), || rows(&db, left));
+            assert_ne!(firsts(&got), ["my_step"], "flushed={flushed} level {level}");
+            assert_eq!(got.len(), 1);
+        }
+    }
+
+    let reads = |sql: &str, direct| {
+        direct_span_join_reads_non_native_ext(&select(sql), &exts, false, direct)
+    };
+    let on = "FROM spans s JOIN ct c ON s.name = c.name";
+    assert!(reads(&format!("SELECT s.observation_type {on}"), true));
+    assert!(reads(
+        &format!("SELECT s.name {on} WHERE observation_type = 'a'"),
+        true
+    ));
+    assert!(!reads(&format!("SELECT s.observation_type {on}"), false));
+    assert!(!reads(&format!("SELECT s.name {on}"), true));
+    // The same column name on the other table keeps the fast join.
+    assert!(!reads(&format!("SELECT c.observation_type {on}"), true));
 }

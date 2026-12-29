@@ -33442,20 +33442,46 @@ fn fast_span_join_blocked_by_renamed_or_cleared_ext(
     let in_log_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
         || crate::cluster::apply_level::forwarded_apply_level().is_some();
 
-    let mut has_renamed_or_cleared = false;
-    let mut has_log_entry_blocker = false;
-    for ext in exts {
-        if is_renamed_or_cleared_span_ext(ext) {
-            has_renamed_or_cleared = true;
-        }
-        if in_log_entry && is_log_entry_hint_blocker_ext(ext) {
-            has_log_entry_blocker = true;
-        }
-    }
-    if !has_renamed_or_cleared {
+    if !exts.iter().any(is_renamed_or_cleared_span_ext) {
         return false;
     }
+    span_join_reads_ext(stmt, exts, &is_renamed_or_cleared_span_ext, &|ext| {
+        in_log_entry && is_log_entry_hint_blocker_ext(ext)
+    })
+}
 
+/// Return `true` when a direct `stmt` must skip both fast span joins because it reads an added
+/// `spans` column that they would answer from the core `Span` field, such as `observation_type`,
+/// whose sent text the `kind` enum does not keep. Replicated entries at every level keep the
+/// earlier choice, so a stored row has the same value on every replica.
+fn direct_span_join_reads_non_native_ext(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    alter_step_covered: bool,
+    direct: bool,
+) -> bool {
+    if !direct || exts.is_empty() {
+        return false;
+    }
+    let names = non_native_span_extension_cols(exts, alter_step_covered);
+    !names.is_empty()
+        && span_join_reads_ext(
+            stmt,
+            exts,
+            &|ext| names.contains(&ext.name.to_ascii_lowercase()),
+            &|_| false,
+        )
+}
+
+/// Return `true` when any clause of the join `stmt` names a `spans` added column that is a
+/// `target` and none names a `blocker`. A name qualified with another table of the join is not a
+/// `spans` column.
+fn span_join_reads_ext(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    is_target: &dyn Fn(&BuiltinColumnExtension) -> bool,
+    is_blocker: &dyn Fn(&BuiltinColumnExtension) -> bool,
+) -> bool {
     let mut spans_qualifiers: HashSet<String> = HashSet::new();
     let mut other_qualifiers: HashSet<String> = HashSet::new();
     if matches!(stmt.from, TableRef::Spans) {
@@ -33517,17 +33543,17 @@ fn fast_span_join_blocked_by_renamed_or_cleared_ext(
         let Some(bare) = span_hint_col_bare(raw) else {
             return false;
         };
-        if has_log_entry_blocker
-            && exts.iter().any(|ext| {
-                is_log_entry_hint_blocker_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
-            })
+        if exts
+            .iter()
+            .any(|ext| is_blocker(ext) && bare.eq_ignore_ascii_case(&ext.name))
         {
             mentions_blocker.set(true);
             return true;
         }
-        if exts.iter().any(|ext| {
-            is_renamed_or_cleared_span_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
-        }) {
+        if exts
+            .iter()
+            .any(|ext| is_target(ext) && bare.eq_ignore_ascii_case(&ext.name))
+        {
             mentions_target.set(true);
         }
         false
@@ -33544,11 +33570,11 @@ fn fast_span_join_blocked_by_renamed_or_cleared_ext(
             if excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&ext.name)) {
                 continue;
             }
-            if has_log_entry_blocker && is_log_entry_hint_blocker_ext(ext) {
+            if is_blocker(ext) {
                 mentions_blocker.set(true);
                 return true;
             }
-            if is_renamed_or_cleared_span_ext(ext) {
+            if is_target(ext) {
                 mentions_target.set(true);
             }
         }
@@ -60071,6 +60097,12 @@ fn execute_select_leaf_inner(
                 &span_extensions,
                 ctx.span_alter_step_covered,
             )
+            && !direct_span_join_reads_non_native_ext(
+                &stmt,
+                &span_extensions,
+                ctx.span_alter_step_covered,
+                direct_sql_rules_active(),
+            )
             && let Some(res) = try_fast_span_self_join_agg(
                 &stmt,
                 &matching_segs,
@@ -60100,6 +60132,12 @@ fn execute_select_leaf_inner(
                 &stmt,
                 &span_extensions,
                 ctx.span_alter_step_covered,
+            )
+            && !direct_span_join_reads_non_native_ext(
+                &stmt,
+                &span_extensions,
+                ctx.span_alter_step_covered,
+                direct_sql_rules_active(),
             )
             && let Some(rows) = try_scan_spans_left_for_join(
                 &stmt,
