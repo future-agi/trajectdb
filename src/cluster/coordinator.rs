@@ -11670,6 +11670,16 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 return route_media_track_chunk_or_slice(state, segs[4], req, &fwd_hdrs);
             }
             if req.method == "GET"
+                && segs.len() == 6
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "robotics"
+                && segs[3] == "episodes"
+                && segs[5] == "lerobot"
+            {
+                return scatter_lerobot_export(state, req, &fwd_hdrs, segs[4]);
+            }
+            if req.method == "GET"
                 && ((segs.len() == 4
                     && segs[0] == "api"
                     && segs[1] == "v1"
@@ -11683,13 +11693,7 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                         && segs[0] == "api"
                         && segs[1] == "v1"
                         && segs[2] == "voice"
-                        && segs[3] == "analyze")
-                    || (segs.len() == 6
-                        && segs[0] == "api"
-                        && segs[1] == "v1"
-                        && segs[2] == "robotics"
-                        && segs[3] == "episodes"
-                        && segs[5] == "lerobot"))
+                        && segs[3] == "analyze"))
             {
                 return fanout_first_ok(state, req, &fwd_hdrs);
             }
@@ -16865,6 +16869,74 @@ fn forward_write_to_first_shard(
             HttpResponse::error_json(code, &msg)
         }
     }
+}
+
+/// Read a LeRobot episode from every shard and merge the bundles. The frames of one episode can
+/// sit on several shards, so any shard that fails or cannot be reached fails the whole export.
+fn scatter_lerobot_export(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    episode_id: &str,
+) -> HttpResponse {
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if shards.len() == 1 {
+        let (sid, configured) = &shards[0];
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        return forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints);
+    }
+    let path = full_target_path(req);
+    let fanin = AtomicU64::new(0);
+    let max_fanin = state.max_fanin_bytes as u64;
+    let mut bundles = Vec::new();
+    for (sid, configured) in &shards {
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        match send_with_safe_failover_budgeted(
+            state,
+            &endpoints,
+            &req.method,
+            &path,
+            &req.body,
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+            Some((&fanin, max_fanin)),
+        ) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let Some(bundle) = std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(|s| json::parse(s).ok())
+                else {
+                    return HttpResponse::error_json(
+                        502,
+                        &format!("shard {sid} returned an invalid LeRobot bundle"),
+                    );
+                };
+                bundles.push(bundle);
+            }
+            // The shard holds no frame of this episode. Its other errors also use 404.
+            Ok((404, body))
+                if String::from_utf8_lossy(&body).contains("Not found: robotics episode") => {}
+            Ok((status, body)) => {
+                let ct = infer_forwarded_content_type(req, &body);
+                return HttpResponse::bytes(status, ct, body);
+            }
+            Err(e) => return shard_send_error_response(e),
+        }
+    }
+    if bundles.is_empty() {
+        return HttpResponse::error_json(
+            404,
+            &format!("Not found: robotics episode '{episode_id}' on any shard"),
+        );
+    }
+    HttpResponse::json(
+        200,
+        crate::cluster::route_classes::merge_lerobot_bundles(&bundles).to_canonical_string(),
+    )
 }
 
 fn fanout_first_ok(

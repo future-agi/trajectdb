@@ -578,7 +578,7 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `GET` | `/api/v1/voice/turns` | Admin | — | List voice turns filtered by `?trace_id=` or `?session_id=`. |
 | `GET` | `/api/v1/voice/analyze/<id>` | Admin | — | Analyze turn-taking, latency breakdown, and barge-in metrics for a voice session/trace. |
 | `GET` | `/api/v1/multimodal/sync/<trace_id>` | Admin | — | Retrieve time-synchronized multimodal window (`?start_ms=&end_ms=`). |
-| `GET` | `/api/v1/robotics/episodes/<episode_id>/lerobot` | Admin | — | Export an embodied robotics episode as a LeRobot-compatible JSON bundle. |
+| `GET` | `/api/v1/robotics/episodes/<episode_id>/lerobot` | Admin | — | Export an embodied robotics episode as a LeRobot-compatible JSON bundle. A coordinator with several shards reads every shard and merges the steps; it returns an error rather than a partial episode when a shard fails. A frame that a retried upload stored on two shards appears twice. |
 
 ### 5. Admin, Migrations, Security, Audit, Replication & Health Endpoints {#administration-security-and-health}
 
