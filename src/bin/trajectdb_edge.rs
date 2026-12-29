@@ -341,7 +341,13 @@ fn read_ndjson_input(
     let mut buf = Vec::new();
     let mut line_no = 1;
     while let Some(line) = read_ndjson_line(reader, &mut buf, line_no, line_limit)? {
-        if content.len() + line.len() > total_limit {
+        // Include each appended newline in the aggregate input cap.
+        if content
+            .len()
+            .saturating_add(line.len())
+            .saturating_add(1)
+            > total_limit
+        {
             return Err(format!(
                 "input exceeds {total_limit} bytes; use --wal to ingest a larger input"
             ));
@@ -1133,6 +1139,15 @@ mod tests {
         assert_eq!(
             read_ndjson_input(&mut &short_lines[..], 16, 24).unwrap().as_bytes(),
             short_lines
+        );
+
+        // The separator bytes count toward the total cap as well as line data.
+        let two_lines = b"123\n456\n";
+        let err = read_ndjson_input(&mut &two_lines[..], 16, 7).unwrap_err();
+        assert!(err.contains("7 bytes") && err.contains("--wal"), "{err}");
+        assert_eq!(
+            read_ndjson_input(&mut &two_lines[..], 16, 8).unwrap().as_bytes(),
+            two_lines
         );
 
         let err = read_ndjson_line(&mut &b"\xff\n"[..], &mut line, 3, 16).unwrap_err();

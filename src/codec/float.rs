@@ -4,7 +4,16 @@
 //! 10 KiB that does not compress, which is a large part of the size limit of that build. Other
 //! builds use the standard library, and the tests compare the two.
 
+/// Maximum bytes of one decimal token in builds without the server. The server has no such limit:
+/// each replica parses a replicated write again, so all of them must accept the same numbers.
+#[cfg(not(feature = "full"))]
+pub(crate) const MAX_JSON_NUMBER_BYTES: usize = 16 * 1024;
+
 pub(crate) fn parse_f64(text: &str) -> Option<f64> {
+    #[cfg(not(feature = "full"))]
+    if text.len() > MAX_JSON_NUMBER_BYTES {
+        return None;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     return text.parse().ok();
     #[cfg(target_arch = "wasm32")]

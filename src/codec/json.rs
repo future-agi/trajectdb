@@ -1515,6 +1515,15 @@ impl<'a> Parser<'a> {
         }
         let mut is_float = false;
         while self.pos < self.bytes.len() {
+            #[cfg(not(feature = "full"))]
+            if self.pos.saturating_sub(start) >= super::float::MAX_JSON_NUMBER_BYTES
+                && matches!(
+                    self.bytes[self.pos],
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                )
+            {
+                return Err(json_err("JSON number exceeds the maximum token length"));
+            }
             match self.bytes[self.pos] {
                 b'0'..=b'9' => self.pos += 1,
                 b'.' | b'e' | b'E' => {
@@ -1693,6 +1702,39 @@ mod tests {
         let canon = v.to_canonical_string();
         let reparsed = parse(&canon).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[cfg(not(feature = "full"))]
+    #[test]
+    fn rejects_overlong_numeric_tokens() {
+        let limit = crate::codec::float::MAX_JSON_NUMBER_BYTES;
+        let longest = format!("1.{}", "0".repeat(limit - 2));
+        assert_eq!(parse(&longest).unwrap(), JsonValue::Float(1.0));
+        assert_eq!(JsonValue::String(longest.clone()).as_f64(), Some(1.0));
+        let overlong = longest + "0";
+        assert!(parse(&overlong).is_err());
+        assert_eq!(JsonValue::String(overlong).as_f64(), None);
+        assert!(parse(&format!("1{}", "0".repeat(limit))).is_err());
+    }
+
+    /// Each replica parses a replicated write again, so the server must keep accepting numbers of
+    /// any length, with the value that the standard library gives them.
+    #[cfg(feature = "full")]
+    #[test]
+    fn server_build_parses_long_numeric_tokens_like_the_standard_library() {
+        for digits in ["0", "7", "1234567890"] {
+            let fraction = digits.repeat(20_000 / digits.len());
+            for text in [format!("1.{fraction}"), format!("-0.{fraction}"), format!("9.{fraction}e-7")]
+            {
+                let want = text.parse::<f64>().unwrap().to_bits();
+                let JsonValue::Float(got) = parse(&text).unwrap() else {
+                    panic!("a fractional token must parse to a float");
+                };
+                assert_eq!(got.to_bits(), want);
+                let quoted = JsonValue::String(text).as_f64().unwrap();
+                assert_eq!(quoted.to_bits(), want);
+            }
+        }
     }
 
     #[test]
