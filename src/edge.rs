@@ -9908,9 +9908,12 @@ impl TrajectEdgeDb {
         let mut pending = self.compaction_ledger.clone();
         let merged = pending.merge_pending(&incoming)?;
         self.admit(pending.encoded_bytes().saturating_sub(self.compaction_ledger.encoded_bytes()))?;
+        // A new owner of a known turn changes the root without counting as merged. Log that delta
+        // too, or replay would lose the owner. The roots are compared only when that decides.
         let log = self.wal_enabled
             && !self.wal_replaying
-            && (merged > 0 || pending.trace_owners() != self.compaction_ledger.trace_owners());
+            && (merged > 0
+                || pending.prolly_root_hash() != self.compaction_ledger.prolly_root_hash());
         if log {
             self.append_wal_frame_no_checkpoint(WAL_OP_COMPACTION_DELTA, delta_bytes)?;
         }

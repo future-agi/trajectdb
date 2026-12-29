@@ -11,6 +11,9 @@ mod e2e_edge_set_encryption_key;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "e2e_edge_wal_append_errors.rs"]
 mod e2e_edge_wal_append_errors;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "owner_only_compaction_wal.rs"]
+mod owner_only_compaction_wal;
 #[path = "e2e_v110_native_edge_sdks.rs"]
 mod e2e_v110_native_edge_sdks;
 #[path = "e2e_v190_edge_flight_recorder_hardening.rs"]
