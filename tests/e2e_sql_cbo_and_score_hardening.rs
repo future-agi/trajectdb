@@ -688,6 +688,56 @@ fn where_select_alias_expansion_cycles_shadowing_and_budget() {
     assert!(cancelled.is_err());
 }
 
+/// Only the copies that repeated aliases add count against the expansion budget, not the literals
+/// of the statement.
+#[test]
+fn long_in_lists_run_next_to_select_aliases() {
+    let _lock = WHERE_ALIAS_BUDGET_LOCK.lock().unwrap();
+    let _reset = WhereAliasBudgetResetGuard;
+    let dir = TempDirGuard::new("where_alias_in_list");
+    let db = open_uncached(dir.path());
+    let trace_id = TraceId::new_random();
+    db.ingest_spans(vec![Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        name: "wanted".into(),
+        ..Span::default()
+    }])
+    .unwrap();
+    db.query("CREATE TABLE t (id Int64, a Int64) ENGINE = MergeTree ORDER BY id").unwrap();
+    db.query("INSERT INTO t VALUES (1, 10), (2, 20), (70000, 30)").unwrap();
+
+    for len in [5_000usize, 50_000] {
+        let traces: Vec<String> = (1..len)
+            .map(|n| format!("'{n:032x}'"))
+            .chain([format!("'{}'", trace_id.to_hex())])
+            .collect();
+        let traces = traces.join(",");
+        let ids = (1..=len).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        for (sql, rows) in [
+            (format!("SELECT name AS nm, trace_id FROM spans WHERE trace_id IN ({traces}) LIMIT 2"), 1),
+            (format!("SELECT duration_ms/1000 AS secs FROM spans WHERE trace_id IN ({traces})"), 1),
+            (format!("SELECT name AS nm FROM spans WHERE nm = 'wanted' AND trace_id IN ({traces})"), 1),
+            (format!("SELECT name AS nm FROM spans WHERE trace_id NOT IN ({traces})"), 0),
+            (format!("SELECT t.id, t.a + u.a AS z FROM t JOIN t u ON t.id = u.id WHERE t.id IN ({ids})"), 2),
+            (format!("SELECT id, a + 1 AS b FROM (SELECT id, a FROM t LIMIT 100) s WHERE id IN ({ids})"), 2),
+            (format!("SELECT id, a + 1 AS b FROM t WHERE b > 15 AND id IN ({ids})"), 1),
+            (format!("SELECT id, id IN ({ids}) AS hit FROM t WHERE hit"), 2),
+        ] {
+            let got = db.query(&sql).unwrap_or_else(|e| panic!("{len}: {}: {e}", &sql[..80]));
+            assert_eq!(got.rows.len(), rows, "{len}: {}", &sql[..80]);
+        }
+    }
+
+    // The default budget still stops an expression that doubles with every alias.
+    let doubled: Vec<String> = (1..=16).map(|n| format!("x{} + x{} AS x{n}", n - 1, n - 1)).collect();
+    let err = db
+        .query(&format!("SELECT a + 1 AS x0, {} FROM t WHERE x16 > 0", doubled.join(", ")))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceeded expression budget"), "{err}");
+}
+
 // ============================================================================
 // 4. Cumulative set-operation budget & iterative SetOp evaluation
 // ============================================================================

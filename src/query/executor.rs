@@ -67343,9 +67343,9 @@ fn expand_scalar_array_joins(
     Ok(expanded)
 }
 
-/// Default maximum AST node budget for expanding SELECT-list aliases referenced in `WHERE`.
+/// Default maximum number of AST nodes that repeated SELECT-list aliases may add to `WHERE`.
 pub const DEFAULT_WHERE_ALIAS_MAX_NODES: usize = 4_096;
-/// Default maximum estimated AST byte budget for expanding SELECT-list aliases referenced in `WHERE`.
+/// Default maximum estimated AST bytes that repeated SELECT-list aliases may add to `WHERE`.
 pub const DEFAULT_WHERE_ALIAS_MAX_BYTES: usize = 256 * 1024;
 /// Above the evaluation depth limit, so that an expression which is too deep after the expansion is
 /// refused by that limit, and one that fits it still runs.
@@ -67491,6 +67491,10 @@ struct WhereAliasSubstState<'a> {
     source_cols: &'a HashSet<String>,
     qctx: Option<&'a QueryExecutionContext>,
     active: Vec<String>,
+    /// Aliases that were resolved at least once.
+    used: HashSet<String>,
+    /// Number of entries of `active` that repeat an alias in `used`.
+    repeats: usize,
     shadowed: HashMap<String, usize>,
     nodes: usize,
     bytes: usize,
@@ -67507,6 +67511,10 @@ impl<'a> WhereAliasSubstState<'a> {
             } else {
                 check_active_query_exec_ctx()?;
             }
+        }
+        // `WHERE` itself and the first copy of each alias are no larger than the statement.
+        if self.repeats == 0 {
+            return Ok(());
         }
         let next_nodes = self.nodes.checked_add(extra_nodes).ok_or_else(|| {
             DbError::InvalidArgument("SELECT alias expansion in WHERE exceeded node budget".into())
@@ -67544,10 +67552,14 @@ impl<'a> WhereAliasSubstState<'a> {
                             "cyclic SELECT alias reference '{c}' in WHERE"
                         )));
                     }
-                    self.check_and_charge(1, std::mem::size_of::<Expr>())?;
+                    let repeat = usize::from(!self.used.insert(low.clone()));
+                    self.repeats += repeat;
                     self.active.push(low);
-                    let res = self.subst(target, depth + 1);
+                    let res = self
+                        .check_and_charge(1, std::mem::size_of::<Expr>())
+                        .and_then(|()| self.subst(target, depth + 1));
                     self.active.pop();
+                    self.repeats -= repeat;
                     res
                 } else {
                     self.check_and_charge(1, std::mem::size_of::<Expr>().saturating_add(c.len()))?;
@@ -67736,7 +67748,7 @@ impl<'a> WhereAliasSubstState<'a> {
 
 /// ClickHouse-compatible resolution of SELECT-list aliases referenced in `WHERE` when the column
 /// does not exist in the `FROM` source, with cycle detection, lambda-scope preservation, and
-/// pre-allocation node/byte budgeting.
+/// a node and byte budget for the copies that repeated aliases add, checked before they are made.
 fn substitute_select_aliases_bounded(
     expr: &Expr,
     alias_map: &HashMap<String, Expr>,
@@ -67753,6 +67765,8 @@ fn substitute_select_aliases_bounded(
         source_cols,
         qctx,
         active: Vec::new(),
+        used: HashSet::new(),
+        repeats: 0,
         shadowed: HashMap::new(),
         nodes: 0,
         bytes: 0,
