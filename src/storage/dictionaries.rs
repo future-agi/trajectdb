@@ -30,6 +30,11 @@ use crate::storage::custom_tables::{
     remove_file_if_exists, validate_identifier, CustomTableStore,
 };
 
+#[cfg(test)]
+thread_local! {
+    static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Ownership, schema, and unique identity metadata for a custom table backing a dictionary source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceTableMeta {
@@ -1728,6 +1733,8 @@ impl LoadedDictionary {
     }
 
     fn persisted_row_json(&self, canon_key: &str) -> JsonValue {
+        #[cfg(test)]
+        ROWS_BUILT.with(|c| c.set(c.get() + 1));
         let mut row_obj = BTreeMap::new();
         let overrides = if self.has_raw_rls_values {
             self.raw_attr_overrides.get(canon_key)
@@ -2843,21 +2850,23 @@ impl DictionaryStore {
         };
         let mut invalidated = false;
         for loaded in guard.values_mut() {
-            let loaded = Arc::make_mut(loaded);
-            if let DictionarySource::Table(ref src) = loaded.def.source {
-                let src_low = src
-                    .rsplit_once('.')
-                    .map(|(_, bare)| bare)
-                    .unwrap_or(src.as_str())
-                    .to_ascii_lowercase();
-                if src_low == target_low {
-                    loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
-                    loaded.data_version = self.alloc_version();
-                    loaded.reload_gen = self.bump_reload_gen();
-                    let _ = self.persist_dict_file(loaded);
-                    invalidated = true;
-                }
+            let DictionarySource::Table(ref src) = loaded.def.source else {
+                continue;
+            };
+            let src_low = src
+                .rsplit_once('.')
+                .map(|(_, bare)| bare)
+                .unwrap_or(src.as_str())
+                .to_ascii_lowercase();
+            if src_low != target_low {
+                continue;
             }
+            let loaded = Arc::make_mut(loaded);
+            loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
+            loaded.data_version = self.alloc_version();
+            loaded.reload_gen = self.bump_reload_gen();
+            let _ = self.persist_dict_file(loaded);
+            invalidated = true;
         }
         if invalidated {
             self.bump_generation();
@@ -3737,8 +3746,6 @@ impl DictionaryStore {
             let previous = cur;
             let loaded = Arc::make_mut(loaded);
             loaded.source_table_identity = Some(new_id.clone());
-            loaded.data_version = self.alloc_version();
-            loaded.reload_gen = self.bump_reload_gen();
             if let Err(err) = self.persist_dict_file(loaded) {
                 loaded.source_table_identity = Some(previous);
                 if remapped {
@@ -3746,6 +3753,8 @@ impl DictionaryStore {
                 }
                 return Err(err);
             }
+            loaded.data_version = self.alloc_version();
+            loaded.reload_gen = self.bump_reload_gen();
             remapped = true;
         }
         if remapped {
@@ -3779,7 +3788,6 @@ impl DictionaryStore {
             .dicts
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let old_names: Vec<String> = guard.keys().cloned().collect();
         let fresh_names: HashSet<String> = fresh.keys().cloned().collect();
         let stage_paths: Vec<PathBuf> = fresh
             .values()
@@ -3808,19 +3816,31 @@ impl DictionaryStore {
                 let bytes = self.encode_dict_file(loaded)?;
                 atomic_write_bytes(&stage, &bytes)?;
             }
-            // Delete obsolete files before renaming staged files. NotFound is harmless.
-            for old_name in &old_names {
-                if !fresh_names.contains(old_name) {
-                    let path = self.dict_path(old_name);
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(DbError::Storage(format!(
-                                "cannot remove dictionary file '{}', which the snapshot no longer holds: {e}",
-                                path.display()
-                            )));
-                        }
+            // Remove every live dictionary file the snapshot does not hold. The directory is read rather
+            // than the map, because an earlier failed install can have left files the map never held.
+            let mut obsolete = Vec::new();
+            for entry in fs::read_dir(&self.root_dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.starts_with('.') || fresh_names.contains(stem) {
+                    continue;
+                }
+                obsolete.push(path);
+            }
+            for path in obsolete {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(DbError::Storage(format!(
+                            "cannot remove dictionary file '{}', which the snapshot no longer holds: {e}",
+                            path.display()
+                        )));
                     }
                 }
             }
@@ -3982,16 +4002,17 @@ fn validate_dict_def(def: &DictionaryDef) -> Result<()> {
     Ok(())
 }
 
-/// Validate a `FILE` dictionary source path (P0 #8):
-/// - Canonicalizes path (resolving all symlinks and `..`)
-/// - Requires `metadata.is_file()` (rejecting `/dev/zero`, FIFOs, sockets, dirs)
-/// - When `enforce_allowlist` is true, requires canonical path to reside inside
-///   one of `allowed_dirs`.
+/// Checked canonical path and its optional allowlist root.
 struct CheckedDictFile {
     path: PathBuf,
     root: Option<PathBuf>,
 }
 
+/// Validate a `FILE` dictionary source path (P0 #8):
+/// - Canonicalizes path (resolving all symlinks and `..`)
+/// - Requires `metadata.is_file()` (rejecting `/dev/zero`, FIFOs, sockets, dirs)
+/// - When `enforce_allowlist` is true, requires canonical path to reside inside
+///   one of `allowed_dirs`.
 fn validate_dict_file_path(
     path: &Path,
     allowed_dirs: &[PathBuf],
@@ -4280,14 +4301,24 @@ mod state_parts_tests {
         let (dir, src) = temp_store("streaming_rows");
         fill(&src, "alpha", 500);
         fill(&src, "beta", 500);
+        ROWS_BUILT.with(|c| c.set(0));
         let mut defs_seen = false;
         let mut parts = 0usize;
+        let mut emitted = 0usize;
         src.export_state_parts(1024, |part| {
             match part {
-                DictStateExportPart::Defs(_) => defs_seen = true,
+                DictStateExportPart::Defs(_) => {
+                    defs_seen = true;
+                    assert_eq!(ROWS_BUILT.with(|c| c.get()), 0);
+                }
                 DictStateExportPart::Part(text) => {
                     assert!(defs_seen);
                     assert!(text.len() <= 1024);
+                    let rows = json::parse(&text).unwrap().get("rows").and_then(|v| v.as_array()).unwrap().len();
+                    emitted += rows;
+                    let built = ROWS_BUILT.with(|c| c.get());
+                    assert!(built >= emitted);
+                    assert!(built - emitted <= 1);
                     parts += 1;
                 }
             }
@@ -4296,6 +4327,8 @@ mod state_parts_tests {
         .unwrap();
         assert!(defs_seen);
         assert!(parts > 10);
+        assert_eq!(emitted, 1000);
+        ROWS_BUILT.with(|c| c.set(0));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -4361,6 +4394,41 @@ mod state_parts_tests {
     }
 
     #[test]
+    fn snapshot_import_removes_ghost_json_after_reopen() {
+        let (dir_src, src) = temp_store("ghost_src");
+        fill(&src, "keep", 2);
+        let (defs, parts) = export_parts(&src, 1024);
+        // A file whose content is also named `ghost`: the name is read from the JSON, not the path.
+        let (dir_other, other) = temp_store("ghost_other");
+        fill(&other, "ghost", 1);
+        let (dir_dst, dst) = temp_store("ghost_dst");
+        fill(&dst, "keep", 1);
+        let ghost = dir_dst.join("dictionaries").join("ghost.json");
+        fs::copy(dir_other.join("dictionaries").join("ghost.json"), &ghost).unwrap();
+        // The left-over file is one that a restart would load.
+        assert!(DictionaryStore::open(&dir_dst)
+            .unwrap()
+            .get_dictionary("ghost")
+            .unwrap()
+            .is_some());
+
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            import.add_part(part.as_bytes()).unwrap();
+        }
+        dst.finish_state_import(import).unwrap();
+        assert!(!ghost.exists());
+        assert_eq!(dst.entry_count("keep").unwrap(), 2);
+        drop(dst);
+        let reopened = DictionaryStore::open(&dir_dst).unwrap();
+        assert!(reopened.get_dictionary("ghost").unwrap().is_none());
+        assert_eq!(reopened.entry_count("keep").unwrap(), 2);
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_other);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[test]
     fn snapshot_import_that_cannot_write_keeps_the_old_catalog() {
         let (dir_src, src) = temp_store("write_src");
         fill(&src, "keep", 5);
@@ -4384,6 +4452,39 @@ mod state_parts_tests {
         }
         dst.finish_state_import(retry).unwrap();
         assert_eq!(dst.entry_count("keep").unwrap(), 5);
+        let _ = fs::remove_dir_all(dir_src);
+        let _ = fs::remove_dir_all(dir_dst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_import_read_only_directory_keeps_the_old_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir_src, src) = temp_store("ro_src");
+        fill(&src, "keep", 3);
+        let (defs, parts) = export_parts(&src, 1024);
+        let (dir_dst, dst) = temp_store("ro_dst");
+        fill(&dst, "keep", 2);
+        fill(&dst, "stale", 1);
+        let dicts_dir = dir_dst.join("dictionaries");
+        fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dicts_dir.join(".ro_probe");
+        let root_can_write = fs::write(&probe, b"probe").is_ok();
+        let _ = fs::remove_file(&probe);
+        if root_can_write {
+            fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(dir_src);
+            let _ = fs::remove_dir_all(dir_dst);
+            return;
+        }
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts { import.add_part(part.as_bytes()).unwrap(); }
+        assert!(dst.finish_state_import(import).is_err());
+        fs::set_permissions(&dicts_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(dst);
+        let reopened = DictionaryStore::open(&dir_dst).unwrap();
+        assert_eq!(reopened.entry_count("keep").unwrap(), 2);
+        assert!(reopened.get_dictionary("stale").unwrap().is_some());
         let _ = fs::remove_dir_all(dir_src);
         let _ = fs::remove_dir_all(dir_dst);
     }
@@ -8208,6 +8309,43 @@ mod access_control_tests {
 
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(snap_dir);
+    }
+
+    #[test]
+    fn invalidating_table_source_preserves_unrelated_arc() {
+        let (_dir, store) = temp_store("invalidate_arc");
+        let table = DictionaryDef::new("table_dict", DictionaryLayout::Hashed, vec!["id".into()], vec![DictionaryAttrDef::new("v", DictionaryAttrType::String, DictValue::String(String::new()))], DictionarySource::Table("src_tbl".into()), 0);
+        let inline = DictionaryDef::new(
+            "inline_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "v",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Inline,
+            0,
+        );
+        store.create_dictionary(table, false).unwrap();
+        store.create_dictionary(inline, false).unwrap();
+        let before = { store.dicts.read().unwrap().get("inline_dict").unwrap().clone() };
+        store.invalidate_table_source("src_tbl");
+        let after = { store.dicts.read().unwrap().get("inline_dict").unwrap().clone() };
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            store
+                .dicts
+                .read()
+                .unwrap()
+                .get("table_dict")
+                .unwrap()
+                .source_table_identity
+                .as_deref(),
+            Some(INVALIDATED_SOURCE_IDENTITY)
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(_dir);
     }
 
     #[test]

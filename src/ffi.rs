@@ -876,7 +876,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
         // SAFETY: `path_c` is a valid NUL-terminated `CString` alive for the call.
-        // SAFETY: The path pointer is a live NUL-terminated CString for this call.
         let handle = unsafe { trajectdb_open(path_c.as_ptr()) };
         assert!(!handle.is_null(), "trajectdb_open failed");
 
@@ -959,7 +958,7 @@ mod tests {
     #[test]
     fn test_ffi_build_ivf_metric_aliases_match_rest() {
         for metric in ["l2", "euclidean", "EUCLIDEAN"] {
-            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"vector":[10.0,0.0]}},{{"vector":[1.0,1.0]}}]}}"#);
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"trace_id":"00000000000000000000000000000001","vector":[10.0,0.0]}},{{"trace_id":"00000000000000000000000000000002","vector":[1.0,1.0]}}]}}"#);
             let (summary, handle, dir) = build_summary(&req);
             assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("l2"));
             let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"nprobe":1}"#).unwrap();
@@ -972,14 +971,23 @@ mod tests {
             unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
             let parsed = json::parse(&result).unwrap();
             assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).unwrap().len(), 1);
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.get("trace_id")).and_then(|v| v.as_str()), Some("00000000000000000000000000000002"));
             let _ = std::fs::remove_dir_all(dir);
         }
         for metric in ["dot", "ip"] {
-            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"vector":[1.0,0.0]}},{{"vector":[5.0,5.0]}}]}}"#);
+            let req = format!(r#"{{"metric":"{metric}","nlist":1,"nprobe":1,"items":[{{"trace_id":"00000000000000000000000000000001","vector":[1.0,0.0]}},{{"trace_id":"00000000000000000000000000000002","vector":[5.0,5.0]}}]}}"#);
             let (summary, handle, dir) = build_summary(&req);
             assert_eq!(json::parse(&summary).unwrap().get("metric").and_then(|v| v.as_str()), Some("dot"));
-            // SAFETY: `handle` is a live pointer from `build_summary` and is closed exactly once.
-            unsafe { trajectdb_close(handle) };
+            let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"nprobe":1}"#).unwrap();
+            // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
+            let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
+            assert!(!ptr.is_null(), "search failed: {}", last_error_string());
+            // SAFETY: The successful search returned a valid owned NUL-terminated string pointer.
+            let result = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            // SAFETY: `ptr` and `handle` are live FFI objects, each released exactly once.
+            unsafe { trajectdb_free_string(ptr); trajectdb_close(handle) };
+            let parsed = json::parse(&result).unwrap();
+            assert_eq!(parsed.get("hits").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.get("trace_id")).and_then(|v| v.as_str()), Some("00000000000000000000000000000002"));
             let _ = std::fs::remove_dir_all(dir);
         }
         let (summary, handle, dir) = build_summary(r#"{"nlist":1,"nprobe":1,"items":[{"vector":[1.0,0.0]},{"vector":[0.0,1.0]}]}"#);
@@ -991,7 +999,7 @@ mod tests {
 
     #[test]
     fn test_ffi_build_ivf_refuses_unknown_or_non_string_metric() {
-        let (_summary, handle, dir) = build_summary(r#"{"metric":"cosine","nlist":1,"nprobe":1,"items":[{"vector":[1.0,0.0]},{"vector":[0.0,1.0]}]}"#);
+        let (_summary, handle, dir) = build_summary(r#"{"metric":"cosine","nlist":1,"nprobe":1,"items":[{"trace_id":"00000000000000000000000000000001","vector":[1.0,0.0]},{"trace_id":"00000000000000000000000000000002","vector":[0.0,1.0]}]}"#);
         for bad in [r#"{"metric":"manhattan","nlist":1,"items":[{"vector":[1.0,0.0]}]}"#, r#"{"metric":2,"nlist":1,"items":[{"vector":[1.0,0.0]}]}"#] {
             let req = CString::new(bad).unwrap();
             // SAFETY: The handle is live and the request pointer is a live NUL-terminated CString.
@@ -999,7 +1007,7 @@ mod tests {
             assert!(ptr.is_null(), "invalid metric unexpectedly built");
             assert!(last_error_string().contains("metric"));
         }
-        let q = CString::new(r#"{"vector":[1.0,0.0],"k":1}"#).unwrap();
+        let q = CString::new(r#"{"vector":[1.0,0.0],"k":1,"require_index":"ivf"}"#).unwrap();
         // SAFETY: The handle is live and the query pointer is a live NUL-terminated CString.
         let ptr = unsafe { trajectdb_vector_search_json(handle, q.as_ptr()) };
         assert!(!ptr.is_null(), "existing index was replaced after invalid build");
