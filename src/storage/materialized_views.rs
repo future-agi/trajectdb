@@ -9496,7 +9496,47 @@ impl MaterializedViewCatalog {
             .mvs
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let Some(mv_name) = find_mv_key(&guard, mv_or_target_name) else {
+        let mv = self.readable_mv(&guard, mv_or_target_name, caller_tenant, is_admin)?;
+        let mut rows = mv.query_rows();
+        if !is_admin
+            && let Some(ct) = caller_tenant
+        {
+            rows.retain(|row| group_visible_to_tenant(&mv.def, &row.group_keys, ct));
+        }
+        Ok(rows)
+    }
+
+    /// Number of rows [`Self::query_mv_rows_scoped`] returns, without building them.
+    pub(crate) fn count_mv_rows_scoped(
+        &self,
+        mv_or_target_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<usize> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mv = self.readable_mv(&guard, mv_or_target_name, caller_tenant, is_admin)?;
+        Ok(match caller_tenant {
+            Some(ct) if !is_admin => mv
+                .groups
+                .values()
+                .filter(|entry| group_visible_to_tenant(&mv.def, &entry.group_keys, ct))
+                .count(),
+            _ => mv.groups.len(),
+        })
+    }
+
+    /// The view behind `mv_or_target_name`, or the error a scoped read of it returns.
+    fn readable_mv<'g>(
+        &self,
+        guard: &'g MvRegistry,
+        mv_or_target_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<&'g LoadedMv> {
+        let Some(mv_name) = find_mv_key(guard, mv_or_target_name) else {
             return Err(DbError::NotFound(format!(
                 "materialized view or target table '{mv_or_target_name}' not found"
             )));
@@ -9527,30 +9567,7 @@ impl MaterializedViewCatalog {
                 mv.def.name
             )));
         }
-        let mut rows = mv.query_rows();
-        if !is_admin
-            && let Some(ct) = caller_tenant
-        {
-            rows.retain(|row| {
-                for (k, val) in &row.group_keys {
-                    if matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "project_id" | "tenant_id" | "org_id" | "workspace_id"
-                    ) && let Some(s) = val.as_str()
-                        && !s.is_empty()
-                    {
-                        return s.eq_ignore_ascii_case(ct);
-                    }
-                }
-                // If the MV has no tenant column in GROUP BY and isn't scoped to this tenant,
-                // only expose if MV itself is explicitly owned/scoped to `ct`.
-                mv.def
-                    .tenant_scope
-                    .as_deref()
-                    .is_some_and(|mt| mt.eq_ignore_ascii_case(ct))
-            });
-        }
-        Ok(rows)
+        Ok(mv)
     }
 
     /// Return the static unsupported-expression diagnostic for `mv_or_target_name`, if any
@@ -9941,6 +9958,29 @@ enum MvLoadOutcome<T> {
     Loaded(T),
     FailClosed(DbError),
     LegacyCorrupt(DbError),
+}
+
+/// Whether non-admin tenant `ct` may see the group with these key values.
+fn group_visible_to_tenant(
+    def: &MaterializedViewDef,
+    group_keys: &BTreeMap<String, JsonValue>,
+    ct: &str,
+) -> bool {
+    for (k, val) in group_keys {
+        if matches!(
+            k.to_ascii_lowercase().as_str(),
+            "project_id" | "tenant_id" | "org_id" | "workspace_id"
+        ) && let Some(s) = val.as_str()
+            && !s.is_empty()
+        {
+            return s.eq_ignore_ascii_case(ct);
+        }
+    }
+    // If the MV has no tenant column in GROUP BY and isn't scoped to this tenant,
+    // only expose if MV itself is explicitly owned/scoped to `ct`.
+    def.tenant_scope
+        .as_deref()
+        .is_some_and(|mt| mt.eq_ignore_ascii_case(ct))
 }
 
 fn find_mv_key(mvs: &MvRegistry, name_or_target: &str) -> Option<String> {

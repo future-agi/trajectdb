@@ -187,9 +187,10 @@ fn column_key_subscript_next_to_spans_keeps_the_span_type() {
 /// subscript and `mapContains` forms.
 #[test]
 fn span_named_map_subscripts_stay_span_lookups_for_builtin_sources() {
-    let spans_only: [MapSubscriptSource; 1] = [(vec!["spans".into()], None)];
+    let spans_only: [MapSubscriptSource; 1] = [(vec!["spans".into()], None, false)];
     assert_eq!(resolve_map_subscript_column(&spans_only, None, "attrs_string"), None);
     assert_eq!(resolve_map_subscript_column(&spans_only, None, "attributes"), None);
+    assert!(!json_doc_column_is_custom(&spans_only, "attrs_string"));
 
     let mut custom = HashMap::new();
     custom.insert(
@@ -204,8 +205,8 @@ fn span_named_map_subscripts_stay_span_lookups_for_builtin_sources() {
         ),
     );
     let mixed: [MapSubscriptSource; 2] = [
-        (vec!["s".into(), "spans".into()], None),
-        (vec!["b".into()], Some(custom.clone())),
+        (vec!["s".into(), "spans".into()], None, false),
+        (vec!["b".into()], Some(custom.clone()), true),
     ];
     // Unqualified next to `spans`: unchanged. Qualified with the custom source: bound.
     assert_eq!(resolve_map_subscript_column(&mixed, None, "attrs_string"), None);
@@ -214,9 +215,14 @@ fn span_named_map_subscripts_stay_span_lookups_for_builtin_sources() {
         Some("b.attrs_string".to_string())
     );
     assert_eq!(resolve_map_subscript_column(&mixed, Some("s"), "attrs_string"), None);
+    // The document column of a JSON function follows the same rule.
+    assert!(!json_doc_column_is_custom(&mixed, "attrs_string"));
+    assert!(json_doc_column_is_custom(&mixed, "B.attrs_string"));
+    assert!(!json_doc_column_is_custom(&mixed, "s.attrs_string"));
+    assert!(!json_doc_column_is_custom(&mixed, "b.attrs_number"));
     // A nullable `attributes` map (the shape a source over `spans` reports) stays on the span
     // lookup, which already returns NULL for a missing key.
-    let only_custom: [MapSubscriptSource; 1] = [(vec!["b".into()], Some(custom))];
+    let only_custom: [MapSubscriptSource; 1] = [(vec!["b".into()], Some(custom), true)];
     assert_eq!(resolve_map_subscript_column(&only_custom, None, "attributes"), None);
     assert_eq!(
         resolve_map_subscript_column(&only_custom, None, "attrs_string"),
@@ -273,7 +279,7 @@ fn span_named_map_subscripts_stay_span_lookups_for_builtin_sources() {
         "attributes_extra".into(),
         CustomColType::Map(Box::new(CustomColType::String), Box::new(CustomColType::String)),
     );
-    let custom_ae_sources: [MapSubscriptSource; 1] = [(vec!["b".into()], Some(custom_ae))];
+    let custom_ae_sources: [MapSubscriptSource; 1] = [(vec!["b".into()], Some(custom_ae), true)];
     assert!(!bind_map_subscripts_in_expr(&mut ae_arrow, &custom_ae_sources));
     assert_eq!(
         parsed("SELECT attributes_extra->'note' FROM spans"),

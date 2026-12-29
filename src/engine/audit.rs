@@ -172,6 +172,26 @@ pub(crate) fn login_audit_failure(
     }
 }
 
+/// `(actor, role)` for a security event raised below a request: its authenticated caller, or on a
+/// connection without request labels (PGwire, embedded SQL) the caller that the `sql.query` record
+/// of the running statement names. `fallback` names work that no caller started, such as a stream
+/// ingest.
+///
+/// A replicated apply always records `fallback`, so every replica names the same actor for one
+/// entry, whichever build it runs.
+pub(crate) fn event_caller(fallback: (&str, &str)) -> (String, String) {
+    if !crate::storage::custom_tables::ct_int_expr_legacy() {
+        if let Some(labels) = LABELS.with_borrow(|labels| labels.clone()) {
+            return (labels.actor, labels.role);
+        }
+        let statement_caller = CURRENT_AUDIT_ACTOR.with_borrow(|actor| actor.clone());
+        if let Some(actor) = statement_caller.filter(|actor| !actor.is_empty()) {
+            return (actor.clone(), actor);
+        }
+    }
+    (fallback.0.to_owned(), fallback.1.to_owned())
+}
+
 pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
     match result {
         Ok(_) => "allow",
@@ -229,7 +249,12 @@ impl TrajectDb {
         let effective_resource = prepared_override.as_deref().unwrap_or(resource);
         let nested_prepared = prepared_override.is_some() && STATEMENT_DEPTH.get() > 0;
         let labels = AuditLabels::current(actor, role);
-        let _actor = AuditActorGuard::enter(&labels.actor);
+        // Without any caller the labels hold the placeholder `admin`. The slot stays empty then,
+        // so that [`event_caller`] uses the fallback of its event.
+        let has_caller = actor.or(role).is_some()
+            || LABELS.with_borrow(Option::is_some)
+            || CURRENT_AUDIT_ACTOR.with_borrow(|a| a.as_deref().is_some_and(|a| !a.is_empty()));
+        let _actor = AuditActorGuard::enter(if has_caller { &labels.actor } else { "" });
         STATEMENT_DEPTH.set(STATEMENT_DEPTH.get().saturating_add(1));
         let _depth = DepthGuard;
         let result = if mutating && !nested_prepared {

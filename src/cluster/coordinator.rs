@@ -31232,7 +31232,7 @@ fn parse_migration_record_payload_at(
     let mut has_irreversible = false;
     let mut fallback_irreversible = false;
     for (idx, stmt) in stmts.iter().enumerate() {
-        let parsed = crate::query::parser::parse_query(stmt).map_err(|e| {
+        let parsed = crate::query::parser::parse_migration_query(stmt).map_err(|e| {
             HttpResponse::error_json(
                 400,
                 &format!(
@@ -33355,7 +33355,7 @@ fn central_migration_value_check(
     };
     let mut stmts = Vec::with_capacity(sqls.len());
     for sql in &sqls {
-        stmts.push(crate::query::parser::parse_query(sql).ok()?);
+        stmts.push(crate::query::parser::parse_migration_query(sql).ok()?);
     }
     let writes_values = |stmt: &Statement| match crate::query::executor::unwrap_explain_analyze(stmt)
     {
@@ -38349,7 +38349,7 @@ fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
         TableRef::QueryLog => Some("query_log"),
         TableRef::TableStats => Some("table_stats"),
         TableRef::AttributeCatalog => Some("attribute_catalog"),
-        TableRef::MaterializedView(n) | TableRef::RollupView { name: n } => Some(n.as_str()),
+        TableRef::MaterializedView(n) | TableRef::RollupView { name: n, .. } => Some(n.as_str()),
         TableRef::Subquery(_)
         | TableRef::ExternalParquet { .. }
         | TableRef::ExternalIceberg { .. }
@@ -48749,7 +48749,7 @@ fn eval_dremel_scalar_fn(
             }
         }
         "ABS" => match args.first() {
-            Some(JsonValue::Int(i)) => JsonValue::Int(i.saturating_abs()),
+            Some(JsonValue::Int(i)) => crate::query::executor::abs_int(*i),
             Some(v) => v.as_f64().map(|f| JsonValue::Float(f.abs())).unwrap_or(JsonValue::Null),
             None => JsonValue::Null,
         },
@@ -73775,10 +73775,14 @@ mod route_fence_cutover_tests {
         let (_, hav_out) = eval_select_over_derived_table(&hav_sel, &cols, &big_row).unwrap();
         assert_eq!(hav_out, vec![vec![JsonValue::Int(1)]]);
 
-        // i64::MIN % -1 must return NULL (matching single-node checked_rem).
+        // i64::MIN % -1 is 0 and abs(i64::MIN) is its full magnitude, as on a single node.
         assert_eq!(
             evaluate(&[vec![JsonValue::Int(i64::MIN)]], "x % -1 AS m"),
-            vec![JsonValue::Null]
+            vec![JsonValue::Int(0)]
+        );
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(i64::MIN)]], "abs(x) AS m"),
+            vec![JsonValue::Float(9_223_372_036_854_775_808.0)]
         );
         // Positive control: small integer modulo stays Int, not Float.
         assert_eq!(
