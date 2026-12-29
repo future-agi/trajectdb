@@ -3861,6 +3861,8 @@ mod tests {
                         }
                         Err(error) => panic!("accept failed: {error}"),
                     };
+                    // Windows: an accepted socket inherits the listener's non-blocking mode.
+                    sock.set_nonblocking(false).unwrap();
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 1024];
                     loop {
