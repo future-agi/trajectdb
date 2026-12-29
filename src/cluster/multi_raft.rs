@@ -20865,7 +20865,9 @@ impl ShardRaftGroup {
         role: Option<&str>,
         collected: &CollectedPreparedStatements,
     ) -> Result<()> {
-        if collected.stores_templates() && self.leader_ready_for_catalog_check()? {
+        let check = collected.stores_templates()
+            || collected.changes.iter().any(crate::engine::is_deallocate_all);
+        if check && self.leader_ready_for_catalog_check()? {
             self.db.check_prepared_capacity(role, &collected.changes)?;
         }
         Ok(())
@@ -185317,6 +185319,8 @@ mod shared_refusal_tests {
         refuse("MCP", http("/mcp", format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{extra}"}}}}}}"#
         )), before);
+        // On every build an entry drops only a statement of that name, so this frees nothing.
+        refuse("DEALLOCATE ALL", query("DEALLOCATE ALL"), before);
         refuse("nested EXECUTE", query("EXECUTE p0"), before);
         refuse("DDL", ddl(extra, Some("admin_super")), before);
         refuse("DDL without a role", ddl(extra, None), before);

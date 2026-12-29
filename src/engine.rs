@@ -1995,6 +1995,7 @@ struct PendingStatelessPurge {
 }
 
 mod prepared;
+pub(crate) use prepared::is_deallocate_all;
 pub(crate) use prepared::PreparedChange;
 
 pub(crate) struct DbInner {
@@ -36101,7 +36102,16 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = self.prepared_stmt_key(role, name);
-        db.prepared_stmts.remove(&key);
+        // `DEALLOCATE ALL` clears the caller's templates. A log entry or migration drops only a
+        // statement with that name, as on every build that applies it.
+        if name.eq_ignore_ascii_case("all")
+            && !crate::cluster::apply_level::in_scoped_apply_level()
+            && !in_replicated_apply()
+        {
+            db.prepared_stmts.remove_scope(&key);
+        } else {
+            db.prepared_stmts.remove(&key);
+        }
         Ok(())
     }
 

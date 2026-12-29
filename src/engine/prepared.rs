@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 const GLOBAL_COUNT: usize = 4096;
 const GLOBAL_BYTES: usize = 32 << 20;
-const ROLE_COUNT: usize = 512;
+// Connections of one pool share a role, so each session has its own count within the role.
+const ROLE_COUNT: usize = 2048;
+const SCOPE_COUNT: usize = 512;
 // Allow two large chained definitions that still fit individual replication entries.
 const ROLE_BYTES: usize = 8 << 20;
 const HTTP_TTL: Duration = crate::server::ch_http_format::CH_HTTP_SESSION_TTL;
@@ -59,6 +61,33 @@ impl Usage {
     }
 }
 
+/// What a template counts against: the database, its role, and its role within one session or,
+/// without one, within the role scope.
+#[derive(Clone, Copy)]
+struct Shares {
+    total: Usage,
+    role: Usage,
+    scope: Usage,
+}
+
+impl Shares {
+    fn at_count_limit(self) -> bool {
+        self.total.count >= GLOBAL_COUNT
+            || self.role.count >= ROLE_COUNT
+            || self.scope.count >= SCOPE_COUNT
+    }
+
+    fn replace(self, old: Option<usize>, new: Option<usize>) -> Self {
+        Self {
+            total: self.total.replace(old, new),
+            role: self.role.replace(old, new),
+            scope: self.scope.replace(old, new),
+        }
+    }
+}
+
+type ScopeKey = (Option<String>, Option<Arc<str>>);
+
 /// Time of the last request of an HTTP session. Readers refresh it under the shared lock.
 struct LastUse(AtomicI64);
 
@@ -85,6 +114,11 @@ impl LastUse {
 /// drops it.
 pub(crate) type PreparedChange = (String, Option<String>);
 
+/// `DEALLOCATE ALL`, unless a statement has that name.
+pub(crate) fn is_deallocate_all((name, sql): &PreparedChange) -> bool {
+    sql.is_none() && name.eq_ignore_ascii_case("all")
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) entries: HashMap<PreparedKey, PreparedStatementEntry>,
@@ -92,6 +126,7 @@ pub(super) struct Registry {
     /// replica holds them, so they take no share of the limits.
     total: Usage,
     roles: HashMap<Option<String>, Usage>,
+    scopes: HashMap<ScopeKey, Usage>,
     http_sessions: HashMap<Arc<str>, LastUse>,
 }
 
@@ -103,13 +138,32 @@ impl Registry {
             .map(|entry| key.bytes(&entry.sql_template))
     }
 
-    fn role_usage(&self, role: &Option<String>) -> Usage {
-        self.roles.get(role).copied().unwrap_or_default()
+    fn shares(&self, key: &PreparedKey) -> Shares {
+        let scope = (key.role.clone(), key.session.clone());
+        Shares {
+            total: self.total,
+            role: self.roles.get(&key.role).copied().unwrap_or_default(),
+            scope: self.scopes.get(&scope).copied().unwrap_or_default(),
+        }
     }
 
-    fn check(before: (Usage, Usage), after: (Usage, Usage)) -> Result<()> {
-        if after.0.grows_past(before.0, GLOBAL_COUNT, GLOBAL_BYTES)
-            || after.1.grows_past(before.1, ROLE_COUNT, ROLE_BYTES)
+    fn set_shares(&mut self, key: &PreparedKey, shares: Shares) {
+        fn put<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Usage>, key: K, usage: Usage) {
+            if usage.count == 0 {
+                map.remove(&key);
+            } else {
+                map.insert(key, usage);
+            }
+        }
+        self.total = shares.total;
+        put(&mut self.roles, key.role.clone(), shares.role);
+        put(&mut self.scopes, (key.role.clone(), key.session.clone()), shares.scope);
+    }
+
+    fn check(before: Shares, after: Shares) -> Result<()> {
+        if after.total.grows_past(before.total, GLOBAL_COUNT, GLOBAL_BYTES)
+            || after.role.grows_past(before.role, ROLE_COUNT, ROLE_BYTES)
+            || after.scope.grows_past(before.scope, SCOPE_COUNT, ROLE_BYTES)
         {
             return Err(DbError::ResourceExhausted(
                 "prepared statement capacity reached, DEALLOCATE unused statements".into(),
@@ -122,17 +176,33 @@ impl Registry {
     /// before it leave.
     fn check_changes(&self, role: Option<&str>, changes: &[PreparedChange]) -> Result<()> {
         let role = role.map(str::to_ascii_lowercase);
-        let mut usage = (self.total, self.role_usage(&role));
+        let mut usage = self.shares(&PreparedKey {
+            role: role.clone(),
+            session: None,
+            name: String::new(),
+        });
         let mut pending: HashMap<PreparedKey, Option<usize>> = HashMap::new();
-        for (name, sql) in changes {
+        for change in changes {
+            let (name, sql) = change;
             let key = PreparedKey {
                 role: role.clone(),
                 session: None,
                 name: name.to_ascii_lowercase(),
             };
             let old = pending.get(&key).copied().unwrap_or_else(|| self.live_bytes(&key));
+            // A log entry drops one name, on every build. Say so where the caller needs the room.
+            if old.is_none()
+                && is_deallocate_all(change)
+                && usage.at_count_limit()
+            {
+                return Err(DbError::ResourceExhausted(
+                    "prepared statement capacity reached and DEALLOCATE ALL frees nothing on a \
+                     replicated database, DEALLOCATE unused statements by name"
+                        .into(),
+                ));
+            }
             let new = sql.as_deref().map(|sql| key.bytes(sql));
-            let next = (usage.0.replace(old, new), usage.1.replace(old, new));
+            let next = usage.replace(old, new);
             Self::check(usage, next)?;
             usage = next;
             pending.insert(key, new);
@@ -153,8 +223,8 @@ impl Registry {
         self.expire_http();
         let old = self.live_bytes(&key);
         let new = Some(key.bytes(sql));
-        let before = (self.total, self.role_usage(&key.role));
-        let after = (before.0.replace(old, new), before.1.replace(old, new));
+        let before = self.shares(&key);
+        let after = before.replace(old, new);
         if limited {
             Self::check(before, after)?;
         }
@@ -169,8 +239,7 @@ impl Registry {
         {
             self.http_sessions.insert(session.clone(), LastUse::new());
         }
-        self.total = after.0;
-        self.roles.insert(key.role.clone(), after.1);
+        self.set_shares(&key, after);
         self.entries.insert(key, entry);
         Ok(())
     }
@@ -181,13 +250,7 @@ impl Registry {
             return;
         }
         if live.is_some() {
-            self.total = self.total.replace(live, None);
-            let usage = self.role_usage(&key.role).replace(live, None);
-            if usage.count == 0 {
-                self.roles.remove(&key.role);
-            } else {
-                self.roles.insert(key.role.clone(), usage);
-            }
+            self.set_shares(key, self.shares(key).replace(live, None));
         }
         if let Some(session) = &key.session
             && session.starts_with("http:")
@@ -203,6 +266,20 @@ impl Registry {
         }
         self.total = Usage::default();
         self.roles.clear();
+        self.scopes.clear();
+    }
+
+    /// Remove every template of the role and session of `key`.
+    pub(super) fn remove_scope(&mut self, key: &PreparedKey) {
+        let keys: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|k| k.role == key.role && k.session == key.session)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
     }
 
     fn close(&mut self, session: &str) {
@@ -343,7 +420,7 @@ mod tests {
         database(|db| {
             for role in 0..8 {
                 let role = format!("role{role}");
-                for i in 0..ROLE_COUNT {
+                for i in 0..SCOPE_COUNT {
                     db.prepare_statement_as_role(&format!("p{i}"), "SELECT 1", Some(&role))
                         .unwrap();
                 }
@@ -375,6 +452,65 @@ mod tests {
                 db.inner.read().unwrap().prepared_stmts.entries.len(),
                 GLOBAL_COUNT
             );
+        });
+    }
+
+    /// Connections of one pool share a role. Each brings its own few statements.
+    #[test]
+    fn prepared_registry_sessions_of_a_role_have_their_own_count() {
+        database(|db| {
+            let prepare = |session: usize, name: &str| {
+                let _scope = db.prepared_session(&format!("pg_{session}"));
+                db.prepare_statement_as_role(name, "SELECT 1", Some("app"))
+            };
+            for session in 0..400 {
+                for name in ["a", "b", "c"] {
+                    prepare(session, name).unwrap();
+                }
+            }
+            // One session still has a limit, and so do all sessions of a role together.
+            for i in 3..SCOPE_COUNT {
+                prepare(0, &format!("p{i}")).unwrap();
+            }
+            assert!(matches!(prepare(0, "extra"), Err(DbError::ResourceExhausted(_))));
+            let used = 400 * 3 + SCOPE_COUNT - 3;
+            for i in used..ROLE_COUNT {
+                prepare(1000 + i, "p").unwrap();
+            }
+            assert!(matches!(prepare(1, "extra"), Err(DbError::ResourceExhausted(_))));
+            db.prepare_statement_as_role("p", "SELECT 1", Some("other")).unwrap();
+            db.close_prepared_session("pg_0");
+            prepare(1, "extra").unwrap();
+        });
+    }
+
+    #[test]
+    fn prepared_registry_deallocate_all_clears_the_callers_scope() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        database(|db| {
+            let fill = || {
+                for i in 0..SCOPE_COUNT {
+                    db.prepare_statement(&format!("p{i}"), "SELECT 1").unwrap();
+                }
+            };
+            fill();
+            db.prepare_statement_as_role("p", "SELECT 1", Some("other")).unwrap();
+            {
+                let _scope = db.prepared_session("pg_other");
+                db.prepare_statement("p", "SELECT 1").unwrap();
+                db.query("DEALLOCATE ALL").unwrap();
+                assert!(db.get_prepared_statement(None, "p").unwrap().is_none());
+            }
+            assert!(db.prepare_statement("extra", "SELECT 1").is_err());
+            db.query("DEALLOCATE ALL").unwrap();
+            assert_eq!(db.inner.read().unwrap().prepared_stmts.entries.len(), 1);
+            fill();
+            // An entry of the replicated log keeps dropping only a statement of that name.
+            for level in 1..=3 {
+                let _entry = ApplyLevelScope::enter(level);
+                db.deallocate_prepared("all").unwrap();
+            }
+            assert_eq!(db.inner.read().unwrap().prepared_stmts.entries.len(), SCOPE_COUNT + 1);
         });
     }
 
@@ -419,12 +555,12 @@ mod tests {
             let drop_one = |name: &str| (name.to_owned(), None);
             let batch = |n: usize| (0..n).map(|i| store(&format!("p{i}"))).collect::<Vec<_>>();
             let check = |changes: &[PreparedChange]| db.check_prepared_capacity(Some("R"), changes);
-            check(&batch(ROLE_COUNT)).unwrap();
+            check(&batch(SCOPE_COUNT)).unwrap();
             assert!(matches!(
-                check(&batch(ROLE_COUNT + 1)),
+                check(&batch(SCOPE_COUNT + 1)),
                 Err(DbError::ResourceExhausted(_))
             ));
-            for i in 0..ROLE_COUNT {
+            for i in 0..SCOPE_COUNT {
                 db.prepare_statement_as_role(&format!("p{i}"), "SELECT 1", Some("r"))
                     .unwrap();
             }
@@ -432,6 +568,8 @@ mod tests {
             check(&[store("P0"), store("p0")]).unwrap();
             check(&[drop_one("P0"), store("next")]).unwrap();
             check(&[drop_one("absent")]).unwrap();
+            assert!(check(&[drop_one("ALL")]).is_err());
+            check(&[drop_one("p0"), drop_one("all")]).unwrap();
             assert!(check(&[store("next"), drop_one("p0")]).is_err());
             assert!(check(&[drop_one("p0"), drop_one("P0"), store("a"), store("b")]).is_err());
             // Another connection's session never changes the role scope of a log entry.
@@ -449,7 +587,7 @@ mod tests {
         use crate::cluster::apply_level::ApplyLevelScope;
         database(|db| {
             let live = |db: &TrajectDb| db.inner.read().unwrap().prepared_stmts.total.count;
-            for i in 0..ROLE_COUNT {
+            for i in 0..SCOPE_COUNT {
                 db.prepare_statement(&format!("p{i}"), "SELECT 1").unwrap();
             }
             // Templates from before a snapshot stay readable and leave the limits to new ones.
@@ -457,11 +595,11 @@ mod tests {
             assert_eq!(live(db), 0);
             db.deallocate_prepared("p1").unwrap();
             assert!(db.get_prepared_statement(None, "p0").unwrap().is_some());
-            for i in 0..ROLE_COUNT {
+            for i in 0..SCOPE_COUNT {
                 db.prepare_statement(&format!("q{i}"), "SELECT 1").unwrap();
             }
             assert!(db.prepare_statement("p0", "SELECT 2").is_err());
-            assert_eq!(live(db), ROLE_COUNT);
+            assert_eq!(live(db), SCOPE_COUNT);
 
             for level in 1..=3 {
                 let _entry = ApplyLevelScope::enter(level);
@@ -469,7 +607,7 @@ mod tests {
                 db.prepare_statement(&format!("over{level}"), &"a".repeat(ROLE_BYTES))
                     .unwrap();
             }
-            assert_eq!(live(db), ROLE_COUNT + 3);
+            assert_eq!(live(db), SCOPE_COUNT + 3);
             assert!(db.get_prepared_statement(None, "over3").unwrap().is_some());
             // Above the limits a statement can still be replaced or dropped, but not added.
             db.prepare_statement("over1", "SELECT 1").unwrap();
