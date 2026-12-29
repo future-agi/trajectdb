@@ -17141,23 +17141,7 @@ fn list_branch_spans_all_shards(
             &format!("branch spans missing on shards: {shards}"),
         );
     }
-    // Named branch overlays are not copied during a rebalance. Keep an excluded overlay unless
-    // another shard has the same live row, while main drops every excluded source copy.
-    let mut key_counts: HashMap<(String, String), usize> = HashMap::new();
-    for (_, span, _) in &all {
-        if let Some((trace, span_id)) = span
-            .get("trace_id").and_then(JsonValue::as_str)
-            .zip(span.get("span_id").and_then(JsonValue::as_str))
-        {
-            *key_counts.entry((trace.to_string(), span_id.to_string())).or_default() += 1;
-        }
-    }
-    all.retain(|(_, span, excluded)| {
-        if !*excluded { return true; }
-        if is_main { return false; }
-        let key = span.get("trace_id").and_then(JsonValue::as_str).zip(span.get("span_id").and_then(JsonValue::as_str));
-        key.is_some_and(|(trace, span_id)| key_counts.get(&(trace.to_string(), span_id.to_string())).copied().unwrap_or(0) > 1)
-    });
+    retain_branch_span_rows(&mut all, is_main);
     all.sort_by_key(|(_, span, _)| (
         span.get("start_ns").and_then(JsonValue::as_i64).unwrap_or_default(),
         span.get("step_index").and_then(JsonValue::as_i64).unwrap_or_default(),
@@ -17169,6 +17153,23 @@ fn list_branch_spans_all_shards(
     out.insert("span_count".into(), JsonValue::Int(all.len() as i64));
     out.insert("spans".into(), JsonValue::Array(all.into_iter().map(|(_, span, _)| span).collect()));
     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+}
+
+fn retain_branch_span_rows(all: &mut Vec<(u32, JsonValue, bool)>, is_main: bool) {
+    let row_key = |span: &JsonValue| {
+        span.get("trace_id")
+            .and_then(JsonValue::as_str)
+            .zip(span.get("span_id").and_then(JsonValue::as_str))
+            .map(|(trace, span_id)| (trace.to_string(), span_id.to_string()))
+    };
+    let owned: HashSet<(String, String)> = all
+        .iter()
+        .filter(|(_, _, excluded)| !*excluded)
+        .filter_map(|(_, span, _)| row_key(span))
+        .collect();
+    all.retain(|(_, span, excluded)| {
+        !*excluded || (!is_main && row_key(span).is_none_or(|key| !owned.contains(&key)))
+    });
 }
 
 fn forward_read_to_first_shard(
@@ -27982,7 +27983,11 @@ fn scatter_gather_flight_query(
         }
     }
 
+    let branch_needs_query_route = request_branch
+        .as_deref()
+        .is_some_and(|branch| !branch.eq_ignore_ascii_case(crate::storage::branching::MAIN_BRANCH));
     let needs_two_phase_merge = force_coord_merge
+        || branch_needs_query_route
         || if shards.len() > 1
             && let Some(ref sel) = parsed_sel
         {
@@ -28010,7 +28015,7 @@ fn scatter_gather_flight_query(
                     shards[0].0,
                     &shards[0].1,
                     sel,
-                    fwd_hdrs,
+                    &query_fwd_hdrs,
                     ShardReadRoutePolicy {
                         use_readers: arrow_use_readers,
                         allow_writer_fallback: arrow_allow_writer_fallback,
@@ -28780,8 +28785,6 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         }
     }
     let count = rows_json.len();
-    let has_non_finite = rows_json.iter().any(JsonValue::contains_non_finite_float)
-        || non_finite_rows.is_some_and(|entries| entries.iter().any(|entry| !entry.is_empty()));
     if count == 0 && (is_span_target || is_core_score_target) {
         return HttpResponse::bytes(200, "text/plain; charset=utf-8", b"OK 0\n".to_vec());
     }
@@ -29047,25 +29050,34 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         let allow_direct_multiraft = !is_dict_target
             && state.can_use_direct_multiraft_write(req, role_ref)
             && default_database_context(fwd_hdrs);
-        let use_non_finite_text_form = if has_non_finite && state.multi_raft_router.is_some() {
-            let endpoints_by_shard: BTreeMap<u32, Vec<String>> = all_shards
+        let mut non_finite_text_by_shard: BTreeMap<u32, bool> = BTreeMap::new();
+        for (&sid, (eps, rows)) in &by_shard {
+            let row_has_non_finite = rows
                 .iter()
-                .map(|sg| (sg.shard_id, sg.endpoints.clone()))
-                .collect();
-            match check_edge_sync_resolution_support(
-                state,
-                &endpoints_by_shard,
-                crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
-            ) {
-                EdgeSyncResolutionSupport::AllSupported => true,
-                EdgeSyncResolutionSupport::LegacyCompat => false,
-                EdgeSyncResolutionSupport::Unavailable(msg) => {
-                    return HttpResponse::error_json(503, &msg);
+                .any(|row| !crate::codec::json::collect_non_finite_floats(row).is_empty());
+            let use_text = if !row_has_non_finite {
+                false
+            } else if state.multi_raft_router.is_none() || allow_direct_multiraft {
+                state.multi_raft_router.is_none()
+            } else {
+                let one_shard = BTreeMap::from([(sid, eps.clone())]);
+                match check_edge_sync_resolution_support(
+                    state,
+                    &one_shard,
+                    crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+                ) {
+                    EdgeSyncResolutionSupport::AllSupported => true,
+                    EdgeSyncResolutionSupport::LegacyCompat => false,
+                    EdgeSyncResolutionSupport::Unavailable(_) => {
+                        return HttpResponse::error_json(
+                            503,
+                            &format!("shard {sid} leader unavailable; retry INSERT after shard recovers"),
+                        );
+                    }
                 }
-            }
-        } else {
-            has_non_finite
-        };
+            };
+            non_finite_text_by_shard.insert(sid, use_text);
+        }
         let idemp_key = fwd_hdrs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
@@ -29134,6 +29146,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 .into_iter()
                 .map(|(sid, eps, rows, op_id)| {
                     let tname = target_name.as_str();
+                    let non_finite_text_by_shard = non_finite_text_by_shard.clone();
                     let hdr_prefix = header_line.as_str();
                     scope.spawn(move || {
                         if let Some(ref router) = state.multi_raft_router {
@@ -29180,7 +29193,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             }
                             let mut body = String::from(hdr_prefix);
                             for r in &rows {
-                                let wire = if use_non_finite_text_form {
+                                let wire = if non_finite_text_by_shard.get(&sid).copied().unwrap_or(false) {
                                     json_non_finite_as_strings(r)
                                 } else {
                                     r.clone()
@@ -29202,7 +29215,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                         }
                         let mut body = String::from(hdr_prefix);
                         for r in &rows {
-                            let wire = if use_non_finite_text_form {
+                            let wire = if non_finite_text_by_shard.get(&sid).copied().unwrap_or(false) {
                                 json_non_finite_as_strings(r)
                             } else {
                                 r.clone()
@@ -61083,6 +61096,36 @@ mod lww_scope_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_span_retention_deduplicates_migrated_rows_and_keeps_source_overlays() {
+        let span = |trace: &str, id: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("trace_id".into(), JsonValue::String(trace.into())),
+                ("span_id".into(), JsonValue::String(id.into())),
+            ]))
+        };
+        let migrated = span("t1", "s1");
+        let overlay = span("t2", "s2");
+        let plain = span("t3", "s3");
+        let mut rows = vec![
+            (1, migrated.clone(), true),
+            (2, migrated, false),
+            (1, overlay, true),
+            (2, plain, false),
+        ];
+        retain_branch_span_rows(&mut rows, false);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|(_, row, _)| row.get("trace_id") == Some(&JsonValue::String("t2".into()))));
+
+        let mut main_rows = vec![(1, JsonValue::Object(BTreeMap::new()), true), (2, JsonValue::Object(BTreeMap::new()), false)];
+        retain_branch_span_rows(&mut main_rows, true);
+        assert_eq!(main_rows.len(), 1);
+
+        let mut no_exclusions = vec![(1, span("t4", "s4"), false), (2, span("t5", "s5"), false)];
+        retain_branch_span_rows(&mut no_exclusions, false);
+        assert_eq!(no_exclusions.len(), 2);
+    }
 
     /// The per-request header only tightens the coordinator's reader staleness bound, and a value
     /// that is not a whole number of milliseconds is refused.
