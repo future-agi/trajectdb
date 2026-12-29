@@ -48,7 +48,13 @@ data:
   TDB_URL: "https://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:4318"
   TDB_TCP_HOST: "trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local"
   TDB_TCP_PORT: "9000"
+  # Coordinator Service. It balances over several pods, so it is not used for RSS.
   TDB_HEALTH_URL: "http://trajectdb-sandbox-health.trajectdb-sandbox.svc.cluster.local:8081"
+  # One URL per shard pod (shards.replicas in trajectdb-values-sandbox.yaml). Each is measured on its own.
+  TDB_SHARD_HEALTH_URLS: "http://trajectdb-sandbox-shard-0.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local:8081,http://trajectdb-sandbox-shard-1.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local:8081,http://trajectdb-sandbox-shard-2.trajectdb-sandbox-shards.trajectdb-sandbox.svc.cluster.local:8081"
+  # "true" runs SOAK_MODE=cluster without the memory check, for servers that export no RSS gauge.
+  # With "false" such a run fails.
+  SOAK_SKIP_RSS_CHECK: "false"
 ---
 apiVersion: batch/v1
 kind: Job
@@ -137,6 +143,10 @@ spec:
               if [ "${SOAK_SKIP_NATIVE_TCP:-true}" = "true" ]; then
                 SKIP_TCP_ARG="--skip-native-tcp"
               fi
+              SKIP_RSS_ARG=""
+              if [ "${SOAK_SKIP_RSS_CHECK:-false}" = "true" ]; then
+                SKIP_RSS_ARG="--skip-rss-check"
+              fi
               if [ "${SOAK_MODE}" = "embedded" ]; then
                 python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \
                   --bin /opt/trajectdb/bin/trajectdb \
@@ -150,12 +160,13 @@ spec:
               else
                 python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \
                   --cluster-url "${TDB_URL}" \
-                  --cluster-health-url "${TDB_HEALTH_URL}" \
+                  --cluster-health-url "${TDB_SHARD_HEALTH_URLS}" \
                   ${TDB_API_KEY:+--api-key "${TDB_API_KEY}"} \
                   --soak-secs "${SOAK_DURATION_SECS}" \
                   --soak-writers "${SOAK_WRITERS}" \
                   --soak-readers "${SOAK_READERS}" \
                   --max-rss-growth-mb "${SOAK_MAX_RSS_GROWTH_MB}" \
+                  ${SKIP_RSS_ARG} \
                   --report /work/reports/sandbox-cluster-soak-report
               fi
               cat /work/reports/*.md || true
