@@ -5466,6 +5466,19 @@ class RingPlanTests(unittest.TestCase):
             self._run(both.get_read_tasks(1))
         self.assertEqual(second.read_seq(), 0)
 
+    def test_ray_ring_plan_after_lazy_read_is_refused(self):
+        ring = self._ring("lazy.shm", 6).path
+        ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2)
+        self.assertEqual(self._run(ds.get_read_tasks(1)), list(range(6)))
+        with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+            self._run(ds.get_read_tasks(1))
+        # The refusal is not cached as an empty snapshot.
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+                ds.get_read_tasks(3)
+        with self.assertRaisesRegex(ValueError, "lazy.shm was already read"):
+            dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2)
+
     def test_ray_closed_ring_without_batches_stays_empty(self):
         ring = self._ring("never_used.shm", 0).path
         ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2)

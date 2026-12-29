@@ -2608,6 +2608,7 @@ def _drain_shm_ring_snapshot(
     total_bytes = 0
     stopped_by = "eof"
     with ShmRingReader(ring_path, verify_crc=verify_crc) as reader:
+        initial_read_seq = reader.stats().read_seq
         while True:
             if max_drain_bytes is not None:
                 try:
@@ -2640,6 +2641,10 @@ def _drain_shm_ring_snapshot(
                 frame = _snapshot_shm_batch_to_tdbdl1(batch)
             chunks.append(frame)
             total_bytes += len(frame)
+        if not chunks and initial_read_seq > 0:
+            raise ValueError(
+                f"ring {ring_path} was already read and must be exported again"
+            )
     if stopped_by == "timeout":
         logger.warning(
             "TrajectDB shared-memory ring drain timed out for %s after %d batches (timeout_s=%s)",
