@@ -313,6 +313,36 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             "object access denied",
         ),
         (
+            "delete_other_owner",
+            "DELETE FROM priv WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "update_other_owner",
+            "UPDATE default.priv SET id = 2 WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "insert_other_owner",
+            "INSERT INTO priv (id) VALUES (1)",
+            "object access denied",
+        ),
+        (
+            "explain_analyze_other_owner",
+            "EXPLAIN ANALYZE DELETE FROM priv WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "explain_analyze_alter_other_owner",
+            "EXPLAIN ANALYZE ALTER TABLE priv DELETE WHERE id = 1",
+            "object access denied",
+        ),
+        (
+            "explain_analyze_truncate_other_owner",
+            "EXPLAIN ANALYZE TRUNCATE TABLE priv",
+            "object access denied",
+        ),
+        (
             "case3_alter_spans_add_column",
             "ALTER TABLE spans ADD COLUMN c Int64",
             "only an admin may alter built-in table 'spans'",
@@ -364,6 +394,20 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
             .expect_err(&format!("{label} (HTTP) must be refused"));
         assert_permission_denied_contains(http_err, expected_msg, &format!("{label} HTTP"));
     }
+
+    let format_err = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/".into(),
+            String::new(),
+            b"INSERT INTO priv FORMAT JSONEachRow\n{\"id\":1}",
+            BTreeMap::new(),
+            Some(WRITER_KEY.into()),
+            Duration::from_secs(5),
+        )
+        .expect_err("an INSERT ... FORMAT into another role's table must be refused");
+    assert_permission_denied_contains(format_err, "object access denied", "INSERT ... FORMAT");
 
     // An admin role granted only `observations` must be refused on all five built-in column
     // actions because built-in schema writes check canonical `spans`.
@@ -431,6 +475,11 @@ fn test_statement_rights_precheck_refuses_before_log_and_keeps_replicas_healthy(
                 .any(|d| d.eq_ignore_ascii_case("analytics")),
             "replica {i} should retain database analytics"
         );
+    }
+
+    propose_ddl_and_wait(&router, &nodes, "INSERT INTO priv (id) VALUES (1)", Some("a"));
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(query_count(db, "priv"), 1, "replica {i} owner insert");
     }
 
     // Subsequent insert replicates cleanly to all 3 replicas.
@@ -714,4 +763,82 @@ fn test_statement_rights_unchanged_writer_paths_and_follower_not_leader() {
         n.stop();
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_catalog_drops_append_one_entry_and_replay_cached_alert_receipts() {
+    let (dir, nodes, dbs, router) = spawn_three_node_shard_with_router("catalog_drops");
+    let submit = |method: &str, path: &str, body: &[u8], key: Option<&str>| {
+        let mut headers = BTreeMap::new();
+        if let Some(key) = key {
+            headers.insert("idempotency-key".to_string(), key.to_string());
+        }
+        router.propose_local_http_write_quorum(
+            0, method.into(), path.into(), String::new(), body, headers, None,
+            Duration::from_secs(5),
+        ).expect("catalog drop response")
+    };
+    let created = submit("POST", "/v1/namespaces", br#"{"namespace":["orders"]}"#, None);
+    assert_eq!(created.http_status, Some(200));
+    wait_all_replicas_applied(&nodes, created.index, Duration::from_secs(5));
+    let drop_namespace = || submit("DELETE", "/v1/namespaces/orders", b"", None);
+    let (first, second) = std::thread::scope(|scope| {
+        let handle = scope.spawn(drop_namespace);
+        let second = drop_namespace();
+        (handle.join().unwrap(), second)
+    });
+    let mut statuses = [first.http_status, second.http_status];
+    statuses.sort();
+    assert_eq!(statuses, [Some(204), Some(404)]);
+    wait_all_replicas_applied(&nodes, created.index + 1, Duration::from_secs(5));
+
+    let alert = || submit(
+        "POST", "/api/v1/alerts/drop",
+        br#"{"name":"inactive","tenant_id":"orders","if_exists":true}"#, Some("drop-alert"),
+    );
+    let receipt = alert();
+    assert_eq!(receipt.index, created.index + 2);
+    assert_eq!(receipt.http_status, Some(200));
+    let repeated = alert();
+    assert_eq!(repeated.index, receipt.index);
+    assert_eq!(repeated.http_body_b64, receipt.http_body_b64);
+    wait_all_replicas_applied(&nodes, receipt.index, Duration::from_secs(5));
+    for (node, db) in nodes.iter().zip(&dbs) {
+        assert_eq!(node.shard_status(0).unwrap().commit_index, receipt.index);
+        assert_eq!(db.iceberg_catalog().get_namespace("orders").0, 404);
+        assert!(!db.is_multi_raft_apply_halted());
+    }
+
+    // A repeated request keeps its cached reply after its target is gone; a new one gets 404.
+    for (path, body) in [
+        ("/v1/namespaces", br#"{"namespace":["lake"]}"#.as_slice()),
+        ("/v1/namespaces/lake/tables", br#"{"name":"t"}"#),
+        (
+            "/v1/namespaces/lake/tables/t",
+            br#"{"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,"timestamp-ms":1000,"summary":{"operation":"append"},"manifest-list":"s3://b/m1.avro","schema-id":0}}]}"#,
+        ),
+    ] {
+        assert_eq!(submit("POST", path, body, None).http_status, Some(200), "{path}");
+    }
+    let set_ref = |key: &str| submit(
+        "POST", "/api/v1/iceberg/v1/namespaces/lake/tables/t/refs",
+        br#"{"ref_name":"b","snapshot_id":1}"#, Some(key),
+    );
+    let stored = set_ref("ref-1");
+    assert_eq!(stored.http_status, Some(200));
+    let dropped = submit("DELETE", "/v1/namespaces/lake/tables/t", b"", None);
+    assert_eq!(dropped.http_status, Some(204));
+    let repeated = set_ref("ref-1");
+    assert_eq!(repeated.index, stored.index);
+    assert_eq!(repeated.http_body_b64, stored.http_body_b64);
+    assert_eq!(set_ref("ref-2").http_status, Some(404));
+    wait_all_replicas_applied(&nodes, dropped.index, Duration::from_secs(5));
+    for (node, db) in nodes.iter().zip(&dbs) {
+        assert_eq!(node.shard_status(0).unwrap().commit_index, dropped.index);
+        assert!(!db.is_multi_raft_apply_halted());
+    }
+    for node in &nodes {
+        node.stop();
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

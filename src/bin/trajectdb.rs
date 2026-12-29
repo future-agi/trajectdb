@@ -1651,6 +1651,7 @@ fn print_serve_usage() {
            --multi-raft-sni NAME                TLS SNI override for IP-addressed Multi-Raft peers\n\
            --raft-peer-token TOKEN              Shared secret for Multi-Raft peer RPC auth (env: TRAJECTDB_RAFT_PEER_TOKEN)\n\
            --multi-raft-allowed-peers CSV       Explicit allowed mTLS peer identities (CSV of <id>=<san_or_cn> or <san_or_cn>; env: TRAJECTDB_RAFT_ALLOWED_PEERS)\n\
+           --multi-raft-max-connections-per-address N  Open Multi-Raft connections from one IPv4 address or IPv6 /64 network before 503; at most 256 wait over all addresses; default 192 (env: TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS)\n\
            --tls-cert PEM --tls-key PEM         Server TLS 1.3 certificate & private key\n\
            --tls-client-ca PEM                  Optional client CA for mutual TLS (mTLS)\n\
            --api-keys-file PATH                 RBAC API keys file (env: TRAJECTDB_API_KEYS_FILE)\n\
@@ -2278,6 +2279,7 @@ fn simple_health_response(
         if let Some(ref mf) = h.extra_metrics_fn {
             prom.push_str(&mf());
         }
+        prom.push_str(&trajectdb::cluster::raft_net::admission_prometheus_metrics());
         (200, "OK", "text/plain; version=0.0.4", prom)
     } else {
         (
@@ -3798,6 +3800,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--multi-raft-sni",
             "--multi-raft-heartbeat-ms",
             "--multi-raft-election-timeout-ms",
+            "--multi-raft-max-connections-per-address",
             "--raft-peer-token",
             "--multi-raft-allowed-peers",
             "--cors-allowed-origins",
@@ -4675,6 +4678,17 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         }
         if let Some(et) = mr_et_ms {
             mcfg.election_timeout_ms = et;
+        }
+        if let Some(raw) = parsed.val_or_env(
+            "--multi-raft-max-connections-per-address",
+            "TRAJECTDB_MULTI_RAFT_MAX_CONNECTIONS_PER_ADDRESS",
+        ) {
+            mcfg.max_connections_per_address =
+                raw.trim().parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    DbError::InvalidArgument(format!(
+                        "invalid --multi-raft-max-connections-per-address '{raw}' (expected a positive integer)"
+                    ))
+                })?;
         }
         // Printed before the listener starts, so the warning is on stderr by the time the
         // listener answers.

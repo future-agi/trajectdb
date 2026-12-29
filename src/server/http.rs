@@ -4453,6 +4453,9 @@ fn append_server_prometheus_metrics_with_role(
     if !body.contains("trajectdb_raft_peer_term_refused_total") {
         body.push_str(&crate::cluster::multi_raft::raft_peer_trust_prometheus_metrics());
     }
+    if !body.contains("trajectdb_raft_listener_connections") {
+        body.push_str(&crate::cluster::raft_net::admission_prometheus_metrics());
+    }
     if !body.contains("trajectdb_multi_raft_peer_auth_mode")
         && let Some(mode) = crate::cluster::multi_raft::multi_raft_peer_auth_mode_metric()
     {
@@ -6002,6 +6005,31 @@ pub(crate) fn read_http_request_from_reader_raw(
     first_line_timeout: Duration,
     is_keepalive_idle: bool,
 ) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
+    read_http_request_checked(reader, first_line_timeout, is_keepalive_idle, |_| Ok(()))
+}
+
+/// Time in which `bytes` arrive on the slowest accepted link, up to 300 s.
+pub(crate) fn upload_time(bytes: usize) -> Duration {
+    Duration::from_secs((bytes / MIN_UPLOAD_BYTES_PER_SEC) as u64)
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
+/// Time a request body may take after its headers: 15 s to 300 s depending on its length, for
+/// large cross-region voice and video uploads. A chunked body gets 60 s.
+pub(crate) fn request_body_budget(content_length: Option<usize>) -> Duration {
+    content_length
+        .map_or(Duration::from_secs(60), |bytes| upload_time(bytes) + Duration::from_secs(15))
+        .min(Duration::from_secs(MAX_BODY_DEADLINE_SECS))
+}
+
+/// Run the listener's access check on the normalized, merged headers before
+/// sending a provisional response or reading a request body.
+pub(crate) fn read_http_request_checked(
+    reader: &mut BufReader<MaybeTlsStream>,
+    first_line_timeout: Duration,
+    is_keepalive_idle: bool,
+    check: impl FnOnce(&HashMap<String, String>) -> std::result::Result<(), (u16, String)>,
+) -> std::result::Result<Option<ParsedHttpRequest>, (u16, String)> {
     let first_deadline = Instant::now() + first_line_timeout;
     let request_line = match read_bounded_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, first_deadline) {
         Ok(line) => line,
@@ -6165,6 +6193,8 @@ pub(crate) fn read_http_request_from_reader_raw(
         ));
     }
 
+    check(&headers)?;
+
     // Honor `Expect: 100-continue` so curl / urllib3 / large media uploads don't stall for 1 second!
     if headers
         .get("expect")
@@ -6174,12 +6204,7 @@ pub(crate) fn read_http_request_from_reader_raw(
         let _ = reader.get_mut().flush();
     }
 
-    // Throughput-based body deadline (min 15s, up to 300s for large cross-region voice/video uploads!)
-    let body_secs = seen_content_length
-        .map(|cl| (cl / MIN_UPLOAD_BYTES_PER_SEC + 15) as u64)
-        .unwrap_or(60)
-        .clamp(15, MAX_BODY_DEADLINE_SECS);
-    let body_deadline = Instant::now() + Duration::from_secs(body_secs);
+    let body_deadline = Instant::now() + request_body_budget(seen_content_length);
 
     let mut body = Vec::new();
     if is_valid_chunked {
@@ -7397,6 +7422,25 @@ mod http_admission_limit_tests {
             value(&body, "trajectdb_http_admission_dropped_total")
                 > value(&before, "trajectdb_http_admission_dropped_total")
         );
+    }
+
+    /// `/metrics` carries the connection families of the Raft peer listeners once.
+    #[test]
+    fn raft_listener_metrics_render_once() {
+        use crate::cluster::raft_net::{NetworkedRaftNode, RaftNetConfig};
+        let node =
+            NetworkedRaftNode::spawn(RaftNetConfig::new(1, "127.0.0.1:0", HashMap::new())).unwrap();
+        let mut body = String::new();
+        append_server_prometheus_metrics(&mut body, false);
+        append_server_prometheus_metrics(&mut body, false);
+        for family in
+            ["trajectdb_raft_listener_connections", "trajectdb_raft_listener_closed_total"]
+        {
+            let count = |start: String| body.lines().filter(|l| l.starts_with(&start)).count();
+            assert_eq!(count(format!("# TYPE {family} ")), 1, "{family}:\n{body}");
+            assert!(count(format!("{family}{{listener=\"catalog\",")) >= 2, "{family}:\n{body}");
+        }
+        node.stop();
     }
 
     /// A-3: closing the queue for shutdown closes waiting new connections at once and

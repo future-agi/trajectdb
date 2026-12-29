@@ -11964,7 +11964,7 @@ fn canonical_table_ref_name(t: &crate::query::ast::TableRef) -> String {
     }
 }
 
-fn collect_tables_from_ref(
+pub(crate) fn collect_tables_from_ref(
     t: &crate::query::ast::TableRef,
     raw_name: Option<&str>,
     ctes: &HashSet<String>,

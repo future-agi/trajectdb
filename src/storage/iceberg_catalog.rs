@@ -2274,6 +2274,8 @@ pub struct IcebergRestCatalog {
     catalog_dir: PathBuf,
     state_path: PathBuf,
     warehouse_uri: String,
+    /// Set on a [`Self::check_copy`], which answers [`CHECK_PASSED_STATUS`] instead of writing.
+    check_only: bool,
     state: RwLock<CatalogState>,
     state_generation: AtomicU64,
     in_flight_purges: Mutex<HashMap<String, Arc<InFlightPurge>>>,
@@ -2282,6 +2284,10 @@ pub struct IcebergRestCatalog {
     #[cfg(test)]
     on_wait_inflight_purge_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
+
+/// Status of a request that a [`IcebergRestCatalog::check_copy`] found nothing to refuse in. It is
+/// not an HTTP status, so it is never taken for a reply.
+const CHECK_PASSED_STATUS: u16 = 0;
 
 impl IcebergRestCatalog {
     /// Open or initialize an `IcebergRestCatalog` rooted at `catalog_dir`.
@@ -2306,7 +2312,47 @@ impl IcebergRestCatalog {
             catalog_dir: dir,
             state_path,
             warehouse_uri,
+            check_only: false,
             state: RwLock::new(loaded),
+            state_generation: AtomicU64::new(0),
+            in_flight_purges: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            after_persist_before_purge_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_wait_inflight_purge_hook: Mutex::new(None),
+        })
+    }
+
+    /// A catalog in memory that holds only `namespace` and `table` as they are now. A create, a
+    /// commit or a ref change on it gives the refusal this catalog would give for a missing
+    /// object, and stops where this catalog would start to write.
+    pub(crate) fn check_copy(&self, namespace: &str, table: Option<&str>) -> Result<Self> {
+        let mut state = CatalogState::default();
+        {
+            let guard = self
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if let Some(entry) = guard.namespaces.get(namespace) {
+                let tables = table
+                    .and_then(|name| Some((name.to_string(), entry.tables.get(name)?.clone())))
+                    .into_iter()
+                    .collect();
+                state.namespaces.insert(
+                    namespace.to_string(),
+                    CatalogNamespaceEntry {
+                        properties: entry.properties.clone(),
+                        tables,
+                    },
+                );
+            }
+        }
+        Ok(Self {
+            catalog_dir: self.catalog_dir.clone(),
+            state_path: self.state_path.clone(),
+            warehouse_uri: self.warehouse_uri.clone(),
+            check_only: true,
+            state: RwLock::new(state),
             state_generation: AtomicU64::new(0),
             in_flight_purges: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -2398,6 +2444,9 @@ impl IcebergRestCatalog {
     }
 
     fn persist_state(&self, state: &CatalogState) -> Result<()> {
+        if self.check_only {
+            return Err(DbError::Storage("a check copy of the Iceberg catalog is never stored".into()));
+        }
         let serialized = state.to_json().to_canonical_string();
         json::parse_with_depth_limit(&serialized, MAX_CATALOG_STATE_JSON_DEPTH).map_err(|e| {
             DbError::InvalidArgument(format!(
@@ -2764,6 +2813,9 @@ impl IcebergRestCatalog {
                 "AlreadyExistsException",
                 format!("Table already exists: {namespace}.{name}"),
             );
+        }
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
         }
 
         let explicit_location = location.is_some();
@@ -3254,6 +3306,10 @@ impl IcebergRestCatalog {
                 format!("Table does not exist: {namespace}.{name}"),
             );
         };
+
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
+        }
 
         // Refuse committing directly onto an immutable Iceberg v2 tag ref!
         if let Some(ref_type) = existing_table
@@ -4787,6 +4843,10 @@ impl IcebergRestCatalog {
             }
         }
 
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
+        }
+
         // 4. Append previous metadata location to `metadata-log` and persist atomically.
         let mut meta_log = updated_meta
             .get("metadata-log")
@@ -5020,6 +5080,9 @@ impl IcebergRestCatalog {
                 format!("Snapshot ID {snapshot_id} does not exist in table {namespace}.{table}"),
             );
         }
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
+        }
 
         let JsonValue::Object(mut updated_meta) = existing_table.metadata.clone() else {
             return iceberg_error(
@@ -5228,6 +5291,9 @@ impl IcebergRestCatalog {
                 "NoSuchRefException",
                 format!("Snapshot ref '{ref_name}' does not exist in table {namespace}.{table}"),
             );
+        }
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
         }
 
         let cur_seq = updated_meta
@@ -5630,6 +5696,12 @@ impl IcebergRestCatalog {
         Ok(())
     }
 
+    /// A retried purge can still have work after its table has left the namespace.
+    pub(crate) fn has_pending_table_purge(&self, namespace: &str, name: &str) -> Result<bool> {
+        let state = self.state.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(state.pending_purges.keys().any(|key| pending_purge_key_matches(key, namespace, name)))
+    }
+
     pub fn drop_table_with_purge(
         &self,
         namespace: &str,
@@ -5641,6 +5713,10 @@ impl IcebergRestCatalog {
         }
         if let Err(e) = validate_iceberg_ident(name) {
             return iceberg_error(400, "BadRequestException", e.to_string());
+        }
+        // A check copy knows no pending purges and must never remove files.
+        if self.check_only {
+            return (CHECK_PASSED_STATUS, JsonValue::Null);
         }
 
         enum DropPurgeWork<'a> {

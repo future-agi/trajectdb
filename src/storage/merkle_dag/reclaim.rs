@@ -2775,6 +2775,221 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Values damaged behind an index checkpoint are not checked at open, so writing them again
+    /// is taken as a repeat. A replacing batch stores them, and the new location also replaces
+    /// the one in the disk index, which the next open reads.
+    #[test]
+    fn unreadable_values_are_stored_again_and_stay_readable_after_reopen() {
+        for key in [None, Some([7u8; 32])] {
+            let root = std::env::temp_dir().join(format!("requarantine_{}", SpanId::new_random()));
+            let dir = root.join("chunks");
+            let blob = b"stored answer ".repeat(300);
+            let large: Vec<u8> =
+                (0..20_000u32).flat_map(|n| format!("{n} item;").into_bytes()).collect();
+            let messages: Vec<ChatMessage> = (0..3)
+                .map(|n| ChatMessage::new("user", format!("question {n} ").repeat(200)))
+                .collect();
+            let store_all = |store: &mut MerkleDagStore| {
+                let blob_hash = store.intern_blob(&blob).unwrap();
+                let head = store.intern_messages(&messages).unwrap().0.unwrap();
+                let manifest = store.put_blob_fastcdc_large(&large).unwrap().blob_hash;
+                [blob_hash, head, manifest]
+            };
+            let roots = {
+                let mut store = MerkleDagStore::open_with_encryption(&dir, key).unwrap();
+                let roots = store_all(&mut store);
+                store.spill_ram_index_to_disk().unwrap();
+                roots
+            };
+            let [blob_hash, head, manifest] = roots;
+
+            let pack = pack_path(&dir, 1);
+            let mut bytes = fs::read(&pack).unwrap();
+            for byte in bytes.iter_mut().skip(44) {
+                *byte ^= 0xFF;
+            }
+            fs::write(&pack, &bytes).unwrap();
+
+            let mut store = MerkleDagStore::open_with_encryption(&dir, key).unwrap();
+            assert_eq!(store_all(&mut store), roots);
+            assert!(store.read_blob(blob_hash).is_err(), "a repeat reuses the damaged copy");
+            assert!(store.reconstruct_messages(head).is_err());
+            assert!(store.get_blob_fastcdc(&manifest, usize::MAX).is_err());
+
+            assert!(!store.has_damaged_records());
+            let stored = store.replacing_unreadable(|store| Ok(store_all(store))).unwrap();
+            assert_eq!(stored, roots);
+            assert!(store.has_damaged_records(), "the old records stay in the pack");
+            store.sync().unwrap();
+            let check = |store: &MerkleDagStore| {
+                assert_eq!(store.read_blob(blob_hash).unwrap(), blob);
+                assert_eq!(store.reconstruct_messages(head).unwrap(), messages);
+                assert_eq!(
+                    store.get_blob_fastcdc(&manifest, usize::MAX).unwrap().as_deref(),
+                    Some(large.as_slice())
+                );
+            };
+            check(&store);
+            drop(store);
+            check(&MerkleDagStore::open_with_encryption(&dir, key).unwrap());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A replacing batch writes only what cannot be read: the list of a large value's parts, one
+    /// of its parts, or one message of a conversation. Another value that shares a damaged part
+    /// repairs it as well. Holds for damage found at open and for damage behind the index.
+    #[test]
+    fn a_replacing_batch_writes_only_unreadable_records() {
+        let large: Vec<u8> =
+            (0..40_000u32).flat_map(|n| format!("{n} item;").into_bytes()).collect();
+        let longer = [large.as_slice(), b"another end".as_slice()].concat();
+        let messages: Vec<ChatMessage> =
+            (0..3).map(|n| ChatMessage::new("user", format!("question {n}"))).collect();
+        // This profile writes one record per chunk, so each one can be damaged alone.
+        let open = |dir: &Path| {
+            MerkleDagStore::open(dir).unwrap().with_profile(CompressionProfile::Fast)
+        };
+        let store_all = |store: &mut MerkleDagStore| -> Result<[Hash256; 2]> {
+            let manifest = store.put_blob_fastcdc_large(&large)?.blob_hash;
+            let head = store.intern_messages(&messages)?.0.unwrap();
+            store.intern_blob(b"last record")?;
+            Ok([manifest, head])
+        };
+        for index_on_disk in [false, true] {
+            for case in ["manifest", "part", "message", "shared part"] {
+                let label = format!("{case} index_on_disk={index_on_disk}");
+                let root = std::env::temp_dir().join(format!("replace_one_{}", SpanId::new_random()));
+                let dir = root.join("chunks");
+                let pack = pack_path(&dir, 1);
+                let (roots, damaged) = {
+                    let mut store = open(&dir);
+                    let roots = store_all(&mut store).unwrap();
+                    let list = store.read_blob(roots[0]).unwrap();
+                    assert!(list.len() > 16 + 32, "expected a value in several parts");
+                    let damaged = match case {
+                        "manifest" => roots[0],
+                        "message" => store.node_chain(roots[1]).unwrap()[1].chunk_hash,
+                        _ => Hash256(list[16..48].try_into().unwrap()),
+                    };
+                    let loc = store.read_handle().lookup_chunk_location(damaged).unwrap().unwrap();
+                    if index_on_disk {
+                        store.spill_ram_index_to_disk().unwrap();
+                    }
+                    drop(store);
+                    let mut bytes = fs::read(&pack).unwrap();
+                    bytes[loc.offset as usize + 44] ^= 0xFF;
+                    fs::write(&pack, &bytes).unwrap();
+                    (roots, damaged)
+                };
+
+                let mut store = open(&dir);
+                assert!(store.read_blob(damaged).is_err(), "{label}");
+                let before = fs::metadata(&pack).unwrap().len();
+                let shared = case == "shared part";
+                store
+                    .replacing_unreadable(|store| {
+                        if shared {
+                            store.put_blob_fastcdc_large(&longer)?;
+                        } else {
+                            assert_eq!(store_all(store)?, roots);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                store.sync().unwrap();
+                let mut added = File::open(&pack).unwrap();
+                added.seek(SeekFrom::Start(before)).unwrap();
+                let (mut blocks, mut records) = (Vec::new(), Vec::new());
+                read_raw_pack_records(added, &mut blocks, &mut records).unwrap();
+                let written: Vec<Hash256> = records.into_iter().map(|(hash, _)| hash).collect();
+                if shared {
+                    assert!(written.contains(&damaged), "{label}");
+                } else {
+                    assert_eq!(written, [damaged], "{label}");
+                }
+                let check = |store: &MerkleDagStore| {
+                    assert_eq!(
+                        store.get_blob_fastcdc(&roots[0], usize::MAX).unwrap().as_deref(),
+                        Some(large.as_slice()),
+                        "{label}"
+                    );
+                    assert_eq!(store.reconstruct_messages(roots[1]).unwrap(), messages, "{label}");
+                };
+                check(&store);
+                drop(store);
+                check(&open(&dir));
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    /// The next open reads the location in the disk index. When that cannot be changed, reads still
+    /// find the damaged record, so the next attempt repairs the value for good. Covers values
+    /// written in a block and on their own.
+    #[test]
+    fn a_repair_that_cannot_change_the_index_is_done_again() {
+        for profile in [CompressionProfile::Balanced, CompressionProfile::Fast] {
+            let root = std::env::temp_dir().join(format!("replace_index_{}", SpanId::new_random()));
+            let dir = root.join("chunks");
+            let open = || MerkleDagStore::open(&dir).unwrap().with_profile(profile);
+            let blob = b"stored answer ".repeat(300);
+            let hash = {
+                let mut store = open();
+                let hash = store.intern_blob(&blob).unwrap();
+                store.spill_ram_index_to_disk().unwrap();
+                hash
+            };
+            let pack = pack_path(&dir, 1);
+            let mut bytes = fs::read(&pack).unwrap();
+            for byte in bytes.iter_mut().skip(44) {
+                *byte ^= 0xFF;
+            }
+            fs::write(&pack, &bytes).unwrap();
+
+            let mut store = open();
+            // This read also caches the index entry, so it is found while its directory is away.
+            assert!(store.read_blob(hash).is_err(), "{profile:?}");
+            let (index, away) = (dir.join("merkle_idx").join("chunks"), root.join("away"));
+            fs::rename(&index, &away).unwrap();
+            let failed = store.replacing_unreadable(|store| store.intern_blob(&blob));
+            fs::rename(&away, &index).unwrap();
+            assert!(failed.is_err(), "{profile:?}");
+            assert!(store.read_blob(hash).is_err(), "{profile:?}: the damage must stay visible");
+
+            store.replacing_unreadable(|store| store.intern_blob(&blob)).unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.read_blob(hash).unwrap(), blob, "{profile:?}");
+            drop(store);
+            assert_eq!(open().read_blob(hash).unwrap(), blob, "{profile:?}: reopen");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// Messages that cannot be stored must not leave their batch open: the values of every later
+    /// batch would stay in memory until the next sync.
+    #[test]
+    fn messages_that_cannot_be_stored_close_their_batch() {
+        let root = std::env::temp_dir().join(format!("batch_depth_{}", SpanId::new_random()));
+        let mut store = MerkleDagStore::open(root.join("chunks")).unwrap();
+        let messages = [ChatMessage::new("user", "question")];
+        store.intern_messages(&messages).unwrap();
+        store.spill_ram_index_to_disk().unwrap();
+        for entry in fs::read_dir(root.join("chunks").join("merkle_idx").join("chunks")).unwrap() {
+            let path = entry.unwrap().path();
+            let damaged: Vec<u8> = fs::read(&path).unwrap().iter().map(|byte| byte ^ 0xFF).collect();
+            fs::write(&path, damaged).unwrap();
+        }
+        assert!(store.intern_messages(&messages).is_err());
+        assert_eq!(store.solid_batch_depth, 0);
+        store.begin_solid_batch();
+        assert!(store.intern_messages(&messages).is_err());
+        assert_eq!(store.solid_batch_depth, 1, "the batch of the caller stays open");
+        store.end_solid_batch().unwrap();
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn publication_catches_up_appends_and_dedup_hits_after_snapshot() {
         let root = std::env::temp_dir().join(format!("repack_tail_{}", SpanId::new_random()));

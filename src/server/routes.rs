@@ -172,6 +172,25 @@ fn is_legacy_level1_mutating_rest_post(raw_path: &str) -> bool {
             && raw_path.ends_with("/replay-dlq"))
 }
 
+/// The reply that this replica stored for the `Idempotency-Key` of `req` when it applied an entry
+/// at the first apply level. Entries at later levels store no reply on the replicas.
+pub(crate) fn stored_level1_http_reply(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+) -> Option<crate::engine::CachedIdempResponse> {
+    if req.method != "POST" || !is_legacy_level1_mutating_rest_post(&req.path) {
+        return None;
+    }
+    let raw_key = req
+        .headers
+        .get("idempotency-key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let role_tag = resolved_role.unwrap_or("_");
+    db.completed_idempotency(&format!("{role_tag}|{}|{}|{raw_key}", req.method, req.path))
+}
+
 /// Whether the current thread is executing inside replicated state-machine apply.
 #[inline]
 fn in_replicated_http_apply() -> bool {
@@ -2176,14 +2195,16 @@ fn dispatch_http_route(
             let (status, val) = db.iceberg_catalog().list_namespaces(allowed);
             HttpResponse::json(status, val.to_canonical_string())
         }
-        ("POST", "/v1/namespaces") => handle_iceberg_create_namespace(db, req, principal),
+        ("POST", "/v1/namespaces") => {
+            handle_iceberg_create_namespace(db, db.iceberg_catalog(), req, principal)
+        }
         ("POST", "/v1/trajectdb/namespaces") => {
             if !crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
             ) {
                 return HttpResponse::error_json(404, "route not found");
             }
-            handle_iceberg_create_namespace(db, req, principal)
+            handle_iceberg_create_namespace(db, db.iceberg_catalog(), req, principal)
         }
 
         // Bi-Temporal Cognitive Agent Memory
@@ -2424,7 +2445,7 @@ fn handle_dynamic_routes(
     //   GET/POST             /v1/[trajectdb/]namespaces/{ns}/tables
     //   GET/HEAD/POST/DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}
     if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "namespaces" {
-        return handle_iceberg_rest_dynamic(db, req, &segs[1..], principal);
+        return handle_iceberg_rest_dynamic(db, db.iceberg_catalog(), req, &segs[1..], principal);
     }
     if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "trajectdb" && segs[2] == "namespaces" {
         if !crate::cluster::apply_level::apply_semantics_at_least(
@@ -2432,7 +2453,7 @@ fn handle_dynamic_routes(
         ) {
             return HttpResponse::error_json(404, "route not found");
         }
-        return handle_iceberg_rest_dynamic(db, req, &segs[2..], principal);
+        return handle_iceberg_rest_dynamic(db, db.iceberg_catalog(), req, &segs[2..], principal);
     }
 
     // Apache Iceberg v2 Snapshot Refs REST routes (v1.10.0):
@@ -2447,7 +2468,7 @@ fn handle_dynamic_routes(
         && segs[6] == "tables"
         && segs[8] == "refs"
     {
-        return handle_iceberg_v2_refs_route(db, req, &segs, principal);
+        return handle_iceberg_v2_refs_route(db, db.iceberg_catalog(), req, &segs, principal);
     }
 
     // POST /api/v1/dictionaries/<name>/rows (RBAC `can_write` enforced; accepts JSON array, {"rows":[...]}, single object, or NDJSON)
@@ -3003,31 +3024,17 @@ fn handle_dynamic_routes(
 
     // POST /api/v1/replay/<trace_id>/<step>
     if req.method == "POST" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "replay" {
-        let raw_id = url_decode_path_segment(segs[3]);
-        let Ok(tid) = TraceId::parse_flexible(&raw_id) else {
-            return HttpResponse::error_json(400, "invalid trace_id");
+        let (tid, step, branch) = match parse_replay_request(db, req, principal, segs[3], segs[4]) {
+            Ok(v) => v,
+            Err(resp) => return resp,
         };
-        let Ok(step) = segs[4].parse::<u32>() else {
-            return HttpResponse::error_json(400, "invalid step");
-        };
-        let branch_opt = resolve_request_branch_opt(req, None);
-        if let Some(ref br) = branch_opt
-            && br != crate::storage::branching::MAIN_BRANCH
-        {
-            let req_tenant = parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            let scope =
-                match resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => return db_err_to_http_resp(e),
-                };
-            let eff_tenant = db.resolve_existing_branch_tenant(br, &scope);
+        if let Some((ref br, ref eff_tenant)) = branch {
             let (role_opt, extra_rls) = principal_read_rls_args(principal);
             return match db.create_replay_plan_on_branch_for_role(
                 &tid,
                 step,
                 br,
-                &eff_tenant,
+                eff_tenant,
                 role_opt,
                 &extra_rls,
             ) {
@@ -3035,7 +3042,7 @@ fn handle_dynamic_routes(
                     let mut jv = plan.to_json();
                     if let JsonValue::Object(ref mut m) = jv {
                         m.insert("branch".into(), JsonValue::String(br.clone()));
-                        if let Ok(meta) = db.branches.get_branch(br, &eff_tenant) {
+                        if let Ok(meta) = db.branches.get_branch(br, eff_tenant) {
                             let bid = meta
                                 .to_json()
                                 .get("branch_id")
@@ -3049,13 +3056,13 @@ fn handle_dynamic_routes(
                     }
                     HttpResponse::json(200, jv.to_canonical_string())
                 }
-                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+                Err(e) => replay_error_resp(true, &e),
             };
         }
         let qctx = db.default_query_ctx(None);
         return match db.create_replay_plan_with_ctx(&tid, step, &qctx) {
             Ok(plan) => HttpResponse::json(200, plan.to_json().to_canonical_string()),
-            Err(e) => db_err_json_resp(&e),
+            Err(e) => replay_error_resp(false, &e),
         };
     }
 
@@ -3085,6 +3092,44 @@ fn handle_dynamic_routes(
     }
 
     HttpResponse::error_json(404, &format!("route not found: {} {}", req.method, req.path))
+}
+
+/// Trace, step and branch with its tenant. `None` for the branch is `main`.
+type ReplayTarget = (TraceId, u32, Option<(String, String)>);
+
+/// What a `POST /api/v1/replay/<trace_id>/<step>` replays.
+fn parse_replay_request(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    raw_id: &str,
+    raw_step: &str,
+) -> std::result::Result<ReplayTarget, HttpResponse> {
+    let Ok(tid) = TraceId::parse_flexible(&url_decode_path_segment(raw_id)) else {
+        return Err(HttpResponse::error_json(400, "invalid trace_id"));
+    };
+    let Ok(step) = raw_step.parse::<u32>() else {
+        return Err(HttpResponse::error_json(400, "invalid step"));
+    };
+    let Some(br) = resolve_request_branch_opt(req, None)
+        .filter(|br| br != crate::storage::branching::MAIN_BRANCH)
+    else {
+        return Ok((tid, step, None));
+    };
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref())
+        .map_err(db_err_to_http_resp)?;
+    let tenant = db.resolve_existing_branch_tenant(&br, &scope);
+    Ok((tid, step, Some((br, tenant))))
+}
+
+fn replay_error_resp(on_branch: bool, e: &crate::error::DbError) -> HttpResponse {
+    if on_branch {
+        HttpResponse::error_json(e.http_status(), &e.to_string())
+    } else {
+        db_err_json_resp(e)
+    }
 }
 
 const MAX_HTTP_BLOB_DECODED_BYTES: usize = 32 * 1024 * 1024;
@@ -13826,7 +13871,54 @@ fn resolve_clickhouse_http_insert_target(
     (None, target_low.to_string())
 }
 
-/// Leader-side existence check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
+fn clickhouse_http_insert_resource(insert: &ParsedClickHouseHttpInsert<'_>) -> String {
+    let format = match insert.format {
+        ClickHouseHttpInsertFormat::Native => "Native",
+        ClickHouseHttpInsertFormat::JsonEachRow => "JSONEachRow",
+    };
+    format!("INSERT INTO {} FORMAT {format}", insert.table_name)
+}
+
+/// The refusal (HTTP status, exception code, message) of a ClickHouse HTTP `INSERT ... FORMAT` in
+/// read-only mode or by a caller without write rights. `mode` is the mode of the request and its
+/// session, `by_setting` tells whether a `readonly` setting brought it in, and `inline` is the
+/// value in the `SETTINGS` clause of the statement.
+fn clickhouse_http_insert_mode_refusal(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    mode: crate::server::ch_http_format::ClickHouseReadOnlyMode,
+    by_setting: bool,
+    inline: Option<&str>,
+) -> Option<(u16, i32, String)> {
+    use crate::server::ch_http_format::ClickHouseReadOnlyMode;
+    use crate::server::clickhouse_tcp::{
+        CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_READONLY,
+    };
+    let inline = match inline.map(ClickHouseReadOnlyMode::parse_value) {
+        Some(Err(msg)) => return Some((400, CH_ERR_BAD_ARGUMENTS, msg)),
+        Some(Ok(inline)) => inline,
+        None => ClickHouseReadOnlyMode::Off,
+    };
+    let (code, msg) = if mode.strictest(inline).is_active() {
+        if by_setting || inline.is_active() {
+            (CH_ERR_READONLY, "Cannot execute INSERT query in read-only mode (READONLY)")
+        } else {
+            (
+                CH_ERR_ACCESS_DENIED,
+                "read-only request: write and DDL statements are not permitted",
+            )
+        }
+    } else if db.is_read_only() {
+        (CH_ERR_ACCESS_DENIED, "read-only replica: writes are not permitted")
+    } else if !principal.can_write {
+        (CH_ERR_ACCESS_DENIED, "forbidden: role lacks write privileges")
+    } else {
+        return None;
+    };
+    Some((403, code, msg.into()))
+}
+
+/// Leader-side target check for a ClickHouse HTTP `INSERT ... FORMAT` that is about to be
 /// proposed to Multi-Raft as `ApplyLocalHttpWrite`. It resolves the table exactly as
 /// `handle_clickhouse_http` does at apply time and returns `InvalidArgument` when it is missing on
 /// the leader, so the write never enters the Raft log:
@@ -13838,34 +13930,113 @@ fn resolve_clickhouse_http_insert_target(
 /// every replica until the proposal deadline, so the client would wait out the whole timeout and
 /// then get a retryable 503 instead of this deterministic client error (HTTP 400).
 ///
-/// A request it cannot recognise as such an insert (other SQL, a compressed body, an invalid
-/// database name) returns `Ok(())`, and the apply-time handler stays authoritative.
+/// A caller who may not write an existing target, or who writes in read-only mode, gets
+/// `PermissionDenied` with the handler's text. The handler runs the same checks at apply, where a
+/// follower halts on that refusal, and a follower does not know the mode of the session. A value
+/// in the rows that belongs to another tenant is left to the handler, whose refusal every replica
+/// records alike. The refusals that the handler audits are audited here, as it does not run.
+///
+/// A request it cannot recognise as such an insert (other SQL, a body that does not decompress, an
+/// invalid database name) returns `Ok(())`, and the apply-time handler stays authoritative.
 pub(crate) fn precheck_clickhouse_http_insert_target(
     db: &TrajectDb,
     req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<()> {
     use crate::error::DbError;
-    if req.method != "POST" || req.headers.contains_key("content-encoding") {
+    use crate::server::ch_http_format::{
+        parse_request_clickhouse_readonly, resolve_clickhouse_session_key,
+        resolve_effective_readonly,
+    };
+    use crate::server::clickhouse_tcp::{CH_ERR_ACCESS_DENIED, CH_ERR_READONLY};
+    if req.method != "POST" {
         return Ok(());
     }
     let Ok((active_db, _)) = resolve_clickhouse_http_database(req) else {
         return Ok(());
     };
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => {
+            let Ok(decompressed) = crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            ) else {
+                return Ok(());
+            };
+            std::borrow::Cow::Owned(decompressed)
+        }
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
     let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
-    let Some(parsed) = parse_clickhouse_http_insert(&q_param, &req.body) else {
+    let Some(parsed) = parse_clickhouse_http_insert(&q_param, &body) else {
         return Ok(());
     };
+    let ch_error = |code: i32, msg: String| format!("Code: {code}. DB::Exception: {msg}");
+    let refused = |e: DbError| {
+        let outcome = if matches!(e, DbError::PermissionDenied(_)) { "deny" } else { "error" };
+        let _audit = crate::engine::audit::AuditRequest::enter(principal);
+        crate::engine::audit::AuditLabels::current(None, None).record(
+            db,
+            "sql.query",
+            &clickhouse_http_insert_resource(&parsed),
+            outcome,
+            false,
+        );
+        e
+    };
+    let req_ro = parse_request_clickhouse_readonly(req).map_err(DbError::InvalidArgument)?;
+    let session_ro = resolve_clickhouse_session_key(req, &principal.actor)
+        .map(|k| db.ch_http_sessions().get_readonly(&k))
+        .unwrap_or_default();
+    let mode = resolve_effective_readonly(req_ro, session_ro)
+        .map_err(|msg| DbError::PermissionDenied(ch_error(CH_ERR_READONLY, msg.into())))?;
+    if let Some((status, code, msg)) = clickhouse_http_insert_mode_refusal(
+        db,
+        principal,
+        mode,
+        req_ro.explicit_readonly_setting || session_ro.is_active(),
+        parsed.readonly_setting.as_deref(),
+    ) {
+        let msg = ch_error(code, msg);
+        return Err(refused(if status == 403 {
+            DbError::PermissionDenied(msg)
+        } else {
+            DbError::InvalidArgument(msg)
+        }));
+    }
     let (resolved, target) =
         resolve_clickhouse_http_insert_target(db, &parsed.target, &parsed.table_name);
     let (database, _) = crate::query::namespace::split_name(&parsed.raw_target, &active_db);
-    if resolved.is_none() || db.custom_tables().check_table_database(&target, database).is_err() {
+    let Some(kind) = resolved
+        .filter(|_| db.custom_tables().check_table_database(&target, database).is_ok())
+    else {
         return Err(DbError::InvalidArgument(format!(
             "Code: {}. DB::Exception: Table {} does not exist in database {database}",
             crate::server::clickhouse_tcp::CH_ERR_UNKNOWN_TABLE,
             parsed.raw_target
         )));
+    };
+    let role = principal.resolved_role.as_deref();
+    let denied = |msg: String| DbError::PermissionDenied(ch_error(CH_ERR_ACCESS_DENIED, msg));
+    // A failure that is not a refusal, such as a write fault of this server, keeps its own type.
+    let rbac = |res: crate::error::Result<()>| match res {
+        Err(e @ DbError::PermissionDenied(_)) => Err(denied(e.to_string())),
+        other => other,
+    };
+    match kind {
+        ClickHouseHttpInsertTarget::CustomTable => {
+            validate_custom_row_write_scope(db, principal, &target, &mut []).map_err(denied)
+        }
+        ClickHouseHttpInsertTarget::Dictionary => {
+            validate_dictionary_write_scope(db, principal, &target, &mut []).map_err(denied)
+        }
+        ClickHouseHttpInsertTarget::Spans => rbac(db.check_span_write_rbac(role)).and_then(|()| {
+            check_span_write_rls_scope(db, principal, &mut []).map_err(denied)
+        }),
+        ClickHouseHttpInsertTarget::Scores => rbac(db.check_score_write_rbac(role)),
     }
-    Ok(())
+    .map_err(refused)
 }
 
 fn normalize_custom_table_datetime_int_cells(
@@ -15279,7 +15450,6 @@ fn handle_clickhouse_http(
     };
 
     let role = principal.resolved_role.as_deref();
-    let can_write = principal.can_write;
     let query_id = resolve_clickhouse_query_id(req);
     let default_format = resolve_clickhouse_default_format(req);
     let default_fmt_canon = canonical_clickhouse_format_name(&default_format).unwrap_or("TabSeparated");
@@ -15377,10 +15547,7 @@ fn handle_clickhouse_http(
             ClickHouseHttpInsertFormat::Native => "Native",
             ClickHouseHttpInsertFormat::JsonEachRow => "JSONEachRow",
         };
-        let resource = format!(
-            "INSERT INTO {} FORMAT {ins_fmt_name}",
-            parsed_insert.table_name
-        );
+        let resource = clickhouse_http_insert_resource(&parsed_insert);
         let record_insert_outcome = |status: u16| {
             let outcome = match status {
                 200..=299 => "allow",
@@ -15395,60 +15562,15 @@ fn handle_clickhouse_http(
                 false,
             );
         };
-        if let Some(ref raw_ro) = parsed_insert.readonly_setting {
-            match ClickHouseReadOnlyMode::parse_value(raw_ro) {
-                Ok(inline_ro) => {
-                    if inline_ro.is_active() {
-                        is_clickhouse_readonly = true;
-                    }
-                    effective_ro = effective_ro.strictest(inline_ro);
-                }
-                Err(msg) => {
-                    record_insert_outcome(400);
-                    return clickhouse_http_error(
-                        400,
-                        CH_ERR_BAD_ARGUMENTS,
-                        &msg,
-                        &query_id,
-                        ins_fmt_name,
-                    );
-                }
-            }
-        }
-        if effective_ro.is_active() {
-            record_insert_outcome(403);
-            let (code, msg) = if is_clickhouse_readonly {
-                (
-                    CH_ERR_READONLY,
-                    "Cannot execute INSERT query in read-only mode (READONLY)",
-                )
-            } else {
-                (
-                    CH_ERR_ACCESS_DENIED,
-                    "read-only request: write and DDL statements are not permitted",
-                )
-            };
-            return clickhouse_http_error(403, code, msg, &query_id, ins_fmt_name);
-        }
-        if db.is_read_only() {
-            record_insert_outcome(403);
-            return clickhouse_http_error(
-                403,
-                CH_ERR_ACCESS_DENIED,
-                "read-only replica: writes are not permitted",
-                &query_id,
-                ins_fmt_name,
-            );
-        }
-        if !can_write {
-            record_insert_outcome(403);
-            return clickhouse_http_error(
-                403,
-                CH_ERR_ACCESS_DENIED,
-                "forbidden: role lacks write privileges",
-                &query_id,
-                ins_fmt_name,
-            );
+        if let Some((status, code, msg)) = clickhouse_http_insert_mode_refusal(
+            db,
+            principal,
+            effective_ro,
+            is_clickhouse_readonly,
+            parsed_insert.readonly_setting.as_deref(),
+        ) {
+            record_insert_outcome(status);
+            return clickhouse_http_error(status, code, &msg, &query_id, ins_fmt_name);
         }
         if has_explicit_db
             && !active_db.eq_ignore_ascii_case("default")
@@ -23981,6 +24103,7 @@ fn handle_analytics_correlation(
 
 fn handle_iceberg_create_namespace(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
@@ -24023,12 +24146,14 @@ fn handle_iceberg_create_namespace(
             }
         }
     }
-    let (status, val) = db.iceberg_catalog().create_namespace(&ns_name, props);
+    let (status, val) = cat.create_namespace(&ns_name, props);
     HttpResponse::json(status, val.to_canonical_string())
 }
 
+/// `cat` is the catalog of `db`, or a check copy of it on a Multi-Raft leader.
 fn handle_iceberg_rest_dynamic(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     segs: &[&str],
     principal: &AuthenticatedPrincipal,
@@ -24047,7 +24172,6 @@ fn handle_iceberg_rest_dynamic(
             &format!("forbidden: namespace '{ns}' outside tenant scope"),
         );
     }
-    let cat = db.iceberg_catalog();
     match (req.method.as_str(), segs.len()) {
         ("GET", 2) => {
             let (status, val) = cat.get_namespace(&ns);
@@ -30004,18 +30128,9 @@ fn handle_list_iceberg_schedules(
     HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
 }
 
-fn handle_upsert_iceberg_schedule(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
-    }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+/// The schedule a `POST /api/v1/iceberg/schedules` body names, and whether the request runs that
+/// schedule instead of storing one.
+fn iceberg_schedule_request(val: &JsonValue) -> (String, bool) {
     let schedule_id = val
         .get("schedule_id")
         .or_else(|| val.get("id"))
@@ -30034,9 +30149,42 @@ fn handle_upsert_iceberg_schedule(
         .or_else(|| val.get("prefix"))
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
-    if matches!(action.as_deref(), Some("run" | "trigger"))
-        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true))
-    {
+    let run = matches!(action.as_deref(), Some("run" | "trigger"))
+        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true));
+    (schedule_id, run)
+}
+
+/// The query that a `POST /api/v1/iceberg/schedules` request runs while it is applied. `None` for
+/// a request that only stores its schedule, because each node runs that query later on its own.
+pub(crate) fn iceberg_schedule_query_at_apply(db: &TrajectDb, req: &HttpRequest) -> Option<String> {
+    let val = parse_http_json_object_or_empty(req).ok()?;
+    let (schedule_id, run) = iceberg_schedule_request(&val);
+    if run {
+        return db.iceberg_refresh_schedule_query(&schedule_id);
+    }
+    if val.get("run_now").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    val.get("query")
+        .or_else(|| val.get("sql"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+fn handle_upsert_iceberg_schedule(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_admin {
+        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
+    }
+    let val = match parse_http_json_object_or_empty(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (schedule_id, run) = iceberg_schedule_request(&val);
+    if run {
         return match db.run_iceberg_refresh_schedule_now(&schedule_id) {
             Ok(rep) => HttpResponse::json(200, rep.to_json().to_canonical_string()),
             Err(e) => db_err_to_http_resp(e),
@@ -30455,13 +30603,319 @@ fn exec_list_continuous_alerts_json(
     Ok(JsonValue::Object(out))
 }
 
-fn exec_drop_continuous_alert_json(
+/// Whether [`preflight_catalog_write`] looks up the target of `req`: the writes to the Iceberg
+/// REST catalog, the drops and runs of schedules, alerts, stream sources, CDC sinks, geo
+/// policies and lake tables, and the replay of a trace. Other routes with a stored target have
+/// their own checks.
+pub(crate) fn is_catalog_target_write(req: &HttpRequest) -> bool {
+    let path = req.path.as_str();
+    match req.method.as_str() {
+        "GET" | "HEAD" | "OPTIONS" => false,
+        _ if path.starts_with("/v1/namespaces") || path.starts_with("/v1/trajectdb/namespaces") => {
+            true
+        }
+        "DELETE" => [
+            "/api/v1/alerts/",
+            "/api/v1/iceberg/",
+            "/api/v1/streaming/sources/",
+            "/api/v1/streaming/cdc-sinks/",
+            "/api/v1/cluster/geo/policies/",
+            "/api/v1/lake/external-tables/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix)),
+        "POST" => {
+            matches!(path, "/api/v1/alerts/drop" | "/api/v1/iceberg/schedules")
+                || path.starts_with("/api/v1/iceberg/v1/namespaces/")
+                || path.starts_with("/api/v1/streaming/cdc-sinks/")
+                || path.starts_with("/api/v1/replay/")
+        }
+        _ => false,
+    }
+}
+
+/// Tenant of a geo policy delete that [`preflight_catalog_write`] answered with `status` because
+/// no such policy is stored.
+pub(crate) fn missing_geo_policy_tenant(req: &HttpRequest, status: u16) -> Option<String> {
+    if req.method != "DELETE" || status != 404 {
+        return None;
+    }
+    let raw = req.path.strip_prefix("/api/v1/cluster/geo/policies/")?;
+    Some(url_decode_path_segment(raw.trim_end_matches('/')))
+}
+
+/// Leader-only check of a request that [`is_catalog_target_write`] accepts. `Some` is the reply of
+/// the route handler to a caller who may not write the target, or to a target that is missing.
+/// Keep receipt lookup ahead of returning the handler response.
+pub(crate) fn preflight_catalog_write(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+    use crate::storage::iceberg_catalog::{IcebergRestCatalog, validate_iceberg_ref_name};
+
+    let path = req.path.as_str();
+    let alert = match req.method.as_str() {
+        "POST" if path == "/api/v1/alerts/drop" => Some(None),
+        "DELETE" => path.strip_prefix("/api/v1/alerts/").map(Some),
+        _ => None,
+    };
+    if let Some(raw) = alert {
+        if !principal.is_admin {
+            return Some(HttpResponse::error_json(403, "forbidden: admin/superuser privilege required"));
+        }
+        let (name, tenant, if_exists) = match raw {
+            Some(raw) => {
+                let (tenant, flag) = alert_drop_query(req);
+                (url_decode_path_segment(raw.trim_end_matches('/')), tenant, flag)
+            }
+            None => match alert_drop_body(req) {
+                Ok(parts) => parts,
+                Err(resp) => return Some(resp),
+            },
+        };
+        let name = name.trim();
+        let tenant = match resolve_alert_drop_tenant(db, name, tenant.as_deref(), principal) {
+            Ok(t) => t,
+            Err(e) => return Some(db_err_to_http_resp(e)),
+        };
+        return (!if_exists && db.streaming_alerts.get_rule(&tenant, name).is_none()).then(|| {
+            db_err_to_http_resp(DbError::NotFound(format!(
+                "continuous alert '{name}' not found for tenant '{tenant}'"
+            )))
+        });
+    }
+    let v2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+    );
+    let segs: Vec<_> = path.strip_prefix('/')?.trim_end_matches('/').split('/').collect();
+    if req.method != "DELETE" {
+        return preflight_registry_post(db, req, principal, &segs)
+            .or_else(|| preflight_iceberg_rest(db, req, principal, &segs));
+    }
+    let (ns, table, refs) = match segs.as_slice() {
+        ["v1", "trajectdb", "namespaces", _, ..] if !v2 => {
+            return Some(HttpResponse::error_json(404, "route not found"));
+        }
+        ["v1", "namespaces", ns] | ["v1", "trajectdb", "namespaces", ns] => (*ns, None, false),
+        ["v1", "namespaces", ns, "tables", table]
+        | ["v1", "trajectdb", "namespaces", ns, "tables", table] => (*ns, Some(*table), false),
+        ["api", "v1", "iceberg", "v1", "namespaces", ns, "tables", table, "refs", ..] => {
+            (*ns, Some(*table), true)
+        }
+        _ => {
+            return preflight_registry_drop(db, req, principal, &segs)
+                .or_else(|| preflight_iceberg_rest(db, req, principal, &segs));
+        }
+    };
+    let ns = url_decode_path_segment(ns);
+    if !principal_can_write_globally(db, principal) {
+        return Some(HttpResponse::error_json(403, "forbidden: role lacks write privileges"));
+    }
+    if !IcebergRestCatalog::namespace_allowed(&ns, principal.is_admin, &principal.tenant_scopes) {
+        return Some(HttpResponse::error_json(403, &format!("forbidden: namespace '{ns}' outside tenant scope")));
+    }
+    let cat = db.iceberg_catalog();
+    let Some(table) = table.map(url_decode_path_segment) else {
+        let (status, body) = cat.get_namespace(&ns);
+        return (status != 200).then(|| HttpResponse::json(status, body.to_canonical_string()));
+    };
+    if refs {
+        let name = match iceberg_drop_ref_name(req, &segs) {
+            Ok(name) => name,
+            Err(resp) => return Some(resp),
+        };
+        if name == "main" || validate_iceberg_ref_name(&name).is_err() {
+            return None;
+        }
+        let (status, body) = cat.load_table(&ns, &table);
+        if status != 200 {
+            let msg = body.get("error").and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str).unwrap_or("Iceberg catalog operation failed");
+            return Some(db_err_to_http_resp(match status {
+                404 => DbError::NotFound(msg.to_owned()),
+                400 => DbError::InvalidArgument(msg.to_owned()),
+                _ => DbError::Storage(msg.to_owned()),
+            }));
+        }
+        let metadata = body.get("metadata");
+        if metadata.and_then(|m| m.get("refs")).and_then(|r| r.get(&name)).is_none() {
+            return Some(db_err_to_http_resp(DbError::NotFound(format!(
+                "Snapshot ref '{name}' does not exist in table {ns}.{table}"
+            ))));
+        }
+        return None;
+    }
+    let (status, body) = cat.load_table(&ns, &table);
+    if status == 404 && v2 && parse_query_bool_flag(&req.query, "purgeRequested", false) {
+        match cat.has_pending_table_purge(&ns, &table) {
+            Ok(true) => return None,
+            Err(err) => return Some(db_err_to_http_resp(err)),
+            Ok(false) => {}
+        }
+    }
+    (status != 200).then(|| HttpResponse::json(status, body.to_canonical_string()))
+}
+
+/// Drops of schedules, stream sources, CDC sinks, geo policies and lake tables. A caller without
+/// the role for the route is left to the handler, which refuses it without a look at the target
+/// and records the denial.
+fn preflight_registry_drop(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+
+    let superuser = principal.is_superuser;
+    let tenant = parse_query_param(&req.query, "tenant_id")
+        .or_else(|| parse_query_param(&req.query, "tenant"))
+        .unwrap_or_default();
+    let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+    let (kind, id, found, if_exists) = match segs {
+        ["api", "v1", "iceberg", "schedules", id] if principal.is_admin => {
+            let id = url_decode_path_segment(id);
+            let found = Ok(db.has_iceberg_refresh_schedule(&id));
+            ("schedule", id, found, false)
+        }
+        ["api", "v1", "streaming", "sources", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.check_stream_source_drop(&id, &tenant, superuser);
+            ("stream source", id, found, if_exists)
+        }
+        ["api", "v1", "streaming", "cdc-sinks", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.check_cdc_sink_drop(&id, &tenant, superuser);
+            ("CDC sink", id, found, if_exists)
+        }
+        ["api", "v1", "cluster", "geo", "policies", id] if superuser => {
+            let id = url_decode_path_segment(id);
+            let found = db.has_geo_residency_policy(&id);
+            ("geo residency policy for tenant", id, found, if_exists)
+        }
+        ["api", "v1", "lake", "external-tables", id] if superuser && !if_exists => {
+            let id = url_decode_path_segment(id);
+            let tenant = if tenant.trim().is_empty() { "default" } else { tenant.as_str() };
+            let found = db
+                .external_lake_catalog()
+                .and_then(|catalog| catalog.resolve_table(tenant, superuser, &id));
+            return match found {
+                Err(e @ DbError::NotFound(_)) => Some(db_err_to_http_resp(e)),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    match found {
+        Ok(true) => None,
+        Ok(false) => (!if_exists)
+            .then(|| HttpResponse::error_json(404, &format!("{kind} '{id}' not found"))),
+        Err(e) => Some(db_err_to_http_resp(e)),
+    }
+}
+
+/// `POST` requests that run a stored schedule, replay the failed deliveries of a CDC sink or
+/// replay a trace.
+fn preflight_registry_post(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    use crate::error::DbError;
+
+    if req.method != "POST" {
+        return None;
+    }
+    let missing = match segs {
+        ["api", "v1", "iceberg", "schedules"] if principal.is_admin => {
+            let (id, run) = iceberg_schedule_request(&parse_http_json_object_or_empty(req).ok()?);
+            (run && !db.has_iceberg_refresh_schedule(&id))
+                .then(|| format!("Iceberg refresh schedule {id} not found"))
+        }
+        ["api", "v1", "streaming", "cdc-sinks", id, "replay-dlq"] if principal.is_superuser => {
+            let id = url_decode_path_segment(id);
+            match db.check_cdc_sink_drop(&id, "", true) {
+                Ok(found) => (!found).then(|| format!("CDC sink '{id}' not found")),
+                Err(e) => return Some(db_err_to_http_resp(e)),
+            }
+        }
+        ["api", "v1", "replay", raw_id, raw_step] => {
+            let resp = match parse_replay_request(db, req, principal, raw_id, raw_step) {
+                Ok((tid, _, branch)) => {
+                    let source = branch.as_ref().map(|(br, tenant)| (br.as_str(), tenant.as_str()));
+                    let (role, extra_rls) = principal_read_rls_args(principal);
+                    let e = db.check_replay_source(&tid, source, role, &extra_rls).err()?;
+                    replay_error_resp(source.is_some(), &e)
+                }
+                Err(resp) => resp,
+            };
+            // Every replica records a malformed request alike, and a failed read says nothing
+            // about the trace on the other replicas.
+            return matches!(resp.status, 403 | 404).then_some(resp);
+        }
+        _ => None,
+    };
+    missing.map(|msg| db_err_to_http_resp(DbError::NotFound(msg)))
+}
+
+/// Run the Iceberg REST handler of `req` on a check copy of its namespace and table, so the
+/// checks, their order and the reply are the handler's own and nothing is written. Only 403 and
+/// 404 end the request here: a follower cannot tell them from a lost grant or object, while every
+/// replica records any other refusal alike.
+fn preflight_iceberg_rest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    segs: &[&str],
+) -> Option<HttpResponse> {
+    let namespaces = segs.iter().position(|s| *s == "namespaces")?;
+    let refs = match &segs[..namespaces] {
+        ["v1"] => false,
+        ["v1", "trajectdb"] => {
+            if !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
+            ) {
+                return None;
+            }
+            false
+        }
+        ["api", "v1", "iceberg", "v1"] => true,
+        _ => return None,
+    };
+    let target = &segs[namespaces..];
+    let ns = target.get(1).map(|s| url_decode_path_segment(s)).unwrap_or_default();
+    let table = match target {
+        [_, _, "tables", table, ..] => Some(url_decode_path_segment(table)),
+        _ => None,
+    };
+    let copy = match db.iceberg_catalog().check_copy(&ns, table.as_deref()) {
+        Ok(copy) => copy,
+        Err(e) => return Some(db_err_to_http_resp(e)),
+    };
+    let resp = if refs {
+        if !matches!(target, [_, _, "tables", _, "refs", ..]) {
+            return None;
+        }
+        handle_iceberg_v2_refs_route(db, &copy, req, segs, principal)
+    } else if target.len() > 1 {
+        handle_iceberg_rest_dynamic(db, &copy, req, target, principal)
+    } else if req.method == "POST" && !req.path.ends_with('/') {
+        handle_iceberg_create_namespace(db, &copy, req, principal)
+    } else {
+        return None;
+    };
+    matches!(resp.status, 403 | 404).then_some(resp)
+}
+
+fn resolve_alert_drop_tenant(
     db: &TrajectDb,
     name: &str,
     req_tenant: Option<&str>,
-    if_exists: bool,
     principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<JsonValue> {
+) -> crate::error::Result<String> {
     use crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE;
     if !principal.is_admin {
         return Err(crate::error::DbError::PermissionDenied(
@@ -30485,6 +30939,18 @@ fn exec_drop_continuous_alert_json(
     } else {
         resolve_alert_v190_tenant_required(db, principal, req_tenant)?
     };
+    Ok(eff_tenant)
+}
+
+fn exec_drop_continuous_alert_json(
+    db: &TrajectDb,
+    name: &str,
+    req_tenant: Option<&str>,
+    if_exists: bool,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<JsonValue> {
+    let clean_name = name.trim();
+    let eff_tenant = resolve_alert_drop_tenant(db, name, req_tenant, principal)?;
     let removed = db.drop_continuous_alert(clean_name, &eff_tenant, principal.is_superuser)?;
     if !removed && !if_exists {
         return Err(crate::error::DbError::NotFound(format!(
@@ -30563,6 +31029,33 @@ fn handle_list_continuous_alerts(
     }
 }
 
+fn alert_drop_query(req: &HttpRequest) -> (Option<String>, bool) {
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let if_exists = matches!(
+        parse_query_param(&req.query, "if_exists").as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    );
+    (req_tenant, if_exists)
+}
+
+fn alert_drop_body(req: &HttpRequest) -> std::result::Result<(String, Option<String>, bool), HttpResponse> {
+    let val = parse_http_json_object_or_empty(req)?;
+    let name = match json_req_str(&val, &["name", "alert_name"], "name") {
+        Ok(n) => n,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    let req_tenant = match json_opt_tenant(&val) {
+        Ok(t) => t,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    let if_exists = match json_opt_bool(&val, "if_exists", false) {
+        Ok(b) => b,
+        Err(e) => return Err(db_err_to_http_resp(e)),
+    };
+    Ok((name.to_owned(), req_tenant, if_exists))
+}
+
 fn handle_drop_continuous_alert_by_name(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -30572,12 +31065,7 @@ fn handle_drop_continuous_alert_by_name(
     if !principal.is_admin {
         return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
     }
-    let req_tenant = parse_query_param(&req.query, "tenant")
-        .or_else(|| parse_query_param(&req.query, "tenant_id"));
-    let if_exists = matches!(
-        parse_query_param(&req.query, "if_exists").as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    );
+    let (req_tenant, if_exists) = alert_drop_query(req);
     match exec_drop_continuous_alert_json(db, name, req_tenant.as_deref(), if_exists, principal) {
         Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
@@ -30592,23 +31080,11 @@ fn handle_drop_continuous_alert_post(
     if !principal.is_admin {
         return HttpResponse::error_json(403, "forbidden: admin/superuser privilege required");
     }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
+    let (name, req_tenant, if_exists) = match alert_drop_body(req) {
+        Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
-    let name = match json_req_str(&val, &["name", "alert_name"], "name") {
-        Ok(n) => n,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let req_tenant = match json_opt_tenant(&val) {
-        Ok(t) => t,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let if_exists = match json_opt_bool(&val, "if_exists", false) {
-        Ok(b) => b,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    match exec_drop_continuous_alert_json(db, name, req_tenant.as_deref(), if_exists, principal) {
+    match exec_drop_continuous_alert_json(db, &name, req_tenant.as_deref(), if_exists, principal) {
         Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
     }
@@ -33140,8 +33616,51 @@ fn handle_training_stream_stats(
     }
 }
 
+fn iceberg_drop_ref_name(req: &HttpRequest, segs: &[&str]) -> std::result::Result<String, HttpResponse> {
+    let ref_from_path = if segs.len() >= 10 {
+        let raw_tail = segs[9..].join("/");
+        let decoded = url_decode_path_segment(&raw_tail);
+        if decoded.trim().is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    } else {
+        None
+    };
+    let ref_from_query = parse_query_param(&req.query, "ref")
+        .or_else(|| parse_query_param(&req.query, "ref_name"))
+        .filter(|s| !s.trim().is_empty());
+    let ref_from_body = if ref_from_path.is_none()
+        && ref_from_query.is_none()
+        && !req.body.is_empty()
+    {
+        if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+            return Err(HttpResponse::error_json(
+                413,
+                "Iceberg ref delete request body exceeds 1 MiB safety limit",
+            ));
+        }
+        let val = parse_http_json_object_or_empty(req)?;
+        match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
+            Ok(s) => Some(s.to_string()),
+            Err(e) => return Err(db_err_to_http_resp(e)),
+        }
+    } else {
+        None
+    };
+    let Some(ref_name) = ref_from_path.or(ref_from_query).or(ref_from_body) else {
+        return Err(HttpResponse::error_json(
+            400,
+            "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
+        ));
+    };
+    Ok(ref_name)
+}
+
 fn handle_iceberg_v2_refs_route(
     db: &TrajectDb,
+    cat: &crate::storage::iceberg_catalog::IcebergRestCatalog,
     req: &HttpRequest,
     segs: &[&str],
     principal: &AuthenticatedPrincipal,
@@ -33230,7 +33749,7 @@ fn handle_iceberg_v2_refs_route(
                     Err(e) => return db_err_to_http_resp(e),
                 },
             };
-            match db.iceberg_set_snapshot_ref(
+            match db.finish_iceberg_ref_change(cat.set_snapshot_ref(
                 &ns,
                 &tbl,
                 ref_name,
@@ -33238,54 +33757,17 @@ fn handle_iceberg_v2_refs_route(
                 snapshot_id,
                 min_snapshots_to_keep,
                 max_ref_age_ms,
-            ) {
+            )) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
                 Err(e) => db_err_to_http_resp(e),
             }
         }
         "DELETE" => {
-            let ref_from_path = if segs.len() >= 10 {
-                let raw_tail = segs[9..].join("/");
-                let decoded = url_decode_path_segment(&raw_tail);
-                if decoded.trim().is_empty() {
-                    None
-                } else {
-                    Some(decoded)
-                }
-            } else {
-                None
+            let ref_name = match iceberg_drop_ref_name(req, segs) {
+                Ok(name) => name,
+                Err(resp) => return resp,
             };
-            let ref_from_query = parse_query_param(&req.query, "ref")
-                .or_else(|| parse_query_param(&req.query, "ref_name"))
-                .filter(|s| !s.trim().is_empty());
-            let ref_from_body = if ref_from_path.is_none()
-                && ref_from_query.is_none()
-                && !req.body.is_empty()
-            {
-                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
-                    return HttpResponse::error_json(
-                        413,
-                        "Iceberg ref delete request body exceeds 1 MiB safety limit",
-                    );
-                }
-                let val = match parse_http_json_object_or_empty(req) {
-                    Ok(v) => v,
-                    Err(resp) => return resp,
-                };
-                match json_req_str(&val, &["ref_name", "ref", "name"], "ref_name") {
-                    Ok(s) => Some(s.to_string()),
-                    Err(e) => return db_err_to_http_resp(e),
-                }
-            } else {
-                None
-            };
-            let Some(ref_name) = ref_from_path.or(ref_from_query).or(ref_from_body) else {
-                return HttpResponse::error_json(
-                    400,
-                    "missing required Iceberg ref name (provide in path /refs/{ref}, query ?ref=..., or JSON body 'ref_name')",
-                );
-            };
-            match db.iceberg_remove_snapshot_ref(&ns, &tbl, &ref_name) {
+            match db.finish_iceberg_ref_change(cat.remove_snapshot_ref(&ns, &tbl, &ref_name)) {
                 Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
                 Err(e) => db_err_to_http_resp(e),
             }

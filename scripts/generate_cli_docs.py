@@ -67,6 +67,7 @@ DEFAULTS = {
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",
     "object-store-publish-interval-ms": "1,000 ms (0 disables)",
     "multi-raft-heartbeat-ms": "40 ms", "multi-raft-election-timeout-ms": "300 ms",
+    "multi-raft-max-connections-per-address": "192",
     "max-fanin-mb": "64 MiB", "shard-connect-timeout-ms": "1,500 ms",
     "pg-port": "5432", "pg-tls-mode": "prefer", "pg-db": "postgres", "pg-user": "postgres", "compat-columns": "peerdb",
     "max-tx-buffer-mb": "64 MiB", "max-tx-buffer-ops": "250,000 operations",

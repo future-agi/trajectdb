@@ -21552,3 +21552,118 @@ fn bucket_index_snapshot_refill_with_deleted_neighbour_hides_s2_and_keeps_k() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Change every byte behind the first `skip` bytes of the files below `dir` that `matches` picks.
+fn damage_files(dir: &Path, skip: usize, matches: impl Fn(&Path) -> bool) {
+    let mut damaged = 0usize;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && matches(&path) {
+            let mut bytes = fs::read(&path).unwrap();
+            for byte in bytes.iter_mut().skip(skip) {
+                *byte ^= 0xFF;
+                damaged += 1;
+            }
+            fs::write(&path, &bytes).unwrap();
+        }
+    }
+    assert!(damaged > 0, "expected stored bytes below {}", dir.display());
+}
+
+/// Replacing the long values of several unreadable rows releases the database lock in between, so
+/// other shard groups do not wait until every value is stored.
+#[test]
+fn unreadable_values_are_replaced_in_bounded_batches() {
+    let dir = std::env::temp_dir().join(format!("replace_batch_{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let rows: Vec<Span> = (1..=3u64)
+        .map(|n| Span {
+            output_text: n.to_string().repeat(5 * 1024 * 1024),
+            ..span(n, 1, "row")
+        })
+        .collect();
+    db.ingest_spans(rows.clone()).unwrap();
+    db.flush().unwrap();
+    damage_files(&dir.join("chunks"), 44, |path| path.extension().is_some_and(|e| e == "pak"));
+    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+    let readable = || -> Vec<bool> {
+        rows.iter()
+            .map(|sp| db.get_trace_spans_hydrated_by_str(&sp.trace_id.to_hex()).is_ok())
+            .collect()
+    };
+    assert_eq!(readable(), [false; 3]);
+
+    let copies: Vec<&Span> = rows.iter().collect();
+    let (entered, resume) = db.maintenance_hook("replace_long_values");
+    let outcome = std::thread::scope(|scope| {
+        let compare = scope.spawn(|| db.snapshot_rows_to_refill(&copies, 1));
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(db.inner.try_write().is_ok(), "the lock must be free between two batches");
+        assert_eq!(readable(), [true, true, false]);
+        resume.send(()).unwrap();
+        compare.join().unwrap().unwrap()
+    });
+    assert_eq!((outcome.refill.len(), outcome.kept.len()), (3, 0));
+    assert_eq!(readable(), [true; 3]);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// With a damaged index of stored values nothing can be stored again under the same address. The
+/// row that needs it is kept, and the comparison goes on with the next one.
+#[test]
+fn an_unreadable_row_is_kept_while_the_value_index_is_damaged() {
+    let dir = std::env::temp_dir().join(format!("replace_index_{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let unreadable = Span { output_text: "a".repeat(5_000), ..span(1, 1, "unreadable") };
+    db.ingest_spans(vec![unreadable.clone()]).unwrap();
+    db.flush().unwrap();
+    db.inner.write().unwrap().merkle.spill_ram_index_to_disk().unwrap();
+    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+    damage_files(&dir.join("chunks").join("merkle_idx").join("chunks"), 0, |_| true);
+    db.ingest_spans(vec![span(2, 1, "local")]).unwrap();
+
+    let differing = span(2, 1, "leader");
+    let outcome = db.snapshot_rows_to_refill(&[&unreadable, &differing], 1).unwrap();
+    let kept: Vec<TraceId> = outcome.kept.iter().map(|(_, tid)| *tid).collect();
+    let refill: Vec<TraceId> = outcome.refill.iter().map(|(_, tid, _)| *tid).collect();
+    assert_eq!((kept, refill), (vec![unreadable.trace_id], vec![differing.trace_id]));
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A row that is kept because its messages cannot be stored again does not affect the next one:
+/// the values of that row are written while they still replace the damaged record.
+#[test]
+fn a_row_after_a_kept_one_gets_its_values_back() {
+    let dir = std::env::temp_dir().join(format!("replace_after_{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let message = crate::model::span::ChatMessage::new("user", "q".repeat(5_000));
+    let kept = Span { input_messages: vec![message], ..span(1, 1, "kept") };
+    db.ingest_spans(vec![kept.clone()]).unwrap();
+    db.flush().unwrap();
+    db.inner.write().unwrap().merkle.spill_ram_index_to_disk().unwrap();
+    let repaired = Span { output_text: "r".repeat(5_000), ..span(2, 1, "repaired") };
+    db.ingest_spans(vec![repaired.clone()]).unwrap();
+    db.flush().unwrap();
+    let chunks = dir.join("chunks");
+    damage_files(&chunks, 44, |path| path.extension().is_some_and(|e| e == "pak"));
+    damage_files(&chunks.join("merkle_idx").join("chunks"), 0, |_| true);
+    db.inner.read().unwrap().merkle.clear_solid_block_cache();
+    let read = || db.get_trace_spans_hydrated_by_str(&repaired.trace_id.to_hex());
+    assert!(read().is_err());
+
+    let outcome = db.snapshot_rows_to_refill(&[&kept, &repaired], 1).unwrap();
+    let kept_traces: Vec<TraceId> = outcome.kept.iter().map(|(_, tid)| *tid).collect();
+    let refill: Vec<TraceId> = outcome.refill.iter().map(|(_, tid, _)| *tid).collect();
+    assert_eq!((kept_traces, refill), (vec![kept.trace_id], vec![repaired.trace_id]));
+    assert_eq!(read().unwrap()[0].output_text, repaired.output_text);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}

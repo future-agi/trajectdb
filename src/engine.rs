@@ -14614,6 +14614,15 @@ impl TrajectDb {
         }
     }
 
+    /// The stored reply for a key. Unlike [`Self::begin_idempotency`], it reserves nothing.
+    pub(crate) fn completed_idempotency(&self, composite_key: &str) -> Option<CachedIdempResponse> {
+        let st = self.idempotency.lock().ok()?;
+        match st.entries.get(composite_key) {
+            Some(IdempEntry::Done(resp, ts)) if ts.elapsed() < st.ttl => Some(resp.clone()),
+            _ => None,
+        }
+    }
+
     /// Commit or abort an in-flight `Idempotency-Key` reservation (caches 2xx responses, clears on transient 5xx!).
     pub fn finish_idempotency(
         &self,
@@ -27640,6 +27649,32 @@ impl TrajectDb {
         Ok(())
     }
 
+    /// The refusal that a drop or refresh (`action`) of the stored view `name` would give `role`.
+    pub(crate) fn check_stored_view_owner(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        let owner = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.eval_lsm.materialized_view_header_if_exists(name, true)?
+        };
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        let (caller_is_admin, caller_low) = self.role_admin_info(role)?;
+        if !caller_is_admin && owner != caller_low {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: only the owner or an admin may {action} materialized view '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn role_admin_info(&self, role: Option<&str>) -> Result<(bool, Option<String>)> {
         let Some(rname) = role else {
             return Ok((true, None));
@@ -37997,29 +38032,50 @@ impl TrajectDb {
     /// of [`Self::get_trace_spans`]: the read-time winners, without tombstones or the rows they
     /// hide.
     pub(crate) fn trace_row_lww_keys(&self, trace_id: &TraceId) -> Result<Vec<SpanLwwKey>> {
+        Ok(self
+            .trace_row_versions(trace_id)?
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect())
+    }
+
+    /// Like [`Self::trace_row_lww_keys`], with the version and delete flag of each row. Long
+    /// values are not loaded, so a damaged one cannot fail this read.
+    pub(crate) fn trace_row_versions(
+        &self,
+        trace_id: &TraceId,
+    ) -> Result<Vec<(SpanLwwKey, u64, bool)>> {
+        self.map_trace_rows(trace_id, |sp| {
+            (sp.lww_key(), span_lww_version(sp), span_is_deleted(sp))
+        })
+    }
+
+    /// Hashes of the long values that the stored rows of `trace_id` refer to.
+    pub(crate) fn trace_row_value_refs(&self, trace_id: &TraceId) -> Result<Vec<Hash256>> {
+        let refs = self.map_trace_rows(trace_id, crate::storage::merkle_dag::span_merkle_refs)?;
+        Ok(refs.into_iter().flatten().collect())
+    }
+
+    fn map_trace_rows<T>(&self, trace_id: &TraceId, describe: fn(&Span) -> T) -> Result<Vec<T>> {
         if self.is_stateless_s3() {
-            return Ok(self
-                .get_trace_spans(trace_id)?
-                .iter()
-                .map(Span::lww_key)
-                .collect());
+            return Ok(self.get_trace_spans(trace_id)?.iter().map(describe).collect());
         }
         self.maybe_inject_test_fault()?;
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut keys = Vec::new();
+        let mut rows = Vec::new();
         for seg in &db.columnar.segments {
-            keys.extend(seg.read_trace_spans(trace_id)?.iter().map(Span::lww_key));
+            rows.extend(seg.read_trace_spans(trace_id)?.iter().map(describe));
         }
-        keys.extend(
+        rows.extend(
             db.span_memtable
                 .spans_for_trace(trace_id)
-                .into_iter()
-                .map(|sp| sp.lww_key()),
+                .iter()
+                .map(|sp| describe(sp)),
         );
-        Ok(keys)
+        Ok(rows)
     }
 
     /// Whether this node has cold segments whose cold object store is not attached yet. A trace
@@ -47086,7 +47142,11 @@ impl TrajectDb {
     ///
     /// Returns keys whose traces should be refilled (along with local Merkle hashes of differing
     /// rows to queue for routine VACUUM reclaim) and keys whose local rows must be kept (local
-    /// row extends the copy at equal version, or a local long value is unreadable).
+    /// row extends the copy at equal version).
+    ///
+    /// A local row whose long value cannot be read is refilled too. Long values are stored by
+    /// content, so those of the copy are stored here first, again where the stored one cannot be
+    /// read: the refilled row would otherwise reuse it.
     pub(crate) fn snapshot_rows_to_refill(
         &self,
         copy_rows: &[&Span],
@@ -47204,6 +47264,15 @@ impl TrajectDb {
 
         let import_would_redact = self.ingest_flags.enable_pii_redaction
             && snap_apply_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+        let redacted_as_imported = |c: &Span| -> Span {
+            let mut cr = c.clone();
+            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+            );
+            let _ = redact_span_pii(&mut cr);
+            cr
+        };
+        let mut unreadable: Vec<(SpanLwwKey, Vec<Hash256>, std::borrow::Cow<'_, Span>)> = Vec::new();
 
         for (key, c) in candidate_order {
             let Some(rows) = local_rows.remove(&key) else {
@@ -47227,6 +47296,28 @@ impl TrajectDb {
                 continue;
             }
             let c_ver = span_lww_version(c);
+            // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
+            // hydrate losslessly even for level-1 snapshots.
+            // Read twice before the row counts as unreadable: one failed open or read can have a
+            // passing cause, and the second attempt goes on where the first one stopped.
+            if span_has_unhydrated_refs(&l_span)
+                && hydrate_span_with_handle(&mut l_span, &merkle_handle).is_err()
+                && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
+            {
+                eprintln!(
+                    "[trajectdb] snapshot compare replacing local span {}/{} (unreadable local long value: {err})",
+                    c.trace_id.to_hex(),
+                    c.span_id.to_hex(),
+                );
+                let copy = if import_would_redact {
+                    std::borrow::Cow::Owned(redacted_as_imported(c))
+                } else {
+                    std::borrow::Cow::Borrowed(c)
+                };
+                let refs = local_refs.remove(&key).unwrap_or_default();
+                unreadable.push((key, refs, copy));
+                continue;
+            }
             match c_ver.cmp(&l_ver) {
                 std::cmp::Ordering::Greater => {
                     if !c.covers_older_part(&l_span) {
@@ -47245,19 +47336,6 @@ impl TrajectDb {
                     ));
                 }
                 std::cmp::Ordering::Equal => {
-                    // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
-                    // hydrate losslessly even for level-1 snapshots.
-                    if span_has_unhydrated_refs(&l_span)
-                        && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
-                    {
-                        eprintln!(
-                            "[trajectdb] snapshot compare keeping local span {}/{} (unreadable local long value: {err})",
-                            c.trace_id.to_hex(),
-                            c.span_id.to_hex(),
-                        );
-                        outcome.kept.push((key, c.trace_id));
-                        continue;
-                    }
                     // Clear hydrated local ref pointers so loaded equality inspects inline values.
                     l_span.context_dag_head = None;
                     if l_span.input_messages.is_empty() {
@@ -47284,13 +47362,7 @@ impl TrajectDb {
                     }
 
                     let c_redacted = if import_would_redact {
-                        let mut cr = c.clone();
-                        {
-                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                            );
-                            let _ = redact_span_pii(&mut cr);
-                        }
+                        let cr = redacted_as_imported(c);
                         if is_equal(&cr)? {
                             continue;
                         }
@@ -47346,12 +47418,76 @@ impl TrajectDb {
                 }
             }
         }
+        let copies: Vec<&Span> = unreadable.iter().map(|(_, _, copy)| &**copy).collect();
+        let stored = self.replace_unreadable_long_values(&copies)?;
+        for ((key, refs, _), stored) in unreadable.into_iter().zip(stored) {
+            let tid = key.trace_id;
+            if stored {
+                outcome.refill.push((key, tid, refs));
+            } else {
+                outcome.kept.push((key, tid));
+            }
+        }
 
         Ok(outcome)
     }
 
-    /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
-    /// VACUUM checks live references before reclaiming any queued hash.
+    /// Store the long values of `rows` durably without storing the rows, again where the stored
+    /// value cannot be read. The caller drops local spans only afterwards, so an install that
+    /// stops in between finds the values intact. Returns for each row whether its values are
+    /// stored, which a damaged index of stored values prevents.
+    fn replace_unreadable_long_values(&self, rows: &[&Span]) -> Result<Vec<bool>> {
+        /// Bytes stored before the database lock is released for other shard groups.
+        const LOCKED_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut stored: Vec<bool> = Vec::with_capacity(rows.len());
+        if rows.is_empty() {
+            return Ok(stored);
+        }
+        while stored.len() < rows.len() {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.merkle.replacing_unreadable(|merkle| {
+                let mut bytes = 0usize;
+                for sp in &rows[stored.len()..] {
+                    match store_span_long_values(merkle, sp) {
+                        Ok(()) => stored.push(true),
+                        Err(DbError::Corruption(err)) => {
+                            eprintln!(
+                                "[trajectdb] snapshot compare keeping local span {}/{} (its values cannot be stored again: {err})",
+                                sp.trace_id.to_hex(),
+                                sp.span_id.to_hex(),
+                            );
+                            stored.push(false);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    bytes = bytes.saturating_add(crate::storage::relations::estimate_span_bytes(sp));
+                    if bytes >= LOCKED_BYTES {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(db);
+            #[cfg(test)]
+            self.pause_maintenance("replace_long_values");
+        }
+        self.inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .merkle
+            .flush_local_batch(true)?;
+        Ok(stored)
+    }
+
+    /// Queue superseded Merkle text/long-value hashes of a snapshot install for routine VACUUM
+    /// reclamation. VACUUM checks live references before reclaiming any queued hash.
+    ///
+    /// Nothing is queued while a stored record is known to be damaged. The sweep fails at such a
+    /// record, and an install must not be the reason that a later VACUUM starts one.
     pub(crate) fn queue_merkle_reclaim_hashes(&self, hashes: Vec<Hash256>) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
@@ -47360,6 +47496,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.merkle.has_damaged_records() {
+            return Ok(());
+        }
         db.merkle.queue_reclaim_hashes(hashes)?;
         db.merkle.flush_pins()?;
         Ok(())
@@ -50834,7 +50973,9 @@ impl TrajectDb {
                     }
                 }
             }
+            // As in `queue_merkle_reclaim_hashes`, an install queues nothing beside a damaged record.
             if !superseded_merkle_refs.is_empty()
+                && !(in_snapshot_install() && db.merkle.has_damaged_records())
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_merkle_refs)
             {
                 eprintln!("[trajectdb] non-fatal LWW reclaim queue error: {e}");
@@ -51072,6 +51213,17 @@ impl TrajectDb {
         let removed = self.iceberg_scheduler.remove(schedule_id)?;
         self.wake_iceberg_refresh_worker();
         Ok(removed)
+    }
+
+    /// Whether [`Self::remove_iceberg_refresh_schedule`] or [`Self::run_iceberg_refresh_schedule_now`]
+    /// would find `schedule_id`.
+    pub(crate) fn has_iceberg_refresh_schedule(&self, schedule_id: &str) -> bool {
+        self.iceberg_scheduler.get(schedule_id).is_some()
+    }
+
+    /// The query that [`Self::run_iceberg_refresh_schedule_now`] would run for `schedule_id`.
+    pub(crate) fn iceberg_refresh_schedule_query(&self, schedule_id: &str) -> Option<String> {
+        self.iceberg_scheduler.get(schedule_id).map(|s| s.query)
     }
 
     pub fn run_iceberg_refresh_schedule_now(
@@ -65349,6 +65501,32 @@ fn reencrypt_training_per_stores(
     Ok(())
 }
 
+/// Tenant rule of a stream source or CDC sink drop, where `owner` is the tenant of the stored
+/// object. `Ok(false)` when there is no such object.
+fn check_stream_object_drop(
+    kind: &str,
+    id: &str,
+    owner: Option<&str>,
+    tenant_id: &str,
+    is_superuser: bool,
+) -> Result<bool> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let clean_tenant = tenant_id.trim();
+    let authorized = if clean_tenant.is_empty() {
+        is_superuser
+    } else {
+        owner == clean_tenant
+    };
+    if !authorized {
+        return Err(DbError::PermissionDenied(format!(
+            "tenant '{clean_tenant}' is not authorized to drop {kind} '{id}'"
+        )));
+    }
+    Ok(true)
+}
+
 fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
     if (200..300).contains(&status) {
         return Ok(body);
@@ -68738,6 +68916,33 @@ impl TrajectDb {
         Ok(plan)
     }
 
+    /// The refusal that a replay plan gives for a missing branch or a trace without spans, where
+    /// `branch` is a branch and its tenant. Reads the trace without the limits of a query, like
+    /// the replicated replay.
+    pub(crate) fn check_replay_source(
+        &self,
+        trace_id: &TraceId,
+        branch: Option<(&str, &str)>,
+        role: Option<&str>,
+        extra_rls: &[RlsPolicy],
+    ) -> Result<()> {
+        let spans = match branch {
+            Some((branch, tenant_id)) => {
+                self.branches.check_branch_exists(branch, tenant_id)?;
+                self.get_trace_spans_hydrated_on_branch_for_role(
+                    trace_id, branch, tenant_id, role, extra_rls,
+                )?
+            }
+            None => {
+                self.get_trace_spans_with_ctx(trace_id, &QueryExecutionContext::new(None, 0, None))?
+            }
+        };
+        if spans.is_empty() {
+            return Err(DbError::NotFound(format!("trace {}", trace_id.to_hex())));
+        }
+        Ok(())
+    }
+
     /// Compute the exact structural + eval metric diff between `base` and `target` within `tenant_id`
     /// against live base spans and evaluation scores on `main`.
     pub fn diff_branches(&self, base: &str, target: &str, tenant_id: &str) -> Result<BranchDiff> {
@@ -69111,13 +69316,19 @@ impl TrajectDb {
         is_superuser: bool,
     ) -> Result<bool> {
         self.ensure_writable()?;
+        Self::check_alert_drop_scope(tenant_id, is_superuser)?;
+        self.streaming_alerts.drop_rule(tenant_id, name)
+    }
+
+    /// Tenant rule of a continuous alert drop.
+    pub(crate) fn check_alert_drop_scope(tenant_id: &str, is_superuser: bool) -> Result<()> {
         if tenant_id == GLOBAL_TENANT_SCOPE && !is_superuser {
             return Err(DbError::PermissionDenied(
                 "dropping wildcard tenant '*' continuous alert requires SUPERUSER privileges"
                     .into(),
             ));
         }
-        self.streaming_alerts.drop_rule(tenant_id, name)
+        Ok(())
     }
 
     /// List registered continuous alert rules, filtered by `tenant_filter` when `Some`.
@@ -70065,7 +70276,7 @@ impl TrajectDb {
         min_snapshots_to_keep: Option<i32>,
         max_ref_age_ms: Option<i64>,
     ) -> Result<JsonValue> {
-        let (status, body) = self.iceberg_catalog.set_snapshot_ref(
+        self.finish_iceberg_ref_change(self.iceberg_catalog.set_snapshot_ref(
             namespace,
             table,
             ref_name,
@@ -70073,7 +70284,14 @@ impl TrajectDb {
             snapshot_id,
             min_snapshots_to_keep,
             max_ref_age_ms,
-        );
+        ))
+    }
+
+    /// Result of a snapshot ref change from the catalog's `(status, body)`.
+    pub(crate) fn finish_iceberg_ref_change(
+        &self,
+        (status, body): (u16, JsonValue),
+    ) -> Result<JsonValue> {
         let res = iceberg_status_to_result(status, body)?;
         self.data_generation.fetch_add(1, Ordering::SeqCst);
         Ok(res)
@@ -70086,12 +70304,10 @@ impl TrajectDb {
         table: &str,
         ref_name: &str,
     ) -> Result<JsonValue> {
-        let (status, body) = self
-            .iceberg_catalog
-            .remove_snapshot_ref(namespace, table, ref_name);
-        let res = iceberg_status_to_result(status, body)?;
-        self.data_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(res)
+        self.finish_iceberg_ref_change(
+            self.iceberg_catalog
+                .remove_snapshot_ref(namespace, table, ref_name),
+        )
     }
 
     /// Zero-copy read of a registered external Apache Iceberg v2 table at any [`IcebergReadTarget`]
@@ -71969,7 +72185,8 @@ fn f32_opt_slice_bit_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
 pub(crate) struct SnapshotPieceRefillOutcome {
     /// Differing keys whose traces must be refilled: `(key, trace_id, local_merkle_refs)`.
     pub(crate) refill: Vec<(SpanLwwKey, TraceId, Vec<Hash256>)>,
-    /// Keys whose local row must be kept (`L` extends `C` at equal version, or unreadable local text).
+    /// Keys whose local row must be kept (`L` extends `C` at equal version, or a damaged index of
+    /// long values that the copy could not be stored in either).
     pub(crate) kept: Vec<(SpanLwwKey, TraceId)>,
 }
 
@@ -72023,6 +72240,30 @@ fn json_values_bit_equal_with_uint(a: &JsonValue, b: &JsonValue) -> bool {
         }
         _ => false,
     }
+}
+
+/// Store the long values of `sp` the way an ingest of the row would, without storing the row.
+fn store_span_long_values(merkle: &mut MerkleDagStore, sp: &Span) -> Result<()> {
+    merkle.intern_messages(&sp.input_messages)?;
+    for text in [&sp.output_text, &sp.tool_args, &sp.tool_result] {
+        if !text.is_empty() {
+            merkle.intern_blob(text.as_bytes())?;
+        }
+    }
+    for (name, value) in &sp.attributes {
+        if inline_identity_attr(name) {
+            continue;
+        }
+        let raw = match value {
+            JsonValue::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            JsonValue::Object(_) | JsonValue::Array(_) => value.to_canonical_string().into(),
+            _ => continue,
+        };
+        if raw.len() >= ATTR_INTERN_MIN_BYTES {
+            merkle.put_blob_fastcdc_large(raw.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 fn span_has_unhydrated_refs(sp: &Span) -> bool {
@@ -75904,19 +76145,8 @@ impl TrajectDb {
             .stream_sources
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let clean_tenant = tenant_id.trim();
-        if let Some(existing) = cat.get_source(id) {
-            let authorized = if is_superuser {
-                clean_tenant.is_empty() || existing.tenant_id == clean_tenant
-            } else {
-                !clean_tenant.is_empty() && existing.tenant_id == clean_tenant
-            };
-            if !authorized {
-                return Err(DbError::PermissionDenied(format!(
-                    "tenant '{clean_tenant}' is not authorized to drop stream source '{id}'"
-                )));
-            }
-        }
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)?;
         let mut next = cat.clone();
         let removed = next.remove_source(id);
         if removed {
@@ -75924,6 +76154,21 @@ impl TrajectDb {
             *cat = next;
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_stream_source_with_role`] would have, without the drop.
+    pub(crate) fn check_stream_source_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let cat = self
+            .stream_sources
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = cat.get_source(id).map(|s| s.tenant_id.as_str());
+        check_stream_object_drop("stream source", id, owner, tenant_id, is_superuser)
     }
 
     /// Enable or disable dialing loopback/RFC1918 Kafka & NATS brokers from background stream
@@ -76194,19 +76439,8 @@ impl TrajectDb {
                 .cdc_sinks
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let clean_tenant = tenant_id.trim();
-            if let Some(existing) = mgr.get_sink(id) {
-                let authorized = if is_superuser {
-                    clean_tenant.is_empty() || existing.def.tenant_id == clean_tenant
-                } else {
-                    !clean_tenant.is_empty() && existing.def.tenant_id == clean_tenant
-                };
-                if !authorized {
-                    return Err(DbError::PermissionDenied(format!(
-                        "tenant '{clean_tenant}' is not authorized to drop CDC sink '{id}'"
-                    )));
-                }
-            }
+            let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+            check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)?;
             let mut next = mgr.clone();
             let removed = next.remove_sink(id);
             if removed {
@@ -76231,6 +76465,21 @@ impl TrajectDb {
             self.notify_cdc_sink_worker();
         }
         Ok(removed)
+    }
+
+    /// The outcome [`Self::drop_cdc_sink_with_role`] would have, without the drop.
+    pub(crate) fn check_cdc_sink_drop(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        is_superuser: bool,
+    ) -> Result<bool> {
+        let mgr = self
+            .cdc_sinks
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let owner = mgr.get_sink(id).map(|s| s.def.tenant_id.as_str());
+        check_stream_object_drop("CDC sink", id, owner, tenant_id, is_superuser)
     }
 
     #[inline]
@@ -77723,6 +77972,35 @@ impl TrajectDb {
         Ok(removed)
     }
 
+    /// Whether [`Self::delete_geo_residency_policy`] would find a policy of `tenant_id`.
+    pub(crate) fn has_geo_residency_policy(&self, tenant_id: &str) -> Result<bool> {
+        let path = self.geo_residency_path();
+        // The delete reads a stored registry that this process has not opened yet, so read it here too.
+        if !self.geo_residency_disk_backed.load(Ordering::Acquire) && path.exists() {
+            let kr = self.require_unlocked_tde_keyring()?;
+            return Ok(GeoResidencyRegistry::open(&path, kr)?
+                .get_policy(tenant_id)?
+                .is_some());
+        }
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.get_policy(tenant_id)?.is_some())
+    }
+
+    /// Audit record of [`Self::delete_geo_residency_policy`] for a missing policy, for a Multi-Raft
+    /// leader that answers the request without the delete.
+    pub(crate) fn record_missing_geo_residency_policy(&self, tenant_id: &str, actor: Option<&str>) {
+        audit::AuditLabels::current(actor, None).record(
+            self,
+            "geo.residency.delete",
+            tenant_id,
+            "not_found",
+            false,
+        );
+    }
+
     /// List all registered tenant geo-residency policies sorted by `tenant_id`.
     pub fn list_geo_residency_policies(&self) -> Result<Vec<JsonValue>> {
         let reg = self
@@ -78267,6 +78545,16 @@ impl TrajectDb {
             )));
         }
         Ok(dropped)
+    }
+
+    /// Whether SQL `DROP EXTERNAL TABLE` would find `name`, in the lake catalog or in the
+    /// `ENGINE =` registry.
+    pub(crate) fn has_external_table(&self, name: &str) -> Result<bool> {
+        match self.external_lake_catalog()?.resolve_table("default", true, name) {
+            Ok(_) => Ok(true),
+            Err(DbError::NotFound(_)) => Ok(self.external_tables.get(name)?.is_some()),
+            Err(e) => Err(e),
+        }
     }
 
     /// List external tables visible to `(tenant_id, is_superuser)` with fail-closed isolation:

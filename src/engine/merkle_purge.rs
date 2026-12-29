@@ -675,6 +675,31 @@ pub(super) struct WalPurges {
     traces: HashMap<TraceId, u64>,
 }
 
+/// Keep only the address of each value whose list of parts is damaged. The parts are not known
+/// then, and the pack that holds the list cannot be swept. A purge that a snapshot install needs,
+/// or its WAL replay, must not stop there, because the install is what repairs the replica.
+///
+/// An I/O error counts as damage when a second read fails too, as in the comparison of an install.
+fn drop_unreadable_manifests(merkle: &MerkleDagStore, roots: &mut MerkleRoots) {
+    let MerkleRoots { manifests, chunks, .. } = roots;
+    manifests.retain(|&hash| {
+        let read = match merkle.read_blob(hash) {
+            Err(DbError::Io(_)) => merkle.read_blob(hash),
+            read => read,
+        };
+        match read {
+            Err(err @ (DbError::Corruption(_) | DbError::Codec(_) | DbError::Io(_))) => {
+                eprintln!(
+                    "[trajectdb] snapshot install purges a trace with an unreadable long attribute value ({err}); its parts stay in the pack files"
+                );
+                chunks.insert(hash);
+                false
+            }
+            _ => true,
+        }
+    });
+}
+
 #[derive(Default)]
 struct PayloadPurge {
     roots: MerkleRoots,
@@ -1053,6 +1078,9 @@ impl MerklePurgeTarget<'_> {
         let edge_before = recovery.map(|r| r.cursor);
         if let Some(owner) = &edge_owner {
             purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
+        }
+        if !matches!(key_filter, PurgeKeyFilter::All) {
+            drop_unreadable_manifests(merkle, &mut purge.roots);
         }
         merkle.queue_purge(
             purge.roots,
@@ -1942,6 +1970,27 @@ impl TrajectDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of parts that cannot be read twice, as on a bad disk sector, must not stop the purge
+    /// of an install. One failed read can have a passing cause, so the parts are then still purged.
+    #[test]
+    fn a_value_list_is_given_up_after_a_second_failed_read() {
+        let dir = std::env::temp_dir().join(format!("purge_manifest_{}", SpanId::new_random()));
+        let mut store = MerkleDagStore::open(dir.join("chunks")).unwrap();
+        let hash = store.put_blob_fastcdc_large(&[b'v'; 4096]).unwrap().blob_hash;
+        for (failing_reads, readable) in [(0, true), (1, true), (2, false)] {
+            let mut roots = MerkleRoots::default();
+            roots.manifests.insert(hash);
+            crate::storage::merkle_dag::test_fail_chunk_reads(failing_reads);
+            drop_unreadable_manifests(&store, &mut roots);
+            let left = crate::storage::merkle_dag::test_fail_chunk_reads(0);
+            assert_eq!(left, 0, "{failing_reads} failing reads");
+            let kept = (roots.manifests.contains(&hash), roots.chunks.contains(&hash));
+            assert_eq!(kept, (readable, !readable), "{failing_reads} failing reads");
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn unrelated_wal_pages_and_validated_compactions_do_not_rescan() {
