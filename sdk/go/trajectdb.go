@@ -1326,10 +1326,10 @@ func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time
 func isSplittableRejection(err error) bool {
 	var amb *AmbiguousWriteError
 	if errors.As(err, &amb) {
-		return amb.Status == http.StatusRequestEntityTooLarge && !amb.serverReported
+		return (amb.Status == http.StatusBadRequest || amb.Status == http.StatusForbidden || amb.Status == http.StatusRequestEntityTooLarge || amb.Status == http.StatusUnprocessableEntity) && !amb.serverReported
 	}
 	var httpErr *HTTPError
-	return errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge
+	return errors.As(err, &httpErr) && (httpErr.Status == http.StatusBadRequest || httpErr.Status == http.StatusForbidden || httpErr.Status == http.StatusRequestEntityTooLarge || httpErr.Status == http.StatusUnprocessableEntity)
 }
 
 // exportBatch returns (keepDraining, outagePaused).

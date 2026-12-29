@@ -1953,6 +1953,20 @@ func TestCommittedBodyAndLostReplyThen500AreAmbiguous(t *testing.T) {
 	})
 }
 
+func TestSplittableRejectionStatuses(t *testing.T) {
+	for _, status := range []int{400, 403, 413, 422} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			if !isSplittableRejection(&HTTPError{Status: status}) {
+				t.Fatalf("HTTP %d should be splittable", status)
+			}
+			if isSplittableRejection(&AmbiguousWriteError{Status: status, serverReported: true}) {
+				t.Fatalf("HTTP %d server-reported ambiguity must not split", status)
+			}
+		})
+	}
+	if isSplittableRejection(&HTTPError{Status: 409}) { t.Fatal("plain 409 must not split") }
+}
+
 func TestServerReportedAmbiguousWriteReturnsAmbiguousWriteError(t *testing.T) {
 	// 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true returns AmbiguousWriteError.
 	t.Run("sqlstate_40003_500", func(t *testing.T) {
