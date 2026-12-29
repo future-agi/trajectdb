@@ -1061,6 +1061,73 @@ fn group_by_attribute_dictionary_spills_across_workers() {
     }
 }
 
+/// The sorted rows of `sql` and how often its workers spilled.
+fn rows_and_spills(
+    db: &TestDb,
+    sql: &str,
+    budget: usize,
+    threshold: usize,
+) -> (Vec<Vec<JsonValue>>, u64) {
+    let mut qctx = QueryExecutionContext::new(None, budget, None);
+    qctx.spill_dir = Some(db.dir.clone());
+    qctx.spill_threshold_bytes = Some(threshold);
+    let stmt = parse_query(sql).unwrap();
+    let mut rows = execute_statement_with_ctx(db, stmt, None, "", &qctx)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .rows;
+    rows.sort_by_key(|r| {
+        r.iter()
+            .map(JsonValue::to_canonical_string)
+            .collect::<Vec<_>>()
+    });
+    (rows, qctx.exec_stats.agg_spill_flushes())
+}
+
+#[test]
+fn group_by_across_workers_returns_the_same_rows_when_it_spills() {
+    const MIB: usize = 1 << 20;
+    // Eight segments, so up to eight workers, and 400 groups of more than 8 KiB in each: 3.3 MB
+    // for a segment and 26 MB in all.
+    let shared = (16 * MIB, 8 * MIB);
+    // Another key spills only when one worker reaches the whole threshold.
+    let whole = (64 * MIB, 2 * MIB);
+    for (tag, key, run, (budget, threshold)) in [
+        ("spill_trace", "trace_id", 5u64, shared),
+        ("spill_dict", "attributes.team", 1, shared),
+        ("spill_dict_rle", "attributes.team", 5, shared),
+        ("spill_core", "user_id", 1, whole),
+        ("spill_two_keys", "user_id, status", 1, whole),
+    ] {
+        let db = open(tag);
+        for seg in 0..8u64 {
+            let spans = (0..2_000u64)
+                .map(|i| {
+                    let group = seg * 1_000 + (i / run) % 400;
+                    let id = u128::from(if key == "trace_id" { group + 1 } else { 1 });
+                    let mut span = trace_span(TraceId(id.to_be_bytes()), seg * 2_000 + i);
+                    span.user_id = format!("user_{group}");
+                    span.input_tokens = i;
+                    span.attributes
+                        .insert("team".into(), JsonValue::String(format!("team_{group}")));
+                    span
+                })
+                .collect();
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+        }
+        let sql = format!(
+            "SELECT {key}, uniq(name), count(), sum(input_tokens) FROM spans GROUP BY {key}"
+        );
+        let (expected, spills) = rows_and_spills(&db, &sql, 1 << 30, 1 << 30);
+        assert_eq!((expected.len(), spills), (3_200, 0), "{tag}");
+        for _ in 0..3 {
+            let (got, spills) = rows_and_spills(&db, &sql, budget, threshold);
+            assert!(spills > 0, "{tag}");
+            assert_eq!(got, expected, "{tag}");
+        }
+    }
+}
+
 #[test]
 fn dotted_attribute_path_is_not_read_as_a_core_column() {
     let policy = |name: &str| {

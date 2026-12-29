@@ -129627,8 +129627,12 @@ fn try_vectorized_span_aggregation(
         matching_segs.len().clamp(1, max)
     };
     // One worker's share of the spill threshold. The workers charge one shared budget, so each
-    // of them staying under the whole threshold does not keep the query under its budget. Used only
-    // for the keys whose fast paths charge a whole segment at once: a trace ID or one attribute.
+    // of them staying under the whole threshold does not keep the query under its budget.
+    //
+    // Scope: a `GROUP BY` on the trace ID alone or on one attribute alone. The trace ID and
+    // attribute dictionary fast paths charge a whole segment before anything can spill, so they
+    // also test each segment against the share. Every other key, including several keys together,
+    // keeps the whole threshold for each worker.
     let shared_spill_key = match group_specs.as_slice() {
         [VecGroupKeySpec::CoreStr(c)] => c == "trace_id",
         [VecGroupKeySpec::Attr(_)] => true,
