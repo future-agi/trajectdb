@@ -89,10 +89,10 @@ struct RecorderConfig {
     /// When true, apply `max_ring_bytes` and `max_ring_duration_ms` even when a stored or initial
     /// OTA policy is active; when false (default), an active policy retains its own ring limits.
     bool apply_ring_limits = false;
-    /// Maximum allowed past sensor timestamp lag (ms); 0 defaults to `max_ring_duration_ms`.
-    int64_t max_sensor_past_skew_ms = 0;
+    /// Maximum allowed past sensor timestamp lag (ms); 0 defaults to 2 seconds.
+    int64_t max_sensor_past_skew_ms = 2'000;
     /// Maximum allowed future sensor timestamp lead (ms) before replacing with receipt time.
-    int64_t max_sensor_future_skew_ms = 5'000;
+    int64_t max_sensor_future_skew_ms = 1'000;
     bool wal_sync = false;
     size_t wal_checkpoint_threshold_bytes = 0;
     size_t max_store_bytes = 256 * 1024 * 1024;
@@ -379,7 +379,7 @@ public:
         int64_t node_now_ms
     ) const noexcept {
         const int64_t past_skew =
-            cfg_.max_sensor_past_skew_ms > 0 ? cfg_.max_sensor_past_skew_ms : cfg_.max_ring_duration_ms;
+            cfg_.max_sensor_past_skew_ms > 0 ? cfg_.max_sensor_past_skew_ms : 2'000;
         return detail_ros2::normalize_sensor_time_ms(
             sensor_stamp_ms,
             node_now_ms,
@@ -389,7 +389,7 @@ public:
     }
 
     [[nodiscard]] Result<std::string> on_imu(int64_t timestamp_ms, const ImuSample& sample) {
-        return on_imu_impl(timestamp_ms, std::nullopt, sample);
+        return on_imu_impl(timestamp_ms, std::nullopt, std::nullopt, sample);
     }
 
     [[nodiscard]] Result<std::string> on_imu_at(
@@ -400,9 +400,12 @@ public:
     ) {
         const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
         if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        const int64_t accepted_lag =
+            norm.replaced || node_now_ms <= sensor_stamp_ms ? 0 : node_now_ms - sensor_stamp_ms;
         return on_imu_impl(
             norm.timestamp_ms,
             norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            accepted_lag,
             sample
         );
     }
@@ -411,7 +414,7 @@ public:
         int64_t timestamp_ms,
         const OdometrySample& odom
     ) {
-        return on_odometry_impl(timestamp_ms, std::nullopt, odom);
+        return on_odometry_impl(timestamp_ms, std::nullopt, std::nullopt, odom);
     }
 
     [[nodiscard]] Result<std::string> on_odometry_at(
@@ -422,9 +425,12 @@ public:
     ) {
         const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
         if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        const int64_t accepted_lag =
+            norm.replaced || node_now_ms <= sensor_stamp_ms ? 0 : node_now_ms - sensor_stamp_ms;
         return on_odometry_impl(
             norm.timestamp_ms,
             norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            accepted_lag,
             odom
         );
     }
@@ -437,7 +443,7 @@ public:
         std::span<const std::byte> image_bytes,
         std::string_view format = "rgba8"
     ) {
-        return on_camera_frame_impl(timestamp_ms, std::nullopt, camera_id, width, height, image_bytes, format);
+        return on_camera_frame_impl(timestamp_ms, std::nullopt, std::nullopt, camera_id, width, height, image_bytes, format);
     }
 
     [[nodiscard]] Result<std::string> on_camera_frame_at(
@@ -452,9 +458,12 @@ public:
     ) {
         const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
         if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        const int64_t accepted_lag =
+            norm.replaced || node_now_ms <= sensor_stamp_ms ? 0 : node_now_ms - sensor_stamp_ms;
         return on_camera_frame_impl(
             norm.timestamp_ms,
             norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            accepted_lag,
             camera_id,
             width,
             height,
@@ -469,7 +478,7 @@ public:
         double min_obstacle_dist_m,
         double ttc_s
     ) {
-        return on_lidar_scan_impl(timestamp_ms, std::nullopt, pointcloud_bytes, min_obstacle_dist_m, ttc_s);
+        return on_lidar_scan_impl(timestamp_ms, std::nullopt, std::nullopt, pointcloud_bytes, min_obstacle_dist_m, ttc_s);
     }
 
     [[nodiscard]] Result<std::string> on_lidar_scan_at(
@@ -482,9 +491,12 @@ public:
     ) {
         const auto norm = normalize_sensor_timestamp(sensor_stamp_ms, node_now_ms);
         if (timestamp_replaced != nullptr) *timestamp_replaced = norm.replaced;
+        const int64_t accepted_lag =
+            norm.replaced || node_now_ms <= sensor_stamp_ms ? 0 : node_now_ms - sensor_stamp_ms;
         return on_lidar_scan_impl(
             norm.timestamp_ms,
             norm.replaced ? std::optional<int64_t>(norm.original_stamp_ms) : std::nullopt,
+            accepted_lag,
             pointcloud_bytes,
             min_obstacle_dist_m,
             ttc_s
@@ -538,7 +550,15 @@ public:
 
     [[nodiscard]] Result<void> periodic_flush(int64_t now_ms) {
         std::lock_guard<std::mutex> lk(mu_);
-        auto elapsed = db_.flight_close_completed_clips(now_ms);
+        int64_t largest_accepted_lag_ms = 0;
+        for (const auto& [source, lag_ms] : accepted_sensor_lags_ms_) {
+            (void)source;
+            largest_accepted_lag_ms = std::max(largest_accepted_lag_ms, lag_ms);
+        }
+        const int64_t close_now_ms = now_ms >= largest_accepted_lag_ms
+            ? now_ms - largest_accepted_lag_ms
+            : 0;
+        auto elapsed = db_.flight_close_completed_clips(close_now_ms);
         auto flushed = db_.flush_wal();
         if (auto stats = db_.flight_stats()) note_sealed_clips_locked(stats.value());
         if (!elapsed) return elapsed.error();
@@ -938,6 +958,7 @@ private:
     [[nodiscard]] Result<std::string> on_imu_impl(
         int64_t timestamp_ms,
         std::optional<int64_t> original_stamp_ms,
+        std::optional<int64_t> accepted_lag_ms,
         const ImuSample& sample
     ) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -945,6 +966,7 @@ private:
             !std::isfinite(sample.gyro_x) || !std::isfinite(sample.gyro_y) || !std::isfinite(sample.gyro_z)) {
             return detail::non_finite("imu");
         }
+        if (accepted_lag_ms) accepted_sensor_lags_ms_["imu"] = *accepted_lag_ms;
         const std::array<float, 6> vec{
             static_cast<float>(sample.accel_x),
             static_cast<float>(sample.accel_y),
@@ -988,6 +1010,7 @@ private:
     [[nodiscard]] Result<std::string> on_odometry_impl(
         int64_t timestamp_ms,
         std::optional<int64_t> original_stamp_ms,
+        std::optional<int64_t> accepted_lag_ms,
         const OdometrySample& odom
     ) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -997,6 +1020,7 @@ private:
             !std::isfinite(speed)) {
             return detail::non_finite("odometry");
         }
+        if (accepted_lag_ms) accepted_sensor_lags_ms_["odometry"] = *accepted_lag_ms;
         const std::string payload =
             "odom:" + detail::format_number(odom.pos_x) + "," +
             detail::format_number(odom.pos_y) + ",v=" + detail::format_number(speed);
@@ -1013,6 +1037,7 @@ private:
     [[nodiscard]] Result<std::string> on_camera_frame_impl(
         int64_t timestamp_ms,
         std::optional<int64_t> original_stamp_ms,
+        std::optional<int64_t> accepted_lag_ms,
         uint8_t camera_id,
         uint32_t width,
         uint32_t height,
@@ -1020,6 +1045,7 @@ private:
         std::string_view format
     ) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (accepted_lag_ms) accepted_sensor_lags_ms_["camera"] = *accepted_lag_ms;
         std::map<std::string, double> metrics{
             {"camera_width", static_cast<double>(width)},
             {"camera_height", static_cast<double>(height)},
@@ -1046,11 +1072,13 @@ private:
     [[nodiscard]] Result<std::string> on_lidar_scan_impl(
         int64_t timestamp_ms,
         std::optional<int64_t> original_stamp_ms,
+        std::optional<int64_t> accepted_lag_ms,
         std::span<const std::byte> pointcloud_bytes,
         double min_obstacle_dist_m,
         double ttc_s
     ) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (accepted_lag_ms) accepted_sensor_lags_ms_["lidar"] = *accepted_lag_ms;
         std::map<std::string, double> metrics{
             {"min_obstacle_dist_m", min_obstacle_dist_m},
             {"ttc_s", ttc_s},
@@ -1082,6 +1110,7 @@ private:
     int64_t sealed_clips_total_ = 0;
     int64_t sealed_bytes_total_ = 0;
     int64_t evicted_total_ = 0;
+    std::map<std::string, int64_t, std::less<>> accepted_sensor_lags_ms_;
     std::mutex mu_;
 };
 
@@ -1128,8 +1157,8 @@ public:
         cfg.max_ring_duration_ms = raw_ring_duration_ms;
         cfg.apply_ring_limits = declare_parameter<bool>("apply_ring_limits", false);
 
-        const int64_t raw_past_skew = declare_parameter<int64_t>("max_sensor_past_skew_ms", 0);
-        const int64_t raw_future_skew = declare_parameter<int64_t>("max_sensor_future_skew_ms", 5'000);
+        const int64_t raw_past_skew = declare_parameter<int64_t>("max_sensor_past_skew_ms", 2'000);
+        const int64_t raw_future_skew = declare_parameter<int64_t>("max_sensor_future_skew_ms", 1'000);
         if (raw_past_skew < 0 || raw_future_skew < 0) {
             throw std::invalid_argument("sensor skew parameters must be >= 0");
         }
@@ -1354,7 +1383,8 @@ private:
             get_logger(),
             *get_clock(),
             5000,
-            "Using receipt time for a sensor stamp outside configured skew bounds (original_stamp_ms preserved)"
+            "Using receipt time for a sensor stamp outside max_sensor_past_skew_ms/max_sensor_future_skew_ms "
+            "bounds (original_stamp_ms preserved)"
         );
     }
 
@@ -1787,6 +1817,87 @@ int main() {
         require(ov_core->on_imu_at(2'147'483'647'000LL, 100'500, ImuSample{0.1, 0.2, 9.81, 0.0, 0.0, 0.0}, &imu_replaced).has_value(),
                 "far-future IMU frame via on_imu_at must succeed with normalized receipt time");
         require(imu_replaced, "far-future IMU stamp must be marked replaced");
+
+        const std::string delayed_imu_policy =
+            R"({"policy_id":"delayed-imu","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-humble-01",)"
+            R"("rules":[{"rule_id":"imu_metric","priority":0,"pre_trigger_ms":5000,"post_trigger_ms":5000,)"
+            R"("cooldown_ms":0,"max_clips_per_hour":60,"condition":{"type":"metric_threshold","metric":"imu_accel_mag_mps2","op":">","value":20.0}}]})";
+
+        // A far-behind IMU clock is replaced with receipt time, so the trigger remains
+        // open until the final receive-time frame and does not seal an incomplete one early.
+        {
+            RecorderConfig delayed_cfg = base_cfg;
+            delayed_cfg.db_path = (tmp_dir / "delayed_imu.tedge").string();
+            delayed_cfg.max_ring_duration_ms = 30'000;
+            delayed_cfg.max_store_bytes = 256 * 1024 * 1024;
+            delayed_cfg.initial_policy_json = delayed_imu_policy;
+            auto delayed = TrajectDbRecorderCore::create(delayed_cfg).value();
+            bool replaced = false;
+            require(delayed->on_imu_at(90'000, 100'000, ImuSample{30.0, 0.0, 0.0, 0.0, 0.0, 0.0}, &replaced).has_value(),
+                    "delayed IMU trigger must ingest");
+            require(replaced, "10 second delayed IMU stamp must use receipt time");
+            require(delayed->periodic_flush(100'500).has_value(), "early delayed IMU flush");
+            require(delayed->drain_encrypted_clips(delayed_cfg.upload_budget_bytes).value().empty(),
+                    "delayed IMU clip stays open before the receive-time window end");
+            for (const int64_t now_ms : {101'000LL, 102'000LL, 103'000LL, 104'000LL}) {
+                // Below the trigger threshold, so these frames do not extend the clip window.
+                require(delayed->on_imu_at(now_ms - 10'000, now_ms,
+                                           ImuSample{0.0, 0.0, 9.81, 0.0, 0.0, 0.0}).has_value(),
+                        "delayed IMU frame must ingest");
+            }
+            require(delayed->periodic_flush(105'000).has_value(), "close delayed IMU clip");
+            auto delayed_clips = delayed->drain_encrypted_clips(delayed_cfg.upload_budget_bytes).value();
+            require(delayed_clips.size() == 1 && delayed_clips[0].frame_count == 5 &&
+                    delayed_clips[0].window_end_ms == 105'000,
+                    "delayed IMU clip keeps all five receive-time frames");
+        }
+
+        // A disengagement event shares receive time with a sensor clock that is ten seconds behind.
+        {
+            RecorderConfig disengage_cfg = base_cfg;
+            disengage_cfg.db_path = (tmp_dir / "delayed_disengagement.tedge").string();
+            disengage_cfg.max_ring_duration_ms = 30'000;
+            disengage_cfg.max_store_bytes = 256 * 1024 * 1024;
+            disengage_cfg.initial_policy_json =
+                R"({"policy_id":"delayed-disengagement","version":1,"fleet_id":"fleet-ros2","vehicle_or_node_id":"robot-humble-01",)"
+                R"("rules":[{"rule_id":"override","priority":0,"pre_trigger_ms":5000,"post_trigger_ms":2000,)"
+                R"("cooldown_ms":0,"max_clips_per_hour":60,"condition":{"type":"human_steering_override","min_torque_nm":4.5}}]})";
+            auto disengage = TrajectDbRecorderCore::create(disengage_cfg).value();
+            for (const int64_t now_ms : {200'000LL, 201'000LL, 202'000LL, 203'000LL, 204'000LL}) {
+                require(disengage->on_imu_at(now_ms - 10'000, now_ms,
+                                             ImuSample{0.0, 0.0, 9.81, 0.0, 0.0, 0.0}).has_value(),
+                        "disengagement pre-frame must ingest");
+            }
+            require(disengage->on_disengagement(204'500, 8.0, 4.5, "x").has_value(),
+                    "disengagement event must ingest");
+            require(disengage->periodic_flush(206'500).has_value(), "close disengagement clip");
+            auto disengagement_clips = disengage->drain_encrypted_clips(disengage_cfg.upload_budget_bytes).value();
+            require(disengagement_clips.size() == 1 && disengagement_clips[0].frame_count == 6 &&
+                    disengagement_clips[0].priority == 0,
+                    "disengagement clip keeps all six frames");
+        }
+
+        // A valid 1.5 second lag is retained, and periodic_flush waits for that lag before sealing.
+        {
+            RecorderConfig lag_cfg = base_cfg;
+            lag_cfg.db_path = (tmp_dir / "accepted_sensor_lag.tedge").string();
+            lag_cfg.max_ring_duration_ms = 30'000;
+            lag_cfg.max_store_bytes = 256 * 1024 * 1024;
+            lag_cfg.initial_policy_json = delayed_imu_policy;
+            auto lag = TrajectDbRecorderCore::create(lag_cfg).value();
+            bool replaced = true;
+            require(lag->on_imu_at(298'500, 300'000,
+                                   ImuSample{30.0, 0.0, 0.0, 0.0, 0.0, 0.0}, &replaced).has_value(),
+                    "accepted-lag IMU trigger must ingest");
+            require(!replaced, "1.5 second IMU lag remains on sensor time");
+            require(lag->periodic_flush(303'600).has_value(), "flush before accepted lag elapsed");
+            require(lag->drain_encrypted_clips(lag_cfg.upload_budget_bytes).value().empty(),
+                    "accepted-lag clip remains open before its sensor-time end");
+            require(lag->periodic_flush(305'000).has_value(), "flush after accepted lag elapsed");
+            auto lag_clips = lag->drain_encrypted_clips(lag_cfg.upload_budget_bytes).value();
+            require(lag_clips.size() == 1 && lag_clips[0].window_end_ms == 303'500,
+                    "accepted sensor lag delays clip closure without changing its end");
+        }
 
         // uppercase ACK, late ACK after requeue_expired, and unknown ACK returns false.
         RecorderConfig ack_cfg = base_cfg;
