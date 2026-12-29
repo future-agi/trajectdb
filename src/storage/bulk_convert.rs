@@ -165,7 +165,11 @@ pub struct ShardWatermark {
     pub columnar_segments: usize,
     pub manifest_epoch: Option<u64>,
     pub published_objects: usize,
+    /// Whether the integrity check ran on this shard and found nothing. `false` when the check
+    /// was skipped; see [`ShardWatermark::integrity_checked`].
     pub integrity_ok: bool,
+    /// Whether the integrity check ran on this shard.
+    pub integrity_checked: bool,
     /// On-disk bytes of this shard by component. Reported by [`BulkConvertReport::to_json`]
     /// only; `cutoff_manifest.json` does not carry it.
     pub storage_breakdown: StorageBreakdown,
@@ -651,6 +655,10 @@ fn shards_to_json(shards: &[ShardWatermark]) -> JsonValue {
                     );
                 }
                 sm.insert("integrity_ok".into(), JsonValue::Bool(sw.integrity_ok));
+                sm.insert(
+                    "integrity_checked".into(),
+                    JsonValue::Bool(sw.integrity_checked),
+                );
                 JsonValue::Object(sm)
             })
             .collect(),
@@ -1071,6 +1079,7 @@ struct ShardWorkerResult {
     columnar_segments: usize,
     compressed_bytes: u64,
     integrity_ok: bool,
+    integrity_checked: bool,
     storage_breakdown: StorageBreakdown,
 }
 
@@ -1410,7 +1419,8 @@ fn run_bulk_convert_inner(
                     }
                     true
                 } else {
-                    true
+                    // Nothing was checked, so nothing is known to be intact.
+                    false
                 };
                 // One walk gives both the total and its split by component.
                 let storage_breakdown = compute_dir_breakdown(&shard_dir)?;
@@ -1422,6 +1432,7 @@ fn run_bulk_convert_inner(
                     columnar_segments: stats.columnar_segments,
                     compressed_bytes,
                     integrity_ok,
+                    integrity_checked: do_verify,
                     storage_breakdown,
                 })
             })
@@ -1859,6 +1870,7 @@ fn run_bulk_convert_inner(
             manifest_epoch,
             published_objects,
             integrity_ok: wr.integrity_ok,
+            integrity_checked: wr.integrity_checked,
             storage_breakdown: wr.storage_breakdown,
         });
     }
@@ -3152,6 +3164,62 @@ mod tests {
         let mut other = StorageBreakdown::default();
         other.add_file_with_frame(Path::new("MANIFEST"), 10, 4);
         assert_eq!((other.other, other.segment_frames), (10, 0));
+    }
+
+    #[test]
+    fn bulk_convert_reports_whether_integrity_was_checked() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_bulk_integrity_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let span_file = root.join("spans.jsonl");
+        let tid = crate::model::ids::TraceId::new_random().to_hex();
+        let sid = crate::model::ids::SpanId::new_random().to_hex();
+        fs::write(
+            &span_file,
+            format!(
+                "{{\"trace_id\":\"{tid}\",\"span_id\":\"{sid}\",\"name\":\"chat\",\"status\":\"OK\",\"start_ns\":1700000001000000000,\"attributes\":{{\"project_id\":\"p\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        for verify in [true, false] {
+            let out_dir = root.join(format!("out_{verify}"));
+            let cfg = BulkConvertConfig {
+                span_files: vec![span_file.clone()],
+                companion_files: Vec::new(),
+                num_shards: 1,
+                out_dir: Some(out_dir.clone()),
+                object_store: None,
+                scratch_dir: None,
+                cutoff_ts: None,
+                segment_rows: 1_024,
+                segment_bytes: 8 * 1024 * 1024,
+                compression_profile: CompressionProfile::Fast,
+                key_ring: None,
+                workers: 1,
+                parse_batch_lines: 64,
+                parse_batch_bytes: 64 * 1024,
+                auto_sketch_embeddings: false,
+                verify_integrity: verify,
+            };
+            let report = bulk_convert(&cfg).unwrap();
+            assert_eq!(report.spans_converted, 1);
+            assert_eq!(report.shards.len(), 1);
+            // A skipped check must never read as a passed one.
+            assert_eq!(report.shards[0].integrity_checked, verify);
+            assert_eq!(report.shards[0].integrity_ok, verify);
+
+            let manifest = fs::read_to_string(out_dir.join("cutoff_manifest.json")).unwrap();
+            for json in [report.to_json(), crate::codec::json::parse(&manifest).unwrap()] {
+                let shard = &json.get("shards").and_then(JsonValue::as_array).unwrap()[0];
+                for key in ["integrity_ok", "integrity_checked"] {
+                    assert_eq!(shard.get(key), Some(&JsonValue::Bool(verify)), "{key}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
