@@ -203,7 +203,9 @@ coordinator:
     targetCPUUtilizationPercentage: 70
   # Only used with raft.enabled=false. Live rebalance keeps its state in --state-dir; without a
   # persistent volume the coordinator refuses rebalance, because /tmp is an emptyDir lost on pod
-  # replacement. Set an existing ReadWriteOnce PVC (with coordinator.replicas=1) to allow it.
+  # replacement. Set an existing ReadWriteOnce PVC to allow it. The claim then means exactly one
+  # coordinator: coordinator.replicas and coordinator.hpa are ignored, except that an explicit
+  # coordinator.replicas=0 still stops it.
   stateDir:
     existingClaim: ""
   # The limit is above the request so that an upgrade needs no more schedulable memory per pod.

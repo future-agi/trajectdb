@@ -1,6 +1,9 @@
 {{- include "trajectdb.validateMeshTls" . -}}
 {{- $coordStateDir := .Values.coordinator.stateDir | default dict -}}
 {{- $coordFull := include "trajectdb.fullname" . -}}
+{{- $singleCoordinator := eq (include "trajectdb.singleCoordinator" .) "true" -}}
+{{- /* An explicit 0 stops the coordinator for recovery work; an unset value does not. */ -}}
+{{- $coordStopped := eq (toString .Values.coordinator.replicas) "0" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +12,7 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
-  replicas: {{ include "trajectdb.hpaReplicas" (dict "kind" "Deployment" "namespace" .Release.Namespace "name" (printf "%s-coordinator" $coordFull) "hpa" (.Values.coordinator.hpa | default dict) "replicas" .Values.coordinator.replicas) }}
+  replicas: {{ if $singleCoordinator }}{{ ternary 0 1 $coordStopped }}{{ else }}{{ include "trajectdb.hpaReplicas" (dict "kind" "Deployment" "namespace" .Release.Namespace "name" (printf "%s-coordinator" $coordFull) "hpa" (.Values.coordinator.hpa | default dict) "replicas" .Values.coordinator.replicas) }}{{ end }}
   {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
   # A ReadWriteOnce state-dir claim cannot attach to a surge pod during a rolling update.
   strategy:
@@ -169,7 +172,9 @@ spec:
             - /var/lib/trajectdb/coordinator-state
             {{- end }}
             - --coordinator-replicas
-            {{- if and .Values.coordinator.hpa .Values.coordinator.hpa.enabled }}
+            {{- if $singleCoordinator }}
+            - "1"
+            {{- else if and .Values.coordinator.hpa .Values.coordinator.hpa.enabled }}
             - {{ max (.Values.coordinator.replicas | default 1) (.Values.coordinator.hpa.maxReplicas | default 2) | quote }}
             {{- else }}
             - {{ .Values.coordinator.replicas | default 1 | quote }}
@@ -334,7 +339,7 @@ spec:
     - name: health
       port: 8081
       targetPort: 8081
-{{- if .Values.coordinator.hpa.enabled }}
+{{- if and .Values.coordinator.hpa.enabled (not $singleCoordinator) }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -359,6 +364,13 @@ spec:
           averageUtilization: {{ .Values.coordinator.hpa.targetCPUUtilizationPercentage }}
 {{- end }}
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- $pdb := .Values.pdb | default dict }}
+{{- $pdbCoord := $pdb.coordinator | default dict }}
+{{- $hasCoordMax := and (hasKey $pdbCoord "maxUnavailable") (not (kindIs "invalid" $pdbCoord.maxUnavailable)) (ne (toString $pdbCoord.maxUnavailable) "") }}
+{{- $hasCoordMin := and (hasKey $pdbCoord "minAvailable") (not (kindIs "invalid" $pdbCoord.minAvailable)) (ne (toString $pdbCoord.minAvailable) "") }}
+{{- if and $hasCoordMax $hasCoordMin }}
+{{- fail "pdb.coordinator cannot set both minAvailable and maxUnavailable (Kubernetes forbids setting both)" }}
+{{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -368,7 +380,16 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
+  {{- if $hasCoordMax }}
+  maxUnavailable: {{ $pdbCoord.maxUnavailable }}
+  {{- else if $hasCoordMin }}
+  minAvailable: {{ $pdbCoord.minAvailable }}
+  {{- else if $singleCoordinator }}
+  # minAvailable: 1 would refuse every eviction of the only coordinator.
+  maxUnavailable: 1
+  {{- else }}
   minAvailable: {{ .Values.coordinator.minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ include "trajectdb.fullname" . }}-coordinator

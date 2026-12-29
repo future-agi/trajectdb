@@ -365,6 +365,15 @@ draining smaller clusters (`max(0, raft.replicas - 1)` for 1 or 2 members).
 {{- end -}}
 
 {{- /*
+Without Raft, a state-dir claim means exactly one coordinator: the claim is ReadWriteOnce, and the
+coordinator refuses live rebalance when it may have peers. Returns "true" or "false".
+*/ -}}
+{{- define "trajectdb.singleCoordinator" -}}
+{{- $stateDir := .Values.coordinator.stateDir | default dict -}}
+{{- if and (not .Values.raft.enabled) $stateDir.existingClaim }}true{{ else }}false{{ end }}
+{{- end -}}
+
+{{- /*
 Env entry that holds storage formats at the level of the previous release. Every container that opens
 /data has to carry it, because the first start without it cannot be undone. A value that is neither
 true/1 nor false/0/empty fails the render; "off" renders nothing, so a variable that an operator keeps
