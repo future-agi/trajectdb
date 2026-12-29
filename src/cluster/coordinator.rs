@@ -83223,3 +83223,584 @@ tb_writer:KB:project_id=tb
         }
     }
 }
+
+/// Coordinator routing checks over real shards: non-finite inserts, Arrow refusals, branch
+/// listings, request branches and `IN` lists.
+#[cfg(test)]
+mod shard_routing_semantics_tests {
+    use super::*;
+    use crate::server::clickhouse_tcp::ClickHouseTcpHandler;
+    use crate::storage::branching::{DEFAULT_TENANT_ID, MAIN_BRANCH};
+
+    const ADMIN_KEY: &str = "routing-admin-key";
+    const WRITER_KEY: &str = "routing-writer-key";
+    const FLOAT_TABLE_DDL: &str = "CREATE TABLE readings (id Int64, trace_id String, x Nullable(Float64)) ENGINE = MergeTree ORDER BY id";
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "coord_routing_{tag}_{}_{}",
+                std::process::id(),
+                SpanId::new_random().to_hex()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn open_shard_db(path: std::path::PathBuf, api_keys: &[&str]) -> Arc<crate::engine::TrajectDb> {
+        let mut cfg = crate::engine::DbConfig::new(path);
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.api_keys = api_keys.iter().map(|k| k.to_string()).collect();
+        Arc::new(crate::engine::TrajectDb::open(cfg).unwrap())
+    }
+
+    /// Coordinator over `n` plain HTTP shards, each backed by its own database.
+    struct PlainCluster {
+        coord: CoordinatorHandle,
+        ring: ConsistentHashRing,
+        dbs: Vec<Arc<crate::engine::TrajectDb>>,
+        _servers: Vec<crate::server::http::ServerHandle>,
+        _dir: TempDir,
+    }
+
+    impl PlainCluster {
+        fn new(tag: &str, n: u32) -> Self {
+            let dir = TempDir::new(tag);
+            let mut ring = ConsistentHashRing::new(64);
+            let mut dbs = Vec::new();
+            let mut servers = Vec::new();
+            for sid in 0..n {
+                let db = open_shard_db(dir.0.join(format!("s{sid}")), &[]);
+                let srv =
+                    crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+                ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+                dbs.push(db);
+                servers.push(srv);
+            }
+            let coord =
+                spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+                    .unwrap();
+            Self { coord, ring, dbs, _servers: servers, _dir: dir }
+        }
+
+        fn send(
+            &self,
+            method: &str,
+            path: &str,
+            query: &str,
+            branch_header: Option<&str>,
+            body: &str,
+        ) -> HttpResponse {
+            let mut headers =
+                HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+            if let Some(branch) = branch_header {
+                headers.insert("x-trajectdb-branch".into(), branch.into());
+            }
+            dispatch_coordinator(
+                self.coord.state(),
+                &HttpRequest {
+                    method: method.into(),
+                    path: path.into(),
+                    query: query.into(),
+                    headers,
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        }
+
+        fn sql(&self, path: &str, query: &str, branch_header: Option<&str>, sql: &str) -> HttpResponse {
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".to_string(),
+                JsonValue::String(sql.into()),
+            )]));
+            self.send("POST", path, query, branch_header, &body.to_canonical_string())
+        }
+
+        /// Create branch `alt` on shard `sid`, with one span that exists only on the branch.
+        fn create_alt_branch(&self, sid: u32) {
+            let db = &self.dbs[sid as usize];
+            db.create_branch("alt", Some(MAIN_BRANCH), DEFAULT_TENANT_ID, "").unwrap();
+            let span = named_span(&self.ring, sid, 1, &format!("alt_{sid}"));
+            db.write_spans_to_branch("alt", DEFAULT_TENANT_ID, vec![span]).unwrap();
+        }
+
+        /// Store one span on `main` of every shard.
+        fn ingest_main_spans(&self) {
+            for (sid, db) in (0u32..).zip(&self.dbs) {
+                db.ingest_spans(vec![named_span(&self.ring, sid, 0, &format!("main_{sid}"))])
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The `nth` trace ID that `ring` routes to shard `sid`.
+    fn trace_on_shard(ring: &ConsistentHashRing, sid: u32, nth: usize) -> TraceId {
+        (1u128..100_000)
+            .map(|n| TraceId((0x5c0e_u128 << 112 | n).to_be_bytes()))
+            .filter(|tid| {
+                ring.route(&canonical_shard_key(&tid.to_hex())).map(|s| s.shard_id) == Some(sid)
+            })
+            .nth(nth)
+            .expect("a trace ID on every shard")
+    }
+
+    fn named_span(ring: &ConsistentHashRing, sid: u32, nth: usize, name: &str) -> crate::Span {
+        crate::Span {
+            trace_id: trace_on_shard(ring, sid, nth),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: format!("user_{name}"),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_000_000_500,
+            ..crate::Span::default()
+        }
+    }
+
+    fn text(resp: &HttpResponse) -> String {
+        String::from_utf8_lossy(&resp.body).into_owned()
+    }
+
+    /// Values of `column` in an Arrow IPC reply, sorted.
+    fn arrow_strings(resp: HttpResponse, column: &str) -> Vec<String> {
+        assert_eq!(resp.status, 200, "{}", text(&resp));
+        let mut ipc = resp.body;
+        for chunk in resp.stream.expect("an Arrow reply is streamed") {
+            ipc.extend(chunk.unwrap());
+        }
+        let (columns, rows) = crate::cluster::shuffle::decode_arrow_ipc_to_rows(&ipc).unwrap();
+        let idx = columns
+            .iter()
+            .position(|c| c == column)
+            .unwrap_or_else(|| panic!("no column {column} in {columns:?}"));
+        let mut out: Vec<String> =
+            rows.iter().map(|r| r[idx].as_str().expect("a string value").to_string()).collect();
+        out.sort();
+        out
+    }
+
+    /// The non-finite values and one finite value, with IDs from `first_id`, all on one trace.
+    fn float_rows(tid: TraceId, first_id: i64) -> Vec<JsonValue> {
+        [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5]
+            .into_iter()
+            .zip(first_id..)
+            .map(|(x, id)| {
+                JsonValue::Object(BTreeMap::from([
+                    ("id".to_string(), JsonValue::Int(id)),
+                    ("trace_id".to_string(), JsonValue::String(tid.to_hex())),
+                    ("x".to_string(), JsonValue::Float(x)),
+                ]))
+            })
+            .collect()
+    }
+
+    /// `x` of the rows with IDs `first_id..first_id + n`, in ID order, as comparable text.
+    fn stored_floats(db: &crate::engine::TrajectDb, first_id: i64, n: i64) -> Vec<String> {
+        let sql = format!(
+            "SELECT id, x FROM readings WHERE id >= {first_id} AND id < {} ORDER BY id",
+            first_id + n
+        );
+        db.query(&sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| match &row[1] {
+                JsonValue::Null => "null".to_string(),
+                JsonValue::Float(f) => f.to_string(),
+                other => panic!("x is a float or null, got {other:?}"),
+            })
+            .collect()
+    }
+
+    const KEPT: [&str; 4] = ["NaN", "inf", "-inf", "1.5"];
+    const NULLED: [&str; 4] = ["null", "null", "null", "1.5"];
+
+    /// Plain HTTP shards keep NaN and both infinities, for native inserts and SQL literals, with
+    /// one shard and with several.
+    #[test]
+    fn non_finite_inserts_keep_their_values_on_plain_shards() {
+        for shards in [1u32, 2] {
+            let c = PlainCluster::new("plain_floats", shards);
+            for db in &c.dbs {
+                db.query(FLOAT_TABLE_DDL).unwrap();
+            }
+            let handler = CoordinatorClickHouseHandler::new(Arc::clone(&c.coord.state));
+            let principal = handler.authenticate(None).unwrap();
+            let rows: Vec<JsonValue> = (0..shards)
+                .flat_map(|sid| float_rows(trace_on_shard(&c.ring, sid, 0), i64::from(sid) * 10))
+                .collect();
+            assert_eq!(
+                handler.execute_insert("readings", rows.clone(), &principal).unwrap(),
+                rows.len()
+            );
+            for (sid, db) in (0u32..).zip(&c.dbs) {
+                assert_eq!(
+                    stored_floats(db, i64::from(sid) * 10, 4),
+                    KEPT,
+                    "native insert, shard {sid} of {shards}"
+                );
+                let tid = trace_on_shard(&c.ring, sid, 0).to_hex();
+                let id = 100 + i64::from(sid) * 10;
+                let resp = c.sql(
+                    "/api/v1/query",
+                    "",
+                    None,
+                    &format!(
+                        "INSERT INTO readings (id, trace_id, x) VALUES ({id}, '{tid}', 1e400), ({}, '{tid}', -1e400), ({}, '{tid}', 1.5)",
+                        id + 1,
+                        id + 2
+                    ),
+                );
+                assert_eq!(resp.status, 200, "{}", text(&resp));
+                assert_eq!(
+                    stored_floats(db, id, 3),
+                    ["inf", "-inf", "1.5"],
+                    "SQL insert, shard {sid} of {shards}"
+                );
+            }
+        }
+    }
+
+    /// Multi-Raft shards keep non-finite values from apply level 2 on and store NULL at level 1,
+    /// for a caller that proposes directly and for one whose key is forwarded over HTTP. Each
+    /// shard follows its own level within one insert. A shard without a leader fails only the
+    /// inserts that write to it.
+    #[test]
+    fn non_finite_inserts_follow_each_multi_raft_shards_apply_level() {
+        const LEVEL_1_SHARD: u32 = 0;
+        const LEVEL_2_SHARD: u32 = 1;
+        const LEADERLESS_SHARD: u32 = 2;
+
+        let dir = TempDir::new("raft_floats");
+        let mut ring = ConsistentHashRing::new(64);
+        let mut dbs = Vec::new();
+        let mut servers = Vec::new();
+        for sid in [LEVEL_1_SHARD, LEVEL_2_SHARD, LEADERLESS_SHARD] {
+            let db = open_shard_db(dir.0.join(format!("s{sid}")), &[ADMIN_KEY, WRITER_KEY]);
+            db.query(FLOAT_TABLE_DDL).unwrap();
+            let srv = crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap();
+            ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+            dbs.push(db);
+            servers.push(srv);
+        }
+        let mut node_cfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+            1,
+            "127.0.0.1:0",
+            dir.0.join("raft"),
+        );
+        node_cfg.heartbeat_ms = 35;
+        node_cfg.election_timeout_ms = 180;
+        let node = crate::cluster::multi_raft::MultiRaftClusterNode::spawn(node_cfg).unwrap();
+        for sid in [LEVEL_1_SHARD, LEVEL_2_SHARD] {
+            let mut cfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+                sid,
+                node.node_id(),
+                node.addr().to_string(),
+                HashMap::new(),
+                dir.0.join("raft").join(format!("shard_{sid}")),
+                Arc::clone(&dbs[sid as usize]),
+            );
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 180;
+            if sid == LEVEL_1_SHARD {
+                cfg.preserve_downgrade = true;
+            } else {
+                cfg.apply_level_max_override = Some(2);
+            }
+            node.add_shard_with_config(cfg).unwrap();
+        }
+        for (sid, level) in [(LEVEL_1_SHARD, 1), (LEVEL_2_SHARD, 2)] {
+            wait_until("a leader at the expected apply level", || {
+                node.shard_status(sid).is_ok_and(|s| {
+                    s.role == crate::cluster::raft::RaftRole::Leader && s.apply_level == level
+                })
+            });
+        }
+        let closed_raft_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let replicas: HashMap<u32, Vec<ShardReplicaEndpoint>> =
+            [LEVEL_1_SHARD, LEVEL_2_SHARD, LEADERLESS_SHARD]
+                .into_iter()
+                .map(|sid| {
+                    let raft_addr = if sid == LEADERLESS_SHARD {
+                        closed_raft_addr.clone()
+                    } else {
+                        node.addr().to_string()
+                    };
+                    let http = format!("http://{}", servers[sid as usize].addr);
+                    (sid, vec![ShardReplicaEndpoint::new(node.node_id(), sid, http, raft_addr)])
+                })
+                .collect();
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let coord = spawn_coordinator_with_config(
+            ring.clone(),
+            CoordinatorConfig::new("127.0.0.1:0")
+                .with_multi_raft_router(router)
+                .with_api_keys(&[ADMIN_KEY.to_string(), WRITER_KEY.to_string()])
+                .with_admin_api_keys(&[ADMIN_KEY.to_string()]),
+        )
+        .unwrap();
+        let handler = CoordinatorClickHouseHandler::new(Arc::clone(&coord.state));
+
+        for (key, proposes_directly, first_id) in [(ADMIN_KEY, true, 0i64), (WRITER_KEY, false, 100)] {
+            let principal = handler.authenticate(Some(key)).unwrap();
+            let (req, _) = handler.build_req_and_headers(&principal).unwrap();
+            assert_eq!(
+                coord.state().can_use_direct_multiraft_write(&req, None),
+                proposes_directly,
+                "write path of {key}"
+            );
+            let mut rows = float_rows(trace_on_shard(&ring, LEVEL_1_SHARD, 0), first_id);
+            rows.extend(float_rows(trace_on_shard(&ring, LEVEL_2_SHARD, 0), first_id));
+            assert_eq!(
+                handler
+                    .execute_insert("readings", rows, &principal)
+                    .expect("a shard that is not written needs no leader"),
+                8
+            );
+            assert_eq!(
+                stored_floats(&dbs[LEVEL_1_SHARD as usize], first_id, 4),
+                NULLED,
+                "{key} at apply level 1"
+            );
+            assert_eq!(
+                stored_floats(&dbs[LEVEL_2_SHARD as usize], first_id, 4),
+                KEPT,
+                "{key} at apply level 2"
+            );
+        }
+
+        // The same insert is refused before any shard is written once it includes a row for the
+        // shard without a leader.
+        let writer = handler.authenticate(Some(WRITER_KEY)).unwrap();
+        let mut rows = float_rows(trace_on_shard(&ring, LEVEL_2_SHARD, 0), 200);
+        rows.extend(float_rows(trace_on_shard(&ring, LEADERLESS_SHARD, 0), 200));
+        let err = handler.execute_insert("readings", rows, &writer).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("shard {LEADERLESS_SHARD} leader unavailable; retry INSERT")),
+            "{err}"
+        );
+        for db in &dbs {
+            assert!(stored_floats(db, 200, 4).is_empty(), "a refused insert stores no row");
+        }
+
+        coord.stop();
+        node.stop();
+    }
+
+    /// The Arrow route refuses a tableless or `system.*` SELECT that also reads a sharded table,
+    /// as the SQL route does, and still answers plain metadata reads from one shard.
+    #[test]
+    fn arrow_route_refuses_metadata_selects_over_sharded_tables() {
+        let c = PlainCluster::new("arrow_refusals", 2);
+        c.ingest_main_spans();
+        for sql in [
+            "SELECT (SELECT count() FROM spans)",
+            "SELECT t.name, s.name FROM system.tables t JOIN spans s ON t.name = s.name",
+            "WITH t AS (SELECT name FROM system.tables) SELECT * FROM spans",
+        ] {
+            let resp = c.sql("/api/v1/arrow/query", "", None, sql);
+            assert_eq!(resp.status, 400, "{sql}: {}", text(&resp));
+            assert!(
+                text(&resp).contains(NODE_METADATA_SHARDED_SUBQUERY_MSG),
+                "{sql}: {}",
+                text(&resp)
+            );
+        }
+        let one = c.sql("/api/v1/arrow/query", "", None, "SELECT 'x' AS v");
+        assert_eq!(arrow_strings(one, "v"), ["x"], "one shard answers a tableless SELECT");
+    }
+
+    /// A branch listing covers every shard: it is an error when some shard lacks the branch, and
+    /// "not found" only when all of them do.
+    #[test]
+    fn branch_listing_fails_when_any_shard_lacks_the_branch() {
+        let c = PlainCluster::new("branch_listing", 2);
+        c.ingest_main_spans();
+        let list = || c.send("GET", "/api/v1/branches/alt/spans", "", None, "");
+
+        let missing_everywhere = list();
+        assert_eq!(missing_everywhere.status, 404, "{}", text(&missing_everywhere));
+
+        c.create_alt_branch(0);
+        let missing_on_one = list();
+        assert_eq!(missing_on_one.status, 502, "{}", text(&missing_on_one));
+        assert!(
+            text(&missing_on_one).contains("branch spans missing on shards: 1"),
+            "{}",
+            text(&missing_on_one)
+        );
+
+        c.create_alt_branch(1);
+        let complete = list();
+        assert_eq!(complete.status, 200, "{}", text(&complete));
+        let body = json::parse(&text(&complete)).unwrap();
+        let mut names: Vec<&str> = body
+            .get("spans")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|s| s.get("name").and_then(JsonValue::as_str).unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["alt_0", "alt_1", "main_0", "main_1"]);
+        assert_eq!(body.get("span_count").and_then(JsonValue::as_i64), Some(4));
+    }
+
+    /// `/api/v1/arrow/query?branch=alt` reads the branch for a plain scan and for a merged one,
+    /// with one shard and with several. The query string wins over the header.
+    #[test]
+    fn arrow_route_reads_the_request_branch_with_and_without_limit() {
+        for shards in [1u32, 2] {
+            let c = PlainCluster::new("arrow_branch", shards);
+            c.ingest_main_spans();
+            (0..shards).for_each(|sid| c.create_alt_branch(sid));
+            let main: Vec<String> = (0..shards).map(|sid| format!("main_{sid}")).collect();
+            let alt: Vec<String> =
+                (0..shards).map(|sid| format!("alt_{sid}")).chain(main.clone()).collect();
+            for sql in ["SELECT * FROM spans", "SELECT * FROM spans LIMIT 100"] {
+                for (query, header, want) in [
+                    ("", None, &main),
+                    ("branch=alt", None, &alt),
+                    ("", Some("alt"), &alt),
+                    ("branch=main", Some("alt"), &main),
+                ] {
+                    let resp = c.sql("/api/v1/arrow/query", query, header, sql);
+                    assert_eq!(
+                        &arrow_strings(resp, "name"),
+                        want,
+                        "{sql} with ?{query} and header {header:?} on {shards} shard(s)"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `users` is computed from `main` spans across shards, so a request for another branch is
+    /// refused on both query routes. A physical `end_users` table is an ordinary table and is
+    /// still read when the request names a branch.
+    #[test]
+    fn request_branch_is_refused_on_virtual_users_but_not_on_a_physical_table() {
+        const REFUSAL: &str = "BRANCH and AS OF are not supported on users or conversations";
+        let c = PlainCluster::new("users_branch", 2);
+        c.ingest_main_spans();
+        (0..2).for_each(|sid| c.create_alt_branch(sid));
+        for path in ["/api/v1/query", "/api/v1/arrow/query"] {
+            for table in ["users", "end_users"] {
+                let sql = format!("SELECT user_id FROM {table}");
+                for (query, header) in [("branch=alt", None), ("", Some("alt"))] {
+                    let resp = c.sql(path, query, header, &sql);
+                    assert_eq!(resp.status, 400, "{path} {table}: {}", text(&resp));
+                    assert!(text(&resp).contains(REFUSAL), "{path} {table}: {}", text(&resp));
+                }
+            }
+            let main = c.sql(path, "branch=main", Some("alt"), "SELECT user_id FROM users");
+            assert_eq!(main.status, 200, "{path}: {}", text(&main));
+        }
+
+        for (sid, db) in c.dbs.iter().enumerate() {
+            db.query("CREATE TABLE end_users (end_user_id String, plan String) ENGINE = MergeTree ORDER BY end_user_id")
+                .unwrap();
+            db.query(&format!("INSERT INTO end_users VALUES ('u{sid}', 'plan_{sid}')")).unwrap();
+        }
+        let sql = "SELECT plan FROM end_users";
+        let arrow = c.sql("/api/v1/arrow/query", "", Some("alt"), sql);
+        assert_eq!(arrow_strings(arrow, "plan"), ["plan_0", "plan_1"]);
+        let rows = c.sql("/api/v1/query", "", Some("alt"), sql);
+        assert_eq!(rows.status, 200, "{}", text(&rows));
+        for plan in ["plan_0", "plan_1"] {
+            assert!(text(&rows).contains(plan), "{}", text(&rows));
+        }
+    }
+
+    /// `IN` and `NOT IN` follow three-valued logic in the HAVING, derived-row and derived-group
+    /// evaluators: a match wins over NULL, no match with a NULL in the list is NULL, and an empty
+    /// list is decided even for a NULL left side.
+    #[test]
+    fn in_lists_follow_three_valued_logic_in_every_evaluator() {
+        use crate::query::ast::{Expr, Literal, Statement};
+
+        let plan_sql = "SELECT k, max(a) AS m FROM ev GROUP BY k HAVING m IN (1, 2)";
+        let Statement::Select(plan_sel) = crate::query::parser::parse_query(plan_sql).unwrap()
+        else {
+            panic!("expected select");
+        };
+        let plan = build_dremel_plan_with_dialect_full(
+            plan_sql,
+            &plan_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            0,
+        )
+        .unwrap();
+        let in_cols = vec!["a".to_string()];
+        let ctx = DerivedEvalCtx {
+            numeric: NumericComparisons::default(),
+            interval_err: AtomicBool::new(false),
+            in_cols: &in_cols,
+            from_alias: None,
+            outer_projs: &[],
+            like_escape: None,
+        };
+        let int = Literal::Int;
+        let (t, f, null) = (JsonValue::Bool(true), JsonValue::Bool(false), JsonValue::Null);
+        for (left, list, want_in, want_not_in) in [
+            (int(1), vec![int(1), int(2)], &t, &f),
+            (int(1), vec![Literal::Null, int(1)], &t, &f),
+            (int(1), vec![int(1), Literal::Null], &t, &f),
+            (int(3), vec![int(1), int(2)], &f, &t),
+            (int(3), vec![int(1), Literal::Null], &null, &null),
+            (int(3), vec![], &f, &t),
+            (Literal::Null, vec![], &f, &t),
+            (Literal::Null, vec![int(1)], &null, &null),
+        ] {
+            let cell = eval_literal_json(&left);
+            for (negated, want) in [(false, want_in), (true, want_not_in)] {
+                let test = |expr: Expr| {
+                    let (expr, list) = (Box::new(expr), list.clone());
+                    if negated { Expr::NotInList { expr, list } } else { Expr::InList { expr, list } }
+                };
+                let label = format!("{left:?} (negated: {negated}) in {list:?}");
+                let having = test(Expr::Literal(left.clone()));
+                assert_eq!(
+                    &eval_having_val_guarded(&having, &[], &plan, &mut HashSet::new(), 0, true),
+                    want,
+                    "HAVING: {label}"
+                );
+                let derived = test(Expr::Column("a".into()));
+                let row = vec![cell.clone()];
+                assert_eq!(
+                    &eval_derived_row_expr(&derived, &row, &ctx, 0),
+                    want,
+                    "derived row: {label}"
+                );
+                assert_eq!(
+                    &eval_derived_group_expr(&derived, &[row.as_slice()], &ctx, &mut HashSet::new(), 0)
+                        .unwrap(),
+                    want,
+                    "derived group: {label}"
+                );
+            }
+        }
+    }
+}
