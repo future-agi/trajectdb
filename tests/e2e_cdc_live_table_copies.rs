@@ -563,3 +563,53 @@ fn small_transactions_share_the_check_for_a_rewritten_table() {
     wait_until("the converted rows", || fx.rows(converted)[0][0].as_i64() == Some(500));
     mirror.stop().unwrap();
 }
+
+/// A prepared `TRUNCATE` holds its lock until it is committed, so the initial copy of the table
+/// waits for it and then takes a newer snapshot. The stream has that transaction too, and has it
+/// again after a restart while another prepared transaction is open.
+#[test]
+fn prepared_truncate_during_the_initial_copy_is_applied_once() {
+    let Some(fx) = Fixture::start("prepared_truncate") else {
+        return;
+    };
+    fx.each(&[
+        "CREATE TABLE a(id int PRIMARY KEY)",
+        "INSERT INTO a VALUES (1)",
+        "CREATE TABLE b(id int PRIMARY KEY)",
+        "INSERT INTO b VALUES (1)",
+        "CREATE TABLE c(id int PRIMARY KEY)",
+        "CREATE PUBLICATION p FOR TABLE a, b, c",
+    ]);
+    let (psql, during_a) = (fx.psql(), AtomicBool::new(false));
+    let sink = HookedSink::wrap(fx.sink(), move |call| {
+        if matches!(call, SinkCall::Insert("a", _)) && !during_a.swap(true, Ordering::SeqCst) {
+            psql.each(&[
+                "BEGIN; TRUNCATE b; INSERT INTO b VALUES (2); PREPARE TRANSACTION 'g1'",
+                "BEGIN; INSERT INTO c VALUES (1); PREPARE TRANSACTION 'g2'",
+            ]);
+            let psql = psql.clone();
+            std::thread::spawn(move || {
+                let blocked = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+                wait_until("the copy to wait", || psql.sql(blocked).trim() == "1");
+                psql.each(&["COMMIT PREPARED 'g1'", "INSERT INTO b VALUES (3)"]);
+            });
+        }
+        Ok(())
+    });
+    let mut cfg = fx.config("s", "p");
+    cfg.pgoutput_two_phase = true;
+    cfg.pgoutput_proto_version = 3;
+    let mirror = Mirror::start(cfg.clone(), sink);
+    mirror.wait_ready();
+    fx.wait_live("b", "id", &["2", "3"]);
+    fx.sql("INSERT INTO b VALUES (4)");
+    fx.wait_live("b", "id", &["2", "3", "4"]);
+    mirror.stop().unwrap();
+
+    let mirror = fx.mirror(cfg);
+    fx.sql("COMMIT PREPARED 'g2'");
+    fx.wait_live("c", "id", &["1"]);
+    fx.sql("INSERT INTO b VALUES (5)");
+    fx.wait_live("b", "id", &["2", "3", "4", "5"]);
+    mirror.stop().unwrap();
+}
