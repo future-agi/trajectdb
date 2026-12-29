@@ -1262,7 +1262,7 @@ impl SpillGroupKey {
 
 /// Serializable exact `i128`/`u128` partial sum/avg accumulator for [`ExternalHashAggregator`],
 /// promoting to `f64` only on float inputs or 128-bit overflow.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpillExactSum {
     pub int_sum: i128,
     pub uint_sum: u128,
@@ -1300,6 +1300,78 @@ fn add_u128_and_i128(u: u128, i: i128) -> std::result::Result<(bool, u128, i128)
 }
 
 impl SpillExactSum {
+    fn from_i128(v: i128) -> Self {
+        Self {
+            int_sum: v,
+            has_wide_int: i64::try_from(v).is_err(),
+            any: true,
+            count: 1,
+            ..Self::default()
+        }
+    }
+
+    fn from_u128(v: u128) -> Self {
+        Self {
+            uint_sum: v,
+            use_uint: true,
+            has_wide_int: v > i64::MAX as u128,
+            any: true,
+            count: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Value of the sum, by the rule of the in-memory executor: `Int` when it fits, an exact
+    /// decimal string when an input was itself beyond `i64`, and `Float` otherwise.
+    fn finish(&self) -> JsonValue {
+        let (small, exact) = if self.has_float {
+            return JsonValue::Float(self.float_sum);
+        } else if self.use_uint {
+            (i64::try_from(self.uint_sum), self.uint_sum.to_string())
+        } else {
+            (i64::try_from(self.int_sum), self.int_sum.to_string())
+        };
+        match small {
+            Ok(v) => JsonValue::Int(v),
+            Err(_) if self.has_wide_int => JsonValue::String(exact),
+            Err(_) => JsonValue::Float(self.to_f64()),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        let flags = u8::from(self.use_uint)
+            | (u8::from(self.has_float) << 1)
+            | (u8::from(self.has_wide_int) << 2)
+            | (u8::from(self.any) << 3);
+        out.push(flags);
+        out.extend_from_slice(&self.int_sum.to_le_bytes());
+        out.extend_from_slice(&self.uint_sum.to_le_bytes());
+        out.extend_from_slice(&self.float_sum.to_bits().to_le_bytes());
+        varint::encode_u64(self.count, out);
+    }
+
+    fn decode(buf: &[u8], pos: &mut usize) -> Result<Self> {
+        if *pos + 41 > buf.len() {
+            return Err(DbError::Corruption("truncated exact sum in spill file".into()));
+        }
+        let flags = buf[*pos];
+        let int_sum = read_i128_le(&buf[*pos + 1..*pos + 17])?;
+        let uint_sum = read_u128_le(&buf[*pos + 17..*pos + 33])?;
+        let float_sum = f64::from_bits(read_u64_le(&buf[*pos + 33..*pos + 41])?);
+        *pos += 41;
+        let count = varint::decode_u64(buf, pos)?;
+        Ok(Self {
+            int_sum,
+            uint_sum,
+            use_uint: (flags & 1) != 0,
+            float_sum,
+            has_float: (flags & 2) != 0,
+            has_wide_int: (flags & 4) != 0,
+            any: (flags & 8) != 0,
+            count,
+        })
+    }
+
     #[inline]
     pub fn to_f64(&self) -> f64 {
         if self.has_float {
@@ -1648,15 +1720,7 @@ impl SpillAcc {
             }
             Self::ExactSum(s) => {
                 out.push(13);
-                let flags = u8::from(s.use_uint)
-                    | (u8::from(s.has_float) << 1)
-                    | (u8::from(s.has_wide_int) << 2)
-                    | (u8::from(s.any) << 3);
-                out.push(flags);
-                out.extend_from_slice(&s.int_sum.to_le_bytes());
-                out.extend_from_slice(&s.uint_sum.to_le_bytes());
-                out.extend_from_slice(&s.float_sum.to_bits().to_le_bytes());
-                varint::encode_u64(s.count, out);
+                s.encode(out);
             }
             Self::MinWideInt { val, unsigned } => {
                 out.push(14);
@@ -1831,26 +1895,7 @@ impl SpillAcc {
                 Ok(Self::ExactIntSamples(vals))
             }
             13 => {
-                if *pos + 41 > buf.len() {
-                    return Err(DbError::Corruption("truncated SpillAcc::ExactSum".into()));
-                }
-                let flags = buf[*pos];
-                let int_sum = read_i128_le(&buf[*pos + 1..*pos + 17])?;
-                let uint_sum = read_u128_le(&buf[*pos + 17..*pos + 33])?;
-                let float_sum =
-                    f64::from_bits(read_u64_le(&buf[*pos + 33..*pos + 41])?);
-                *pos += 41;
-                let count = varint::decode_u64(buf, pos)?;
-                Ok(Self::ExactSum(SpillExactSum {
-                    int_sum,
-                    uint_sum,
-                    use_uint: (flags & 1) != 0,
-                    float_sum,
-                    has_float: (flags & 2) != 0,
-                    has_wide_int: (flags & 4) != 0,
-                    any: (flags & 8) != 0,
-                    count,
-                }))
+                Ok(Self::ExactSum(SpillExactSum::decode(buf, pos)?))
             }
             14 | 15 => {
                 if *pos >= buf.len() {
@@ -3801,6 +3846,7 @@ struct TsmsRunReader {
     query_id: u64,
     pass_idx: u32,
     run_id: usize,
+    expected_frames: u64,
     key_ring: Option<KeyRing>,
     frame_idx: u64,
     pending_buf: Vec<u8>,
@@ -3814,6 +3860,7 @@ impl TsmsRunReader {
         query_id: u64,
         pass_idx: u32,
         run_id: usize,
+        expected_frames: u64,
         buf_cap: usize,
         key_ring: Option<KeyRing>,
     ) -> Result<Self> {
@@ -3822,6 +3869,7 @@ impl TsmsRunReader {
             query_id,
             pass_idx,
             run_id,
+            expected_frames,
             key_ring,
             frame_idx: 0,
             pending_buf: Vec::new(),
@@ -3843,6 +3891,12 @@ impl TsmsRunReader {
                 aad.as_bytes(),
             )?
             else {
+                if self.frame_idx < self.expected_frames {
+                    return Err(DbError::Corruption(format!(
+                        "unexpected EOF before expected TSMS01 run frame count ({} of {})",
+                        self.frame_idx, self.expected_frames
+                    )));
+                }
                 if !self.pending_buf.is_empty() && self.key_ring.is_some() {
                     zeroize_bytes(&mut self.pending_buf);
                 }
@@ -3936,7 +3990,7 @@ pub struct ExternalMergeSort {
     in_top_k_mode: bool,
     in_mem: Vec<MergeSortRow>,
     in_mem_bytes: usize,
-    run_files: Vec<(PathBuf, u32, usize)>,
+    run_files: Vec<(PathBuf, u32, usize, u64)>,
     next_seq: u64,
     spilled_runs: usize,
     spilled_bytes: u64,
@@ -4075,7 +4129,7 @@ impl ExternalMergeSort {
         rows: &[MergeSortRow],
         frame_raw_cap: usize,
         key_ring: Option<&KeyRing>,
-    ) -> Result<(PathBuf, u64)> {
+    ) -> Result<(PathBuf, u64, u64)> {
         let file_name = format!("p{pass_idx:03}_r{run_id:05}.tsms");
         let run_path = dir.join(&file_name);
         let mut w = BufWriter::with_capacity(32 * 1024, File::create(&run_path)?);
@@ -4120,7 +4174,7 @@ impl ExternalMergeSort {
             zeroize_bytes(&mut frame);
             zeroize_bytes(&mut row_scratch);
         }
-        Ok((run_path, written))
+        Ok((run_path, written, frame_idx))
     }
 
     fn flush_run(&mut self) -> Result<()> {
@@ -4135,7 +4189,7 @@ impl ExternalMergeSort {
         let key_ring = self.spill_dir.key_ring().cloned();
         let frame_cap = self.frame_raw_cap();
         let dir = self.spill_dir.ensure_created()?.to_path_buf();
-        let (path, bytes) = Self::write_sorted_rows_to_run(
+        let (path, bytes, frame_count) = Self::write_sorted_rows_to_run(
             &dir,
             query_id,
             0,
@@ -4144,7 +4198,7 @@ impl ExternalMergeSort {
             frame_cap,
             key_ring.as_ref(),
         )?;
-        self.run_files.push((path, 0, run_id));
+        self.run_files.push((path, 0, run_id, frame_count));
         self.spilled_runs = self.spilled_runs.saturating_add(1);
         self.spilled_bytes = self.spilled_bytes.saturating_add(bytes);
         self.in_mem.clear();
@@ -4154,22 +4208,23 @@ impl ExternalMergeSort {
 
     fn merge_batch_to_run(
         &mut self,
-        batch: &[(PathBuf, u32, usize)],
+        batch: &[(PathBuf, u32, usize, u64)],
         out_pass: u32,
         out_run_id: usize,
-    ) -> Result<(PathBuf, u32, usize)> {
+    ) -> Result<(PathBuf, u32, usize, u64)> {
         let query_id = self.spill_dir.query_id();
         let key_ring = self.spill_dir.key_ring().cloned();
         let frame_cap = self.frame_raw_cap();
         let per_run_buf = (self.memory_limit_bytes / (2 * batch.len().max(1))).clamp(4096, 32 * 1024);
 
         let mut readers = Vec::with_capacity(batch.len());
-        for (p, pass, rid) in batch {
+        for (p, pass, rid, frame_count) in batch {
             readers.push(TsmsRunReader::open(
                 p,
                 query_id,
                 *pass,
                 *rid,
+                *frame_count,
                 per_run_buf,
                 key_ring.clone(),
             )?);
@@ -4249,12 +4304,12 @@ impl ExternalMergeSort {
 
         drop(heap);
         drop(readers);
-        for (p, _, _) in batch {
+        for (p, _, _, _) in batch {
             secure_zeroize_and_unlink(p);
         }
         self.spilled_bytes = self.spilled_bytes.saturating_add(written);
         self.spilled_runs = self.spilled_runs.saturating_add(1);
-        Ok((out_path, out_pass, out_run_id))
+        Ok((out_path, out_pass, out_run_id, frame_idx))
     }
 
     /// Stream finalized sorted rows into `on_row` applying configured `offset` and `limit`
@@ -4339,12 +4394,13 @@ impl ExternalMergeSort {
         self.peak_ram_bytes = self.peak_ram_bytes.max(merge_ram);
 
         let mut readers = Vec::with_capacity(self.run_files.len());
-        for (p, pass, rid) in &self.run_files {
+        for (p, pass, rid, frame_count) in &self.run_files {
             readers.push(TsmsRunReader::open(
                 p,
                 query_id,
                 *pass,
                 *rid,
+                *frame_count,
                 per_run_buf,
                 key_ring.clone(),
             )?);
@@ -4639,6 +4695,77 @@ fn canonical_value_to_sort_row(cv: CanonicalValue) -> Vec<JsonValue> {
     }
 }
 
+/// One `SUM` or `AVG` input.
+enum SumInput {
+    Null,
+    Int(SpillExactSum),
+    Float(f64),
+}
+
+/// Read `v` as a number to add: integers of any width exactly, also from decimal text (the form of
+/// wide integers and of partial sums), `Bool` as 0 or 1, and other numeric text as a float. Any
+/// other value is an error, so it can never be left out of a total unnoticed.
+fn sum_input(v: &JsonValue) -> Result<SumInput> {
+    Ok(match v {
+        JsonValue::Null => SumInput::Null,
+        JsonValue::Bool(b) => SumInput::Int(SpillExactSum::from_i128(i128::from(*b))),
+        JsonValue::Int(i) => SumInput::Int(SpillExactSum::from_i128(i128::from(*i))),
+        JsonValue::UInt(u) => SumInput::Int(SpillExactSum::from_i128(i128::from(*u))),
+        JsonValue::Float(f) => SumInput::Float(*f),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if let Ok(i) = t.parse::<i128>() {
+                SumInput::Int(SpillExactSum::from_i128(i))
+            } else if let Ok(u) = t.parse::<u128>() {
+                SumInput::Int(SpillExactSum::from_u128(u))
+            } else if let Ok(f) = t.parse::<f64>() {
+                SumInput::Float(f)
+            } else {
+                let shown: String = t.chars().take(64).collect();
+                return Err(DbError::InvalidArgument(format!(
+                    "SUM and AVG need numbers, got the text '{shown}'"
+                )));
+            }
+        }
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            return Err(DbError::InvalidArgument(
+                "SUM and AVG need numbers, got an array or an object".into(),
+            ));
+        }
+    })
+}
+
+/// Two sort keys that together order the results of `SUM` by value, whether they are `Int`,
+/// `Float` or the decimal text of a wide integer: the nearest float, then the exact integer as
+/// text of fixed width, which decides between integers that share a float.
+pub(crate) fn sum_result_sort_keys(v: &JsonValue) -> [JsonValue; 2] {
+    let exact = |x: &SpillExactSum| {
+        let digits = if x.use_uint {
+            x.uint_sum
+        } else if x.int_sum >= 0 {
+            x.int_sum as u128
+        } else {
+            // Negative values share a float only with each other.
+            x.int_sum.wrapping_sub(i128::MIN) as u128
+        };
+        JsonValue::String(format!("{digits:039}"))
+    };
+    match sum_input(v) {
+        Ok(SumInput::Int(x)) => [JsonValue::Float(x.to_f64()), exact(&x)],
+        Ok(SumInput::Float(f)) => {
+            let tie = if f.fract() != 0.0 || !f.is_finite() {
+                JsonValue::String(String::new())
+            } else if f >= 0.0 {
+                exact(&SpillExactSum::from_u128(f as u128))
+            } else {
+                exact(&SpillExactSum::from_i128(f as i128))
+            };
+            [JsonValue::Float(f), tie]
+        }
+        _ => [v.clone(), JsonValue::Null],
+    }
+}
+
 /// Streaming input cell paired with its aggregate operator for [`ExternalSpillGroupBy`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggInput {
@@ -4667,7 +4794,7 @@ pub enum AggInput {
 pub enum SpillGroupAcc {
     Count(u64),
     Sum {
-        int_sum: i128,
+        ints: SpillExactSum,
         float_sum: f64,
         float_comp: f64,
         has_float: bool,
@@ -4676,7 +4803,7 @@ pub enum SpillGroupAcc {
     Min(Option<JsonValue>),
     Max(Option<JsonValue>),
     Avg {
-        int_sum: i128,
+        ints: SpillExactSum,
         float_sum: f64,
         float_comp: f64,
         count: u64,
@@ -4686,13 +4813,29 @@ pub enum SpillGroupAcc {
 }
 
 impl SpillGroupAcc {
+    /// Partial average from the `sum` and the `count` that a shard computed. `sum` may be any value
+    /// [`SpillGroupAcc::finalize`] gives for a `SUM`; a NULL sum means that no value was counted.
+    pub fn partial_avg(sum: &JsonValue, count: u64) -> Result<Self> {
+        let (ints, float_sum, count) = match sum_input(sum)? {
+            SumInput::Null => (SpillExactSum::default(), 0.0, 0),
+            SumInput::Int(x) => (x, 0.0, count),
+            SumInput::Float(f) => (SpillExactSum::default(), f, count),
+        };
+        Ok(Self::Avg {
+            ints,
+            float_sum,
+            float_comp: 0.0,
+            count,
+        })
+    }
+
     pub fn from_input(input: AggInput) -> Self {
         match input {
             AggInput::CountStar => Self::Count(1),
             AggInput::Count(v) => Self::Count(u64::from(!matches!(v, JsonValue::Null))),
             AggInput::Sum(v) => {
                 let mut acc = Self::Sum {
-                    int_sum: 0,
+                    ints: SpillExactSum::default(),
                     float_sum: 0.0,
                     float_comp: 0.0,
                     has_float: false,
@@ -4723,7 +4866,7 @@ impl SpillGroupAcc {
             }
             AggInput::Avg(v) => {
                 let mut acc = Self::Avg {
-                    int_sum: 0,
+                    ints: SpillExactSum::default(),
                     float_sum: 0.0,
                     float_comp: 0.0,
                     count: 0,
@@ -4767,7 +4910,7 @@ impl SpillGroupAcc {
             }
             (
                 Self::Sum {
-                    int_sum,
+                    ints,
                     float_sum,
                     float_comp,
                     has_float,
@@ -4775,17 +4918,18 @@ impl SpillGroupAcc {
                 },
                 AggInput::Sum(v),
             ) => {
-                match v {
-                    JsonValue::Int(i) => {
-                        *int_sum = int_sum.saturating_add(i as i128);
+                // `ExternalSpillGroupBy::push` has already refused values that are not numbers.
+                match sum_input(&v) {
+                    Ok(SumInput::Int(x)) => {
+                        ints.merge_from(&x);
                         *has_value = true;
                     }
-                    JsonValue::Float(f) => {
+                    Ok(SumInput::Float(f)) => {
                         neumaier_add(float_sum, float_comp, f);
                         *has_float = true;
                         *has_value = true;
                     }
-                    _ => {}
+                    Ok(SumInput::Null) | Err(_) => {}
                 }
                 0
             }
@@ -4851,23 +4995,23 @@ impl SpillGroupAcc {
             }
             (
                 Self::Avg {
-                    int_sum,
+                    ints,
                     float_sum,
                     float_comp,
                     count,
                 },
                 AggInput::Avg(v),
             ) => {
-                match v {
-                    JsonValue::Int(i) => {
-                        *int_sum = int_sum.saturating_add(i as i128);
+                match sum_input(&v) {
+                    Ok(SumInput::Int(x)) => {
+                        ints.merge_from(&x);
                         *count = count.saturating_add(1);
                     }
-                    JsonValue::Float(f) => {
+                    Ok(SumInput::Float(f)) => {
                         neumaier_add(float_sum, float_comp, f);
                         *count = count.saturating_add(1);
                     }
-                    _ => {}
+                    Ok(SumInput::Null) | Err(_) => {}
                 }
                 0
             }
@@ -4899,21 +5043,21 @@ impl SpillGroupAcc {
             }
             (
                 Self::Sum {
-                    int_sum: ia,
+                    ints: ia,
                     float_sum: fa,
                     float_comp: ca,
                     has_float: hfa,
                     has_value: hva,
                 },
                 Self::Sum {
-                    int_sum: ib,
+                    ints: ib,
                     float_sum: fb,
                     float_comp: cb,
                     has_float: hfb,
                     has_value: hvb,
                 },
             ) => {
-                *ia = ia.saturating_add(ib);
+                ia.merge_from(&ib);
                 if hfb {
                     neumaier_add(fa, ca, fb);
                     neumaier_add(fa, ca, cb);
@@ -4982,19 +5126,19 @@ impl SpillGroupAcc {
             }
             (
                 Self::Avg {
-                    int_sum: ia,
+                    ints: ia,
                     float_sum: fa,
                     float_comp: ca,
                     count: cnt_a,
                 },
                 Self::Avg {
-                    int_sum: ib,
+                    ints: ib,
                     float_sum: fb,
                     float_comp: cb,
                     count: cnt_b,
                 },
             ) => {
-                *ia = ia.saturating_add(ib);
+                ia.merge_from(&ib);
                 neumaier_add(fa, ca, fb);
                 neumaier_add(fa, ca, cb);
                 *cnt_a = cnt_a.saturating_add(cnt_b);
@@ -5029,7 +5173,7 @@ impl SpillGroupAcc {
         match self {
             Self::Count(c) => JsonValue::Int(c as i64),
             Self::Sum {
-                int_sum,
+                ints,
                 float_sum,
                 float_comp,
                 has_float,
@@ -5038,11 +5182,9 @@ impl SpillGroupAcc {
                 if !has_value {
                     JsonValue::Null
                 } else if has_float {
-                    JsonValue::Float((int_sum as f64) + float_sum + float_comp)
-                } else if let Ok(v) = i64::try_from(int_sum) {
-                    JsonValue::Int(v)
+                    JsonValue::Float(ints.to_f64() + float_sum + float_comp)
                 } else {
-                    JsonValue::Float(int_sum as f64)
+                    ints.finish()
                 }
             }
             Self::Min(v) | Self::Max(v) => match v {
@@ -5056,7 +5198,7 @@ impl SpillGroupAcc {
             },
             Self::AnyValue(v) => v.unwrap_or(JsonValue::Null),
             Self::Avg {
-                int_sum,
+                ints,
                 float_sum,
                 float_comp,
                 count,
@@ -5064,7 +5206,7 @@ impl SpillGroupAcc {
                 if count == 0 {
                     JsonValue::Null
                 } else {
-                    let total = (int_sum as f64) + float_sum + float_comp;
+                    let total = ints.to_f64() + float_sum + float_comp;
                     JsonValue::Float(total / (count as f64))
                 }
             }
@@ -5075,7 +5217,7 @@ impl SpillGroupAcc {
     pub fn est_bytes(&self) -> usize {
         match self {
             Self::Count(_) => 24,
-            Self::Sum { .. } | Self::Avg { .. } => 48,
+            Self::Sum { .. } | Self::Avg { .. } => 112,
             Self::Min(Some(v)) | Self::Max(Some(v)) | Self::AnyValue(Some(v)) => {
                 32 + estimate_json_bytes(v)
             }
@@ -5093,7 +5235,7 @@ impl SpillGroupAcc {
         match self {
             Self::Count(_) => Self::Count(0),
             Self::Sum { .. } => Self::Sum {
-                int_sum: 0,
+                ints: SpillExactSum::default(),
                 float_sum: 0.0,
                 float_comp: 0.0,
                 has_float: false,
@@ -5102,7 +5244,7 @@ impl SpillGroupAcc {
             Self::Min(_) => Self::Min(None),
             Self::Max(_) => Self::Max(None),
             Self::Avg { .. } => Self::Avg {
-                int_sum: 0,
+                ints: SpillExactSum::default(),
                 float_sum: 0.0,
                 float_comp: 0.0,
                 count: 0,
@@ -5115,7 +5257,7 @@ impl SpillGroupAcc {
     fn encoded_len_hint(&self) -> usize {
         match self {
             Self::Count(_) => 10,
-            Self::Sum { .. } | Self::Avg { .. } => 42,
+            Self::Sum { .. } | Self::Avg { .. } => 80,
             Self::Min(Some(v)) | Self::Max(Some(v)) | Self::AnyValue(Some(v)) => {
                 4 + estimate_json_bytes(v)
             }
@@ -5139,14 +5281,14 @@ impl SpillGroupAcc {
                 varint::encode_u64(*c, out);
             }
             Self::Sum {
-                int_sum,
+                ints,
                 float_sum,
                 float_comp,
                 has_float,
                 has_value,
             } => {
                 out.push(1);
-                out.extend_from_slice(&int_sum.to_le_bytes());
+                ints.encode(out);
                 out.extend_from_slice(&float_sum.to_bits().to_le_bytes());
                 out.extend_from_slice(&float_comp.to_bits().to_le_bytes());
                 out.push((u8::from(*has_float) << 1) | u8::from(*has_value));
@@ -5172,13 +5314,13 @@ impl SpillGroupAcc {
                 }
             }
             Self::Avg {
-                int_sum,
+                ints,
                 float_sum,
                 float_comp,
                 count,
             } => {
                 out.push(4);
-                out.extend_from_slice(&int_sum.to_le_bytes());
+                ints.encode(out);
                 out.extend_from_slice(&float_sum.to_bits().to_le_bytes());
                 out.extend_from_slice(&float_comp.to_bits().to_le_bytes());
                 varint::encode_u64(*count, out);
@@ -5214,18 +5356,16 @@ impl SpillGroupAcc {
         match tag {
             0 => Ok(Self::Count(varint::decode_u64(buf, pos)?)),
             1 => {
-                if *pos + 33 > buf.len() {
+                let ints = SpillExactSum::decode(buf, pos)?;
+                if *pos + 17 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupAcc::Sum".into()));
                 }
-                let int_sum = read_i128_le(&buf[*pos..*pos + 16])?;
-                let float_sum =
-                    f64::from_bits(read_u64_le(&buf[*pos + 16..*pos + 24])?);
-                let float_comp =
-                    f64::from_bits(read_u64_le(&buf[*pos + 24..*pos + 32])?);
-                let flags = buf[*pos + 32];
-                *pos += 33;
+                let float_sum = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
+                let float_comp = f64::from_bits(read_u64_le(&buf[*pos + 8..*pos + 16])?);
+                let flags = buf[*pos + 16];
+                *pos += 17;
                 Ok(Self::Sum {
-                    int_sum,
+                    ints,
                     float_sum,
                     float_comp,
                     has_float: (flags & 0x02) != 0,
@@ -5252,18 +5392,16 @@ impl SpillGroupAcc {
                 }
             }
             4 => {
-                if *pos + 32 > buf.len() {
+                let ints = SpillExactSum::decode(buf, pos)?;
+                if *pos + 16 > buf.len() {
                     return Err(DbError::Corruption("truncated SpillGroupAcc::Avg".into()));
                 }
-                let int_sum = read_i128_le(&buf[*pos..*pos + 16])?;
-                let float_sum =
-                    f64::from_bits(read_u64_le(&buf[*pos + 16..*pos + 24])?);
-                let float_comp =
-                    f64::from_bits(read_u64_le(&buf[*pos + 24..*pos + 32])?);
-                *pos += 32;
+                let float_sum = f64::from_bits(read_u64_le(&buf[*pos..*pos + 8])?);
+                let float_comp = f64::from_bits(read_u64_le(&buf[*pos + 8..*pos + 16])?);
+                *pos += 16;
                 let count = varint::decode_u64(buf, pos)?;
                 Ok(Self::Avg {
-                    int_sum,
+                    ints,
                     float_sum,
                     float_comp,
                     count,
@@ -5434,6 +5572,99 @@ struct TsgbHeapItem {
     run_idx: usize,
     key: Vec<CanonicalValue>,
     accs: Vec<SpillGroupAcc>,
+    /// Estimated heap bytes of `key` and `accs`.
+    bytes: usize,
+}
+
+/// Head entries of the runs of one merge, smallest key first, with the memory they hold.
+struct TsgbMergeHeap {
+    readers: Vec<TsgbRunReader>,
+    heap: BinaryHeap<TsgbHeapItem>,
+    /// Bytes of the read buffers of all runs.
+    buffer_bytes: usize,
+    /// Bytes of the frames being decoded, one per run.
+    frame_bytes: usize,
+    /// Estimated bytes of the decoded entries in `heap`.
+    entry_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl TsgbMergeHeap {
+    fn open(
+        spans: &[TsgbRunSpan],
+        query_id: u64,
+        pid: usize,
+        per_run_buf: usize,
+        key_ring: Option<&KeyRing>,
+    ) -> Result<Self> {
+        let mut merge = Self {
+            readers: Vec::with_capacity(spans.len()),
+            heap: BinaryHeap::with_capacity(spans.len()),
+            buffer_bytes: 0,
+            frame_bytes: 0,
+            entry_bytes: 0,
+            peak_bytes: 0,
+        };
+        for span in spans {
+            let reader = TsgbRunReader::open(span, query_id, pid, per_run_buf, key_ring.cloned())?;
+            merge.buffer_bytes += reader.reader.capacity();
+            merge.readers.push(reader);
+        }
+        for run_idx in 0..merge.readers.len() {
+            merge.advance(run_idx)?;
+        }
+        Ok(merge)
+    }
+
+    /// Decode the next entry of run `run_idx` into the heap.
+    fn advance(&mut self, run_idx: usize) -> Result<()> {
+        let reader = &mut self.readers[run_idx];
+        self.frame_bytes -= reader.pending_buf.capacity();
+        let next = reader.next_entry();
+        self.frame_bytes += reader.pending_buf.capacity();
+        if let Some((key, accs)) = next? {
+            let bytes = 72
+                + key.iter().map(CanonicalValue::est_bytes).sum::<usize>()
+                + accs.iter().map(SpillGroupAcc::est_bytes).sum::<usize>();
+            self.entry_bytes += bytes;
+            self.heap.push(TsgbHeapItem {
+                run_idx,
+                key,
+                accs,
+                bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Take the smallest entry and refill its run. `held_bytes` is what the caller keeps besides.
+    fn pop(&mut self, held_bytes: usize) -> Result<Option<TsgbHeapItem>> {
+        let Some(item) = self.heap.pop() else {
+            return Ok(None);
+        };
+        self.entry_bytes -= item.bytes;
+        self.advance(item.run_idx)?;
+        self.note(held_bytes.saturating_add(item.bytes));
+        Ok(Some(item))
+    }
+
+    /// Like [`Self::pop`], but only when the smallest entry belongs to group `key`.
+    fn pop_same_key(
+        &mut self,
+        key: &[CanonicalValue],
+        held_bytes: usize,
+    ) -> Result<Option<TsgbHeapItem>> {
+        if self.heap.peek().is_some_and(|item| item.key == key) {
+            self.pop(held_bytes)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn note(&mut self, held_bytes: usize) {
+        let now = self.buffer_bytes + self.frame_bytes + self.entry_bytes + held_bytes;
+        self.peak_bytes = self.peak_bytes.max(now);
+    }
 }
 
 impl Eq for TsgbHeapItem {}
@@ -5541,8 +5772,24 @@ impl ExternalSpillGroupBy {
         (self.memory_limit_bytes / (24 * 1024)).clamp(4, MAX_MERGE_FAN_IN)
     }
 
+    /// Encoded size up to which a `COUNT(DISTINCT)` set stays in one spill entry. A merge holds one
+    /// decoded entry per run, about four times its encoded size, for up to `merge_fan_in` runs.
+    #[inline]
+    fn distinct_entry_cap(&self) -> usize {
+        (self.memory_limit_bytes.max(64 * 1024) / (8 * self.merge_fan_in()))
+            .clamp(1024, MAX_GROUP_ENTRY_BYTES)
+    }
+
     /// Ingest a single streaming row `(group_key, agg_inputs)`.
     pub fn push(&mut self, group_key: Vec<JsonValue>, agg_inputs: Vec<AggInput>) -> Result<()> {
+        for input in &agg_inputs {
+            if let AggInput::Sum(v @ (JsonValue::String(_) | JsonValue::Array(_) | JsonValue::Object(_)))
+            | AggInput::Avg(v @ (JsonValue::String(_) | JsonValue::Array(_) | JsonValue::Object(_))) =
+                input
+            {
+                sum_input(v)?;
+            }
+        }
         self.total_input_rows = self.total_input_rows.saturating_add(1);
         let ckey: Vec<CanonicalValue> = group_key.iter().map(CanonicalValue::from_json).collect();
 
@@ -5654,6 +5901,11 @@ impl ExternalSpillGroupBy {
         let has_splittable_distinct = accs
             .iter()
             .any(|a| matches!(a, SpillGroupAcc::CountDistinct(s) if s.len() > 1));
+        // Every entry repeats the key, so a long key raises the cap: at least half of an entry is
+        // then values, and the file stays within twice the size of the unsplit group.
+        let max_entry_bytes = max_entry_bytes
+            .max((est_key + 80 * accs.len()).saturating_mul(2))
+            .min(MAX_GROUP_ENTRY_BYTES.max(max_entry_bytes));
 
         if !has_splittable_distinct || est_key.saturating_add(est_accs) <= max_entry_bytes {
             Self::encode_group_entry(key, accs, scratch);
@@ -5730,7 +5982,7 @@ impl ExternalSpillGroupBy {
         let query_id = self.spill_dir.query_id();
         let key_ring = self.spill_dir.key_ring().cloned();
         let frame_cap = self.frame_raw_cap();
-        let max_entry_bytes = MAX_GROUP_ENTRY_BYTES.min(self.memory_limit_bytes.max(64 * 1024));
+        let max_entry_bytes = self.distinct_entry_cap();
         let dir = self.spill_dir.ensure_created()?.to_path_buf();
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
@@ -5867,27 +6119,8 @@ impl ExternalSpillGroupBy {
         let per_run_buf =
             (self.memory_limit_bytes / (2 * batch.len().max(1))).clamp(4096, 32 * 1024);
 
-        let mut readers = Vec::with_capacity(batch.len());
-        for span in batch {
-            readers.push(TsgbRunReader::open(
-                span,
-                query_id,
-                pid,
-                per_run_buf,
-                key_ring.clone(),
-            )?);
-        }
-
-        let mut heap: BinaryHeap<TsgbHeapItem> = BinaryHeap::with_capacity(readers.len());
-        for (ri, rdr) in readers.iter_mut().enumerate() {
-            if let Some((key, accs)) = rdr.next_entry()? {
-                heap.push(TsgbHeapItem {
-                    run_idx: ri,
-                    key,
-                    accs,
-                });
-            }
-        }
+        let mut merge =
+            TsgbMergeHeap::open(batch, query_id, pid, per_run_buf, key_ring.as_ref())?;
 
         let out_path = self
             .spill_dir
@@ -5925,17 +6158,9 @@ impl ExternalSpillGroupBy {
 
         let distinct_cap =
             (self.memory_limit_bytes / 2).clamp(16 * 1024, MAX_GROUP_ENTRY_BYTES / 2);
-        let max_entry_bytes = MAX_GROUP_ENTRY_BYTES.min(self.memory_limit_bytes.max(64 * 1024));
+        let max_entry_bytes = self.distinct_entry_cap();
 
-        while let Some(first) = heap.pop() {
-            let ri = first.run_idx;
-            if let Some((k, a)) = readers[ri].next_entry()? {
-                heap.push(TsgbHeapItem {
-                    run_idx: ri,
-                    key: k,
-                    accs: a,
-                });
-            }
+        while let Some(first) = merge.pop(0)? {
             let cur_key = first.key;
             let mut cur_accs = first.accs;
             let mut cur_distinct_bytes: usize = cur_accs
@@ -5948,22 +6173,9 @@ impl ExternalSpillGroupBy {
             // CountDistinct exceeds `distinct_cap`, flush the partial group early and emit
             // another chunk with the same key (still sorted!) so the final pass handles it via
             // external sort-dedup without ever blowing RAM or `MAX_SPILL_FRAME_BYTES`!
-            while let Some(peek) = heap.peek() {
-                if peek.key != cur_key {
-                    break;
-                }
-                if cur_distinct_bytes >= distinct_cap {
-                    break;
-                }
-                let Some(next_item) = heap.pop() else { break; };
-                let nri = next_item.run_idx;
-                if let Some((k, a)) = readers[nri].next_entry()? {
-                    heap.push(TsgbHeapItem {
-                        run_idx: nri,
-                        key: k,
-                        accs: a,
-                    });
-                }
+            while cur_distinct_bytes < distinct_cap
+                && let Some(next_item) = merge.pop_same_key(&cur_key, cur_distinct_bytes)?
+            {
                 for (dst, src) in cur_accs.iter_mut().zip(next_item.accs) {
                     let added = dst.merge(src);
                     if matches!(dst, SpillGroupAcc::CountDistinct(_)) {
@@ -6010,8 +6222,8 @@ impl ExternalSpillGroupBy {
             zeroize_bytes(&mut frame);
             zeroize_bytes(&mut entry_scratch);
         }
-        drop(heap);
-        drop(readers);
+        self.peak_ram_bytes = self.peak_ram_bytes.max(merge.peak_bytes);
+        drop(merge);
 
         // Clean up any intermediate pass files from `batch` (keep original pass=0 partition file
         // until all its spans have been consumed at the end of partition `pid`).
@@ -6093,44 +6305,12 @@ impl ExternalSpillGroupBy {
             let key_ring = self.spill_dir.key_ring().cloned();
             let per_run_buf =
                 (self.memory_limit_bytes / (2 * spans.len().max(1))).clamp(4096, 32 * 1024);
-            let merge_ram = spans
-                .len()
-                .saturating_mul(per_run_buf + self.frame_raw_cap());
-            self.peak_ram_bytes = self.peak_ram_bytes.max(merge_ram);
-
-            let mut readers = Vec::with_capacity(spans.len());
-            for span in &spans {
-                readers.push(TsgbRunReader::open(
-                    span,
-                    query_id,
-                    pid,
-                    per_run_buf,
-                    key_ring.clone(),
-                )?);
-            }
-
-            let mut heap: BinaryHeap<TsgbHeapItem> = BinaryHeap::with_capacity(readers.len());
-            for (ri, rdr) in readers.iter_mut().enumerate() {
-                if let Some((key, accs)) = rdr.next_entry()? {
-                    heap.push(TsgbHeapItem {
-                        run_idx: ri,
-                        key,
-                        accs,
-                    });
-                }
-            }
+            let mut merge =
+                TsgbMergeHeap::open(&spans, query_id, pid, per_run_buf, key_ring.as_ref())?;
 
             let spill_root_for_distinct = self.spill_dir.path().to_path_buf();
 
-            while let Some(first) = heap.pop() {
-                let ri = first.run_idx;
-                if let Some((k, a)) = readers[ri].next_entry()? {
-                    heap.push(TsgbHeapItem {
-                        run_idx: ri,
-                        key: k,
-                        accs: a,
-                    });
-                }
+            while let Some(first) = merge.pop(0)? {
                 let cur_key = first.key;
                 let mut cur_accs = first.accs;
                 // Optional external sort-dedup spillers for any single skewed group whose
@@ -6148,19 +6328,16 @@ impl ExternalSpillGroupBy {
                     })
                     .collect();
 
-                while let Some(peek) = heap.peek() {
-                    if peek.key != cur_key {
+                loop {
+                    let held = distinct_spillers
+                        .iter()
+                        .flatten()
+                        .map(|sorter| sorter.in_mem_bytes)
+                        .chain(distinct_bytes.iter().copied())
+                        .sum();
+                    let Some(next_item) = merge.pop_same_key(&cur_key, held)? else {
                         break;
-                    }
-                    let Some(next_item) = heap.pop() else { break; };
-                    let nri = next_item.run_idx;
-                    if let Some((k, a)) = readers[nri].next_entry()? {
-                        heap.push(TsgbHeapItem {
-                            run_idx: nri,
-                            key: k,
-                            accs: a,
-                        });
-                    }
+                    };
                     for (ci, (dst, src)) in
                         cur_accs.iter_mut().zip(next_item.accs).enumerate()
                     {
@@ -6209,6 +6386,7 @@ impl ExternalSpillGroupBy {
                             }
                             Ok(())
                         })?;
+                        merge.note(sort_stats.peak_ram_bytes);
                         self.spilled_bytes =
                             self.spilled_bytes.saturating_add(sort_stats.spilled_bytes);
                         self.spilled_runs =
@@ -6224,8 +6402,8 @@ impl ExternalSpillGroupBy {
                 emitted += 1;
             }
 
-            drop(heap);
-            drop(readers);
+            self.peak_ram_bytes = self.peak_ram_bytes.max(merge.peak_bytes);
+            drop(merge);
 
             // Reclaim NVMe space immediately for completed partition `pid`!
             let mut unlinked = HashSet::new();

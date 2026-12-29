@@ -51,7 +51,7 @@ use crate::query::executor::{
 use crate::query::spill::{
     blake3_join_partition, canonicalize_join_key, encode_join_key_bytes, AggInput, AggKind,
     ExternalGraceHashJoin, ExternalMergeSort, ExternalSpillGroupBy, GraceJoinType, JoinKeyAtom,
-    SortSpec, SpillGroupAcc,
+    sum_result_sort_keys, SortSpec, SpillGroupAcc,
 };
 
 type ShardIpcResult = std::result::Result<Vec<u8>, (u16, String)>;
@@ -6737,7 +6737,7 @@ impl DistributedSpillAggregator {
         self.group_by.spill_dir_path()
     }
 
-    fn row_to_agg_inputs(&self, row: &[JsonValue]) -> Vec<AggInput> {
+    fn row_to_agg_inputs(&self, row: &[JsonValue]) -> Result<Vec<AggInput>> {
         let mut inputs = Vec::with_capacity(self.cfg.aggs.len());
         for spec in &self.cfg.aggs {
             let val = spec
@@ -6761,26 +6761,7 @@ impl DistributedSpillAggregator {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0)
                             .max(0) as u64;
-                        match val {
-                            JsonValue::Int(i) => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: i as i128,
-                                float_sum: 0.0,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                            JsonValue::Float(f) => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: 0,
-                                float_sum: f,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                            _ => AggInput::Partial(SpillGroupAcc::Avg {
-                                int_sum: 0,
-                                float_sum: 0.0,
-                                float_comp: 0.0,
-                                count: cnt,
-                            }),
-                        }
+                        AggInput::Partial(SpillGroupAcc::partial_avg(&val, cnt)?)
                     }
                     AggKind::CountDistinct => AggInput::CountDistinct(val),
                     AggKind::AnyValue => AggInput::AnyValue(val),
@@ -6801,7 +6782,7 @@ impl DistributedSpillAggregator {
             };
             inputs.push(inp);
         }
-        inputs
+        Ok(inputs)
     }
 
     fn ingest_row(&mut self, row: &[JsonValue]) -> Result<()> {
@@ -6809,7 +6790,7 @@ impl DistributedSpillAggregator {
         for &ci in &self.cfg.group_key_col_indices {
             gkey.push(row.get(ci).cloned().unwrap_or(JsonValue::Null));
         }
-        let inputs = self.row_to_agg_inputs(row);
+        let inputs = self.row_to_agg_inputs(row)?;
         self.group_by.push(gkey, inputs)
     }
 
@@ -6969,16 +6950,43 @@ impl DistributedSpillAggregator {
         }
 
         let sort_budget = (self.cfg.memory_limit_bytes / 2).max(16 * 1024);
-        let mut sorter =
-            ExternalMergeSort::new(&self.cfg.spill_dir, self.cfg.order_by.clone(), sort_budget)
-                .with_limit_offset(limit, offset)
-                .with_key_ring(self.cfg.key_ring.clone());
+        // A `SUM` can be an integer, a float or the text of a wide integer. Rows are sorted on
+        // extra columns that order all three by value, and lose them again on output.
+        let width = out_cols.len();
+        let mut sum_cols: Vec<usize> = Vec::new();
+        let mut specs = Vec::with_capacity(self.cfg.order_by.len());
+        for spec in &self.cfg.order_by {
+            let agg = spec
+                .col_idx
+                .checked_sub(self.cfg.group_key_names.len())
+                .and_then(|i| self.cfg.aggs.get(i));
+            if agg.is_some_and(|a| a.kind == AggKind::Sum) {
+                for key in 0..2 {
+                    let mut key_spec = *spec;
+                    key_spec.col_idx = width + 2 * sum_cols.len() + key;
+                    specs.push(key_spec);
+                }
+                sum_cols.push(spec.col_idx);
+            } else {
+                specs.push(*spec);
+            }
+        }
+        let mut sorter = ExternalMergeSort::new(&self.cfg.spill_dir, specs, sort_budget)
+            .with_limit_offset(limit, offset)
+            .with_key_ring(self.cfg.key_ring.clone());
 
         let gb_stats = self.group_by.finish_each(|mut gkey, aggs| {
             gkey.extend(aggs);
+            for &col in &sum_cols {
+                let keys = sum_result_sort_keys(gkey.get(col).unwrap_or(&JsonValue::Null));
+                gkey.extend(keys);
+            }
             sorter.push(gkey)
         })?;
-        let sort_stats = sorter.finish_each(on_row)?;
+        let sort_stats = sorter.finish_each(|mut row| {
+            row.truncate(width);
+            on_row(row)
+        })?;
 
         let metrics = DistributedShuffleMetrics {
             strategy: None,
