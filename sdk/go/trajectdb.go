@@ -472,6 +472,45 @@ type pendingBatchState struct {
 	retainedAt  time.Time
 	lastErr     error
 	timeoutHits int
+	split       *splitTracker
+}
+
+// maxConsecutiveSingleRejects is how many one-span refusals in a row end a split while the
+// server has accepted nothing from the original batch.
+const maxConsecutiveSingleRejects = 8
+
+// splitTracker is shared by all parts of one original batch and bounds how long it is split.
+type splitTracker struct {
+	acceptedSpans            int
+	consecutiveSingleRejects int
+	splitRequests            int
+	maxSplitRequests         int
+}
+
+func newSplitTracker(rootSize int) *splitTracker {
+	return &splitTracker{maxSplitRequests: max(64, 2*rootSize)}
+}
+
+func (s *splitTracker) accepted(spans int) {
+	if s == nil {
+		return
+	}
+	s.acceptedSpans += spans
+	s.consecutiveSingleRejects = 0
+}
+
+// refused counts a refused part and reports whether splitting must stop. A nil tracker means
+// that the batch has not been split yet.
+func (s *splitTracker) refused(spans int) bool {
+	if s == nil {
+		return false
+	}
+	s.splitRequests++
+	if spans == 1 {
+		s.consecutiveSingleRejects++
+	}
+	return (s.acceptedSpans == 0 && s.consecutiveSingleRejects >= maxConsecutiveSingleRejects) ||
+		s.splitRequests >= s.maxSplitRequests
 }
 
 type exportErrorEvent struct {
@@ -1309,15 +1348,36 @@ func (p *BatchSpanProcessor) drainAllRemaining() []json.RawMessage {
 
 // Each half has a different body and needs its own receipt. Keep both
 // ahead of newer items, including any siblings of an earlier split.
-func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error) {
+func (p *BatchSpanProcessor) splitBatch(items []json.RawMessage, retainedAt time.Time, err error, split *splitTracker) {
 	if retainedAt.IsZero() {
 		retainedAt = time.Now()
 	}
+	if split == nil {
+		split = newSplitTracker(len(items))
+	}
 	mid := len(items) / 2
 	p.pendingBatches = append([]*pendingBatchState{
-		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
-		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err},
+		{items: items[:mid], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err, split: split},
+		{items: items[mid:], idempKey: NewTraceID(), retainedAt: retainedAt, lastErr: err, split: split},
 	}, p.pendingBatches...)
+}
+
+// takeSplitSiblings removes and returns the spans of every pending part that shares split.
+func (p *BatchSpanProcessor) takeSplitSiblings(split *splitTracker) []json.RawMessage {
+	if split == nil {
+		return nil
+	}
+	var items []json.RawMessage
+	var kept []*pendingBatchState
+	for _, pb := range p.pendingBatches {
+		if pb.split == split {
+			items = append(items, pb.items...)
+		} else {
+			kept = append(kept, pb)
+		}
+	}
+	p.pendingBatches = kept
+	return items
 }
 
 // isSplittableRejection reports whether a smaller batch may avoid this refusal. It also holds
@@ -1332,15 +1392,89 @@ func isSplittableRejection(err error) bool {
 	return errors.As(err, &httpErr) && (httpErr.Status == http.StatusBadRequest || httpErr.Status == http.StatusForbidden || httpErr.Status == http.StatusRequestEntityTooLarge || httpErr.Status == http.StatusUnprocessableEntity)
 }
 
+// rejectionReply returns the status and body of a refusal, also when an earlier reply was lost.
+func rejectionReply(err error) (int, string) {
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		return amb.Status, amb.Body
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status, httpErr.Body
+	}
+	return 0, ""
+}
+
+// requestLevelMarkers are the 400 and 422 error texts that refuse the request itself.
+var requestLevelMarkers = []string{
+	"malformed host",
+	"host header",
+	"invalid host",
+	"missing host",
+	"malformed request",
+	"invalid request line",
+	"unsupported media type",
+	"invalid content-type",
+	"missing content-type",
+	"invalid authorization",
+	"unauthorized",
+	"forbidden",
+	"unknown route",
+	"method not allowed",
+}
+
+// classifyBatch4xx reads a 4xx batch reply. It returns how many spans and shards were written
+// despite the refusal, and whether the refusal applies to the whole request, in which case a
+// smaller batch would only be refused again.
+func classifyBatch4xx(body string, status int) (ingested, shardsWritten int64, requestLevel bool) {
+	errText := body
+	var reply map[string]any
+	if unmarshalJSONLossless([]byte(body), &reply) == nil && reply != nil {
+		count := func(key string) int64 {
+			num, _ := reply[key].(json.Number)
+			n, err := num.Int64()
+			if err != nil || n < 0 {
+				return 0
+			}
+			return n
+		}
+		ingested, shardsWritten = count("ingested"), count("shards_written")
+		errText, _ = reply["error"].(string)
+		if errText == "" {
+			errText, _ = reply["message"].(string)
+		}
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return ingested, shardsWritten, false
+	}
+	errText = strings.ToLower(errText)
+	// A tenant or region rule may refuse single spans of a batch. Every other 403 refuses the
+	// whole request, so splitting it would only repeat the refusal.
+	if status == http.StatusForbidden {
+		perSpanPolicy := (strings.Contains(errText, "cross-tenant span write rejected") &&
+			!strings.Contains(errText, "unknown role") &&
+			!strings.Contains(errText, "invalid trace_id policy")) ||
+			(strings.Contains(errText, "must specify") && strings.Contains(errText, "on span write")) ||
+			strings.Contains(errText, "geo_residency_violation:")
+		return ingested, shardsWritten, !perSpanPolicy
+	}
+	for _, marker := range requestLevelMarkers {
+		if strings.Contains(errText, marker) {
+			return ingested, shardsWritten, true
+		}
+	}
+	return ingested, shardsWritten, false
+}
+
 // exportBatch returns (keepDraining, outagePaused).
-func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool) (bool, bool) {
+func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey string, retainedAt time.Time, timeoutHits int, allowRequeue bool, split *splitTracker) (bool, bool) {
 	if len(items) == 0 {
 		return true, false
 	}
 	if !spanBatchFits(items, maxSpanBatchBytes) {
 		err := errors.New("trajectdb span batch exceeds the HTTP request size limit")
 		if len(items) > 1 {
-			p.splitBatch(items, retainedAt, err)
+			p.splitBatch(items, retainedAt, err, split)
 		} else {
 			p.failedSpans.Add(1)
 			p.notifyExportErrorRaw(items, err)
@@ -1368,9 +1502,20 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		}
 	}
 	if err != nil {
-		if len(items) > 1 && isSplittableRejection(err) {
-			p.splitBatch(items, retainedAt, err)
-			return true, false
+		if isSplittableRejection(err) {
+			status, body := rejectionReply(err)
+			ingested, shardsWritten, requestLevel := classifyBatch4xx(body, status)
+			switch {
+			case ingested > 0 || shardsWritten > 0:
+				// Some of these spans are stored, so sending them under new keys could store
+				// them twice. Other parts of the original batch are still sent.
+			case requestLevel || split.refused(len(items)):
+				// The other parts of the original batch would be refused too.
+				items = append(items[:len(items):len(items)], p.takeSplitSiblings(split)...)
+			case len(items) > 1:
+				p.splitBatch(items, retainedAt, err, split)
+				return true, false
+			}
 		}
 		if allowRequeue && p.client.maxRetries > 0 && !p.isClosed() && ctx.Err() == nil && p.rootCtx.Err() == nil && isRetryableOutageErr(err) {
 			now := time.Now()
@@ -1382,7 +1527,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 					timeoutHits++
 				}
 				if timeoutHits >= 2 && len(items) > 1 {
-					p.splitBatch(items, retainedAt, err)
+					p.splitBatch(items, retainedAt, err, split)
 				} else {
 					pb := &pendingBatchState{
 						items:       items,
@@ -1390,6 +1535,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 						retainedAt:  retainedAt,
 						lastErr:     err,
 						timeoutHits: timeoutHits,
+						split:       split,
 					}
 					p.pendingBatches = append([]*pendingBatchState{pb}, p.pendingBatches...)
 				}
@@ -1415,6 +1561,7 @@ func (p *BatchSpanProcessor) exportBatch(items []json.RawMessage, idempKey strin
 		return ctx.Err() == nil && p.rootCtx.Err() == nil, false
 	}
 	p.exportedSpans.Add(int64(len(items)))
+	split.accepted(len(items))
 	p.outageAttempt = 0
 	p.outageUntil = time.Time{}
 	return p.rootCtx.Err() == nil, false
@@ -1470,7 +1617,7 @@ func (p *BatchSpanProcessor) run() {
 			if len(p.pendingBatches) == 0 {
 				p.pendingBatches = nil
 			}
-			ok, paused := p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, pb.timeoutHits, allowRequeue)
+			ok, paused := p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, pb.timeoutHits, allowRequeue, pb.split)
 			if !ok || paused {
 				return ok, paused
 			}
@@ -1506,7 +1653,7 @@ func (p *BatchSpanProcessor) run() {
 				return true
 			}
 			drained += len(batch)
-			ok, paused := p.exportBatch(batch, "", time.Time{}, 0, allowRequeue)
+			ok, paused := p.exportBatch(batch, "", time.Time{}, 0, allowRequeue, nil)
 			if !ok || paused {
 				return false
 			}
@@ -1562,7 +1709,7 @@ func (p *BatchSpanProcessor) run() {
 					if len(batch) == 0 {
 						break
 					}
-					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false); !keepGoing {
+					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, 0, false, nil); !keepGoing {
 						break
 					}
 					if ok, _ := flushPending(false, false); !ok {
