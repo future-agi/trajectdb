@@ -1915,20 +1915,22 @@ func TestCommittedBodyAndLostReplyThen500AreAmbiguous(t *testing.T) {
 		_, err := newClient(t, url, false).doRaw(ctx, http.MethodDelete, "/api/v1/streaming/sources/s", nil)
 		wantAmbiguous(t, err, 500)
 	})
-	t.Run("batch_413_after_lost_reply_is_split", func(t *testing.T) {
-		url, _ := scriptedServer(t, func(call, rows int) (int, string) {
-			switch {
-			case call == 1:
-				return 0, ""
-			case rows > 2:
-				return 413, `{"error":"too large"}`
+	for _, status := range []int{400, 403, 413, 422} {
+		t.Run(fmt.Sprintf("batch_%d_after_lost_reply_is_split", status), func(t *testing.T) {
+			url, _ := scriptedServer(t, func(call, rows int) (int, string) {
+				switch {
+				case call == 1:
+					return 0, ""
+				case rows > 2:
+					return status, `{"error":"batch rejected"}`
+				}
+				return 200, `{}`
+			})
+			if p := export(t, url, 4); p.ExportedSpans() != 4 || p.FailedSpans() != 0 {
+				t.Fatalf("HTTP %d exported %d, failed %d, want 4 and 0", status, p.ExportedSpans(), p.FailedSpans())
 			}
-			return 200, `{}`
 		})
-		if p := export(t, url, 4); p.ExportedSpans() != 4 || p.FailedSpans() != 0 {
-			t.Fatalf("exported %d, failed %d, want 4 and 0", p.ExportedSpans(), p.FailedSpans())
-		}
-	})
+	}
 	t.Run("batch_plain_409_after_lost_reply_fails_at_once", func(t *testing.T) {
 		url, calls := scriptedServer(t, func(call, _ int) (int, string) {
 			if call == 1 {
@@ -1941,28 +1943,28 @@ func TestCommittedBodyAndLostReplyThen500AreAmbiguous(t *testing.T) {
 			t.Fatalf("failed %d after %d requests, want 2 and 2", p.FailedSpans(), calls.Load())
 		}
 	})
-	t.Run("batch_413_reported_ambiguous_is_not_split", func(t *testing.T) {
-		url, calls := scriptedServer(t, func(int, int) (int, string) {
-			return 413, `{"error":"unknown","ambiguous":true}`
+	for _, status := range []int{400, 403, 413, 422} {
+		t.Run(fmt.Sprintf("batch_%d_reported_ambiguous_is_not_split", status), func(t *testing.T) {
+			url, calls := scriptedServer(t, func(int, int) (int, string) {
+				return status, `{"error":"unknown","ambiguous":true}`
+			})
+			p := export(t, url, 4)
+			if p.ExportedSpans() != 0 || p.FailedSpans() != 4 || calls.Load() != 1 {
+				t.Fatalf("HTTP %d exported %d, failed %d after %d requests, want 0, 4 and 1",
+					status, p.ExportedSpans(), p.FailedSpans(), calls.Load())
+			}
 		})
-		p := export(t, url, 4)
-		if p.ExportedSpans() != 0 || p.FailedSpans() != 4 || calls.Load() != 1 {
-			t.Fatalf("exported %d, failed %d after %d requests, want 0, 4 and 1",
-				p.ExportedSpans(), p.FailedSpans(), calls.Load())
-		}
-	})
+	}
 }
 
 func TestSplittableRejectionStatuses(t *testing.T) {
 	for _, status := range []int{400, 403, 413, 422} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			if !isSplittableRejection(&HTTPError{Status: status}) {
-				t.Fatalf("HTTP %d should be splittable", status)
-			}
-			if isSplittableRejection(&AmbiguousWriteError{Status: status, serverReported: true}) {
-				t.Fatalf("HTTP %d server-reported ambiguity must not split", status)
-			}
-		})
+		if !isSplittableRejection(&HTTPError{Status: status}) {
+			t.Fatalf("HTTP %d should be splittable", status)
+		}
+		if isSplittableRejection(&AmbiguousWriteError{Status: status, serverReported: true}) {
+			t.Fatalf("HTTP %d server-reported ambiguity must not split", status)
+		}
 	}
 	if isSplittableRejection(&HTTPError{Status: 409}) { t.Fatal("plain 409 must not split") }
 }
