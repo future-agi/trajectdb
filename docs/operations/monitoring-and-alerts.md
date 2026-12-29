@@ -210,7 +210,7 @@ Thresholds in `monitoring.prometheusRule.thresholds` default to `shardSkewRatio:
 | `TrajectDbWalOrFlushErrors` | `critical` | `increase(trajectdb_wal_errors_total[5m]) > 0` or `increase(trajectdb_flush_errors_total[5m]) > 0` | `1m` | [WAL or flush errors](alerts/wal-flush-errors.md) |
 | `TrajectDbIngestLatched` | `critical` | `trajectdb_ingest_latched == 1` | `0m` (immediate) | [WAL or flush errors](alerts/wal-flush-errors.md) |
 | `TrajectDbObjectStoreErrors` | `critical` | `increase(trajectdb_s3_errors_total[5m]) > 0` | `2m` | [Object-store errors](alerts/object-store-errors.md) |
-| `TrajectDbShardEndpointsEjected` | `critical` | `sum(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
+| `TrajectDbShardEndpointsEjected` | `critical` | `max(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
 | `TrajectDbRaftQuorumDegraded` | `critical` | Fewer ready Raft pods (`trajectdb_component_ready{role="raft"}`) than a majority of `raft.replicas`, `2` of the default `3`. Rendered only with `raft.enabled=true` | `1m` | [Raft quorum degraded](alerts/raft-quorum-degraded.md) |
 | `TrajectDbComponentNotReady` | `critical` | `trajectdb_component_ready == 0` for any role except `pg_mirror` | `2m` | [Component not ready](alerts/component-not-ready.md) |
 | `TrajectDbBackupVerifyJobFailed` | `critical` | Latest finished `<release>-backup-verify-*` Job failed (requires `kube_job_status_failed`, `kube_job_status_succeeded`, `kube_job_status_active`, and `kube_job_status_start_time`) | `0m` (immediate) | [Backup verification failed](alerts/backup-verify-failed.md) |

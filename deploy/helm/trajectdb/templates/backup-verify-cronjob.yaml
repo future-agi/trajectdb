@@ -70,6 +70,19 @@ spec:
                 - -c
                 - |
                   RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  BACKUP_DIR=""
+                  ACTIVE_AGE_MIN=$((({{ include "trajectdb.uint" (dict "name" "backupVerify.activeDeadlineSeconds" "value" (.Values.backupVerify.activeDeadlineSeconds | default 3600)) }} + 59) / 60))
+                  drop_copy() {
+                    BACKUP_DIR="$1"
+                    [ -d "${BACKUP_DIR}" ] || return 0
+                    while [ -f "${BACKUP_DIR}/BACKUP_MANIFEST.json.tmp" ] && find "${BACKUP_DIR}" -mmin -10 -print -quit | grep -q .; do sleep 5; done
+                    rm -rf "${BACKUP_DIR}"
+                  }
+                  trap 'rc=$?; [ -z "${BACKUP_DIR}" ] || drop_copy "${BACKUP_DIR}"; exit "${rc}"' EXIT
+                  for STALE in /scratch/{{ $full }}-shard-*/verify-[0-9]*T[0-9]*Z; do
+                    [ -d "${STALE}" ] || continue
+                    if find "${STALE}" -maxdepth 0 -mmin +"${ACTIVE_AGE_MIN}" -print -quit | grep -q .; then drop_copy "${STALE}"; fi
+                  done
                   SHARD_IDX=0
                   VERIFIED=0
                   while [ "${SHARD_IDX}" -lt "${VERIFY_SHARD_REPLICAS}" ]; do
@@ -93,8 +106,9 @@ spec:
                       --timeout-secs "${BACKUP_TIMEOUT_SECS}"
                     echo "[backup-verify] Verifying BLAKE3-256 integrity for shard ${SHARD_IDX} (${BACKUP_DIR})"
                     /usr/local/bin/trajectdb verify-backup --backup "${BACKUP_DIR}"
-                    rm -rf "${BACKUP_DIR}"
-                    echo "[backup-verify] Deleted the verified drill backup ${BACKUP_DIR}"
+                    drop_copy "${BACKUP_DIR}"
+                    BACKUP_DIR=""
+                    echo "[backup-verify] Deleted the verified drill backup ${BACKUP_NAME}"
                     VERIFIED=$((VERIFIED + 1))
                     SHARD_IDX=$((SHARD_IDX + 1))
                   done

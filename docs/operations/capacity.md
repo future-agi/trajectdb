@@ -13,7 +13,7 @@ Multiply observed bytes per span by the retained population and local replica co
 | Block cache and column buffers | Use the [configuration](../reference/configuration.md#embedded) and measure peak decoded columns and temporary allocations separately. |
 | Memtables and WAL | Include unflushed spans, score buffers, per-table write buffers and serialization overhead. |
 | BM25, HNSW and Merkle index | Record resident growth with text length, vector count and unique chunks. Review [index thresholds](../reference/limits.md). |
-| NVMe cache | Budget disk capacity separately from resident metadata and operating-system page cache. |
+| NVMe cache | Budget disk capacity separately from resident metadata and operating-system page cache. Give the cache a directory on its own volume, outside the data directory, because an online backup copies every file in the data directory. In the Helm chart, `shards.nvmeCache.enabled=true` adds such a volume to each shard. It is off by default. |
 | Asynchronous work | Include ingest queues, background indexing, replication, compaction and object-store transfers. |
 | Queries | Multiply measured memory per concurrent query by active concurrency. A query budget does not cover every allocation in the process. |
 

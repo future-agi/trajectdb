@@ -1,6 +1,7 @@
 # Reproducible multi-stage Rust build for TrajectDB
-# Production CI recommendation: pin base image digests (@sha256:...) and sign artifacts via cosign + CycloneDX SBOM.
-FROM rust:1.100-slim-bookworm AS builder
+# Base images are pinned to the digest of their multi-platform index. To move to a newer build of a tag, look
+# the digest up with `docker buildx imagetools inspect <image:tag>` and change it here.
+FROM rust:1.100-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 ARG TRAJECTDB_GIT_SHA=""
 ENV TRAJECTDB_GIT_SHA=${TRAJECTDB_GIT_SHA}
 WORKDIR /build
@@ -10,7 +11,7 @@ COPY src ./src
 COPY examples ./examples
 RUN cargo build --release --locked --bin trajectdb
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
