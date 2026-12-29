@@ -606,7 +606,9 @@ pub struct CboOptimizeStats {
 /// Output of [`CostBasedJoinOptimizer::optimize_with_options`].
 #[derive(Debug, Clone)]
 pub struct CboOptimizeOutput {
-    pub plan: JoinPlanNode,
+    /// `None` when planning fell back to written order and the join graph has no written-order
+    /// plan (see [`build_written_order_plan`]); the caller then runs the joins as parsed.
+    pub plan: Option<JoinPlanNode>,
     pub stats: CboOptimizeStats,
 }
 
@@ -780,44 +782,35 @@ fn join_next_relation(
 }
 
 /// Build a left-deep join plan in written relation order `0..tables.len()` without pair
-/// enumeration, in near-linear time in relations and edges. Outer, semi, and anti joins keep the
-/// same preserved side and nesting as the cost-based plan, so both return the same rows.
-pub fn build_written_order_plan(tables: &[TableStats], edges: &[JoinEdge]) -> JoinPlanNode {
-    if tables.is_empty() {
-        return JoinPlanNode::Scan {
-            rel_idx: 0,
-            table_name: "<empty>".to_string(),
-            estimated_rows: 0.0,
-            bloom_filters_pushed: Vec::new(),
-        };
-    }
+/// enumeration, in near-linear time in relations and edges.
+///
+/// Relation `i` joins the accumulated relations `0..i` through every edge whose later endpoint
+/// is `i`, exactly like the `i`-th `JOIN` clause of a flat SQL `FROM` list, so a join key may skip
+/// relations. [`JoinEdge`] carries no nesting, so this returns `None` instead of guessing one when
+/// the edges are not such a list:
+/// - a non-`Inner` edge preserves the later relation (`left_rel > right_rel`, a right join),
+/// - the edges that join one relation mix join types (for example `a LEFT JOIN (b JOIN c)`),
+/// - an edge names an unknown relation or joins a relation to itself.
+pub fn build_written_order_plan(
+    tables: &[TableStats],
+    edges: &[JoinEdge],
+) -> Option<JoinPlanNode> {
     let n = tables.len();
-    let valid_edges: Vec<&JoinEdge> = edges
-        .iter()
-        .filter(|e| e.left_rel < n && e.right_rel < n && e.left_rel != e.right_rel)
-        .collect();
-    let order = non_inner_preserving_order(n, &valid_edges);
-    let mut pos_of = vec![0usize; n];
-    for (pos, &rel) in order.iter().enumerate() {
-        pos_of[rel] = pos;
-    }
-    // Each edge applies at the step that joins its later endpoint.
     let mut edges_by_step: Vec<Vec<(&JoinEdge, bool)>> = vec![Vec::new(); n];
-    for &e in &valid_edges {
-        let (l, r) = (pos_of[e.left_rel], pos_of[e.right_rel]);
-        edges_by_step[l.max(r)].push((e, l < r));
+    for e in edges {
+        let step = e.left_rel.max(e.right_rel);
+        if step >= n
+            || e.left_rel == e.right_rel
+            || (e.join_type != CboJoinType::Inner && e.left_rel > e.right_rel)
+            || edges_by_step[step]
+                .first()
+                .is_some_and(|(first, _)| first.join_type != e.join_type)
+        {
+            return None;
+        }
+        edges_by_step[step].push((e, e.left_rel < e.right_rel));
     }
-    let first = order[0];
-    let mut plan = JoinPlanNode::Scan {
-        rel_idx: first,
-        table_name: tables[first].name.clone(),
-        estimated_rows: tables[first].effective_rows(),
-        bloom_filters_pushed: Vec::new(),
-    };
-    for (pos, &rel) in order.iter().enumerate().skip(1) {
-        plan = join_next_relation(tables, plan, rel, &edges_by_step[pos], false);
-    }
-    plan
+    Some(left_deep_plan(tables, &edges_by_step))
 }
 
 /// Join relations `0..tables.len()` left to right, relation `i` through `edges_by_step[i]`.
@@ -879,7 +872,7 @@ impl CostBasedJoinOptimizer {
     ) -> CboOptimizeOutput {
         if tables.len() < 2 {
             return CboOptimizeOutput {
-                plan: left_deep_plan(tables, &vec![Vec::new(); tables.len()]),
+                plan: Some(left_deep_plan(tables, &vec![Vec::new(); tables.len()])),
                 stats: CboOptimizeStats::default(),
             };
         }
@@ -893,7 +886,7 @@ impl CostBasedJoinOptimizer {
         };
         let fell_back = planned.is_none();
         CboOptimizeOutput {
-            plan: planned.unwrap_or_else(|| build_written_order_plan(tables, edges)),
+            plan: planned.or_else(|| build_written_order_plan(tables, edges)),
             stats: CboOptimizeStats {
                 greedy_pair_evals: budget.evals,
                 fell_back_to_written_order: fell_back,

@@ -1424,40 +1424,42 @@ fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
         })
         .collect();
 
-    use CboJoinType::{Anti, Inner, Left, Semi};
-    let inner01 = edge(0, 1, "a_id", "b_id", Inner);
-    let graphs: Vec<(&str, Vec<JoinEdge>)> = vec![
-        ("adjacent left", vec![edge(0, 1, "a_id", "b_id", Left)]),
-        ("left over cross", vec![edge(0, 2, "a_id", "c_id", Left)]),
-        (
-            "left over inner",
-            vec![inner01.clone(), edge(0, 2, "a_id", "c_id", Left)],
-        ),
-        // The later relation is the preserved side, i.e. a right join of relation 0.
-        (
-            "reversed left over cross",
-            vec![edge(2, 0, "c_id", "a_id", Left)],
-        ),
-        (
-            "left then left",
-            vec![
-                edge(0, 1, "a_id", "b_id", Left),
-                edge(0, 2, "a_id", "c_id", Left),
-            ],
-        ),
-        (
-            "semi over inner",
-            vec![inner01.clone(), edge(0, 2, "a_id", "c_id", Semi)],
-        ),
-        ("anti over cross", vec![edge(0, 2, "a_id", "c_id", Anti)]),
-        (
-            "inner after left",
-            vec![
-                edge(0, 1, "a_id", "b_id", Left),
-                edge(0, 2, "a_id", "c_id", Inner),
-            ],
-        ),
-    ];
+    let dir = TempDirGuard::new("cbo_outer_fallback");
+    let db = open_uncached(dir.path());
+    for (name, cols, rows) in [
+        ("t0", ["a_id", "a_v"], &t0[..]),
+        ("t1", ["b_id", "b_v"], &t1[..]),
+        ("t2", ["c_id", "c_v"], &t2[..]),
+    ] {
+        db.query(&format!(
+            "CREATE TABLE {name} ({} Int64, {} Int64) ENGINE = MergeTree ORDER BY {}",
+            cols[0], cols[1], cols[0]
+        ))
+        .unwrap();
+        for r in rows {
+            db.query(&format!("INSERT INTO {name} VALUES ({}, {})", r[0], r[1]))
+                .unwrap();
+        }
+    }
+    let sql_rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        let mut rows: Vec<Vec<Option<i64>>> = db
+            .query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        JsonValue::Null => None,
+                        JsonValue::Int(i) => Some(*i),
+                        other => panic!("unexpected value {other:?} from {sql}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
 
     let cancel_fn = || true;
     let limits = [
@@ -1483,109 +1485,212 @@ fn capped_or_cancelled_join_planning_keeps_outer_join_rows_and_nulls() {
             },
         ),
     ];
-    let rows_of = |plan: &JoinPlanNode| {
-        let (_, mut rows) = eval_join_plan(plan, &rels);
-        rows.sort();
-        rows
+    let fallback = |edges: &[JoinEdge], opts: &CboOptimizeOptions<'_>| -> Option<JoinPlanNode> {
+        let out = CostBasedJoinOptimizer::optimize_with_options(&tables, edges, opts);
+        assert!(out.stats.fell_back_to_written_order, "{edges:?}");
+        out.plan
     };
-    let mut failures = Vec::new();
-    for (graph, edges) in &graphs {
-        let full = CostBasedJoinOptimizer::optimize_with_options(
-            &tables,
-            edges,
-            &CboOptimizeOptions::default(),
-        );
-        assert!(!full.stats.fell_back_to_written_order, "{graph}");
-        let expected = rows_of(&full.plan);
-        for (limit, opts) in &limits {
-            let out = CostBasedJoinOptimizer::optimize_with_options(&tables, edges, opts);
-            assert!(out.stats.fell_back_to_written_order, "{graph} / {limit}");
-            if rows_of(&out.plan) != expected {
-                failures.push(format!(
-                    "{graph} / {limit}:\n{}\nuncapped:\n{}",
-                    out.plan.format_explain(),
-                    full.plan.format_explain()
-                ));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 
-    // Anchor the interpreter to the engine: the capped plan returns what the SQL returns.
-    let dir = TempDirGuard::new("cbo_outer_fallback");
-    let db = open_uncached(dir.path());
-    for (name, cols, rows) in [
-        ("t0", ["a_id", "a_v"], &t0[..]),
-        ("t1", ["b_id", "b_v"], &t1[..]),
-        ("t2", ["c_id", "c_v"], &t2[..]),
-    ] {
-        db.query(&format!(
-            "CREATE TABLE {name} ({} Int64, {} Int64) ENGINE = MergeTree ORDER BY {}",
-            cols[0], cols[1], cols[0]
-        ))
-        .unwrap();
-        for r in rows {
-            db.query(&format!("INSERT INTO {name} VALUES ({}, {})", r[0], r[1]))
-                .unwrap();
+    // Join lists that written order represents: the capped plan returns what the SQL returns.
+    // Semi and anti joins keep only the left columns.
+    use CboJoinType::{Anti, Inner, Left, Semi};
+    let all = "t0.a_id, t0.a_v, t1.b_id, t1.b_v, t2.c_id, t2.c_v";
+    let left = "t0.a_id, t0.a_v, t1.b_id, t1.b_v";
+    let represented: Vec<(&str, &str, Vec<JoinEdge>)> = vec![
+        (
+            all,
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id CROSS JOIN t2 AS t2",
+            vec![edge(0, 1, "a_id", "b_id", Left)],
+        ),
+        (
+            all,
+            "CROSS JOIN t1 AS t1 LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![edge(0, 2, "a_id", "c_id", Left)],
+        ),
+        (
+            all,
+            "INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(0, 2, "a_id", "c_id", Left),
+            ],
+        ),
+        (
+            all,
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Left),
+            ],
+        ),
+        // The last key reads the NULL-extended side of the accumulated relations.
+        (
+            all,
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id \
+             LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id AND t1.b_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Left),
+            ],
+        ),
+        (
+            all,
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id INNER JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Inner),
+            ],
+        ),
+        (
+            left,
+            "INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT SEMI JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(0, 2, "a_id", "c_id", Semi),
+            ],
+        ),
+        (
+            left,
+            "LEFT JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT ANTI JOIN t2 AS t2 ON t0.a_id = t2.c_id",
+            vec![
+                edge(0, 1, "a_id", "b_id", Left),
+                edge(0, 2, "a_id", "c_id", Anti),
+            ],
+        ),
+    ];
+    for (cols, joins, edges) in &represented {
+        let expected = sql_rows(&format!("SELECT {cols} FROM t0 AS t0 {joins}"));
+        for (limit, opts) in &limits {
+            let plan = fallback(edges, opts)
+                .unwrap_or_else(|| panic!("{limit}: no written-order plan for {joins}"));
+            let (_, rows) = eval_join_plan(&plan, &rels);
+            let mut planned: Vec<Vec<Option<i64>>> =
+                rows.into_iter().map(|r| r.into_values().collect()).collect();
+            planned.sort();
+            assert_eq!(planned, expected, "{limit}: {joins}\n{}", plan.format_explain());
         }
     }
+
+    // Edges carry no nesting, so other graphs get no plan rather than a wrongly nested one.
+    let unrepresented: Vec<(&str, Vec<JoinEdge>)> = vec![
+        // `(t0 JOIN t1) RIGHT JOIN t2`, not `(t1 x t2) LEFT JOIN t0`.
+        (
+            "right join over inner",
+            vec![
+                edge(0, 1, "a_id", "b_id", Inner),
+                edge(2, 0, "c_id", "a_id", Left),
+            ],
+        ),
+        (
+            "right join over cross",
+            vec![edge(2, 0, "c_id", "a_id", Left)],
+        ),
+        (
+            "right semi join",
+            vec![edge(2, 0, "c_id", "a_id", Semi)],
+        ),
+        // A full join preserves both sides.
+        (
+            "both sides preserved",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(2, 0, "c_id", "a_id", Left),
+            ],
+        ),
+        // `t0 LEFT JOIN (t1 JOIN t2)`
+        (
+            "nested right side",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Inner),
+            ],
+        ),
+        (
+            "left and anti in one join",
+            vec![
+                edge(0, 2, "a_id", "c_id", Left),
+                edge(1, 2, "b_id", "c_id", Anti),
+            ],
+        ),
+        ("unknown relation", vec![edge(0, 3, "a_id", "x", Inner)]),
+        ("self join key", vec![edge(1, 1, "b_id", "b_v", Inner)]),
+    ];
+    for (graph, edges) in &unrepresented {
+        assert!(build_written_order_plan(&tables, edges).is_none(), "{graph}");
+        for (limit, opts) in &limits {
+            assert!(fallback(edges, opts).is_none(), "{graph} / {limit}");
+        }
+    }
+
+    // Statements over the relation cap execute their joins as written, RIGHT and FULL included.
+    // Padding with single-row cross joins crosses the cap without changing any row.
     db.query("CREATE TABLE one (o_id Int64) ENGINE = MergeTree ORDER BY o_id")
         .unwrap();
     db.query("INSERT INTO one VALUES (1)").unwrap();
-
-    let select = "SELECT t0.a_id, t0.a_v, t1.b_id, t1.b_v, t2.c_id, t2.c_v FROM t0 AS t0";
-    let sql_rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
-        let mut rows: Vec<Vec<Option<i64>>> = db
-            .query(sql)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|v| match v {
-                        JsonValue::Null => None,
-                        JsonValue::Int(i) => Some(*i),
-                        other => panic!("unexpected value {other:?} from {sql}"),
-                    })
-                    .collect()
-            })
-            .collect();
-        rows.sort();
-        rows
-    };
-    for (graph, joins) in [
-        (1, "CROSS JOIN t1 AS t1 LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id"),
-        (
-            2,
-            "INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id LEFT JOIN t2 AS t2 ON t0.a_id = t2.c_id",
-        ),
-    ] {
-        let capped = CostBasedJoinOptimizer::optimize_with_options(
-            &tables,
-            &graphs[graph].1,
-            &limits[0].1,
-        );
-        let mut planned: Vec<Vec<Option<i64>>> = rows_of(&capped.plan)
-            .into_iter()
-            .map(|r| r.into_values().collect())
-            .collect();
-        planned.sort();
-        assert_eq!(planned, sql_rows(&format!("{select} {joins}")), "{joins}");
-    }
-
-    // Statements over the relation cap execute their joins as written. Padding with single-row
-    // cross joins crosses the cap without changing any row.
     let padding: String = (0..DEFAULT_MAX_CBO_RELATIONS)
         .map(|i| format!(" CROSS JOIN one AS p{i}"))
         .collect();
-    for (kind, expected_rows) in [("LEFT", 3), ("RIGHT", 5), ("FULL", 6)] {
-        let sql = format!(
-            "{select} INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id \
-             {kind} JOIN t2 AS t2 ON t0.a_id = t2.c_id"
+    // `t0 JOIN t1` is (1, 100) and (2, 200); `t2` matches only `a_id = 1`, twice.
+    let both = [
+        [Some(1), Some(100), Some(1000)],
+        [Some(1), Some(100), Some(1001)],
+    ];
+    let left_only = [Some(2), Some(200), None];
+    let right_only = [3000, 9000, 9001].map(|v| [None, None, Some(v)]);
+    let rows_of = |parts: &[&[[Option<i64>; 3]]]| {
+        let mut rows: Vec<Vec<Option<i64>>> =
+            parts.concat().iter().map(|r| r.to_vec()).collect();
+        rows.sort();
+        rows
+    };
+    let outer_cases = [
+        ("LEFT", "", "", rows_of(&[&both, &[left_only]])),
+        ("RIGHT", "", "", rows_of(&[&both, &right_only])),
+        ("FULL", "", "", rows_of(&[&both, &[left_only], &right_only])),
+        // A filter on the accumulated side sees the NULL-extended rows.
+        ("LEFT", "", "t1.b_v = 200", rows_of(&[&[left_only]])),
+        ("RIGHT", "", "t1.b_v IS NULL", rows_of(&[&right_only])),
+        ("FULL", "", "t1.b_v IS NULL", rows_of(&[&right_only])),
+        ("FULL", "", "t0.a_id >= 1", rows_of(&[&both, &[left_only]])),
+        // The same filter in `ON` decides matching only.
+        (
+            "LEFT",
+            " AND t1.b_v = 200",
+            "",
+            rows_of(&[&[[Some(1), Some(100), None], left_only]]),
+        ),
+        (
+            "FULL",
+            " AND t1.b_v = 200",
+            "",
+            rows_of(&[
+                &[[Some(1), Some(100), None], left_only],
+                &[1000, 1001].map(|v| [None, None, Some(v)]),
+                &right_only,
+            ]),
+        ),
+    ];
+    for (kind, on, filter, expected) in outer_cases {
+        let from = format!(
+            "SELECT t0.a_id, t1.b_v, t2.c_v FROM t0 AS t0 \
+             INNER JOIN t1 AS t1 ON t0.a_id = t1.b_id \
+             {kind} JOIN t2 AS t2 ON t0.a_id = t2.c_id{on}"
         );
-        let plain = sql_rows(&sql);
-        assert_eq!(plain.len(), expected_rows, "{kind}");
-        assert_eq!(sql_rows(&format!("{sql}{padding}")), plain, "{kind}");
+        let filter = match filter {
+            "" => String::new(),
+            f => format!(" WHERE {f}"),
+        };
+        for padding in ["", padding.as_str()] {
+            let sql = format!("{from}{padding}{filter}");
+            assert_eq!(sql_rows(&sql), expected, "{sql}");
+            // A cancelled statement returns an error, never rows of a fallback plan.
+            let cancelled = db.query_with_cancel(&sql, None, "", Some(Arc::new(AtomicBool::new(true))));
+            assert!(
+                matches!(cancelled, Err(DbError::QueryCancelled(_))),
+                "{sql}: {cancelled:?}"
+            );
+        }
     }
 }
 

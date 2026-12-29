@@ -147248,7 +147248,7 @@ fn optimize_cbo_join_plan_unlocked(
     if out.stats.fell_back_to_written_order {
         return Ok(None);
     }
-    Ok(Some(out.plan))
+    Ok(out.plan)
 }
 
 /// Extract leaf scan visitation order from a [`JoinPlanNode`] (smallest build sides first).
