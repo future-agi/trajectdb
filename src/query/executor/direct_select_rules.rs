@@ -911,3 +911,61 @@ fn group_by_attribute_dictionary_spills_across_workers() {
         }
     }
 }
+
+#[test]
+fn dotted_attribute_path_is_not_read_as_a_core_column() {
+    let policy = |name: &str| {
+        let fields = std::collections::BTreeMap::from([(
+            "name".to_string(),
+            JsonValue::String(name.into()),
+        )]);
+        JsonValue::Object(fields)
+    };
+    let sql = "SELECT trace_id, guardrail_policy.name FROM spans LIMIT 10";
+    // A dashed trace ID keeps its raw text, which selects the raw-ID scan.
+    for (tag, trace_id) in [("path_raw", TRACE_DASHED), ("path_hex", TRACE_HEX)] {
+        let db = open(tag);
+        let (id, raw) = TraceId::parse_lossless(trace_id);
+        let mut span = trace_span(id, 0);
+        span.name = "llm_step".into();
+        span.attributes
+            .insert("guardrail_policy".into(), policy("block_pii"));
+        if let Some(raw) = raw {
+            span.attributes
+                .insert(ATTR_RAW_TRACE_ID.into(), JsonValue::String(raw));
+        }
+        db.ingest_span(span).unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                db.flush().unwrap();
+            }
+            let policy_name = |level| {
+                at_level(level, || rows(&db, sql))
+                    .swap_remove(0)
+                    .swap_remove(1)
+            };
+            assert_eq!(
+                policy_name(None).as_str(),
+                Some("block_pii"),
+                "{tag} flushed={flushed}"
+            );
+            assert_eq!(
+                firsts(&rows(&db, "SELECT spans.name FROM spans LIMIT 10")),
+                ["llm_step"]
+            );
+            for level in LEVELS {
+                // With a plain ID, levels 2 and 3 already read the attribute.
+                let earlier = if tag == "path_raw" || level == 1 {
+                    "llm_step"
+                } else {
+                    "block_pii"
+                };
+                assert_eq!(
+                    policy_name(Some(level)).as_str(),
+                    Some(earlier),
+                    "{tag} flushed={flushed} level {level}"
+                );
+            }
+        }
+    }
+}

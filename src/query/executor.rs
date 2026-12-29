@@ -138840,6 +138840,8 @@ fn try_vectorized_span_scan(
     let mut out_specs: Vec<ScanOutCol> = Vec::new();
     let mut out_attrs: Vec<String> = Vec::new();
     let mut out_mask = ColMask::default();
+    let direct = direct_sql_rules_active();
+    let source_name = stmt.from_alias.as_deref().unwrap_or("spans");
 
     let parse_core_out = |col_low: &str| -> Option<(ScanOutCol, &'static str)> {
         match col_low {
@@ -138881,6 +138883,15 @@ fn try_vectorized_span_scan(
                 let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
                 match expr {
                     Expr::Column(c) => {
+                        // `guardrail_policy.name` is a path into an attribute, not the core
+                        // column `name`; the row evaluator resolves it.
+                        if direct
+                            && let Some((prefix, rest)) = c.split_once('.')
+                            && extract_dotted_attr_col(c).is_none()
+                            && (!prefix.eq_ignore_ascii_case(source_name) || rest.contains('.'))
+                        {
+                            return Ok(None);
+                        }
                         if let Some(akey) = extract_dotted_attr_col(c) {
                             if !out_attrs.contains(&akey) {
                                 out_attrs.push(akey.clone());
