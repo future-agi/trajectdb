@@ -2593,17 +2593,20 @@ def _drain_shm_ring_snapshot(
     verify_crc: bool,
     max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
     allow_oversized_single: bool = False,
-) -> List[bytes]:
+) -> Tuple[List[bytes], str]:
     """Drain a shared-memory ring into aligned `TDBDL1` frame chunks with a strict byte cap.
 
     Projected frame sizes are checked before popping each slot so an unread batch that
     would exceed `max_drain_bytes` remains unretired in the ring. If waiting times out
     after at least one batch has already been drained, returns the drained batches.
+
+    Returns the chunks and why the drain stopped: `"eof"`, `"timeout"` or `"cap"`.
     """
     if max_drain_bytes is not None and max_drain_bytes <= 0:
         raise ValueError(f"max_drain_bytes must be > 0 or None, got {max_drain_bytes}")
     chunks: List[bytes] = []
     total_bytes = 0
+    stopped_by = "eof"
     with ShmRingReader(ring_path, verify_crc=verify_crc) as reader:
         while True:
             if max_drain_bytes is not None:
@@ -2611,12 +2614,14 @@ def _drain_shm_ring_snapshot(
                     projected = reader.peek_next_encoded_size(timeout_s=timeout_s)
                 except TimeoutError:
                     if chunks:
+                        stopped_by = "timeout"
                         break
                     raise
                 if projected is None:
                     break
                 if total_bytes + projected > max_drain_bytes:
                     if chunks:
+                        stopped_by = "cap"
                         break
                     if not allow_oversized_single:
                         raise ValueError(
@@ -2626,6 +2631,7 @@ def _drain_shm_ring_snapshot(
                 batch = reader.pop_batch(timeout_s=timeout_s)
             except TimeoutError:
                 if chunks:
+                    stopped_by = "timeout"
                     break
                 raise
             if batch is None:
@@ -2634,7 +2640,14 @@ def _drain_shm_ring_snapshot(
                 frame = _snapshot_shm_batch_to_tdbdl1(batch)
             chunks.append(frame)
             total_bytes += len(frame)
-    return chunks
+    if stopped_by == "timeout":
+        logger.warning(
+            "TrajectDB shared-memory ring drain timed out for %s after %d batches (timeout_s=%s)",
+            ring_path,
+            len(chunks),
+            timeout_s,
+        )
+    return chunks, stopped_by
 
 
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
@@ -4085,7 +4098,7 @@ class TrajectDbGrainSource:
             self._source_desc = f"tdbdl1_file({stream_path}, {len(self._tdbdl_index)} frames)"
         elif ring_path is not None:
             # Drain ring cleanly into per-frame chunks without doubling memory via b"".join().
-            chunks = _drain_shm_ring_snapshot(
+            chunks, _stopped_by = _drain_shm_ring_snapshot(
                 ring_path,
                 timeout_s=self.timeout_s,
                 verify_crc=self.verify_crc,
@@ -4465,23 +4478,27 @@ class TrajectDbRayDatasource:
             # Single-ring fan-out across parallelism > 1: snapshot once into aligned TDBDL1 frames
             # so independent Ray tasks do not race on the SPSC shared-memory read_seq cursor.
             single_ring: Optional[str] = None
-            if isinstance(rp, str) and "{rank}" not in rp and parallelism > 1:
+            if isinstance(rp, str) and "{rank}" not in rp:
                 single_ring = rp
-            elif isinstance(rp, (list, tuple)) and len(rp) == 1 and parallelism > 1:
+            elif isinstance(rp, (list, tuple)) and len(rp) == 1:
                 single_ring = rp[0]
 
-            if single_ring is not None:
+            chunks: Optional[List[bytes]] = None
+            if single_ring:
                 ring_key = os.path.abspath(single_ring)
                 with self._ring_snapshot_lock:
+                    # A plan with parallelism=1 reads the ring lazily unless an earlier plan
+                    # already moved its batches into the snapshot.
                     chunks = self._single_ring_snapshots.get(ring_key)
-                    if chunks is None:
-                        chunks = _drain_shm_ring_snapshot(
+                    if chunks is None and parallelism > 1:
+                        chunks, _stopped_by = _drain_shm_ring_snapshot(
                             single_ring,
                             timeout_s=self.timeout_s,
                             verify_crc=self.verify_crc,
                             max_drain_bytes=self.max_drain_bytes,
                         )
                         self._single_ring_snapshots[ring_key] = chunks
+            if chunks is not None:
                 n = len(chunks)
                 base = n // parallelism
                 rem = n % parallelism
@@ -4549,8 +4566,15 @@ class TrajectDbRayDatasource:
                                 verify_crc=self.verify_crc,
                                 framework=None,
                             ) as loader:
+                                initial_read_seq = loader.stats().read_seq
+                                yielded = False
                                 for batch in loader:
+                                    yielded = True
                                     yield _convert_batch_framework(batch, self.framework)
+                                if not yielded and initial_read_seq > 0:
+                                    raise ValueError(
+                                        f"ring {p} was already read and must be exported again"
+                                    )
 
                     return _read
 

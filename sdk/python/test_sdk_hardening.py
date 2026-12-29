@@ -3077,6 +3077,9 @@ else:
                     def __iter__(self):
                         return iter(())
 
+                    def stats(self):
+                        return types.SimpleNamespace(read_seq=0)
+
                 with patch.object(dlp, "TrajectDataLoader", _FakeLoader):
                     list(tasks_rel[0]())
                 self.assertEqual(seen_paths, [os.path.join(str(dir_a), "local.ring")])
@@ -5416,6 +5419,67 @@ class ExplicitRankChoiceTests(unittest.TestCase):
         parts = [self._seqs(task()) for task in tasks]
         self.assertEqual([len(p) for p in parts], [3] * 4)
         self.assertEqual(sorted(sum(parts, [])), list(range(12)))
+
+
+class RingPlanTests(unittest.TestCase):
+    """Repeated plans over shared-memory rings."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _ring(self, name, batches, *, closed=True):
+        writer = _TestShmRingWriter(os.path.join(self.tmp, name))
+        for i in range(batches):
+            writer.push_int64_batch([i, i + 10])
+        if closed:
+            writer.close_producer()
+        return writer
+
+    @staticmethod
+    def _run(tasks):
+        seqs = []
+        for task in tasks:
+            for batch in task():
+                seqs.append(batch.batch_seq)
+                batch.release()
+        return seqs
+
+    def test_ray_ring_replan_with_parallelism_one_uses_snapshot(self):
+        for as_list in (False, True):
+            with self.subTest(as_list=as_list):
+                ring = self._ring(f"replan_{as_list}.shm", 6).path
+                ds = dlp.TrajectDbRayDatasource(ring_paths=[ring] if as_list else ring, timeout_s=0.2)
+                self.assertEqual(len(ds.get_read_tasks(3)), 3)
+                self.assertEqual(self._run(ds.get_read_tasks(1)), list(range(6)))
+                self.assertEqual(self._run(ds.get_read_tasks(3)), list(range(6)))
+
+    def test_ray_ring_list_with_a_read_ring_is_refused(self):
+        first, second = self._ring("r0.shm", 3), self._ring("r1.shm", 3)
+        self.assertEqual(
+            self._run(dlp.TrajectDbRayDatasource(ring_paths=first.path, timeout_s=0.2).get_read_tasks(1)),
+            [0, 1, 2],
+        )
+        both = dlp.TrajectDbRayDatasource(ring_paths=[first.path, second.path], timeout_s=0.2)
+        with self.assertRaisesRegex(ValueError, "r0.shm was already read"):
+            self._run(both.get_read_tasks(1))
+        self.assertEqual(second.read_seq(), 0)
+
+    def test_ray_closed_ring_without_batches_stays_empty(self):
+        ring = self._ring("never_used.shm", 0).path
+        ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2)
+        self.assertEqual(self._run(ds.get_read_tasks(1)), [])
+        self.assertEqual(self._run(ds.get_read_tasks(3)), [])
+
+    def test_grain_partial_drain_logs_warning(self):
+        ring = self._ring("paused.shm", 6, closed=False).path
+        with self.assertLogs("trajectdb_dlpack", "WARNING") as logs:
+            source = dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.05)
+        self.assertEqual(len(source), 6)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(ring, logs.output[0])
+        self.assertIn("timeout", logs.output[0])
 
 
 if __name__ == "__main__":
