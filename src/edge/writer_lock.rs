@@ -265,7 +265,9 @@ mod tests {
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{WriterLock, try_exclusive, writer_registry};
+    #[cfg(unix)]
+    use super::writer_registry;
+    use super::{WriterLock, try_exclusive};
 
     fn refusal(path: &Path) -> String {
         match WriterLock::acquire(path) {

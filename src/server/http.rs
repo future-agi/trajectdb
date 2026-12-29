@@ -3089,10 +3089,14 @@ const HEALTH_HEADER_TIMEOUT: Duration = Duration::from_millis(1500);
 const HEALTH_MAX_HEADER_BYTES: usize = 8192;
 const HEALTH_METRICS_WORKERS: usize = 2;
 const HEALTH_METRICS_QUEUE: usize = 16;
+#[cfg(unix)]
 const HEALTH_READY_WORKERS: usize = 2;
+#[cfg(unix)]
 const HEALTH_READY_QUEUE: usize = 16;
+#[cfg(unix)]
 const HEALTH_READY_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(unix)]
 struct HealthReadyJob {
     stream: TcpStream,
     query: String,
@@ -3257,6 +3261,7 @@ fn build_ready_response(
     }
 }
 
+#[cfg(unix)]
 fn serve_health_ready_job(
     job: HealthReadyJob,
     db_slot: &std::sync::OnceLock<TrajectDb>,
