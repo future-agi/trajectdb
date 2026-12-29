@@ -4692,7 +4692,7 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
                 && let Expr::Literal(Literal::Str(pat)) = right.as_ref()
                 && !matches!(left.as_ref(), Expr::Literal(_))
             {
-                validate_like_pattern(pat)?;
+                validate_like_pattern(pat, None)?;
             }
             if matches!(
                 op,
@@ -4714,7 +4714,11 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             ) && let Some(Expr::Literal(Literal::Str(pat))) = args.get(1)
                 && !matches!(args.first(), Some(Expr::Literal(_)))
             {
-                validate_like_pattern(pat)?;
+                let escape = match args.get(2) {
+                    Some(Expr::Literal(Literal::Str(esc))) => esc.chars().next(),
+                    _ => None,
+                };
+                validate_like_pattern(pat, escape)?;
             }
             if matches!(name.as_str(), "REGEXP_LIKE" | "MATCH")
                 && let Some(Expr::Literal(Literal::Str(pat))) = args.get(1)
@@ -64365,6 +64369,58 @@ fn reads_main_branch(stmt: &SelectStmt, qctx: &QueryExecutionContext) -> bool {
         .is_none_or(|branch| branch == crate::storage::branching::MAIN_BRANCH)
 }
 
+/// On main, a vector or RRF top-k over spans returns only spans with a score and refuses a query
+/// vector that fits no stored one. Another branch takes the row path, so it gets both rules here.
+fn keep_branch_topk_hits(
+    stmt: &SelectStmt,
+    rows: &mut Vec<RowMap>,
+    ctx: &EvalContext,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if !matches!(stmt.from, TableRef::Spans)
+        || reads_main_branch(stmt, qctx)
+        || crate::cluster::apply_level::skip_eval_budget_active()
+    {
+        return Ok(());
+    }
+    let Some(spec) = vector_topk::plan(stmt) else { return Ok(()) };
+    let (Some(query), Some(metric)) = (spec.query_vector.as_deref(), spec.vector_metric) else {
+        return Ok(());
+    };
+    let fused = rank_fusion::calls(stmt);
+    if fused.len() > 1 {
+        return Ok(());
+    }
+    let fused = fused.into_keys().next();
+    // An explicit NULLS FIRST asks for the spans without a distance.
+    let keep_all = stmt.order_by[0].nulls_first == Some(true);
+    let mut matched = 0usize;
+    let mut other_widths = std::collections::BTreeSet::new();
+    let mut kept = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            qctx.check()?;
+        }
+        let stored: Vec<f32> = row
+            .get("embedding")
+            .and_then(parse_float_vec)
+            .map_or_else(Vec::new, |v| v.into_iter().map(|x| x as f32).collect());
+        if stored.len() == query.len() {
+            matched += 1;
+        } else if !stored.is_empty() {
+            other_widths.insert(stored.len());
+        }
+        kept.push(keep_all || match &fused {
+            Some(call) => rank_fusion::value_of(ctx, call, row).is_none_or(|score| score > 0.0),
+            None => exact_vector_distance(&stored, query, metric).is_some(),
+        });
+    }
+    vector_topk::check_or_report_vector_widths(query.len(), matched, &other_widths, qctx)?;
+    let mut kept = kept.into_iter();
+    rows.retain(|_| kept.next().unwrap_or(true));
+    Ok(())
+}
+
 // An explicit alias alone does not require a second copy of every value.
 // Keep qualification for multi-source scans, wildcard expansion and clauses
 // with their own name resolution. A dotted JSON path may be unqualified.
@@ -65291,6 +65347,9 @@ fn finish_select_with_scratch<'a>(
     filtered = expand_scalar_array_joins(&mut stmt, filtered, ctx, source_scratch.as_deref_mut())?;
     let ranked = rank_fusion::prepare(&stmt, &mut filtered, ctx, qctx)?;
     let ctx = ranked.as_ref().unwrap_or(ctx);
+    if let Some(qctx) = qctx {
+        keep_branch_topk_hits(&stmt, &mut filtered, ctx, qctx)?;
+    }
 
     let has_agg = !stmt.group_by.is_empty()
         || !stmt.group_by_exprs.is_empty()
@@ -82126,16 +82185,28 @@ fn fuzzy_push<T>(vec: &mut Vec<T>, item: T, ctx: &EvalContext) -> Option<()> {
 }
 
 /// Same Unicode word boundaries and scalar folding as phrase_tokenize, with bounded
-/// token storage. Decode each token once, independent of the number of comparisons.
-fn fuzzy_tokenize(text: &str, out: &mut Vec<Vec<char>>, ctx: &EvalContext) -> Option<()> {
+/// token storage. Decode each token once, independent of the number of comparisons. `longest`
+/// drops the words of a stored text that are too long to match any query token.
+fn fuzzy_tokenize(
+    text: &str,
+    longest: Option<usize>,
+    out: &mut Vec<Vec<char>>,
+    ctx: &EvalContext,
+) -> Option<()> {
     let mut word = Vec::new();
+    let mut too_long = false;
     for (i, ch) in text.chars().enumerate() {
         if i.is_multiple_of(1024) {
             fuzzy_check(ctx)?;
         }
         if ch.is_alphanumeric() {
             for folded in ch.to_lowercase() {
-                if word.len() == MAX_FUZZY_TOKEN_CHARS
+                if longest.is_some_and(|max| word.len() >= max) {
+                    too_long = true;
+                    break;
+                }
+                if longest.is_none()
+                    && word.len() == MAX_FUZZY_TOKEN_CHARS
                     && !crate::cluster::apply_level::skip_eval_budget_active()
                 {
                     ctx.record_eval_error(DbError::ResourceExhausted(format!(
@@ -82145,31 +82216,38 @@ fn fuzzy_tokenize(text: &str, out: &mut Vec<Vec<char>>, ctx: &EvalContext) -> Op
                 }
                 fuzzy_push(&mut word, folded, ctx)?;
             }
+        } else if std::mem::take(&mut too_long) {
+            word.clear();
         } else if !word.is_empty() {
             fuzzy_push(out, std::mem::take(&mut word), ctx)?;
         }
     }
-    if !word.is_empty() {
+    if !word.is_empty() && !too_long {
         fuzzy_push(out, word, ctx)?;
     }
     Some(())
 }
 
-fn collect_fuzzy_tokens(value: &JsonValue, out: &mut Vec<Vec<char>>, ctx: &EvalContext) -> Option<()> {
+fn collect_fuzzy_tokens(
+    value: &JsonValue,
+    longest: Option<usize>,
+    out: &mut Vec<Vec<char>>,
+    ctx: &EvalContext,
+) -> Option<()> {
     match value {
-        JsonValue::String(s) => fuzzy_tokenize(s, out, ctx)?,
+        JsonValue::String(s) => fuzzy_tokenize(s, longest, out, ctx)?,
         JsonValue::Array(values) => {
             for (i, v) in values.iter().enumerate() {
                 if i.is_multiple_of(256) {
                     fuzzy_check(ctx)?;
                 }
-                collect_fuzzy_tokens(v, out, ctx)?;
+                collect_fuzzy_tokens(v, longest, out, ctx)?;
             }
         }
         JsonValue::Object(map) => {
             for (key, v) in map {
-                fuzzy_tokenize(key, out, ctx)?;
-                collect_fuzzy_tokens(v, out, ctx)?;
+                fuzzy_tokenize(key, longest, out, ctx)?;
+                collect_fuzzy_tokens(v, longest, out, ctx)?;
             }
         }
         _ => {}
@@ -82236,26 +82314,29 @@ fn fuzzy_search(
 ) -> Option<bool> {
     fuzzy_check(ctx)?;
     let mut query = Vec::new();
-    fuzzy_tokenize(needle, &mut query, ctx)?;
+    fuzzy_tokenize(needle, None, &mut query, ctx)?;
     if query.is_empty() {
         return Some(false);
     }
+    let allowed = |token: &[char]| distance.unwrap_or(if token.len() <= 5 { 1 } else { 2 });
+    // Two words further apart in length than the distance never match.
+    let longest = query.iter().map(|token| token.len() + allowed(token)).max();
     let mut doc = Vec::new();
     if let Some(text) = text {
-        fuzzy_tokenize(text, &mut doc, ctx)?;
+        fuzzy_tokenize(text, longest, &mut doc, ctx)?;
     } else {
         for (key, value) in row {
             if key != SPAN_ROW_SEARCH_INPUT_TEXT
                 && !is_span_row_raw_attr_map_key(key)
                 && !is_span_delete_search_skip_key(ctx, row, key)
             {
-                collect_fuzzy_tokens(value, &mut doc, ctx)?;
+                collect_fuzzy_tokens(value, longest, &mut doc, ctx)?;
             }
         }
     }
     let mut pairs = 0usize;
     'query: for token in &query {
-        let d = distance.unwrap_or(if token.len() <= 5 { 1 } else { 2 });
+        let d = allowed(token);
         for word in &doc {
             if pairs.is_multiple_of(256) {
                 fuzzy_check(ctx)?;
@@ -82273,8 +82354,17 @@ fn fuzzy_search(
 // Limit compiled pattern storage before either a pushdown or a row expression builds it.
 const MAX_LIKE_BYTES: usize = 256 * 1024;
 
-fn validate_like_pattern(pattern: &str) -> Result<()> {
-    if pattern.len() > MAX_LIKE_BYTES && !crate::cluster::apply_level::skip_eval_budget_active() {
+fn validate_like_pattern(pattern: &str, escape: Option<char>) -> Result<()> {
+    // Equality, prefix, suffix and substring patterns are searched as plain text. They need no
+    // compiled form, and a pattern longer than the text is told apart at once, so they have no
+    // limit.
+    let plain = !pattern.contains('_')
+        && !pattern.trim_matches('%').contains('%')
+        && escape.is_none_or(|esc| !pattern.contains(esc));
+    if pattern.len() > MAX_LIKE_BYTES
+        && !plain
+        && !crate::cluster::apply_level::skip_eval_budget_active()
+    {
         return Err(DbError::ResourceExhausted(format!(
             "LIKE pattern exceeds {MAX_LIKE_BYTES} bytes"
         )));
@@ -82293,7 +82383,7 @@ fn eval_like_checked(
     if !ctx.check_limits() {
         return JsonValue::Null;
     }
-    if let Err(err) = validate_like_pattern(pattern) {
+    if let Err(err) = validate_like_pattern(pattern, escape) {
         ctx.record_eval_error(err);
         return JsonValue::Null;
     }
@@ -169648,6 +169738,40 @@ SQL: {stmt}"));
         assert_eq!(fuzzy_within(&a, &b, 2, &ctx), Some(true));
     }
 
+    /// A stored word can be of any length: it only has to be told apart from the query. Patterns
+    /// that are plain text need no compiled form, so they have no limit either.
+    #[test]
+    fn sql_pattern_limits_do_not_refuse_long_stored_values() {
+        let ctx = EvalContext::default();
+        let long = "a".repeat(MAX_FUZZY_TOKEN_CHARS + 10);
+        let row = RowMap::from([("v".into(), JsonValue::String(format!("needle {long} tail")))]);
+        let text = row["v"].as_str();
+        for text in [text, None] {
+            assert_eq!(fuzzy_search(&row, text, "neeedle", None, &ctx), Some(true));
+            assert_eq!(fuzzy_search(&row, text, "tial", None, &ctx), Some(true));
+            assert_eq!(fuzzy_search(&row, text, "aaaaaaa", None, &ctx), Some(false));
+        }
+        assert!(ctx.take_eval_error().is_none());
+        // Lengths that differ by exactly the distance still match, one more does not.
+        for (word, hit) in [("abcdefgh", true), ("abcdefghi", false)] {
+            let row = RowMap::new();
+            assert_eq!(fuzzy_search(&row, Some(word), "abcdef", None, &ctx), Some(hit), "{word}");
+        }
+        assert_eq!(fuzzy_search(&row, text, &long, None, &ctx), None);
+        assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
+
+        let like = |pattern: String, escape| {
+            let hit = eval_like_checked(&long, &pattern, false, false, escape, &ctx);
+            (hit, ctx.take_eval_error().is_some())
+        };
+        for pattern in [long.clone(), format!("{long}%"), format!("%{long}"), format!("%{long}%")] {
+            assert_eq!(like(pattern, Some('\\')), (JsonValue::Bool(true), false));
+        }
+        assert_eq!(like(format!("{long}_"), None), (JsonValue::Null, true));
+        assert_eq!(like(format!("a%{long}"), None), (JsonValue::Null, true));
+        assert_eq!(like(format!("{long}\\%"), Some('\\')), (JsonValue::Null, true));
+    }
+
     #[test]
     fn sql_pattern_fuzzy_limits_propagate_without_retaining_tokens() {
         let qctx = QueryExecutionContext::new(None, 8 << 20, None);
@@ -169670,8 +169794,11 @@ SQL: {stmt}"));
         assert_eq!(eval_expr(&make_search("ΔA"), &row, &ctx), JsonValue::Bool(true));
         assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
         let oversized = "a".repeat(MAX_FUZZY_TOKEN_CHARS + 1);
-        assert_eq!(eval_expr(&make_search(&oversized), &row, &ctx), JsonValue::Null);
+        assert_eq!(eval_expr(&make_search(&oversized), &row, &ctx), JsonValue::Bool(false));
+        assert!(ctx.take_eval_error().is_none());
+        assert_eq!(fuzzy_search(&row, Some("abc"), &oversized, None, &ctx), None);
         assert!(matches!(ctx.take_eval_error(), Some(DbError::ResourceExhausted(_))));
+        ctx.release_eval_memory(eval_thread_charged());
         assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
         qctx.cancel.store(true, AtomicOrdering::Release);
         assert_eq!(eval_expr(&make_search("abc"), &row, &ctx), JsonValue::Null);
