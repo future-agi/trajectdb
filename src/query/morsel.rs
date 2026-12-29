@@ -3894,4 +3894,65 @@ mod tests {
             assert!(dt64_legacy, "task {idx}: helper must inherit dedicated DateTime64 legacy flag");
         }
     }
+
+    /// Run `f` on the calling thread and on at least one pool helper at once.
+    fn on_caller_and_helper(f: impl Fn() + Sync) {
+        let barrier = std::sync::Barrier::new(2);
+        let caller = std::thread::current().id();
+        let helped = std::sync::atomic::AtomicBool::new(false);
+        run_scoped_map(2, 2, |_| {
+            barrier.wait();
+            if std::thread::current().id() != caller {
+                helped.store(true, Ordering::SeqCst);
+            }
+            f();
+        });
+        assert!(helped.load(Ordering::SeqCst), "no pool helper took part");
+    }
+
+    #[test]
+    fn scoped_map_reports_encrypted_column_reads_of_helpers() {
+        use crate::storage::custom_tables::{
+            mark_named_encrypted_col_read, track_named_encrypted_col_reads,
+        };
+        let caller = std::thread::current().id();
+        let (_, saw) = track_named_encrypted_col_reads(|| {
+            on_caller_and_helper(|| {
+                if std::thread::current().id() != caller {
+                    mark_named_encrypted_col_read();
+                }
+            });
+        });
+        assert!(saw, "a read on a pool helper must reach the caller");
+        let (_, saw) = track_named_encrypted_col_reads(|| on_caller_and_helper(|| {}));
+        assert!(!saw);
+    }
+
+    /// Helpers of a log entry read SQL text and patterns like the thread that applies it, and
+    /// those of a direct statement or of a single-server migration by the current rules.
+    #[test]
+    fn pool_helpers_follow_the_reading_of_the_log_entry() {
+        let reads = |earlier: bool| {
+            on_caller_and_helper(|| {
+                let tokens = crate::query::lexer::tokenize_query(r"E'\x41'").unwrap();
+                let want = if earlier { "x41" } else { "A" };
+                assert_eq!(tokens[0], crate::query::lexer::Token::StringLit(want.into()));
+                let range = crate::query::regex::LinearRegex::compile("[a-Z]", false);
+                assert_eq!(range.is_ok(), earlier);
+                let table = crate::query::parser::parse_query(
+                    "CREATE TABLE t (id Int64) ENGINE = Distributed(a, b, c) ORDER BY id",
+                );
+                assert_eq!(table.is_ok(), earlier);
+            });
+        };
+        reads(false);
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            reads(false);
+        }
+        for level in 1..=3 {
+            let _entry = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            reads(true);
+        }
+    }
 }

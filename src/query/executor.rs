@@ -83015,13 +83015,15 @@ fn eval_regexp_replace_checked(
     }
 
     type RegexpReplCacheMap =
-        HashMap<(String, bool), Option<Arc<crate::query::regex::LinearRegex>>>;
+        HashMap<(String, bool, bool), Option<Arc<crate::query::regex::LinearRegex>>>;
     static REPL_CACHE: std::sync::OnceLock<std::sync::Mutex<RegexpReplCacheMap>> =
         std::sync::OnceLock::new();
 
     let compiled: Option<Arc<crate::query::regex::LinearRegex>> = {
         let cache = REPL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let key = (pattern.to_string(), ci);
+        // A replicated log entry accepts patterns that a direct statement refuses.
+        let log_entry = crate::cluster::apply_level::forwarded_apply_level().is_some();
+        let key = (pattern.to_string(), ci, log_entry);
         if let Ok(mut guard) = cache.lock() {
             if let Some(hit) = guard.get(&key) {
                 hit.clone()
@@ -98396,19 +98398,21 @@ fn compile_cached_linear_regex(
 ) -> Option<Arc<crate::query::regex::LinearRegex>> {
     thread_local! {
         static CACHE: std::cell::RefCell<
-            HashMap<(String, bool), Arc<crate::query::regex::LinearRegex>>,
+            HashMap<(String, bool, bool), Arc<crate::query::regex::LinearRegex>>,
         > = std::cell::RefCell::new(HashMap::new());
     }
+    // A replicated log entry accepts patterns that a direct statement refuses.
+    let log_entry = crate::cluster::apply_level::forwarded_apply_level().is_some();
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some(re) = map.get(&(pat.to_string(), ci)) {
+        if let Some(re) = map.get(&(pat.to_string(), ci, log_entry)) {
             return Some(Arc::clone(re));
         }
         let compiled = Arc::new(crate::query::regex::LinearRegex::compile(pat, ci).ok()?);
         if map.len() >= 256 {
             map.clear();
         }
-        map.insert((pat.to_string(), ci), Arc::clone(&compiled));
+        map.insert((pat.to_string(), ci, log_entry), Arc::clone(&compiled));
         Some(compiled)
     })
 }

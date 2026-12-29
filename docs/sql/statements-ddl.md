@@ -112,7 +112,7 @@ Built-in telemetry names have separate rules. In particular, creating a physical
 
 | Status | Syntax and effect |
 | --- | --- |
-| Supported | `ENGINE` and `ORDER BY` select storage and merge behavior. Recognized time partitions and table TTL delete rules take effect at compaction. |
+| Supported | `ENGINE` and `ORDER BY` select storage and merge behavior. `ENGINE` takes `MergeTree` and its `Replacing`, `Aggregating`, `Summing`, `Collapsing` and `VersionedCollapsing` forms, each also with a `Replicated` or `Shared` prefix; another engine name is an error. Recognized time partitions and table TTL delete rules take effect at compaction. |
 | Metadata | Column `CODEC`, column `TTL` and projection definitions. See the [clause table](../reference/table-engines.md) for index exceptions. |
 | Ignored | `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` are discarded. The constraints are neither stored nor enforced. Validate data before insertion. |
 | Unsupported | `INSERT ... SELECT` and `DROP`, `DETACH` or `ATTACH PARTITION` require rewrites. Use [JSONEachRow](statements-dml.md) for backfills. |

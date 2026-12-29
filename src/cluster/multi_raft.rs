@@ -22969,6 +22969,12 @@ impl ShardRaftGroup {
                     false,
                     Some(&mut collected_prepared),
                 )?;
+                pre_check_log_entry_reading(
+                    &self.db,
+                    sql,
+                    crate::query::lexer::SqlDialect::Standard,
+                    caller_role.as_deref(),
+                )?;
                 pre_check_apply_level = Some(kms_level);
                 let stmt = {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
@@ -24286,6 +24292,24 @@ impl ShardRaftGroup {
                 }
                 if needs_promote_scan.is_none() {
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
+                // The stored statements of a rollback cannot be rewritten by the caller, and the
+                // migration that they undo was read the same way.
+                if path.trim_end_matches('/') != "/api/v1/admin/migrations/rollback" {
+                    for (text, dialect) in replicated_http_write_sql_texts_with_dialect(
+                        &self.db,
+                        &auth_req,
+                        effective_level,
+                    )
+                    .unwrap_or_default()
+                    {
+                        pre_check_log_entry_reading(
+                            &self.db,
+                            &text,
+                            dialect,
+                            verified.resolved_role.as_deref(),
+                        )?;
+                    }
+                }
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
                 {
@@ -40550,6 +40574,107 @@ fn clickhouse_statement_escapes_differ_at_apply(text: &str) -> Option<bool> {
         };
     }
     clickhouse_escapes_differ_at_apply(text)
+}
+
+/// Compare how a direct statement and a replicated log entry read `text`: `E'...'` strings and the
+/// `ENGINE` clause of `CREATE TABLE`. `Some(Ok(()))` when both read the same statement, `Some(Err)`
+/// with the refusal when they do not, and `None` when neither reads `text` as one statement.
+fn log_entry_reading_matches(
+    text: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<Result<()>> {
+    use crate::query::ast::Statement;
+    use crate::query::lexer::LogEntryReading;
+    const ESCAPE: &str = "an escape in an E'...' string (\\x, \\u, \\U, \\b, \\f, \\v or an octal \
+                          number); write the character itself";
+    let has_escape = text.contains('\\')
+        && text.as_bytes().windows(2).any(|w| w.eq_ignore_ascii_case(b"e'"));
+    let has_engine = text
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"engine"));
+    if !has_escape && !has_engine {
+        return Some(Ok(()));
+    }
+    let tokens = |as_log_entry: bool| {
+        let _reading = LogEntryReading::enter(as_log_entry);
+        crate::query::lexer::tokenize_query_with_dialect(text, dialect)
+    };
+    // A statement whose text is kept in part, such as a view, can parse although no reading lexes
+    // the whole of it. Then the parsed statements decide.
+    let (same_tokens, differ) = match (has_escape, tokens(false), tokens(true)) {
+        (true, Ok(a), Ok(b)) => (a == b, a != b),
+        (true, _, _) => (false, false),
+        (false, _, _) => (true, false),
+    };
+    if same_tokens && !has_engine {
+        return Some(Ok(()));
+    }
+    let parse = |as_log_entry: bool| {
+        let _reading = LogEntryReading::enter(as_log_entry);
+        crate::query::parser::parse_query_with_dialect(text, dialect)
+    };
+    let refuse = |what: &str| {
+        Some(Err(DbError::InvalidArgument(format!(
+            "replicated write refused: Multi-Raft replicas decode differently {what}"
+        ))))
+    };
+    match (parse(false), parse(true)) {
+        (Err(_), Err(_)) => None,
+        // Only the escape and engine rules differ, so this is the error a direct statement gets.
+        (Err(e), Ok(_)) => Some(Err(e)),
+        (_, Err(_)) => refuse(ESCAPE),
+        (
+            Ok(Statement::CreateCustomTable { engine: direct, .. }),
+            Ok(Statement::CreateCustomTable { engine: at_apply, .. }),
+        ) if !differ && direct != at_apply => refuse(
+            "the arguments of this ENGINE; leave out the path and the replica name of a Shared engine",
+        ),
+        _ if differ => refuse(ESCAPE),
+        (Ok(Statement::PrepareStmt { sql_template, .. }), Ok(_)) => {
+            let probe = replace_prepared_placeholders_with_zero(&sql_template);
+            Some(log_entry_reading_matches(&probe, dialect).unwrap_or(Ok(())))
+        }
+        (
+            Ok(
+                Statement::CreateView { query_sql, .. }
+                | Statement::CreateMaterializedView { query_sql, .. },
+            ),
+            Ok(_),
+        ) => Some(log_entry_reading_matches(&query_sql, dialect).unwrap_or(Ok(()))),
+        (Ok(a), Ok(b)) if format!("{a:?}") != format!("{b:?}") => refuse(ESCAPE),
+        _ => Some(Ok(())),
+    }
+}
+
+/// Refuse a replicated SQL write that replicas would read differently from the same statement run
+/// directly (see [`log_entry_reading_matches`]). Replicas keep the earlier reading of a log entry at
+/// every apply level, so the leader is the only place where the difference can be reported. For
+/// an `EXECUTE`, the stored template is checked.
+fn pre_check_log_entry_reading(
+    db: &TrajectDb,
+    text: &str,
+    dialect: crate::query::lexer::SqlDialect,
+    role: Option<&str>,
+) -> Result<()> {
+    match log_entry_reading_matches(text, dialect) {
+        Some(verdict) => verdict?,
+        None => {
+            for piece in crate::storage::migrations::split_sql_statements(text) {
+                log_entry_reading_matches(&piece, dialect).unwrap_or(Ok(()))?;
+            }
+        }
+    }
+    if sql_starts_with_kw(strip_leading_explain_wrappers(text), "EXECUTE")
+        && let Ok(stmt) = crate::query::parser::parse_query_with_dialect(text, dialect)
+        && let crate::query::ast::Statement::ExecutePrepared { name, .. } =
+            unwrap_explain_stmt(&stmt)
+        && let Ok(Some((template, stored))) = db.get_prepared_statement_with_dialect(role, name)
+    {
+        let probe = replace_prepared_placeholders_with_zero(&template);
+        log_entry_reading_matches(&probe, stored).unwrap_or(Ok(()))?;
+    }
+    Ok(())
 }
 
 /// refuse a replicated ClickHouse-dialect SQL write whose string literals decode
@@ -70453,6 +70578,106 @@ mod tests {
             crate::query::executor::pre_check_dml_correlation(&db, &stmt, None),
             "direct check",
         );
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replicas read `E'...'` strings and `ENGINE` clauses of a log entry with the earlier rules at
+    /// every apply level, so the leader refuses a write that a direct statement reads differently,
+    /// on each way SQL reaches the log, and appends every other one.
+    #[test]
+    fn leader_refuses_sql_that_a_log_entry_reads_differently() {
+        let token = "entry-reading-token";
+        let (dir, db, leader) = elected_leader_with_admin_key("entry_reading", token);
+        db.query("CREATE TABLE esc (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let body = |key: &str, sql: &str| {
+            let mut m = BTreeMap::from([(key.to_string(), JsonValue::String(sql.to_string()))]);
+            m.insert("version".to_string(), JsonValue::String("v-entry-reading".into()));
+            JsonValue::Object(m).to_canonical_string()
+        };
+        let mcp = |sql: &str| {
+            let mut args = BTreeMap::new();
+            args.insert("query".to_string(), JsonValue::String(sql.to_string()));
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{}}}}}"#,
+                JsonValue::Object(args).to_canonical_string()
+            )
+        };
+        let log_len = || leader.runtime.lock().unwrap().node.last_log_index();
+        let before = log_len();
+        for (sql, why) in [
+            (r"INSERT INTO esc VALUES (1, E'\x41')", "decode differently"),
+            (r"DELETE FROM esc WHERE s = E'\u0041'", "decode differently"),
+            (r"PREPARE p AS INSERT INTO esc VALUES ($1, E'\101')", "decode differently"),
+            (r"INSERT INTO esc VALUES (1, E'\u00')", "invalid Unicode escape"),
+            (
+                "CREATE TABLE r (id Int64, ver UInt64) ENGINE = ReplacingMergTree(ver) ORDER BY id",
+                "unknown table ENGINE",
+            ),
+            (
+                "CREATE TABLE r (id Int64, ver UInt64) ENGINE = SharedReplacingMergeTree('/t', 'r', ver) ORDER BY id",
+                "decode differently",
+            ),
+        ] {
+            let ways = [
+                MultiRaftCmd::execute_ddl(0, sql.into(), None),
+                admin_http_post(token, "/api/v1/query", &body("query", sql)),
+                admin_http_post(token, "/", sql),
+                admin_http_post(token, "/api/v1/admin/migrations/record", &body("sql", sql)),
+                admin_http_post(token, "/mcp", &mcp(sql)),
+            ];
+            for (i, cmd) in ways.into_iter().enumerate() {
+                match leader.propose_cmd_local(cmd, None) {
+                    Err(e) if e.to_string().contains(why) => {}
+                    other => panic!("way {i}, `{sql}`: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(log_len(), before, "a refused write must not reach the log");
+
+        let std = crate::query::lexer::SqlDialect::Standard;
+        for sql in [
+            r"INSERT INTO esc VALUES (2, E'it\'s\ta\\b\n')",
+            r"INSERT INTO esc VALUES (3, 'plain \x41')",
+            "CREATE TABLE m (id Int64, ver UInt64) ENGINE = SharedReplacingMergeTree(ver) ORDER BY id",
+        ] {
+            pre_check_log_entry_reading(&db, sql, std, None).unwrap();
+            leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap_or_else(|e| panic!("`{sql}`: {e}"))
+                .unwrap();
+        }
+        // No reading lexes these view headers, but the parser keeps the header as text. Only an
+        // escape in the body of the view counts.
+        for (sql, same) in [
+            (r"PREPARE q AS INSERT INTO esc VALUES ($1, 'a\b', 'name')", true),
+            (r"CREATE VIEW 'v\'bad' AS SELECT 'name' FROM esc", true),
+            (r"CREATE VIEW 'v\'bad' AS SELECT id FROM esc WHERE s = E'\x41'", false),
+        ] {
+            assert!(crate::query::parser::parse_query(sql).is_ok(), "{sql}");
+            let verdict = pre_check_log_entry_reading(&db, sql, std, None);
+            assert_eq!(verdict.is_ok(), same, "{sql}: {verdict:?}");
+        }
+        // Rows of a data format are not SQL, whatever they look like.
+        for (head, row) in [
+            ("INSERT%20INTO%20esc%20FORMAT%20TabSeparated", "5\tE'\\x41'\n"),
+            ("INSERT%20INTO%20esc%20FORMAT%20CSV", "5,E'\\x41'\n"),
+            ("INSERT%20INTO%20esc%20FORMAT%20Values", "(5, 'name \\t')"),
+            ("INSERT%20INTO%20esc%20FORMAT%20JSONEachRow", r#"{"id":5,"s":"E'\\x41' engine"}"#),
+        ] {
+            let req = post_req("/", &format!("query={head}"), &[], row);
+            for (text, dialect) in replicated_http_write_sql_texts_with_dialect(
+                &db,
+                &req,
+                crate::cluster::apply_level::APPLY_LEVEL_MAX,
+            )
+            .unwrap()
+            {
+                pre_check_log_entry_reading(&db, &text, dialect, None)
+                    .unwrap_or_else(|e| panic!("{head}: {e}"));
+            }
+        }
         drop(leader);
         let _ = fs::remove_dir_all(&dir);
     }

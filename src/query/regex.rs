@@ -1855,6 +1855,13 @@ impl<'a> Parser<'a> {
                 } else {
                     raw_end
                 };
+                if start > end
+                    && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                {
+                    return Err(DbError::InvalidArgument(format!(
+                        "invalid reversed character class range '{start}-{end}'"
+                    )));
+                }
                 ranges.push((start.min(end), start.max(end)));
             } else {
                 ranges.push((start, start));

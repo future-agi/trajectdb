@@ -481,6 +481,62 @@ struct Parser<'a> {
     total_set_ops: usize,
 }
 
+/// Table engine named by `ENGINE = name(args)`; the first `leading_literals` arguments are string
+/// literals. Only the `MergeTree` family is known, each with an optional `Replicated` or `Shared`
+/// prefix, and any other name is an error. `Replicated*` takes a path and a replica name before
+/// its own arguments. `Shared*` may leave them out, so they are skipped only when both are
+/// written as string literals. A replicated log entry keeps the earlier reading, which searched
+/// the name for a known engine, took every other name for `MergeTree`, and skipped the two
+/// arguments for `Replicated*` alone.
+fn clickhouse_engine_spec(
+    name: &str,
+    args: &[String],
+    leading_literals: usize,
+) -> Result<ClickHouseTableEngineSpec> {
+    const SPECIAL: [&str; 5] = [
+        "replacingmergetree",
+        "aggregatingmergetree",
+        "summingmergetree",
+        "versionedcollapsingmergetree",
+        "collapsingmergetree",
+    ];
+    let low = name.to_ascii_lowercase();
+    let replicated = low.starts_with("replicated");
+    let (family, skip_two) = if super::lexer::log_entry_reading() {
+        let family = SPECIAL.into_iter().find(|f| low.contains(f));
+        (family.unwrap_or("mergetree"), replicated)
+    } else {
+        let shared = low.strip_prefix("shared");
+        let family = low.strip_prefix("replicated").or(shared).unwrap_or(&low);
+        if family != "mergetree" && !SPECIAL.contains(&family) {
+            return Err(DbError::QueryParse(format!(
+                "unknown table ENGINE '{name}' (expected a MergeTree family engine)"
+            )));
+        }
+        (family, replicated || (shared.is_some() && leading_literals >= 2))
+    };
+    let own = args.get(if skip_two { 2 } else { 0 }..).unwrap_or_default();
+    let sign_col = || own.first().cloned().unwrap_or_else(|| "sign".into());
+    Ok(match family {
+        "replacingmergetree" => ClickHouseTableEngineSpec::ReplacingMergeTree {
+            version_col: own.first().cloned(),
+            is_deleted_col: own.get(1).cloned(),
+        },
+        "aggregatingmergetree" => ClickHouseTableEngineSpec::AggregatingMergeTree,
+        "summingmergetree" => ClickHouseTableEngineSpec::SummingMergeTree { cols: own.to_vec() },
+        "versionedcollapsingmergetree" => {
+            ClickHouseTableEngineSpec::VersionedCollapsingMergeTree {
+                sign_col: sign_col(),
+                version_col: own.get(1).cloned().unwrap_or_else(|| "version".into()),
+            }
+        }
+        "collapsingmergetree" => ClickHouseTableEngineSpec::CollapsingMergeTree {
+            sign_col: sign_col(),
+        },
+        _ => ClickHouseTableEngineSpec::MergeTree,
+    })
+}
+
 impl Parser<'_> {
     fn parse_expr_in_where_or_on(&mut self) -> Result<Expr> {
         let prev = self.in_where_or_on;
@@ -5245,6 +5301,7 @@ impl Parser<'_> {
                     let _ = matches!(self.peek(), Token::Eq).then(|| self.advance());
                     let eng_name = self.expect_str_or_ident()?;
                     let mut eng_args: Vec<String> = Vec::new();
+                    let mut leading_literals = 0usize;
                     if matches!(self.peek(), Token::LParen) {
                         self.advance();
                         if !matches!(self.peek(), Token::RParen) {
@@ -5264,6 +5321,11 @@ impl Parser<'_> {
                                         }
                                     }
                                 } else {
+                                    if matches!(self.peek(), Token::StringLit(_))
+                                        && leading_literals == eng_args.len()
+                                    {
+                                        leading_literals += 1;
+                                    }
                                     eng_args.push(self.expect_str_or_ident()?);
                                 }
                                 if matches!(self.peek(), Token::Comma) {
@@ -5279,45 +5341,11 @@ impl Parser<'_> {
                             ));
                         }
                     }
-                    let eng_low = eng_name.to_ascii_lowercase();
-                    // Replicated*MergeTree engines take (zk_path, replica_name, ...) as their first 2 args.
-                    let param_offset = if eng_low.starts_with("replicated") { 2 } else { 0 };
-                    engine = Some(if eng_low.contains("replacingmergetree") {
-                        ClickHouseTableEngineSpec::ReplacingMergeTree {
-                            version_col: eng_args.get(param_offset).cloned(),
-                            is_deleted_col: eng_args.get(param_offset + 1).cloned(),
-                        }
-                    } else if eng_low.contains("aggregatingmergetree") {
-                        ClickHouseTableEngineSpec::AggregatingMergeTree
-                    } else if eng_low.contains("summingmergetree") {
-                        let cols = if eng_args.len() > param_offset {
-                            eng_args[param_offset..].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        ClickHouseTableEngineSpec::SummingMergeTree { cols }
-                    } else if eng_low.contains("versionedcollapsingmergetree") {
-                        let sign_col = eng_args
-                            .get(param_offset)
-                            .cloned()
-                            .unwrap_or_else(|| "sign".into());
-                        let version_col = eng_args
-                            .get(param_offset + 1)
-                            .cloned()
-                            .unwrap_or_else(|| "version".into());
-                        ClickHouseTableEngineSpec::VersionedCollapsingMergeTree {
-                            sign_col,
-                            version_col,
-                        }
-                    } else if eng_low.contains("collapsingmergetree") {
-                        let sign_col = eng_args
-                            .get(param_offset)
-                            .cloned()
-                            .unwrap_or_else(|| "sign".into());
-                        ClickHouseTableEngineSpec::CollapsingMergeTree { sign_col }
-                    } else {
-                        ClickHouseTableEngineSpec::MergeTree
-                    });
+                    engine = Some(clickhouse_engine_spec(
+                        &eng_name,
+                        &eng_args,
+                        leading_literals,
+                    )?);
                 } else if self.eat_kw("ORDER") {
                     has_ch_table_clause = true;
                     self.expect_kw("BY")?;
