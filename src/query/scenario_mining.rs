@@ -316,6 +316,8 @@ pub struct MinedScenarioClip {
     pub peak_trigger_ns: u64,
     pub start_frame_idx: u32,
     pub end_frame_idx: u32,
+    /// Number of source frames in the time window, which may differ from index span.
+    pub frame_count: u32,
     pub trigger_count: u32,
     pub severity_score: f64,
     pub similarity_score: f64,
@@ -369,6 +371,7 @@ impl MinedScenarioClip {
             "end_frame_idx".into(),
             JsonValue::Int(self.end_frame_idx as i64),
         );
+        m.insert("frame_count".into(), JsonValue::Int(self.frame_count as i64));
         m.insert(
             "trigger_count".into(),
             JsonValue::Int(self.trigger_count as i64),
@@ -723,6 +726,7 @@ fn mine_episode_slice(
             start_ns: u64,
             end_ns: u64,
             peak_trigger_ns: u64,
+            peak_composite: f64,
             peak_severity: f64,
             max_similarity: f64,
             trigger_count: u32,
@@ -756,16 +760,19 @@ fn mine_episode_slice(
                 .map(f64::abs);
             let finite_barge_in = hit.barge_in_latency_ms.filter(|v| v.is_finite());
 
+            let hit_composite = hit.severity * (1.0 + 0.5 * hit.similarity.max(0.0));
             if let Some(last) = merged.last_mut()
                 && w_start <= last.end_ns
             {
                 if w_end > last.end_ns {
                     last.end_ns = w_end;
                 }
-                if hit.severity > last.peak_severity {
-                    last.peak_severity = hit.severity;
+                // The peak is the frame with the highest own score; the first one wins a tie.
+                if hit_composite > last.peak_composite {
+                    last.peak_composite = hit_composite;
                     last.peak_trigger_ns = hit.timestamp_ns;
                 }
+                last.peak_severity = last.peak_severity.max(hit.severity);
                 if hit.similarity > last.max_similarity {
                     last.max_similarity = hit.similarity;
                 }
@@ -800,6 +807,7 @@ fn mine_episode_slice(
                 start_ns: w_start,
                 end_ns: w_end,
                 peak_trigger_ns: hit.timestamp_ns,
+                peak_composite: hit_composite,
                 peak_severity: hit.severity,
                 max_similarity: hit.similarity,
                 trigger_count: 1,
@@ -829,8 +837,10 @@ fn mine_episode_slice(
             cursor += rel;
             let mut start_fi = u32::MAX;
             let mut end_fi = 0u32;
+            let mut frame_count = 0u32;
             while cursor < sorted_frames.len() && sorted_frames[cursor].0 <= win.end_ns {
                 let fi = sorted_frames[cursor].1;
+                frame_count = frame_count.saturating_add(1);
                 if fi < start_fi {
                     start_fi = fi;
                 }
@@ -857,6 +867,7 @@ fn mine_episode_slice(
                 peak_trigger_ns: win.peak_trigger_ns,
                 start_frame_idx: start_fi,
                 end_frame_idx: end_fi,
+                frame_count,
                 trigger_count: win.trigger_count,
                 severity_score: win.peak_severity,
                 similarity_score: win.max_similarity,
@@ -990,6 +1001,7 @@ pub fn export_clips_arrow_ipc(report: &ScenarioMiningReport) -> Result<Vec<u8>> 
         Field::new("has_disengagement", DataType::Boolean, false),
         Field::new("max_brake_g", DataType::Float64, true),
         Field::new("max_barge_in_latency_ms", DataType::Float64, true),
+        Field::new("frame_count", DataType::UInt32, false),
     ]));
 
     let n = report.clips.len();
@@ -1004,6 +1016,7 @@ pub fn export_clips_arrow_ipc(report: &ScenarioMiningReport) -> Result<Vec<u8>> 
     let mut start_frame_idx = UInt32Builder::with_capacity(n);
     let mut end_frame_idx = UInt32Builder::with_capacity(n);
     let mut trigger_count = UInt32Builder::with_capacity(n);
+    let mut frame_count = UInt32Builder::with_capacity(n);
     let mut severity_score = Float64Builder::with_capacity(n);
     let mut similarity_score = Float64Builder::with_capacity(n);
     let mut composite_score = Float64Builder::with_capacity(n);
@@ -1025,6 +1038,7 @@ pub fn export_clips_arrow_ipc(report: &ScenarioMiningReport) -> Result<Vec<u8>> 
         start_frame_idx.append_value(c.start_frame_idx);
         end_frame_idx.append_value(c.end_frame_idx);
         trigger_count.append_value(c.trigger_count);
+        frame_count.append_value(c.frame_count);
         severity_score.append_value(c.severity_score);
         similarity_score.append_value(c.similarity_score);
         composite_score.append_value(c.composite_score);
@@ -1064,6 +1078,7 @@ pub fn export_clips_arrow_ipc(report: &ScenarioMiningReport) -> Result<Vec<u8>> 
         Arc::new(has_disengagement.finish()),
         Arc::new(max_brake_g.finish()),
         Arc::new(max_barge_in_latency_ms.finish()),
+        Arc::new(frame_count.finish()),
     ];
 
     let batch = RecordBatch::try_new(schema.clone(), columns)
@@ -1118,7 +1133,7 @@ pub fn export_lerobot_v3_manifest(
     let mut total_frames = 0u64;
     let mut ep_entries = Vec::with_capacity(report.clips.len());
     for (idx, clip) in report.clips.iter().enumerate() {
-        let len = (clip.end_frame_idx.saturating_sub(clip.start_frame_idx) as u64) + 1;
+        let len = u64::from(clip.frame_count);
         total_frames += len;
 
         let mut e = BTreeMap::new();
