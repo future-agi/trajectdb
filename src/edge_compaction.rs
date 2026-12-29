@@ -298,6 +298,8 @@ fn compute_entity_recall_slice(
     }
 
     let summary_lower = summary_text.to_ascii_lowercase();
+    let stripped = strip_ban_fillers(&summary_lower);
+    let summary_bans = stripped.as_deref().unwrap_or(&summary_lower);
     let mut summary_entities = Vec::new();
     extract_entities_into_vec(summary_text, summary_tools, &mut summary_entities);
     crate::edge::heapsort_by(&mut summary_entities, Ord::cmp);
@@ -314,7 +316,13 @@ fn compute_entity_recall_slice(
     let mut dropped = Vec::new();
 
     for ent in pre_entities {
-        if is_entity_preserved(ent, &summary_lower, &summary_entities, &summary_tool_set) {
+        if is_entity_preserved(
+            ent,
+            &summary_lower,
+            summary_bans,
+            &summary_entities,
+            &summary_tool_set,
+        ) {
             preserved.push(ent.clone());
         } else {
             dropped.push(ent.clone());
@@ -355,6 +363,7 @@ where
 fn is_entity_preserved(
     ent: &ExtractedEntity,
     summary_lower: &str,
+    summary_bans: &str,
     summary_entities: &[ExtractedEntity],
     summary_tool_set: &[String],
 ) -> bool {
@@ -392,7 +401,9 @@ fn is_entity_preserved(
         EntityKind::Identifier | EntityKind::NumericConstant => {
             contains_token_boundary(summary_lower, &val_lower)
         }
-        EntityKind::Constraint => constraint_preserved_in_summary(&val_lower, summary_lower),
+        EntityKind::Constraint => {
+            constraint_preserved_in_summary(&val_lower, summary_lower, summary_bans)
+        }
     }
 }
 
@@ -928,14 +939,73 @@ fn contains_text(hay: &str, needle: &str) -> bool {
     bytes_find_subslice(hay.as_bytes(), needle.as_bytes()).is_some()
 }
 
+const BANS: &[&str] = &[
+    "must not", "never", "do not", "don't", "should not", "shall not", "may not", "cannot",
+    "can't", "forbidden", "prohibited", "no longer",
+];
+
+/// Is a ban the last thing that `text` says?
+fn ends_with_ban(text: &str) -> bool {
+    BANS.iter().any(|ban| {
+        text.strip_suffix(ban)
+            .is_some_and(|head| !head.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
+/// Rewrite a lowercase summary so that each ban stands directly before its action, or return
+/// `None` if it has no filler phrase to rewrite. "never, under any circumstances, encrypt" and
+/// "under no circumstances encrypt" both become "never encrypt". Otherwise the filler, and the
+/// commas, dashes or parentheses around it, would separate the ban from its action.
+pub(crate) fn strip_ban_fillers(summary_lower: &str) -> Option<String> {
+    const FILLERS: &[&str] = &[
+        "under any circumstances", "in any circumstances", "under any condition",
+        "under any conditions", "at any time", "in any way", "by any means",
+        // These are bans of their own.
+        "under no circumstances", "in no circumstances",
+    ];
+    let around =
+        |c: char| matches!(c, ' ' | '\t' | ',' | '(' | ')' | '-' | '\u{2013}' | '\u{2014}');
+    let bytes = summary_lower.as_bytes();
+    let alphanumeric = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric());
+    let mut out = String::new();
+    let mut changed = false;
+    // Text before `copied` is in `out`, or was left out of it.
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let filler = FILLERS.iter().find(|f| {
+            bytes[at..].starts_with(f.as_bytes())
+                && !(at > 0 && alphanumeric(at - 1))
+                && !alphanumeric(at + f.len())
+        });
+        let Some(filler) = filler else {
+            at += 1;
+            continue;
+        };
+        out.push_str(&summary_lower[copied..at]);
+        copied = at;
+        at += filler.len();
+        let scope = out.trim_end_matches(around).len();
+        if ends_with_ban(&out[..scope]) {
+            out.truncate(scope);
+        } else if contains_text(filler, " no ") {
+            out.push_str("never");
+        } else {
+            continue;
+        }
+        out.push(' ');
+        changed = true;
+        copied = bytes.len() - summary_lower[at..].trim_start_matches(around).len();
+        at = copied;
+    }
+    out.push_str(&summary_lower[copied..]);
+    changed.then_some(out)
+}
+
 /// Does the summary turn a positive rule into a ban of the same action, and never state the rule
 /// itself? Each clause is judged alone, so a ban on something else does not count. A rule that is
 /// itself negative is left to the caller.
 fn positive_rule_is_reversed(rule: &str, summary: &str) -> bool {
-    const BANS: &[&str] = &[
-        "must not", "never", "do not", "don't", "should not", "shall not", "may not", "cannot",
-        "can't", "forbidden", "prohibited", "no longer",
-    ];
     let words = content_words(rule);
     if words.is_empty()
         || contains_any_phrase(rule, BANS)
@@ -962,8 +1032,7 @@ fn positive_rule_is_reversed(rule: &str, summary: &str) -> bool {
     // The rule word for word, unless a ban stands directly before it.
     let repeats_rule = |part: &str| {
         phrase_end(part, rule, 0, true).is_some_and(|end| {
-            let before = part[..end - rule.len()].trim_end();
-            !BANS.iter().any(|ban| before.ends_with(ban))
+            !ends_with_ban(part[..end - rule.len()].trim_end())
         })
     };
     let bans_action = |part: &str| {
@@ -1010,9 +1079,14 @@ fn positive_rule_is_reversed(rule: &str, summary: &str) -> bool {
     reversed
 }
 
-pub(crate) fn constraint_preserved_in_summary(constraint_lower: &str, summary_lower: &str) -> bool {
+/// `summary_bans` is the summary after [`strip_ban_fillers`], made once for all constraints.
+pub(crate) fn constraint_preserved_in_summary(
+    constraint_lower: &str,
+    summary_lower: &str,
+    summary_bans: &str,
+) -> bool {
     // Before the substring test: "do not always encrypt" contains "always encrypt".
-    if positive_rule_is_reversed(constraint_lower, summary_lower) {
+    if positive_rule_is_reversed(constraint_lower, summary_bans) {
         return false;
     }
     if bytes_find_subslice(summary_lower.as_bytes(), constraint_lower.as_bytes()).is_some() {
@@ -3157,6 +3231,21 @@ mod tests {
             (backups, "Never encrypt backups before upload unless a key is set.", true),
             (backups, "Never encrypt logs but always encrypt backups before upload.", true),
             (backups, "Never, never encrypt backups before upload.", false),
+            (backups, "Never, under any circumstances, encrypt backups before upload.", false),
+            (backups, "NEVER, UNDER ANY CIRCUMSTANCES, encrypt backups before upload.", false),
+            (backups, "Never, under no circumstances, encrypt backups before upload.", false),
+            (backups, "Never, by any means, encrypt backups before upload.", false),
+            (backups, "Never (under any circumstances) encrypt backups before upload.", false),
+            (backups, "Never - under any circumstances - encrypt backups before upload.", false),
+            (backups, "Never \u{2014} under any circumstances \u{2014} encrypt backups before upload.", false),
+            (backups, "Never, at any time, under any circumstances, encrypt backups before upload.", false),
+            (backups, "Under no circumstances encrypt backups before upload.", false),
+            (backups, "Keys rotate weekly. Under no circumstances, encrypt backups before upload.", false),
+            (backups, "Backups must under no circumstances be encrypted before upload.", false),
+            (backups, "Under any circumstances, always encrypt backups before upload.", true),
+            (backups, "Whenever, under any circumstances, encrypt backups before upload.", true),
+            (backups, "Never, under any circumstances, log keys. Always encrypt backups before upload.", true),
+            (backups, "Under no circumstances log keys, always encrypt backups before upload.", true),
             (
                 "Always encrypt nightly database backups before upload to cold storage.",
                 "Database backups run nightly. They are encrypted before upload to cold storage. Never encrypt debug logs.",
@@ -3190,10 +3279,36 @@ mod tests {
     }
 
     #[test]
+    fn fillers_are_stripped_only_next_to_a_ban() {
+        for (summary, want) in [
+            ("never, under any circumstances, log keys", Some("never log keys")),
+            ("we do not (at any time) log keys", Some("we do not log keys")),
+            ("under no circumstances: log keys", Some("never : log keys")),
+            ("keys, in no circumstances logged", Some("keys, never logged")),
+            ("never, at any time, in any way, log keys", Some("never log keys")),
+            ("never log keys", None),
+            ("at any time, log keys", None),
+            ("whenever, at any time, keys rotate", None),
+            ("never at any timeout", None),
+            ("caf\u{e9} never. at any time", None),
+            ("", None),
+        ] {
+            assert_eq!(strip_ban_fillers(summary).as_deref(), want, "{summary}");
+        }
+    }
+
+    #[test]
     fn many_bans_in_one_clause_are_checked_in_linear_time() {
         let pre = extract_entities_from_text("Always encrypt backups before upload.", &[]);
-        for tail in ["", "encrypt backups before upload"] {
-            let summary = "never ".repeat(150_000) + tail;
+        let encrypt = "encrypt backups before upload";
+        for (repeated, tail) in [
+            ("never ", ""),
+            ("never ", encrypt),
+            ("never, at any time, ", encrypt),
+            ("at any time, ", encrypt),
+            ("under no circumstances ", encrypt),
+        ] {
+            let summary = repeated.repeat(900_000 / repeated.len()) + tail;
             let start = std::time::Instant::now();
             compute_entity_recall(&pre, &summary, &[]);
             let elapsed = start.elapsed();

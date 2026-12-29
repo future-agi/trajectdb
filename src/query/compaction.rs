@@ -3143,6 +3143,8 @@ pub fn analyze_fleet_compaction_causality(
     // Phase 2: O(|V|) single batch read & single extraction per UNIQUE chunk hash!
     struct CachedSummaryInfo {
         text_lower: String,
+        /// `text_lower` with each ban next to its action, if that differs.
+        text_bans: Option<String>,
         entities: BTreeSet<ExtractedEntity>,
         entities_lower: HashSet<(EntityKind, String)>,
         tool_set: HashSet<String>,
@@ -3171,6 +3173,7 @@ pub fn analyze_fleet_compaction_causality(
                 summary_infos.insert(
                     i,
                     CachedSummaryInfo {
+                        text_bans: crate::edge_compaction::strip_ban_fillers(&text_lower),
                         text_lower,
                         entities: ents.clone(),
                         entities_lower,
@@ -3263,6 +3266,7 @@ pub fn analyze_fleet_compaction_causality(
                         let preserved = is_entity_preserved_cached(
                             ent,
                             &sum_info.text_lower,
+                            sum_info.text_bans.as_deref().unwrap_or(&sum_info.text_lower),
                             &sum_info.entities,
                             &sum_info.entities_lower,
                             &sum_info.tool_set,
@@ -3451,6 +3455,7 @@ fn entity_kind_bit(kind: EntityKind) -> u8 {
 fn is_entity_preserved_cached(
     ent: &ExtractedEntity,
     summary_lower: &str,
+    summary_bans: &str,
     summary_entities: &BTreeSet<ExtractedEntity>,
     summary_entities_lower: &HashSet<(EntityKind, String)>,
     summary_tool_set: &HashSet<String>,
@@ -3486,7 +3491,11 @@ fn is_entity_preserved_cached(
         EntityKind::Constraint => {
             // Direct O(|summary|) check via pub(crate) edge_compaction::constraint_preserved_in_summary
             // (eliminates O(C * |summary|) quadratic entity re-extraction!).
-            crate::edge_compaction::constraint_preserved_in_summary(&val_lower, summary_lower)
+            crate::edge_compaction::constraint_preserved_in_summary(
+                &val_lower,
+                summary_lower,
+                summary_bans,
+            )
         }
     }
 }
