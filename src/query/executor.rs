@@ -66074,6 +66074,7 @@ fn execute_select_leaf_inner(
         let is_external_lake_join = try_push_v111_external_semi_join(
             db,
             jc,
+            ctx.normalize_otel_trace_id,
             &mut source_rows,
             &mut right_where_conjuncts,
             &mut lake_key_filters,
@@ -155270,31 +155271,6 @@ fn load_v111_from_source(
     Ok(None)
 }
 
-/// The texts an external file may store for the trace ID `text`: lower and upper case, plain and
-/// dashed, plus `text` itself. `None` when `text` is not 16 bytes of hex; the join then compares
-/// it exactly.
-fn trace_id_key_forms(text: &str) -> Option<Vec<String>> {
-    let hex = TraceId::from_hex(text).ok()?.to_hex();
-    let dashed = format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    );
-    let mut forms = vec![
-        text.to_string(),
-        hex.to_ascii_uppercase(),
-        dashed.to_ascii_uppercase(),
-        hex,
-        dashed,
-    ];
-    forms.sort();
-    forms.dedup();
-    Some(forms)
-}
-
 /// Run the right side of a join with an external table. `key_filters` only narrow the scan to the
 /// left side's join keys; the join compares the keys itself. When the source cannot compare a key
 /// with its column (a text key and a numeric column, SQLSTATE 22P02), that key matches no row in
@@ -155339,10 +155315,13 @@ fn execute_right_side_with_lake_keys(
 
 /// Out-of-line v1.11.0 external lake semi-join pushdown helper keeping `execute_select_with_ctes`'s
 /// unoptimized debug stack frame compact.
+///
+/// `normalizes_trace_ids` is the join's own setting ([`EvalContext::normalize_otel_trace_id`]).
 #[inline(never)]
 fn try_push_v111_external_semi_join(
     db: &TrajectDb,
     jc: &JoinClause,
+    normalizes_trace_ids: bool,
     source_rows: &mut Vec<RowMap>,
     right_where_conjuncts: &mut Vec<Expr>,
     lake_key_filters: &mut Vec<Expr>,
@@ -155370,8 +155349,9 @@ fn try_push_v111_external_semi_join(
         let pairs = extract_on_equijoin_pairs(on_expr, r_alias);
         for (l_col, r_bare) in pairs {
             // `execute_join` compares trace IDs without case or dashes when either column has
-            // this name, so the scan must accept every such form of a key.
+            // this name.
             let is_trace_id = direct
+                && normalizes_trace_ids
                 && (r_bare.eq_ignore_ascii_case("trace_id")
                     || l_col
                         .rsplit('.')
@@ -155420,21 +155400,15 @@ fn try_push_v111_external_semi_join(
                     *skip_right_exec = true;
                     break;
                 }
-                if is_trace_id {
-                    lits = lits
-                        .into_iter()
-                        .flat_map(|lit| match lit {
-                            Literal::Str(text) => trace_id_key_forms(&text)
-                                .unwrap_or_else(|| vec![text])
-                                .into_iter()
-                                .map(Literal::Str)
-                                .collect(),
-                            other => vec![other],
-                        })
-                        .collect();
-                    if lits.len() > crate::storage::external_lake::DEFAULT_MAX_SEMI_JOIN_KEYS {
-                        continue;
-                    }
+                // The scan compares exact text, but a file may store a trace ID in any mix of case
+                // and dashes, too many forms to list. Such a key cannot narrow the scan: read the
+                // rows and let the join compare them.
+                if is_trace_id
+                    && lits.iter().any(
+                        |lit| matches!(lit, Literal::Str(text) if TraceId::from_hex(text).is_ok()),
+                    )
+                {
+                    continue;
                 }
                 if !lits.is_empty() {
                     let filters = if direct {

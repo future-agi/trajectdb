@@ -408,68 +408,119 @@ fn external_join_on_trace_id_accepts_every_spelling() {
     db.ingest_span(trace_span(TraceId::from_hex(TRACE_HEX).unwrap(), 0))
         .unwrap();
     let upper = TRACE_DASHED.to_ascii_uppercase();
-    let other = "aaaaaaaa-e29b-41d4-a716-446655440000";
+    let ids = [
+        TRACE_HEX,
+        TRACE_DASHED,
+        &upper,
+        // Mixed case, dashes in unusual places, and surrounding spaces.
+        "550E8400e29B41d4A716446655440000",
+        "550e-8400e29b41d4-a7164466-55440000",
+        " 550e8400-E29B-41d4-A716-446655440000 ",
+        "aaaaaaaa-e29b-41d4-a716-446655440000",
+    ];
     let uri = parquet_file(
         &db,
         "traces",
         vec![
             col("trace_id", DataType::Utf8),
             col("tid", DataType::Utf8),
+            col("num", DataType::Int64),
             col("score", DataType::Int64),
         ],
         vec![
-            texts(&[TRACE_HEX, TRACE_DASHED, &upper, other]),
-            texts(&[TRACE_HEX, TRACE_DASHED, &upper, other]),
-            ints(&[1, 2, 3, 4]),
+            texts(&ids),
+            texts(&ids),
+            ints(&[1, 2, 3, 4, 5, 6, 7]),
+            ints(&[1, 2, 3, 4, 5, 6, 7]),
         ],
     );
+    let join = |key: &str| {
+        format!("SELECT e.score FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.{key}")
+    };
     // The earlier filter keeps only the exact text, whichever side is called `trace_id`.
+    let all = ["1", "2", "3", "4", "5", "6"];
     for key in ["trace_id", "tid"] {
+        check(&db, &join(key), &all, &["1"]);
+        // The file's own filter still narrows the scan.
         check(
             &db,
-            &format!(
-                "SELECT e.score FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.{key}"
-            ),
-            &["1", "2", "3"],
-            &["1"],
+            &format!("{} WHERE e.score > 3", join(key)),
+            &["4", "5", "6"],
+            &[],
         );
     }
-    let mut forms = trace_id_key_forms(TRACE_DASHED).unwrap();
-    forms.retain(|f| f == TRACE_HEX || f == TRACE_DASHED || *f == upper);
-    assert_eq!(forms.len(), 3);
-    assert_eq!(trace_id_key_forms("order-17"), None);
-
-    // The key limit counts every pushed spelling; past it the join reads the whole file.
-    let sql = format!(
-        "SELECT e.score FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.trace_id"
+    // A trace ID matches no number.
+    assert!(rows(&db, &join("num")).is_empty());
+    for level in LEVELS {
+        let err = at_level(Some(level), || db.query(&join("num"))).unwrap_err();
+        assert!(err.to_string().contains("22P02"), "level {level}: {err}");
+    }
+    // Two tables that are not trace stores compare the text exactly.
+    db.query("CREATE TABLE hot (trace_id String, n Int64) ENGINE = MergeTree ORDER BY n")
+        .unwrap();
+    db.query(&format!("INSERT INTO hot VALUES ('{TRACE_HEX}', 1)"))
+        .unwrap();
+    check(
+        &db,
+        &format!(
+            "SELECT e.score FROM hot AS h JOIN parquet('{uri}') AS e ON h.trace_id = e.trace_id"
+        ),
+        &["1"],
+        &["1"],
     );
-    let pushed = |keys: u64| {
-        let key = |n: u64| {
-            JsonValue::String(TraceId((u128::from(n + 1) | (0xabc << 96)).to_be_bytes()).to_hex())
-        };
-        let mut left: Vec<RowMap> = (0..keys)
-            .map(|n| RowMap::from([("s.trace_id".to_string(), key(n))]))
+    // More distinct keys than one scan accepts: no build filters the scan.
+    let more = (1..=4_200u64)
+        .map(|n| trace_span(TraceId((u128::from(n) | (0xabc << 96)).to_be_bytes()), n))
+        .collect();
+    db.ingest_spans(more).unwrap();
+    check(&db, &join("trace_id"), &all, &all);
+}
+
+#[test]
+fn external_join_pushes_only_keys_the_scan_can_compare() {
+    let db = open("join_keys");
+    let uri = parquet_file(
+        &db,
+        "t",
+        vec![col("trace_id", DataType::Utf8)],
+        vec![texts(&["a"])],
+    );
+    let sql = format!(
+        "SELECT e.trace_id FROM spans AS s JOIN parquet('{uri}') AS e ON s.trace_id = e.trace_id"
+    );
+    let stmt = select(&sql);
+    // The number of keys pushed into the scan, or `None` when it reads the whole file.
+    let pushed = |normalizes_trace_ids: bool, keys: &[String]| {
+        let mut left: Vec<RowMap> = keys
+            .iter()
+            .map(|k| RowMap::from([("s.trace_id".to_string(), JsonValue::String(k.clone()))]))
             .collect();
-        let join = &select(&sql).joins[0];
         let mut filters = Vec::new();
         try_push_v111_external_semi_join(
             &db,
-            join,
+            &stmt.joins[0],
+            normalizes_trace_ids,
             &mut left,
             &mut Vec::new(),
             &mut filters,
             &mut false,
         );
-        filters
-            .into_iter()
-            .map(|f| match f {
-                Expr::InList { list, .. } => list.len(),
-                other => panic!("{other:?}"),
-            })
-            .collect::<Vec<_>>()
+        assert!(filters.len() <= 1);
+        filters.pop().map(|f| match f {
+            Expr::InList { list, .. } => list.len(),
+            other => panic!("{other:?}"),
+        })
     };
-    assert!(pushed(1_000)[0] <= 4_096);
-    assert!(pushed(1_100).is_empty());
+    let orders = |n: usize| (0..n).map(|i| format!("order-{i}")).collect::<Vec<_>>();
+    assert_eq!(pushed(true, &[TRACE_HEX.to_string()]), None);
+    assert_eq!(pushed(false, &[TRACE_HEX.to_string()]), Some(1));
+    // Text that is no trace ID is compared exactly, so it still narrows the scan.
+    assert_eq!(pushed(true, &orders(4_096)), Some(4_096));
+    assert_eq!(pushed(true, &orders(4_097)), None);
+    // One trace ID among other keys is enough to need every row.
+    let mut mixed = orders(3);
+    mixed.push(TRACE_DASHED.to_string());
+    assert_eq!(pushed(true, &mixed), None);
 }
 
 #[test]
