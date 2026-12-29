@@ -2881,10 +2881,7 @@ impl TrajectEdgeDb {
         let Ok(s) = self.chunks.get_string(&h) else {
             return BTreeMap::new();
         };
-        match json::parse(&s) {
-            Ok(JsonValue::Object(m)) => m,
-            _ => BTreeMap::new(),
-        }
+        parse_attrs(&s)
     }
 
     // ── 1. Universal Content-Addressed Blobs (FastCDC + BLAKE3 + LZ4) ────────────────────────────
@@ -4657,8 +4654,9 @@ impl TrajectEdgeDb {
         let mut budget = MAX_SQL_TEXT_BYTES;
         let where_cols: Vec<&str> = parsed.where_clauses.iter().map(|p| p.col.as_str()).collect();
         let matches = |row: &SqlRow| -> Result<bool> {
-            // Dropped after each row, so not charged.
-            let cells = self.sql_cells(row, &where_cols, &mut { usize::MAX })?;
+            // Predicate values are temporary, but still bounded before decompression.
+            let mut predicate_budget = MAX_SQL_TEXT_BYTES;
+            let cells = self.sql_cells(row, &where_cols, &mut predicate_budget)?;
             Ok(parsed.where_clauses.iter().zip(&cells).all(|(p, val)| eval_sql_pred(val, p)))
         };
 
@@ -4734,10 +4732,11 @@ impl TrajectEdgeDb {
             for row in &rows {
                 if matches(row)? {
                     let mut cells = self.sql_cells(row, &kept, &mut budget)?;
-                    for cell in self.sql_cells(row, &counted, &mut { usize::MAX })? {
-                        cells.push(match cell {
-                            JsonValue::Null => cell,
-                            _ => JsonValue::Bool(true),
+                    for &col in &counted {
+                        cells.push(if self.sql_cell_present(row, col)? {
+                            JsonValue::Bool(true)
+                        } else {
+                            JsonValue::Null
                         });
                     }
                     filtered.push(cells);
@@ -4907,11 +4906,18 @@ impl TrajectEdgeDb {
                 }
                 self.chunks.get_string(&hash).map_or(cell, JsonValue::String)
             } else if let Some((key, blob)) = attr {
-                attrs
-                    .get_or_insert_with(|| self.resolve_attrs(blob))
-                    .get(key)
-                    .cloned()
-                    .unwrap_or(JsonValue::Null)
+                if attrs.is_none() {
+                    attrs = Some(self.resolve_attrs_bounded(blob)?);
+                }
+                match attrs.as_ref().and_then(|attrs| attrs.get(key)) {
+                    Some(value) => {
+                        // Charge every column that names the attribute, before it is copied.
+                        charge_sql_text(budget, value)?;
+                        cells.push(value.clone());
+                        continue;
+                    }
+                    None => JsonValue::Null,
+                }
             } else {
                 cell
             };
@@ -4919,6 +4925,42 @@ impl TrajectEdgeDb {
             cells.push(cell);
         }
         Ok(cells)
+    }
+
+    /// All attributes of one row. They are dropped with the row, so they have a limit of their own
+    /// and do not count toward what the query keeps.
+    #[inline(never)]
+    fn resolve_attrs_bounded(
+        &self,
+        blob: Option<[u8; 32]>,
+    ) -> Result<BTreeMap<String, JsonValue>> {
+        let Some(hash) = blob else {
+            return Ok(BTreeMap::new());
+        };
+        if self.blob_raw_len(hash) > MAX_SQL_TEXT_BYTES {
+            return Err(sql_text_too_large());
+        }
+        let Ok(s) = self.chunks.get_string(&hash) else {
+            return Ok(BTreeMap::new());
+        };
+        check_decoded_json_size(&s, MAX_SQL_TEXT_BYTES)?;
+        Ok(parse_attrs(&s))
+    }
+
+    /// Is a column of one row not NULL? For COUNT(column), which does not need the stored text.
+    #[inline(never)]
+    fn sql_cell_present(&self, row: &SqlRow, col: &str) -> Result<bool> {
+        Ok(match (row, col) {
+            (SqlRow::Span(s), "error_message") => s.error_blob.is_some(),
+            (SqlRow::Span(s), "output_text") => s.output_blob.is_some(),
+            (SqlRow::Memory(_), "content") => true,
+            (SqlRow::Vector(v), "text") => v.text_blob.is_some(),
+            _ => {
+                // The value is dropped here, so it does not count toward what the query keeps.
+                let cells = self.sql_cells(row, &[col], &mut { MAX_SQL_TEXT_BYTES })?;
+                !matches!(cells[0], JsonValue::Null)
+            }
+        })
     }
 
     /// Rows of a table in table order. Their columns are loaded by [`Self::sql_cells`].
@@ -12932,6 +12974,42 @@ fn sql_text_too_large() -> DbError {
     too_large("edge SQL query keeps more than 128 MiB of text; add LIMIT or select fewer columns")
 }
 
+/// The fields of a stored JSON object, or none if the text is not one.
+#[inline(never)]
+fn parse_attrs(json: &str) -> BTreeMap<String, JsonValue> {
+    match json::parse(json) {
+        Ok(JsonValue::Object(fields)) => fields,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Refuse stored JSON whose decoded values would take more than `limit` bytes, at the rates of
+/// [`charge_sql_text`]. Works on the text, because compact JSON can need many times its size.
+#[inline(never)]
+fn check_decoded_json_size(json: &str, limit: usize) -> Result<()> {
+    let mut size = json.len();
+    let mut in_string = false;
+    let mut bytes = json.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => in_string = !in_string,
+            b'\\' => {
+                bytes.next();
+            }
+            _ if in_string => {}
+            b'{' => size += 320,
+            b':' => size += 48,
+            b'[' | b',' => size += 24,
+            _ => {}
+        }
+        // Checked for each byte, so the sum cannot overflow.
+        if size > limit {
+            return Err(sql_text_too_large());
+        }
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn charge_sql_text(budget: &mut usize, cell: &JsonValue) -> Result<()> {
     // Nested values cost far more in memory than as text: a slot for each element, and a tree node
@@ -13518,6 +13596,23 @@ fn eval_select_agg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_json_size_is_known_before_decoding() {
+        let list = format!(r#"{{"o":[{}]}}"#, vec![r#"{"a":1}"#; 1_000].join(","));
+        for text in ["null", "7", r#""plain""#, "[1,2,3]", r#"{"a":{"b":[[],{}]},"c":"d"}"#, &list] {
+            let mut budget = usize::MAX;
+            charge_sql_text(&mut budget, &json::parse(text).unwrap()).unwrap();
+            let charged = usize::MAX - budget;
+            // Never less than the decoded value is charged, and at most its text more.
+            assert!(check_decoded_json_size(text, charged + text.len() + 48).is_ok(), "{text}");
+            assert!(charged == 0 || check_decoded_json_size(text, charged - 1).is_err(), "{text}");
+        }
+        // Inside a string these bytes are text.
+        let quoted = r#"["{[:,\"{[:,\\"]"#;
+        assert!(check_decoded_json_size(quoted, quoted.len() + 24).is_ok());
+        assert!(check_decoded_json_size(quoted, quoted.len() + 23).is_err());
+    }
 
     /// A level-1 passphrase snapshot decrypts with the reader steps of the release before the
     /// KDF block: version 1 and flags 0 are required, the 32-byte header is the additional

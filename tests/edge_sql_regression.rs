@@ -119,3 +119,96 @@ fn edge_sql_charges_nested_attributes_by_their_size_in_memory() {
     assert_eq!(err.error_code(), "ERR_PAYLOAD_TOO_LARGE");
     assert_eq!(rows(&db, "SELECT COUNT(attrs.o) FROM spans"), [[JsonValue::Int(60)]]);
 }
+
+#[test]
+fn edge_sql_rejects_oversized_where_and_count_text_or_attributes() {
+    let oversized = "x".repeat((128 * 1024 * 1024) + 1);
+
+    let mut text_db = TrajectEdgeDb::new();
+    text_db.ingest_span(EdgeSpan {
+        span_id: "oversized-text".into(),
+        output_text: Some(oversized.clone()),
+        ..Default::default()
+    }).unwrap();
+    for sql in [
+        "SELECT span_id FROM spans WHERE output_text LIKE 'x%'",
+        "SELECT COUNT(output_text) FROM spans WHERE output_text LIKE 'x%'",
+        "SELECT COUNT(output_text) FROM spans GROUP BY output_text",
+    ] {
+        let err = text_db.query_sql(sql).expect_err(sql);
+        assert_eq!(err.error_code(), "ERR_PAYLOAD_TOO_LARGE", "{sql}: {err}");
+    }
+    drop(text_db);
+
+    let mut attrs_db = TrajectEdgeDb::new();
+    attrs_db.ingest_span(EdgeSpan {
+        span_id: "oversized-attrs".into(),
+        attrs: [("large".to_string(), JsonValue::String(oversized))].into(),
+        ..Default::default()
+    }).unwrap();
+    for sql in [
+        "SELECT span_id FROM spans WHERE attrs.large LIKE 'x%'",
+        "SELECT COUNT(attrs.large) FROM spans WHERE attrs.large LIKE 'x%'",
+        "SELECT COUNT(attrs.large) FROM spans GROUP BY attrs.large",
+    ] {
+        let err = attrs_db.query_sql(sql).expect_err(sql);
+        assert_eq!(err.error_code(), "ERR_PAYLOAD_TOO_LARGE", "{sql}: {err}");
+    }
+}
+
+/// `count` spans that share one attribute blob: a 1 MiB value and a short one.
+fn store_with_large_attribute(count: usize) -> TrajectEdgeDb {
+    let mut db = TrajectEdgeDb::new();
+    let attrs: BTreeMap<String, JsonValue> = [
+        ("big".to_string(), JsonValue::String("x".repeat(TEXT_BYTES))),
+        ("env".to_string(), JsonValue::String("prod".into())),
+    ]
+    .into();
+    for i in 0..count {
+        db.ingest_span(EdgeSpan {
+            span_id: format!("s{i:03}"),
+            attrs: attrs.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    db
+}
+
+#[test]
+fn edge_sql_charges_an_attribute_for_each_column_that_returns_it() {
+    let db = store_with_large_attribute(70);
+    let once = rows(&db, "SELECT attrs.big FROM spans");
+    assert_eq!((once.len(), once[0][0].as_str().unwrap().len()), (70, TEXT_BYTES));
+    let few = rows(&db, "SELECT attrs.big, attrs.big FROM spans LIMIT 30");
+    assert_eq!((few.len(), few[0].len()), (30, 2));
+
+    let many_copies = format!("SELECT {} FROM spans LIMIT 1", vec!["attrs.big"; 130].join(", "));
+    for sql in ["SELECT attrs.big, attrs.big FROM spans", many_copies.as_str()] {
+        let err = db.query_sql(sql).expect_err(sql);
+        assert_eq!(err.error_code(), "ERR_PAYLOAD_TOO_LARGE", "{sql}: {err}");
+    }
+}
+
+#[test]
+fn edge_sql_does_not_charge_attributes_that_are_not_selected() {
+    let db = store_with_large_attribute(140);
+    let prod = || JsonValue::String("prod".into());
+    let count = JsonValue::Int(140);
+    for sql in [
+        "SELECT attrs.env, COUNT(*) FROM spans GROUP BY attrs.env",
+        "SELECT attrs.env, COUNT(attrs.big) FROM spans GROUP BY attrs.env",
+        "SELECT attrs.env, COUNT(*) FROM spans WHERE attrs.big LIKE 'x%' GROUP BY attrs.env",
+    ] {
+        assert_eq!(rows(&db, sql), [[prod(), count.clone()]], "{sql}");
+    }
+    for sql in [
+        "SELECT attrs.env FROM spans",
+        "SELECT attrs.env FROM spans WHERE attrs.env = 'prod' ORDER BY attrs.env",
+    ] {
+        assert_eq!(rows(&db, sql), vec![[prod()]; 140], "{sql}");
+    }
+    let sql = "SELECT attrs.big, COUNT(*) FROM spans GROUP BY attrs.big";
+    let err = db.query_sql(sql).expect_err(sql);
+    assert_eq!(err.error_code(), "ERR_PAYLOAD_TOO_LARGE", "{sql}: {err}");
+}
