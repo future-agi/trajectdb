@@ -20,6 +20,8 @@ mod e2e_clickhouse_tuple_function_types;
 mod e2e_dictionaries_lifetime_atomic_cache_and_errors;
 #[path = "e2e_hastoken_and_flush.rs"]
 mod e2e_hastoken_and_flush;
+#[path = "e2e_sql_planner_and_expression_semantics.rs"]
+mod e2e_sql_planner_and_expression_semantics;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
 #[path = "e2e_join_exact_integer_aggregates.rs"]
