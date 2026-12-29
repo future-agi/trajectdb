@@ -171948,6 +171948,147 @@ mod routed_replication_tests {
     }
 }
 #[cfg(test)]
+mod apply_keeps_earlier_reads_tests {
+    use super::routed_replication_tests::temp_dir;
+    use super::*;
+    use crate::model::ids::{SpanId, TraceId};
+    use crate::model::span::Span;
+    use crate::DbConfig;
+
+    /// Apply `entries` as committed log entries at every level, after `seed` and before `check`.
+    fn at_each_level(
+        tag: &str,
+        seed: impl Fn(&TrajectDb),
+        entries: &[&str],
+        check: impl Fn(&TrajectDb, u32),
+    ) -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        for level in 1u32..=3 {
+            let dir = temp_dir(&format!("{tag}_l{level}"));
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_9");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(persist_dir.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(level))?;
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.enable_query_cache = false;
+            db_cfg.vector_dim = 4;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            seed(&db);
+            let peers = HashMap::new();
+            let mut cfg = ShardRaftConfig::new(9, 1, "127.0.0.1:0", peers, &raft_dir, Arc::clone(&db));
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg)?;
+            assert_eq!(group.apply_level(), level);
+            for (sql, index) in entries.iter().zip(1u64..) {
+                let command = MultiRaftCmd::execute_ddl(1, sql.to_string(), None).to_log_bytes(level);
+                let applied = group.apply_single_entry(&RaftLogEntry { index, term: 1, command }, true)?;
+                assert!(applied.apply_error.is_none(), "level {level} {sql}: {:?}", applied.apply_error);
+            }
+            check(&db, level);
+            drop((group, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    fn names(db: &TrajectDb, sql: &str) -> Vec<String> {
+        let rows = db.query(sql).unwrap().rows;
+        rows.iter().map(|r| r[0].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Every earlier build answers a vector or RRF subquery of a log entry from main, whatever
+    /// branch it names. All replicas have to delete the same row, also when the branch is gone.
+    #[test]
+    fn log_entry_vector_subquery_reads_main_for_any_branch() -> Result<()> {
+        let trace_id = TraceId::new_random();
+        let span_id = SpanId::new_random();
+        let span = |name: &str| Span {
+            trace_id,
+            span_id,
+            name: name.to_string(),
+            output_text: "needle".into(),
+            embedding: Some(vec![1., 0., 0., 0.]),
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_000_000_100,
+            ..Default::default()
+        };
+        let seed = |db: &TrajectDb| {
+            db.query("CREATE BRANCH alt").unwrap();
+            let branches = db.list_branches(None);
+            let tenant = &branches.iter().find(|b| b.name == "alt").unwrap().tenant_id;
+            db.ingest_spans(vec![span("main_row")]).unwrap();
+            db.write_spans_to_branch("alt", tenant, vec![span("branch_row")]).unwrap();
+        };
+        for order in [
+            "COSINE_DISTANCE(embedding, [1,0,0,0])",
+            "RRF(BM25_SCORE('needle'), COSINE_DISTANCE(embedding, [1,0,0,0])) DESC",
+        ] {
+            let nearest = |branch: &str| {
+                format!("SELECT name FROM spans BRANCH '{branch}' ORDER BY {order} LIMIT 1")
+            };
+            for branch in ["alt", "absent"] {
+                let delete = format!("DELETE FROM t WHERE name IN ({})", nearest(branch));
+                at_each_level(
+                    "vector_branch",
+                    seed,
+                    &[
+                        "CREATE TABLE t (name String) ENGINE = MergeTree ORDER BY name",
+                        "INSERT INTO t (name) VALUES ('main_row'), ('branch_row'), ('other')",
+                        &delete,
+                    ],
+                    |db, level| {
+                        let left = names(db, "SELECT name FROM t ORDER BY name");
+                        assert_eq!(left, ["branch_row", "other"], "level {level}: {delete}");
+                        // A direct query reads the branch that it names.
+                        assert_eq!(names(db, &nearest("alt")), ["branch_row"]);
+                        assert!(matches!(db.query(&nearest("absent")), Err(DbError::NotFound(_))));
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `BM25_SCORE` with one argument reads the whole row. In a log entry that includes the copies
+    /// of a derived row under its alias, which older builds always make.
+    #[test]
+    fn log_entry_whole_row_score_counts_the_alias_copies() -> Result<()> {
+        at_each_level(
+            "whole_row_score",
+            |_| {},
+            &[
+                "CREATE TABLE docs (id Int64, body String) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO docs (id, body) VALUES (1, 'needle here')",
+                "CREATE TABLE t (id Int64, score Float64, hit Int64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO t (id, score, hit) VALUES (1, 0, 0)",
+                "UPDATE t SET score = (SELECT BM25_SCORE('needle') FROM \
+                 (SELECT body FROM docs LIMIT 1) AS d) WHERE id = 1",
+                "UPDATE t SET hit = (SELECT count() FROM (SELECT body FROM docs LIMIT 1) AS d \
+                 WHERE SEARCH_TEXT('needle')) WHERE id = 1",
+            ],
+            |db, level| {
+                let rows = db.query("SELECT score, hit FROM t").unwrap().rows;
+                let score = rows[0][0].as_f64().unwrap();
+                assert!((score - 0.395_563_5).abs() < 1e-4, "level {level}: stored {score}");
+                assert_eq!(rows[0][1].as_i64(), Some(1), "level {level}");
+            },
+        )
+    }
+
+    /// A default whose argument fails has always stored the text `null`.
+    #[test]
+    fn log_entry_default_keeps_the_text_null_for_a_failed_argument() -> Result<()> {
+        let entries = [
+            "CREATE TABLE t (id Int64, s String DEFAULT toJSONString(time_bucket(0, 1))) \
+             ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO t (id) VALUES (1)",
+        ];
+        at_each_level("failed_default", |_| {}, &entries, |db, level| {
+            assert_eq!(names(db, "SELECT s FROM t"), ["null"], "level {level}");
+        })
+    }
+}
+#[cfg(test)]
 mod shared_refusal_tests {
     use super::routed_replication_tests::{
         append_commit_on_follower, open_drop_choice_test_follower, temp_dir,

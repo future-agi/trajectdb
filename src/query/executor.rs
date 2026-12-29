@@ -55081,9 +55081,10 @@ fn execute_select_leaf_inner(
         && specialized_covers_rrf
         && db.stateless_s3().is_none()
         && qctx.exclude_migrated_ring.is_none()
-        // The vector snapshot covers main only. Resolve branch visibility on the row path.
-        && stmt.branch.is_none()
-        && qctx.branch.is_none()
+        // The vector snapshot covers main only, so another branch takes the row path. A
+        // replicated log entry keeps the earlier route: it has to pick the same rows on
+        // replicas of every build.
+        && (crate::cluster::apply_level::skip_eval_budget_active() || reads_main_branch(&stmt, qctx))
         && let Some(spec) = vector_topk::plan(&stmt)
     {
         // Route observable: this branch always answers the query, success or error.
@@ -63177,8 +63178,13 @@ fn execute_select_leaf_inner(
             }
         })
         .map(str::to_string);
+    // One-argument search functions read every value of a row, so the copies are part of their
+    // score. A replicated log entry always gets them, as on replicas of every build.
     if let Some(ref alias) = effective_from_alias
-        && (!from_cte || ctx.has_correlated_subqueries || cte_needs_qualified_rows(&stmt, alias))
+        && (!from_cte
+            || ctx.has_correlated_subqueries
+            || crate::cluster::apply_level::skip_eval_budget_active()
+            || cte_needs_qualified_rows(&stmt, alias))
     {
         for r in &mut source_rows {
             if from_cte {
@@ -64349,6 +64355,14 @@ fn execute_select_leaf_inner(
         Some(qctx),
         Some(&mut scan_scratch),
     )
+}
+
+/// `true` when a `FROM spans` scan reads the main branch, named or by default.
+fn reads_main_branch(stmt: &SelectStmt, qctx: &QueryExecutionContext) -> bool {
+    stmt.branch
+        .as_deref()
+        .or(qctx.branch.as_deref())
+        .is_none_or(|branch| branch == crate::storage::branching::MAIN_BRANCH)
 }
 
 // An explicit alias alone does not require a second copy of every value.
@@ -79801,6 +79815,22 @@ fn extract_url_domain_str(s: &str) -> Option<&str> {
 /// Reserve capacity before extending the result. Nested expressions hold both the input
 /// and output charges until the outer encoding finishes, including on early returns.
 fn eval_encoded_string(value: &JsonValue, hex: bool, ctx: &EvalContext) -> Option<String> {
+    // `toJSONString` of a missing value is the text `null`, also after its argument has failed:
+    // a column default keeps that text.
+    if !hex && matches!(value, JsonValue::Null) {
+        let text = String::from("null");
+        ctx.reserve_eval_memory(text.len());
+        return Some(text);
+    }
+    // A replicated log entry has no limits here and encodes what it has, on every build.
+    if crate::cluster::apply_level::skip_eval_budget_active() {
+        return match value {
+            _ if !hex => Some(value.to_canonical_string()),
+            JsonValue::Null => None,
+            JsonValue::Int(i) => Some(format!("{:X}", *i as u64)),
+            _ => Some(format_cell(value).bytes().map(|b| format!("{b:02X}")).collect()),
+        };
+    }
     if !ctx.check_limits() {
         return None;
     }
