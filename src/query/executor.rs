@@ -121597,6 +121597,14 @@ pub(crate) fn fold_query_clock_consts(expr: Expr, query_now_ns: i64) -> Expr {
     const DAY_NS: i64 = 86_400_000_000_000;
     match expr {
         Expr::Function { name, args } => {
+            // Type introspection must see the original clock function. Folding NOW/TODAY first
+            // changes toTypeName(today()) into a numeric literal and reports UInt64/Int64. A
+            // replicated log entry keeps the earlier name.
+            if name == "TOTYPENAME"
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+            {
+                return Expr::Function { name, args };
+            }
             if args.is_empty() && matches!(name.as_str(), "NOW" | "CURRENT_TIMESTAMP") {
                 return Expr::Literal(Literal::Int(query_now_ns));
             }
