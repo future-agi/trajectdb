@@ -139601,8 +139601,12 @@ fn try_vectorized_entity_rollup(
             None => p,
         });
     }
-    if raw_id_active
-        && matches!(stmt.from, TableRef::Traces)
+    // Conversations without an own or session ID are named by their trace. A replicated log entry
+    // keeps the earlier hex form of that name.
+    let conv_raw_id_active = raw_id_active
+        && matches!(stmt.from, TableRef::Conversations)
+        && crate::cluster::apply_level::forwarded_apply_level().is_none();
+    if ((raw_id_active && matches!(stmt.from, TableRef::Traces)) || conv_raw_id_active)
         && !needed_attrs.iter().any(|k| k == ATTR_RAW_TRACE_ID)
     {
         needed_attrs.push(ATTR_RAW_TRACE_ID.to_string());
@@ -140310,6 +140314,13 @@ fn try_vectorized_entity_rollup(
                         let c2 = sesss.map_or(std::borrow::Cow::Borrowed(""), |c| c.get(i));
                         if !c2.is_empty() {
                             c2
+                        } else if conv_raw_id_active
+                            && let Some(JsonValue::String(raw)) = shredded
+                                .get(ATTR_RAW_TRACE_ID)
+                                .and_then(|c| c.get_row(i as u32))
+                            && !raw.is_empty()
+                        {
+                            std::borrow::Cow::Owned(raw)
                         } else {
                             std::borrow::Cow::Owned(tids[i].to_hex())
                         }
@@ -140357,6 +140368,9 @@ fn try_vectorized_entity_rollup(
                         }
                     }
                     for ak in &needed_attrs {
+                        if conv_raw_id_active && ak == ATTR_RAW_TRACE_ID {
+                            continue;
+                        }
                         if let Some(val) = shredded.get(ak).and_then(|c| c.get_row(i as u32))
                             && !matches!(val, JsonValue::Null)
                         {
@@ -140423,6 +140437,10 @@ fn try_vectorized_entity_rollup(
                     sp.conversation_id.clone()
                 } else if !sp.session_id.is_empty() {
                     sp.session_id.clone()
+                } else if conv_raw_id_active
+                    && let Some(raw) = sp.raw_trace_id().filter(|raw| !raw.is_empty())
+                {
+                    raw.to_string()
                 } else {
                     sp.trace_id.to_hex()
                 };

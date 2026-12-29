@@ -1271,6 +1271,14 @@ fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints
 /// For trace/conversation/user aggregations, `trace_id`/`user_id`/`conversation_id`/`project_id`
 /// always prune segments soundly!
 pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_table: bool) -> bool {
+    // A conversation without an own or session ID is named by its trace ID, which the conversation
+    // filter does not hold. A replicated log entry keeps the earlier pruning.
+    let may_match_conversation = |name: &str| {
+        zm.may_match_conversation(name)
+            || (!is_span_table
+                && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                && zm.may_match_trace(&TraceId::parse_lossless(name).0))
+    };
     if let Some(tid) = &hints.trace_id
         && !zm.may_match_trace(tid) {
             return false;
@@ -1285,12 +1293,12 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
             return false;
         }
     if let Some(c) = &hints.conversation_id
-        && !zm.may_match_conversation(c) {
+        && !may_match_conversation(c) {
             return false;
         }
     if !is_span_table
         && let Some(s) = &hints.session_id
-        && !zm.may_match_conversation(s)
+        && !may_match_conversation(s)
     {
         return false;
     }
