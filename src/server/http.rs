@@ -9104,7 +9104,8 @@ mod span_chunk_ready_gate_tests {
     }
 
     /// Draining is answered by the listener itself, even while both readiness workers are busy,
-    /// and shutdown does not wait for a check that does not end.
+    /// and shutdown does not wait for a check that does not end. Only Unix has these workers.
+    #[cfg(unix)]
     #[test]
     fn draining_and_shutdown_do_not_wait_for_a_running_check() {
         let fx = Fixture::new("drain");
