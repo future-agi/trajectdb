@@ -593,3 +593,62 @@ fn alias_stripping_never_captures_a_lambda_parameter() {
     );
     assert_eq!(strip("s.name IN (SELECT 1)"), expect("name IN (SELECT 1)"));
 }
+
+#[test]
+fn exists_over_an_aggregate_is_always_true() {
+    let db = open("exists_agg");
+    db.query("CREATE TABLE o (k Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("CREATE TABLE i (k Int64, v Int64) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO o VALUES (1), (2), (3)").unwrap();
+    db.query("INSERT INTO i VALUES (1, 1)").unwrap();
+    let exists = |not: &str, agg: &str, tail: &str| {
+        format!(
+            "SELECT count() FROM o WHERE {not} EXISTS (SELECT {agg} FROM i WHERE i.k = o.k{tail})"
+        )
+    };
+    // The earlier rewrite keeps only the outer rows with a match.
+    check(&db, &exists("", "count()", ""), &["3"], &["1"]);
+    check(&db, &exists("NOT", "count()", ""), &["0"], &["2"]);
+    check(&db, &exists("", "max(i.v) + 1", ""), &["3"], &["1"]);
+    // Clauses that can remove the aggregate's row are still evaluated per outer row.
+    assert_eq!(
+        firsts(&rows(&db, &exists("", "count()", " HAVING count() > 0"))),
+        ["1"]
+    );
+    assert_eq!(
+        firsts(&rows(&db, &exists("", "count()", " GROUP BY i.k"))),
+        ["1"]
+    );
+    assert_eq!(
+        firsts(&rows(&db, &exists("", "count()", " LIMIT 0"))),
+        ["0"]
+    );
+    // Without an aggregate nothing changes.
+    check(&db, &exists("", "1", ""), &["1"], &["1"]);
+    check(&db, &exists("NOT", "1", ""), &["2"], &["2"]);
+
+    let role = |name: &str, tables: &[&str]| crate::security::RoleDef {
+        role_name: name.into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: tables.iter().map(|t| t.to_string()).collect(),
+        api_key: None,
+        created_ns: 1,
+    };
+    db.create_role(role("both", &["o", "i"])).unwrap();
+    db.create_role(role("outer_only", &["o"])).unwrap();
+    let as_role = |r: &str, sql: &str| db.query_as_role(sql, Some(r));
+    assert_eq!(
+        firsts(&as_role("both", &exists("", "count()", "")).unwrap().rows),
+        ["3"]
+    );
+    assert_eq!(
+        firsts(&as_role("both", &exists("NOT", "count()", "")).unwrap().rows),
+        ["0"]
+    );
+    let denied = as_role("outer_only", &exists("", "count()", "")).unwrap_err();
+    assert!(denied.to_string().contains("permission denied"), "{denied}");
+}

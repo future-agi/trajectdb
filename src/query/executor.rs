@@ -49270,6 +49270,69 @@ fn pair_copart_segments(
     }
 }
 
+/// `true` when a direct statement must not rewrite `[NOT] EXISTS (sub)` to a set of key values.
+/// An aggregate without `GROUP BY` returns a row even when nothing matches, and a window function
+/// needs all of the subquery's rows. Replicated entries keep the earlier rewrite.
+fn exists_needs_every_inner_row(sub: &SelectStmt, direct: bool) -> bool {
+    direct
+        && sub.projections.iter().any(|p| {
+            matches!(p, SelectItem::Expr { expr, .. }
+                if expr_contains_agg(expr) || expr_contains_window(expr))
+        })
+}
+
+/// `true` when `sub` is a plain aggregate over one table that returns exactly one row for every
+/// outer row, so `EXISTS (sub)` is true without running it. Every column must resolve, so a
+/// misspelled name still reaches the row evaluator.
+fn is_one_row_aggregate(
+    db: &TrajectDb,
+    sub: &SelectStmt,
+    ctes: &CteMap,
+    outer: &OuterScopeInfo,
+) -> bool {
+    let plain = sub.ctes.is_empty()
+        && sub.joins.is_empty()
+        && sub.array_joins.is_empty()
+        && sub.set_ops.is_empty()
+        && sub.group_by.is_empty()
+        && sub.group_by_exprs.is_empty()
+        && !sub.with_rollup
+        && sub.having.is_none()
+        && sub.order_by.is_empty()
+        && sub.limit_by.is_none()
+        && sub.limit.is_none()
+        && sub.offset == 0
+        && sub.sample.is_none()
+        && !select_has_row_multiplying_func(sub);
+    let has_agg = sub
+        .projections
+        .iter()
+        .any(|p| matches!(p, SelectItem::Expr { expr, .. } if expr_contains_agg(expr)));
+    let nested = sub.where_clause.iter().any(expr_contains_subquery_or_volatile)
+        || sub.projections.iter().any(|p| {
+            matches!(p, SelectItem::Expr { expr, .. } if expr_contains_subquery_or_volatile(expr))
+        });
+    if !plain || !has_agg || nested {
+        return false;
+    }
+    let Some(inner_cols) = resolve_known_inner_cols(db, sub, ctes) else {
+        return false;
+    };
+    let inner_aliases = collect_stmt_table_aliases(sub);
+    let mut refs = Vec::new();
+    collect_col_refs_deep_select(sub, &mut refs);
+    refs.iter().all(|c| {
+        let own = match c.split_once('.') {
+            Some((table, col)) => {
+                inner_aliases.contains(&table.to_ascii_lowercase())
+                    && inner_cols.contains(&col.to_ascii_lowercase())
+            }
+            None => inner_cols.contains(&c.to_ascii_lowercase()),
+        };
+        own || classify_corr_outer_col(c, &inner_aliases, Some(&inner_cols), outer).is_some()
+    })
+}
+
 /// Project Lightyear Wave L2b — Invention #10 (Path 2): Co-Partitioned Single-Pass `EXISTS`
 /// Aggregation: when `outer` and `inner` are zone-map co-partitioned on the
 /// correlated equi-key, executes each `(outer[i], inner[i])` shard in parallel with a tiny L1
@@ -49334,6 +49397,7 @@ fn try_execute_copart_exists_agg(
         return Ok(None);
     };
     if !(subquery_is_correlated(db, sub, ctes)
+        && !exists_needs_every_inner_row(sub, direct_sql_rules_active())
         && sub.joins.is_empty()
         && sub.array_joins.is_empty()
         && sub.ctes.is_empty()
@@ -49817,6 +49881,7 @@ fn try_execute_copart_self_antimatch_agg(
         };
         if let Some((negated, sub)) = ex_opt {
             if !(subquery_is_correlated(db, sub, ctes)
+                && !exists_needs_every_inner_row(sub, direct_sql_rules_active())
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -52052,6 +52117,7 @@ fn decorrelate_where_subqueries(
     let mut new_conjs: Vec<Expr> = Vec::with_capacity(conjs.len() + 2);
     let mut extra_semi_conjs: Vec<Expr> = Vec::new();
     let mut changed = false;
+    let direct = direct_sql_rules_active();
 
     // -------------------------------------------------------------------------
     // Pre-pass: Batch Pattern 3 (`[NOT] EXISTS` Equi + `<>` Anti-Match, e.g. relational)!
@@ -52091,6 +52157,7 @@ fn decorrelate_where_subqueries(
                 continue;
             };
             if !(subquery_is_correlated(db, sub, ctes)
+                && !exists_needs_every_inner_row(sub, direct)
                 && sub.joins.is_empty()
                 && sub.array_joins.is_empty()
                 && sub.ctes.is_empty()
@@ -52744,6 +52811,39 @@ fn decorrelate_where_subqueries(
             new_conjs.push(repl);
             continue;
         }
+        if direct {
+            let (negated, exists) = match conj {
+                Expr::Not(inner) => (true, inner.as_ref()),
+                other => (false, other),
+            };
+            if let Expr::Exists(sub) = exists
+                && is_one_row_aggregate(db, sub, ctes, &outer)
+            {
+                if active_role.is_some() {
+                    // Reading no row still runs every access check the subquery needs.
+                    let mut probe = sub.as_ref().clone();
+                    probe.projections = vec![SelectItem::Expr {
+                        expr: Expr::Literal(Literal::Int(1)),
+                        alias: None,
+                    }];
+                    probe.where_clause = None;
+                    probe.limit = Some(0);
+                    execute_select_with_ctes_depth(
+                        db,
+                        Box::new(probe),
+                        ctes,
+                        start,
+                        active_role,
+                        session_id,
+                        qctx,
+                        depth + 1,
+                    )?;
+                }
+                new_conjs.push(Expr::Literal(Literal::Bool(!negated)));
+                changed = true;
+                continue;
+            }
+        }
 
         // -------------------------------------------------------------------------
         // Pattern 1: Correlated Scalar Aggregate Subquery
@@ -52974,6 +53074,7 @@ fn decorrelate_where_subqueries(
         };
         if let Some((negated, sub)) = exists_match
             && subquery_is_correlated(db, sub, ctes)
+            && !exists_needs_every_inner_row(sub, direct)
             && sub.joins.is_empty()
             && sub.array_joins.is_empty()
             && sub.ctes.is_empty()
