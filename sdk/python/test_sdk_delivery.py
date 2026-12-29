@@ -29,6 +29,8 @@ class DeliveryTests(unittest.TestCase):
         self.requests = []
         self.received = []
         self.reply = {"updated_count": 1}
+        # Optional rule for span batches: rows -> 403 error text, "drop" to lose the reply, or None.
+        self.refuse = None
         test = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -56,6 +58,13 @@ class DeliveryTests(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.requests.append((self.path, self.headers.get("Idempotency-Key"), body))
                 if self.path == "/api/v1/spans/batch":
+                    verdict = test.refuse(body["spans"]) if test.refuse else None
+                    if verdict == "drop":
+                        self.close_connection = True
+                        return
+                    if verdict:
+                        self.send_body(json.dumps({"error": verdict}).encode(), 403)
+                        return
                     if any(row.get("name") == "invalid" for row in body["spans"]):
                         self.send_body(b'{"error":"invalid span"}', 400)
                         return
@@ -162,6 +171,62 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in self.received], ["before", "middle", "after", "end"])
         self.assertCountEqual(failed, ["nan", "invalid", "inf"])
         self.assertEqual((bp.exported_spans, bp.failed_spans), (4, 3))
+
+    def _export_ten(self, refuse, **options):
+        """Export nine rows of project `a` and one of `b`; return processor and callbacks."""
+        self.requests.clear()
+        self.received.clear()
+        self.refuse = refuse
+        reported = []
+        client = trajectdb.TrajectClient(
+            self.url, batch_export=True, batch_flush_secs=60, backoff_base_secs=0.01,
+            on_export_error=lambda rows, exc: reported.append([row["project_id"] for row in rows]),
+            **options,
+        )
+        self.addCleanup(client.close)
+        for i in range(10):
+            client.batch_processor.enqueue({"name": f"span-{i}", "project_id": "b" if i == 6 else "a"})
+        client.batch_processor.flush(timeout=5)
+        return client.batch_processor, reported
+
+    POLICY_TEXTS = (
+        "Permission denied: cross-tenant span write rejected: project_id='b' violates policy "
+        "'project_id=a' for role 'r'",
+        "forbidden: cross-tenant span write rejected (project_id='b' not permitted for role 'r')",
+        "forbidden: role 'r' must specify project_id on span write",
+        "Permission denied: geo_residency_violation: tenant 'b' (EU) forbids write to region 'us'",
+    )
+
+    def test_batch_isolates_one_span_refused_by_a_policy(self):
+        for text in self.POLICY_TEXTS:
+            with self.subTest(text=text):
+                bp, reported = self._export_ten(
+                    lambda rows: text if any(r["project_id"] == "b" for r in rows) else None
+                )
+                self.assertEqual((bp.exported_spans, bp.failed_spans), (9, 1))
+                self.assertEqual(reported, [["b"]])
+                self.assertEqual({r["project_id"] for r in self.received}, {"a"})
+
+    def test_batch_isolates_a_policy_refusal_after_a_lost_reply(self):
+        def refuse(rows):
+            if len(self.requests) == 1:
+                return "drop"
+            return self.POLICY_TEXTS[0] if any(r["project_id"] == "b" for r in rows) else None
+
+        bp, reported = self._export_ten(refuse, max_retries=1)
+        self.assertEqual((bp.exported_spans, bp.failed_spans), (9, 1))
+        self.assertEqual(reported, [["b"]])
+
+    def test_batch_does_not_split_when_the_key_is_refused(self):
+        for text in (
+            "role 'r' lacks WRITE privilege on spans",
+            "cross-tenant span write rejected: unknown role 'r'",
+            "cross-tenant span write rejected: invalid trace_id policy for role 'r'",
+        ):
+            with self.subTest(text=text):
+                bp, reported = self._export_ten(lambda rows: text)
+                self.assertEqual((bp.exported_spans, bp.failed_spans, len(self.requests)), (0, 10, 1))
+                self.assertEqual([len(rows) for rows in reported], [10])
 
     def test_caller_write_keys_reach_server_unchanged(self):
         client = trajectdb.TrajectClient(self.url)

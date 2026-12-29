@@ -1360,7 +1360,7 @@ class BatchSpanProcessor:
                 return False
         elif not isinstance(exc, TrajectHttpError):
             return False
-        return exc.status in (400, 413, 422)
+        return exc.status in (400, 403, 413, 422)
 
     @staticmethod
     def _is_closed_while_sending(exc: Exception) -> bool:
@@ -1439,6 +1439,19 @@ class BatchSpanProcessor:
                 err_text = raw_err.lower()
         else:
             err_text = (body or "").lower()
+        # A tenant or region rule may refuse single spans of a batch. Every other 403 refuses the
+        # whole request, so splitting it would only repeat the refusal.
+        if status == 403:
+            per_span_policy = (
+                (
+                    "cross-tenant span write rejected" in err_text
+                    and "unknown role" not in err_text
+                    and "invalid trace_id policy" not in err_text
+                )
+                or ("must specify" in err_text and "on span write" in err_text)
+                or "geo_residency_violation:" in err_text
+            )
+            return ingested, shards_written, not per_span_policy
         request_level_markers = (
             "malformed host",
             "host header",
