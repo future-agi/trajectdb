@@ -3086,6 +3086,17 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     Supports fault-tolerant `state_dict()` / `load_state_dict()` resumable checkpointing (with
     `TDBCUR01` cursor tokens) and live PER priority updates via `update_priorities(ids, priorities)`.
 
+    With ``world_size > 1`` the dataset cannot tell whether a source is shared by all ranks or
+    belongs to one of them, so it asks instead of guessing:
+
+    - A stream file or ``stream_bytes`` written for rank 0 of 1 needs ``shard_by_rank=True`` when
+      all ranks read this same stream, or ``False`` when it belongs to this rank only.
+    - A list of several rings needs ``ring_scope="global"`` when all ranks share the list, or
+      ``"rank"`` when it belongs to this rank only.
+
+    Leaving the choice at ``None`` raises ``ValueError`` for these sources. HTTP endpoints, dicts,
+    ``{rank}`` templates, single rings and streams stamped with a rank need no choice.
+
     With ``ring_scope="global"`` or ``shard_by_rank=True``, ranks can end after different numbers
     of batches when the ring or frame count is not divisible by ``world_size``; wrap training in
     PyTorch DDP's ``join()`` context manager when ranks may finish unevenly.
@@ -3109,8 +3120,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         priority_callback: Optional[Callable[[Sequence[int], Sequence[float]], Any]] = None,
         headers: Optional[Dict[str, str]] = None,
         cursor_signing_key: Optional[bytes] = None,
-        ring_scope: str = "rank",
-        shard_by_rank: bool = False,
+        ring_scope: Optional[str] = None,
+        shard_by_rank: Optional[bool] = None,
         client: Optional[Any] = None,
         ca_cert: Optional[str] = None,
         client_cert: Optional[str] = None,
@@ -3134,15 +3145,26 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             raise ValueError(
                 f"unsupported framework {framework!r}; expected None, 'torch', 'jax', or 'numpy'"
             )
-        if ring_scope not in ("rank", "global"):
+        if ring_scope is not None and ring_scope not in ("rank", "global"):
             raise ValueError(
-                f"unsupported ring_scope {ring_scope!r}; expected 'rank' or 'global'"
+                f"unsupported ring_scope {ring_scope!r}; expected 'rank', 'global', or None"
             )
         if world_size < 1 or rank < 0 or rank >= world_size:
             raise ValueError(f"invalid rank={rank} for world_size={world_size}")
         sources = sum(x is not None for x in (ring_path, endpoint, stream_bytes))
         if sources != 1:
             raise ValueError("specify exactly one of ring_path, endpoint, or stream_bytes")
+        if (
+            isinstance(ring_path, (list, tuple))
+            and len(ring_path) > 1
+            and int(world_size) > 1
+            and ring_scope is None
+        ):
+            raise ValueError(
+                "ring_path contains multiple entries for world_size > 1; "
+                "pass ring_scope='global' when all ranks share the rings or "
+                "ring_scope='rank' when each rank owns its ring list"
+            )
 
         rank_i = int(rank)
         world_i = int(world_size)
@@ -3208,7 +3230,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             bytes(cursor_signing_key) if cursor_signing_key is not None else None
         )
         self.ring_scope = ring_scope
-        self.shard_by_rank = bool(shard_by_rank)
+        self.shard_by_rank = shard_by_rank if shard_by_rank is None else bool(shard_by_rank)
         self._worker_info_override = _worker_info_override
 
         parsed_cur = None
@@ -3714,6 +3736,13 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     )
                 keep = (nworkers <= 1) or ((idx % nworkers) == wid)
             elif hdr_world == 1 and hdr_rank == 0:
+                if self.shard_by_rank is None and self.world_size > 1:
+                    batch.release()
+                    raise ValueError(
+                        "shared TDBDL1 stream with world_size > 1 requires an explicit "
+                        "shard_by_rank choice: pass True for one shared stream or False "
+                        "for a per-rank stream"
+                    )
                 if self.shard_by_rank:
                     keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
                 else:
@@ -4594,5 +4623,6 @@ class _RayHttpReadFn:
             _client_origin=p["_client_origin"],
             _client_api_key=p["_client_api_key"],
             _client_tls_scalars=p["_client_tls_scalars"],
+            shard_by_rank=True,
         )
         yield from ds

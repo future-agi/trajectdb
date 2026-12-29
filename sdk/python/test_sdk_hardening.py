@@ -706,8 +706,10 @@ else:
 
     def test_rlvr_dataset_enforces_rank_and_world_size_for_local_files_and_bytes(self):
         stream = _make_tdbdl1_stream(12, rank=0, world_size=1)
-        # Default shard_by_rank=False: a 0/1 stream is not divided by rank (per-rank file written with defaults).
-        ds_default = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, rank=1, world_size=4)
+        # shard_by_rank=False: a 0/1 stream is not divided by rank (per-rank file written with defaults).
+        ds_default = dlp.TrajectDbRlvrIterableDataset(
+            stream_bytes=stream, rank=1, world_size=4, shard_by_rank=False
+        )
         default_seqs = []
         for b in ds_default:
             default_seqs.append(b.batch_seq)
@@ -802,7 +804,7 @@ else:
             for i in range(4)
         )
         ds_r1 = dlp.TrajectDbRlvrIterableDataset(
-            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1", shard_by_rank=False
         )
         first_two = []
         for b in ds_r1:
@@ -813,7 +815,7 @@ else:
         st = ds_r1.state_dict()
         self.assertIsNone(st["cursor"])
         ds_r1_resumed = dlp.TrajectDbRlvrIterableDataset(
-            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1", shard_by_rank=False
         )
         ds_r1_resumed.load_state_dict(st)
         rest = []
@@ -1415,6 +1417,7 @@ else:
                     ring_path=["/dev/shm/my_r0.ring", "/dev/shm/my_r1.ring"],
                     rank=r,
                     world_size=2,
+                    ring_scope="rank",
                     _worker_info_override=(0, 1),
                 )
                 list(ds)
@@ -1434,6 +1437,7 @@ else:
                     ring_path=["/dev/shm/r2_w0.ring", "/dev/shm/r2_w1.ring"],
                     rank=2,
                     world_size=4,
+                    ring_scope="rank",
                     _worker_info_override=(wid, 2),
                 )
                 list(ds)
@@ -5341,6 +5345,77 @@ class AmbiguousWriteOutcomeTests(unittest.TestCase):
         self.assertEqual((bp.exported_spans, bp.failed_spans, len(calls)), (0, 4, 2))
         self.assertIsInstance(reported[0][1], trajectdb.AmbiguousWriteError)
         self.assertEqual(reported[0][1].ingested, 3)
+
+
+class ExplicitRankChoiceTests(unittest.TestCase):
+    """Sources that several ranks may share need an explicit choice."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _stream_file(self, stream):
+        path = os.path.join(self.tmp, "shared.tdbdl1")
+        with open(path, "wb") as fh:
+            fh.write(stream)
+        return path
+
+    @staticmethod
+    def _seqs(batches):
+        seqs = []
+        for batch in batches:
+            seqs.append(batch.batch_seq)
+            batch.release()
+        return seqs
+
+    def test_rlvr_shared_stream_needs_explicit_rank_choice(self):
+        stream = _make_tdbdl1_stream(12, rank=0, world_size=1)
+        for source in ({"stream_bytes": stream}, {"endpoint": self._stream_file(stream)}):
+            with self.subTest(source=next(iter(source))):
+
+                def read(rank, **choice):
+                    return self._seqs(
+                        dlp.TrajectDbRlvrIterableDataset(rank=rank, world_size=4, **source, **choice)
+                    )
+
+                for rank in range(4):
+                    with self.assertRaisesRegex(ValueError, "shard_by_rank"):
+                        read(rank)
+                shards = [read(rank, shard_by_rank=True) for rank in range(4)]
+                self.assertEqual([len(s) for s in shards], [3] * 4)
+                self.assertEqual(sorted(sum(shards, [])), list(range(12)))
+                self.assertEqual(read(1, shard_by_rank=False), list(range(12)))
+                # One rank has nothing to choose.
+                self.assertEqual(
+                    self._seqs(dlp.TrajectDbRlvrIterableDataset(**source)), list(range(12))
+                )
+
+    def test_rlvr_ring_list_needs_explicit_scope_for_many_ranks(self):
+        writers = []
+        for i in range(4):
+            writer = _TestShmRingWriter(os.path.join(self.tmp, f"ring{i}.shm"))
+            for seq in range(3):
+                writer.push_int64_batch([i, seq])
+            writer.close_producer()
+            writers.append(writer)
+        paths = [w.path for w in writers]
+        with self.assertRaisesRegex(ValueError, "ring_scope"):
+            dlp.TrajectDbRlvrIterableDataset(ring_path=paths, rank=0, world_size=4)
+        self.assertEqual([w.read_seq() for w in writers], [0] * 4)
+        for rank in range(4):
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                ring_path=paths, rank=rank, world_size=4, ring_scope="global", timeout_s=0.5
+            )
+            self.assertEqual(self._seqs(ds), [0, 1, 2])
+            self.assertEqual([w.read_seq() for w in writers], [3 if i <= rank else 0 for i in range(4)])
+
+    def test_ray_local_endpoint_splits_frames(self):
+        path = self._stream_file(_make_tdbdl1_stream(12, rank=0, world_size=1))
+        tasks = dlp.TrajectDbRayDatasource(endpoint=path).get_read_tasks(4)
+        parts = [self._seqs(task()) for task in tasks]
+        self.assertEqual([len(p) for p in parts], [3] * 4)
+        self.assertEqual(sorted(sum(parts, [])), list(range(12)))
 
 
 if __name__ == "__main__":
