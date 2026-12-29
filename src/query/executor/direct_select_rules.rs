@@ -829,3 +829,85 @@ fn dictionary_group_by_releases_its_segment_scratch() {
     check_charge("dict_scratch", &sqls, 200, 200 * 16, users(1));
     check_charge("dict_rle_scratch", &sqls, 200, 200 * 16, users(10));
 }
+
+/// Run `sql` under `budget` bytes and the default spill threshold, half the budget.
+fn run_with_spill(
+    db: &TestDb,
+    sql: &str,
+    budget: usize,
+    level: Option<u32>,
+) -> Result<QueryResult> {
+    let mut qctx = QueryExecutionContext::new(None, budget, None);
+    qctx.spill_dir = Some(db.dir.clone());
+    qctx.spill_threshold_bytes = Some(budget / 2);
+    let stmt = parse_query(sql).unwrap();
+    at_level(level, || {
+        execute_statement_with_ctx(db, stmt, None, "", &qctx)
+    })
+}
+
+#[test]
+fn group_by_trace_id_spills_instead_of_failing() {
+    let db = open("trace_spill");
+    let spans = (0..6_000u64)
+        .map(|n| {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(n / 2).to_be_bytes());
+            trace_span(TraceId(id), n)
+        })
+        .collect();
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    // 3,000 traces at more than 8 KiB each need three times this budget.
+    let sql = "SELECT trace_id, uniq(name) AS u FROM spans GROUP BY trace_id";
+    let sorted = |budget: usize| {
+        let mut rows = run_with_spill(&db, sql, budget, None).unwrap().rows;
+        rows.sort_by_key(|r| r[0].to_canonical_string());
+        rows
+    };
+    let spilled = sorted(8 << 20);
+    assert!(spilled.len() >= 3_000);
+    // The all-zero trace ID included, spilling returns the rows of an unlimited run.
+    assert_eq!(spilled, sorted(1 << 30));
+    for level in LEVELS {
+        let err = run_with_spill(&db, sql, 8 << 20, Some(level)).unwrap_err();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "level {level}: {err}"
+        );
+    }
+}
+
+#[test]
+fn group_by_attribute_dictionary_spills_across_workers() {
+    for (tag, run) in [("attr_dict_spill", 1u64), ("attr_dict_rle_spill", 5)] {
+        let db = open(tag);
+        for seg in 0..8u64 {
+            let spans = (0..2_000u64)
+                .map(|i| {
+                    let mut span = trace_span(TraceId([1; 16]), seg * 2_000 + i);
+                    let team = format!("team_{seg}_{:03}", (i / run) % 400);
+                    span.attributes
+                        .insert("team".into(), JsonValue::String(team));
+                    span
+                })
+                .collect();
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+        }
+        // No single segment reaches the 8 MiB threshold, but the eight workers together need
+        // about 27 MB.
+        let sql =
+            "SELECT attributes.team AS team, uniq(name) AS u FROM spans GROUP BY attributes.team";
+        let res = run_with_spill(&db, sql, 16 << 20, None).unwrap();
+        assert_eq!(res.rows.len(), 3_200, "{tag}");
+        assert!(res.rows.iter().all(|r| r[1].as_i64() == Some(5)), "{tag}");
+        for level in LEVELS {
+            let err = run_with_spill(&db, sql, 16 << 20, Some(level)).unwrap_err();
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "{tag} level {level}: {err}"
+            );
+        }
+    }
+}

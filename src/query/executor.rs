@@ -129615,6 +129615,40 @@ fn try_vectorized_span_aggregation(
         None
     };
 
+    let agg_workers = if stream_arrays {
+        1
+    } else {
+        let max = if matching_segs.iter().any(|s| s.is_remote()) {
+            12
+        } else {
+            MAX_QUERY_WORKERS
+        };
+        matching_segs.len().clamp(1, max)
+    };
+    // One worker's share of the spill threshold. The workers charge one shared budget, so each
+    // of them staying under the whole threshold does not keep the query under its budget. Used only
+    // for the keys whose fast paths charge a whole segment at once: a trace ID or one attribute.
+    let shared_spill_key = match group_specs.as_slice() {
+        [VecGroupKeySpec::CoreStr(c)] => c == "trace_id",
+        [VecGroupKeySpec::Attr(_)] => true,
+        _ => false,
+    };
+    let worker_spill_share = spill_cfg
+        .filter(|_| direct && shared_spill_key)
+        .map(|(_, thresh)| thresh / agg_workers);
+    // A fast path that charges a whole segment before anything can spill must leave a segment
+    // of `est_bytes` to the general path, which spills row by row.
+    let segment_must_spill = |est_bytes: usize, already_spilling: bool| {
+        worker_spill_share.is_some_and(|share| already_spilling || est_bytes >= share)
+    };
+    // The general path spills a worker's map of `local_bytes` early once the query as a whole
+    // has reached the threshold.
+    let worker_must_spill = |local_bytes: usize| {
+        worker_spill_share.is_some_and(|share| local_bytes >= share)
+            && spill_cfg
+                .is_some_and(|(_, thresh)| qctx.used_bytes.load(AtomicOrdering::Relaxed) >= thresh)
+    };
+
     let acc_vec_to_spill = |accs: Vec<Acc>| -> Vec<crate::query::spill::SpillAcc> {
         use crate::query::spill::SpillAcc;
         accs.into_iter()
@@ -134103,6 +134137,10 @@ fn try_vectorized_span_aggregation(
                 ref val_ids,
             } = col.repr
             && dict.len() <= 4_096
+            && !segment_must_spill(
+                dict.len().saturating_mul(per_group_acc_bytes),
+                local_ext.is_some(),
+            )
         {
             let null_slot = dict.len();
             let mut flat_accs: Vec<Vec<Acc>> = (0..=null_slot).map(|_| make_accs()).collect();
@@ -134179,7 +134217,12 @@ fn try_vectorized_span_aggregation(
                     dict,
                     run_ids,
                     run_ends,
-                } if dict.len() <= 4_096 => {
+                } if dict.len() <= 4_096
+                    && !segment_must_spill(
+                        dict.len().saturating_mul(per_group_acc_bytes),
+                        local_ext.is_some(),
+                    ) =>
+                {
                     let null_slot = dict.len();
                     let mut flat_accs: Vec<Vec<Acc>> =
                         (0..=null_slot).map(|_| make_accs()).collect();
@@ -134447,6 +134490,22 @@ fn try_vectorized_span_aggregation(
         if group_specs.len() == 1
             && matches!(&group_specs[0], VecGroupKeySpec::CoreStr(c) if c == "trace_id")
             && let Some(ref tids) = proj.trace_ids
+            && !segment_must_spill(
+                worker_spill_share.map_or(0, |share| {
+                    // Rows bound the number of traces. Count the runs of equal trace IDs, a
+                    // closer bound on trace-sorted segments, only when the rows alone exceed
+                    // the share.
+                    let rows = (selected_cnt as usize).min(n);
+                    let traces = if rows.saturating_mul(per_group_acc_bytes) < share {
+                        rows
+                    } else {
+                        let runs = 1 + tids[..n].windows(2).filter(|w| w[0] != w[1]).count();
+                        runs.min(rows)
+                    };
+                    traces.saturating_mul(per_group_acc_bytes)
+                }),
+                local_ext.is_some(),
+            )
         {
             let raw_tid_col = if raw_id_active {
                 shredded.get(ATTR_RAW_TRACE_ID)
@@ -136804,7 +136863,8 @@ fn try_vectorized_span_aggregation(
                     .len()
                     .saturating_mul(per_group_acc_bytes)
                     .saturating_add(local_extra_len_bytes);
-                if est.saturating_add(local_key_bytes) >= effective_thresh {
+                let local_bytes = est.saturating_add(local_key_bytes);
+                if local_bytes >= effective_thresh || worker_must_spill(local_bytes) {
                     let extra_cap = map_extra_cap_bytes(local);
                     let base_est = local.len().saturating_mul(per_group_acc_bytes);
                     let agg = local_ext.get_or_insert_with(|| {
@@ -136990,7 +137050,11 @@ fn try_vectorized_span_aggregation(
                         } else {
                             local.keys().map(|k| group_key_bytes(k)).sum()
                         };
-                        if local_ext.is_some() || est.saturating_add(key_bytes) >= spill_thresh {
+                        let local_bytes = est.saturating_add(key_bytes);
+                        if local_ext.is_some()
+                            || local_bytes >= spill_thresh
+                            || worker_must_spill(local_bytes)
+                        {
                             let extra_cap = extra_cap_ref(&local);
                             let agg = local_ext.get_or_insert_with(|| {
                                 crate::query::spill::ExternalHashAggregator::new(
