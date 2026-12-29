@@ -147085,15 +147085,16 @@ fn cbo_where_signature(where_clause: Option<&Expr>) -> String {
     }
 }
 
-/// Snapshot owned CBO table statistics and join edges under `DbInner` read lock, returning
-/// `None` immediately when relation or edge counts exceed the CBO admission budget.
+/// Snapshot owned CBO table statistics and join edges under `DbInner` read lock. With `bounded`,
+/// returns `None` immediately when relation or edge counts exceed the CBO admission budget.
 fn snapshot_cbo_join_inputs_locked(
     inner: &crate::engine::DbInner,
     db: &TrajectDb,
     sel: &SelectStmt,
+    bounded: bool,
 ) -> Option<(Vec<TableStats>, Vec<JoinEdge>)> {
     if sel.joins.is_empty()
-        || sel.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS
+        || (bounded && sel.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS)
     {
         return None;
     }
@@ -147216,7 +147217,7 @@ fn snapshot_cbo_join_inputs_locked(
         }
     }
 
-    if edges.len() > crate::query::cbo::DEFAULT_MAX_CBO_EDGES {
+    if bounded && edges.len() > crate::query::cbo::DEFAULT_MAX_CBO_EDGES {
         return None;
     }
     Some((tables, edges))
@@ -147994,14 +147995,23 @@ fn optimize_custom_inner_join_order(
 
 /// Reorder multi-table `INNER JOIN` clauses using [`CostBasedJoinOptimizer`] while strictly
 /// guaranteeing that every `ON` clause only references aliases already joined to its left.
+///
+/// Direct reads plan within the relation, edge, and evaluation limits and stop on cancellation
+/// or deadline, keeping the written order past a limit. Every other scope (replicated apply,
+/// leader trials, DML, DDL, migrations, stored-view evaluation) uses the unlimited planner and
+/// never polls here: the join order decides which rows an unordered `LIMIT` stores, so it must
+/// not depend on this node's limits, load, or release.
 fn reorder_inner_joins_with_cbo(
     db: &TrajectDb,
     stmt: &mut SelectStmt,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    qctx.check()?;
+    let bounded = is_direct_read_context();
+    if bounded {
+        qctx.check()?;
+    }
     if stmt.joins.len() < 2
-        || stmt.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS
+        || (bounded && stmt.joins.len() + 1 > crate::query::cbo::DEFAULT_MAX_CBO_RELATIONS)
         || !stmt.joins.iter().all(|j| matches!(j.kind, JoinKind::Inner) && !j.any_strictness && j.alias.is_some())
     {
         return Ok(());
@@ -148029,13 +148039,18 @@ fn reorder_inner_joins_with_cbo(
         let Ok(inner) = db.inner.read() else {
             return Ok(());
         };
-        snapshot_cbo_join_inputs_locked(&inner, db, stmt)
+        snapshot_cbo_join_inputs_locked(&inner, db, stmt, bounded)
     };
     let Some((tables, edges)) = snapshot else {
         return Ok(());
     };
-    let Some(plan) = optimize_cbo_join_plan_unlocked(&tables, &edges, Some(qctx))? else {
-        return Ok(());
+    let plan = if bounded {
+        let Some(plan) = optimize_cbo_join_plan_unlocked(&tables, &edges, Some(qctx))? else {
+            return Ok(());
+        };
+        plan
+    } else {
+        CostBasedJoinOptimizer::optimize(&tables, &edges)
     };
     let mut cbo_order = Vec::with_capacity(stmt.joins.len() + 1);
     collect_cbo_plan_rel_order(&plan, &mut cbo_order);
@@ -154477,7 +154492,7 @@ fn render_explain_statement(
                 crate::storage::io_uring_io::io_uring_available()
             ));
             let cbo_snapshot = if sees_scan_counters && !sel.joins.is_empty() {
-                snapshot_cbo_join_inputs_locked(&inner_guard, db, sel)
+                snapshot_cbo_join_inputs_locked(&inner_guard, db, sel, true)
             } else {
                 None
             };

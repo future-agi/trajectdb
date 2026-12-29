@@ -57102,6 +57102,151 @@ mod tests {
         Ok(())
     }
 
+    /// Multi-way inner joins under an unordered `LIMIT`: which rows are kept depends on the join
+    /// order. Rows, errors, and stored state must match the recorded ones at every apply level, on
+    /// the leader, on a follower, after reopening, and in a leader trial, also past the planning
+    /// limits that apply to direct reads (64 relations, 256 join keys).
+    #[test]
+    fn replicated_join_limit_keeps_recorded_rows_past_planning_limits() -> Result<()> {
+        // `j3` and `j9` fan out. Above 12 relations the planner joins the smaller `j9` first.
+        let table_rows = |i: usize| -> Vec<(i64, i64)> {
+            let fanout = match i {
+                3 => 3,
+                9 => 2,
+                _ => 1,
+            };
+            let unmatched = if i == 3 { 6 } else { 2 };
+            (0..fanout)
+                .map(|n| (1, (i * 10) as i64 + n))
+                .chain((0..unmatched).map(|n| (1_000 + (i * 10) as i64 + n, 0)))
+                .collect()
+        };
+        // Relations past the fourteenth read `j1` and `j2` again, which adds no rows.
+        let source = |relations: usize, keys_per_join: usize, limit: usize| -> String {
+            let mut sql =
+                String::from("SELECT a3.v AS x, a9.v AS y FROM (SELECT k, v FROM j0) AS a0");
+            for r in 1..relations {
+                let table = if r < 14 { r } else { 1 + (r % 2) };
+                let on = vec![format!("a0.k = a{r}.k"); keys_per_join].join(" AND ");
+                sql.push_str(&format!(" INNER JOIN j{table} AS a{r} ON {on}"));
+            }
+            format!("{sql} LIMIT {limit}")
+        };
+        // The rows each statement keeps, and whether one of them has `y = 91`.
+        type Case = (&'static str, String, [(i64, i64); 3], bool);
+        let j9_first = [(30, 90), (31, 90), (32, 90)];
+        let cases: [Case; 4] = [
+            ("ten relations", source(10, 1, 3), [(30, 90), (30, 91), (31, 90)], true),
+            ("fourteen relations", source(14, 1, 3), j9_first, false),
+            ("over the relation limit", source(66, 1, 3), j9_first, false),
+            ("over the join key limit", source(14, 20, 3), j9_first, false),
+        ];
+        let all_pairs = [(30, 90), (30, 91), (31, 90), (31, 91), (32, 90), (32, 91)];
+        let pairs = |rows: &[Vec<JsonValue>]| -> Vec<(i64, i64)> {
+            rows.iter()
+                .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
+                .collect()
+        };
+        // Fails when a kept row has `y = 91`; returns 0 for `y = 90`.
+        let failing = |inner: &str| {
+            format!("SELECT time_bucket(91 - q.y, 7) AS b FROM ({inner}) AS q")
+        };
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut want: Vec<String> = Vec::new();
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("replicated_join_limit_l{apply_level}"));
+            let (leader_db, leader, term) =
+                open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+            let (follower_db, follower) =
+                open_test_follower_at_level(&dir.join("follower"), apply_level)?;
+            let run = |sql: String| {
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::execute_ddl(term, sql, None))
+            };
+            for i in 0..14 {
+                run(format!(
+                    "CREATE TABLE j{i} (k Int64, v Int64) ENGINE = MergeTree ORDER BY k"
+                ))?;
+                let values: Vec<String> = table_rows(i)
+                    .iter()
+                    .map(|(k, v)| format!("({k}, {v})"))
+                    .collect();
+                run(format!("INSERT INTO j{i} VALUES {}", values.join(", ")))?;
+            }
+            for (n, (_, sql, _, _)) in cases.iter().enumerate() {
+                for table in ["kept", "failed"] {
+                    run(format!(
+                        "CREATE TABLE {table}{n} (p Int64) ENGINE = MergeTree ORDER BY p"
+                    ))?;
+                }
+                let pairs: Vec<String> = all_pairs
+                    .iter()
+                    .map(|(x, y)| format!("({})", x * 1_000 + y))
+                    .collect();
+                run(format!("INSERT INTO kept{n} VALUES {}", pairs.join(", ")))?;
+                // A successful delete removes only the 0.
+                run(format!("INSERT INTO failed{n} VALUES (0), (7)"))?;
+                run(format!(
+                    "DELETE FROM kept{n} WHERE p IN \
+                     (SELECT q.x * 1000 + q.y FROM ({sql}) AS q)"
+                ))?;
+                run(format!("DELETE FROM failed{n} WHERE p IN ({})", failing(sql)))?;
+            }
+            replicate_leader_log_to_follower(&leader, &follower)?;
+            assert_eq!(leader.last_applied_index(), follower.last_applied_index());
+
+            let mut check = |label: &str, db: &TrajectDb| -> Result<()> {
+                for (n, (case, _, rows, fails)) in cases.iter().enumerate() {
+                    let key = format!("l{apply_level} {label} {case}");
+                    let kept = db.query(&format!("SELECT p FROM kept{n} ORDER BY p"))?;
+                    let kept: Vec<i64> = kept.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+                    let failed = db.query(&format!("SELECT p FROM failed{n}"))?.rows.len();
+                    seen.push(format!("{key}: {kept:?} {failed}"));
+                    let kept: Vec<i64> = all_pairs
+                        .iter()
+                        .filter(|pair| !rows.contains(pair))
+                        .map(|(x, y)| x * 1_000 + y)
+                        .collect();
+                    want.push(format!("{key}: {kept:?} {}", 1 + usize::from(*fails)));
+                }
+                Ok(())
+            };
+            check("leader", &leader_db)?;
+            check("follower", &follower_db)?;
+            drop((follower, follower_db));
+            check(
+                "reopened follower",
+                &TrajectDb::open(test_fast_db_cfg(&dir.join("follower").join("db")))?,
+            )?;
+
+            // The same reads as part of an entry, and as the leader's trial of one.
+            for trial in [false, true] {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                let _trial = trial.then(|| {
+                    crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
+                        memory_limit_bytes: usize::MAX / 2,
+                        deadline: None,
+                        cancel: None,
+                        shutdown: None,
+                    })
+                });
+                for (case, sql, rows, fails) in &cases {
+                    let key = format!("l{apply_level} trial={trial} {case}");
+                    let got = pairs(&leader_db.query(sql)?.rows);
+                    let err = leader_db
+                        .query(&failing(sql))
+                        .map_or_else(|e| e.to_string(), |r| format!("{} rows", r.rows.len()));
+                    seen.push(format!("{key}: {got:?} {}", err.contains("time_bucket width")));
+                    want.push(format!("{key}: {rows:?} {fails}"));
+                }
+            }
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert_eq!(seen, want, "\nseen:\n{}", seen.join("\n"));
+        Ok(())
+    }
+
     /// Test 2: C never had S, and `save_faults::set` breaks the rollup save: the snapshot install
     /// fails. After `clear`, retrying the install succeeds and C refuses live and after reopen.
     /// Also verifies `PayloadTooLarge` is logged and passed (matching `FLUSH`) while live C refuses.
