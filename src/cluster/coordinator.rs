@@ -14642,6 +14642,12 @@ fn route_span_write(
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid span JSON: {e}")),
             }
         }
+        if let Err(e) = crate::engine::validate_spans_i64_timestamps(&parsed_spans) {
+            return HttpResponse::error_json(400, &format!("invalid span JSON: {e}"));
+        }
+        if let Err(e) = crate::engine::reject_reserved_cdc_attr_prefix(&parsed_spans) {
+            return HttpResponse::error_json(400, &format!("invalid span JSON: {e}"));
+        }
         if enforce_policy
             && let Err((code, msg)) = state.enforce_span_write_policy(req, &mut parsed_spans)
         {
@@ -14662,6 +14668,25 @@ fn route_span_write(
                 .collect()
         };
         raw_spans_for_flagged = flagged_raws;
+    } else if spans.len() > 1 {
+        // Validate every multi-span request before taking the write snapshot. This keeps a
+        // malformed row from reaching one shard while unrelated rows commit on others. The
+        // parsed values are deliberately discarded so the forwarded/proposed JSON is unchanged.
+        for item in &spans {
+            let sp = match Span::from_json(item) {
+                Ok(sp) => sp,
+                Err(e) => return HttpResponse::error_json(400, &format!("invalid span JSON: {e}")),
+            };
+            if let Err(e) = crate::engine::validate_spans_i64_timestamps(std::slice::from_ref(&sp))
+            {
+                return HttpResponse::error_json(400, &format!("invalid span JSON: {e}"));
+            }
+            if let Err(e) =
+                crate::engine::reject_reserved_cdc_attr_prefix(std::slice::from_ref(&sp))
+            {
+                return HttpResponse::error_json(400, &format!("invalid span JSON: {e}"));
+            }
+        }
     }
     let branch_tenant = match branch_tenant_res {
         Some(Ok(t)) => t,

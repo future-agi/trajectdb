@@ -174,3 +174,6 @@ mod e2e_multiraft_export_invalid_filename;
 mod e2e_coordinator_clock_merge;
 #[path = "e2e_rights_refusal_text_matching.rs"]
 mod e2e_rights_refusal_text_matching;
+
+#[path = "coordinator_span_batch_validation.rs"]
+mod coordinator_span_batch_validation;

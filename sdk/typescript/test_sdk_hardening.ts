@@ -2652,6 +2652,83 @@ async function testAmbiguousWriteOutcomes(): Promise<void> {
   }
 }
 
+async function testBatchProcessorIsolates403PolicyRefusedSpan(): Promise<void> {
+  const policyTexts = [
+    "Permission denied: cross-tenant span write rejected: project_id='b' violates policy 'project_id=a' for role 'r'",
+    "forbidden: cross-tenant span write rejected (project_id='b' not permitted for role 'r')",
+    "forbidden: role 'r' must specify project_id on span write",
+    "Permission denied: geo_residency_violation: tenant 'b' (EU) forbids write to region 'us'",
+  ];
+  const keyTexts = [
+    "role 'r' lacks WRITE privilege on spans",
+    "cross-tenant span write rejected: unknown role 'r'",
+    "cross-tenant span write rejected: invalid trace_id policy for role 'r'",
+  ];
+  for (const [label, ClientCtor] of [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const) {
+    // Exports nine rows of project `a` and one of `b`; `refuses` picks the refused requests.
+    const run = async (
+      text: string,
+      refuses: (projects: string[]) => boolean,
+      opts: { maxRetries: number; dropFirst?: boolean }
+    ) => {
+      let calls = 0;
+      const srv = await startServer(async (req, res) => {
+        const rows = (JSON.parse((await readBody(req)).toString("utf8")) as {
+          spans: Array<{ project_id: string }>;
+        }).spans;
+        calls += 1;
+        if (opts.dropFirst && calls === 1) {
+          req.socket.destroy();
+          return;
+        }
+        const refused = refuses(rows.map((r) => r.project_id));
+        res.writeHead(refused ? 403 : 200, { "Content-Type": "application/json" });
+        res.end(refused ? JSON.stringify({ error: text }) : "{}");
+      });
+      const reported: unknown[][] = [];
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: opts.maxRetries,
+        backoffBaseMs: 5,
+        backoffMaxMs: 10,
+        batchExport: true,
+        batchSize: 16,
+        batchFlushMs: 60_000,
+        onExportError: (batch) => void reported.push(batch.map((s) => (s as Record<string, unknown>).project_id)),
+      });
+      try {
+        for (let i = 0; i < 10; i++) {
+          client.enqueueSpan({
+            trace_id: "e".repeat(32),
+            name: `span_${i}`,
+            project_id: i === 6 ? "b" : "a",
+          } as unknown as SpanPayload);
+        }
+        assert.equal(await client.batchProcessor!.flush(5_000), true, `${label}: ${text}`);
+        return { ok: client.batchProcessor!.exportedSpans, failed: client.failedSpans, calls, reported };
+      } finally {
+        await client.closeAsync(1_000);
+        await srv.close();
+      }
+    };
+
+    const hasB = (projects: string[]) => projects.includes("b");
+    for (const text of policyTexts) {
+      const got = await run(text, hasB, { maxRetries: 0 });
+      assert.deepEqual([got.ok, got.failed, got.reported], [9, 1, [["b"]]], `${label}: ${text}`);
+    }
+    const afterLostReply = await run(policyTexts[0], hasB, { maxRetries: 1, dropFirst: true });
+    assert.deepEqual([afterLostReply.ok, afterLostReply.failed, afterLostReply.reported], [9, 1, [["b"]]], label);
+    for (const text of keyTexts) {
+      const got = await run(text, () => true, { maxRetries: 0 });
+      assert.deepEqual([got.ok, got.failed, got.calls, got.reported.length], [0, 10, 1, 1], `${label}: ${text}`);
+    }
+  }
+}
+
 export async function runSdkHardeningTests(): Promise<void> {
   await testRedirectRejectedAndParquetPreserved();
   await testExportParquetPreservesFileModeAndFollowsSymlinks();
@@ -2681,6 +2758,7 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testTypeScriptSdkHardening();
   await testIngestSpanKeepsCallerEndAliases();
   await testAmbiguousWriteOutcomes();
+  await testBatchProcessorIsolates403PolicyRefusedSpan();
 }
 
 const isMain =

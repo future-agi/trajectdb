@@ -1447,7 +1447,7 @@ function isSplittableRejection(err: unknown): err is TrajectHttpError | Ambiguou
   } else if (!(err instanceof TrajectHttpError)) {
     return false;
   }
-  return err.status === 400 || err.status === 413 || err.status === 422;
+  return err.status === 400 || err.status === 403 || err.status === 413 || err.status === 422;
 }
 
 /** `err` with the row counts of a partly accepted batch, for the export error callback. */
@@ -2029,7 +2029,7 @@ export class BatchSpanProcessor {
               continue;
             }
             if (
-              (err.status === 400 || err.status === 422) &&
+              (err.status === 400 || err.status === 403 || err.status === 422) &&
               items.length > 1 &&
               !this.aborted &&
               !controller.signal.aborted
@@ -2134,6 +2134,17 @@ export class BatchSpanProcessor {
       if (typeof raw === "string") errText = raw.toLowerCase();
     } else {
       errText = (body || "").toLowerCase();
+    }
+    // A tenant or region rule may refuse single spans of a batch. Every other 403 refuses the
+    // whole request, so splitting it would only repeat the refusal.
+    if (status === 403) {
+      const perSpanPolicy =
+        (errText.includes("cross-tenant span write rejected") &&
+          !errText.includes("unknown role") &&
+          !errText.includes("invalid trace_id policy")) ||
+        (errText.includes("must specify") && errText.includes("on span write")) ||
+        errText.includes("geo_residency_violation:");
+      return { ingested, shardsWritten, isRequestLevel: !perSpanPolicy };
     }
     const markers = [
       "malformed host",
