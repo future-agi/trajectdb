@@ -49,6 +49,8 @@ SQL:
   than it. Put the widest member first, for example `Variant(Int64, UInt8, String)`.
 - **Several `arrayJoin` calls in one direct query** return every combination of their elements, and work
   in `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`.
+- **`SELECT` aliases in `WHERE` of direct queries** also resolve on `spans`, inside lambdas and
+  below 16 levels of nesting. Aliases that refer to each other in a circle are refused.
 - **Shared tables in `system.tables`:** A role sees the tables without an owner that it is granted.
 - **Bounded planning of direct queries:** Join planning, nested containers (128 levels), aliases,
   derived tables and `AND`/`OR` rewrites have limits. A join order that the planner cannot represent
