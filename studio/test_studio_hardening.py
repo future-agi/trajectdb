@@ -488,8 +488,16 @@ class InstallerHardeningTests(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertTrue(staged_seen, msg=f"{shell} never created staged file in {install_dir}")
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=5)
+                # A signal that arrives while the shell starts a command can be lost in the new
+                # process. The script then waits for that command, so send the signal again.
+                deadline = time.monotonic() + 5.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                self.assertIsNotNone(proc.poll(), msg=f"{shell} did not stop after SIGTERM")
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
