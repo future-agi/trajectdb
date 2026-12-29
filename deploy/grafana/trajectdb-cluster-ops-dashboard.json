@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "TrajectDB v1.14.2 Cluster Operations Dashboard: Ingest & Stateless Read/Write Split Throughput, Cold Reader vs Warm Writer P50/P95 Latency Histogram, Multi-Raft Readiness & Shard-Skew Rebalancer, NVMe & Columnar Cache Hit Ratio, Merkle Compression Dedup Ratio, Group-Commit & Query Governor, and GDPR/KMS Storage Integrity.",
+  "description": "TrajectDB v1.14.3 Cluster Operations Dashboard: Ingest & Stateless Read/Write Split Throughput, Cold Reader vs Warm Writer P50/P95 Latency Histogram, Multi-Raft Readiness & Shard-Skew Rebalancer, NVMe & Columnar Cache Hit Ratio, Merkle Compression Dedup Ratio, Group-Commit & Query Governor, and GDPR/KMS Storage Integrity.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,

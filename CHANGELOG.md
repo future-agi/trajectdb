@@ -4,6 +4,73 @@ All notable changes to TrajectDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.3] - 2026-12-29
+
+A patch release for the PostgreSQL mirror, Multi-Raft recovery, SQL vector search and deployment. The
+replicated apply level stays at 3, so no level change is needed when upgrading from 1.14.2.
+
+### Changed
+
+- **The PostgreSQL mirror requires PostgreSQL 15 or later:** `pg-mirror` refuses an older server at
+  startup with `InvalidArgument`, before it creates a replication slot, a destination table or a
+  checkpoint. PostgreSQL 14 can stop sending the changes of an attached partition without an error.
+  Upgrade the source server before you upgrade the mirror; see `docs/guides/postgresql-cdc.md`.
+- **More start checks in the PostgreSQL mirror:** A first start stops when a table in `--tables` is not
+  published, when row-level security policies apply to the mirror's role, or when an existing
+  destination is sorted by columns outside the mirror key. Every start stops when the replication slot
+  or the server's timeline no longer matches the checkpoint.
+- **Mirror readiness:** `trajectdb_pg_mirror_ready` is `0` while a table is copied again. The metric
+  `trajectdb_pg_mirror_tables_recopying` and the status field `recopying_tables` show such copies.
+- **Peer connection limit:** A Multi-Raft peer listener accepts at most 192 open connections from one
+  IPv4 address or IPv6 `/64` network. Raise `--multi-raft-max-connections-per-address` if many
+  coordinators share one address.
+- **Refusals before replication:** A shard leader refuses writes to missing catalog objects, statements
+  without the needed table rights, and materialized migrations with volatile views or defaults before
+  they enter the Raft log.
+- **Raw Kubernetes manifests:** The Service `trajectdb` has only port 4318; scrape the coordinator at
+  `trajectdb-health:8081`. `networkpolicy.yaml` now selects the coordinator too and limits its egress.
+  Read `docs/operations/upgrades.md` before you apply it if Prometheus runs outside the `monitoring`
+  namespace or your OIDC provider uses a port other than 443.
+- **Helm coordinator state directory:** With `raft.enabled=false`, `coordinator.stateDir.existingClaim`
+  means exactly one coordinator, whatever `coordinator.replicas` and `coordinator.hpa` say. A release
+  that ran several goes down to one. `podDisruptionBudget.enabled=true` honors `pdb.coordinator`.
+- **Migrator cutoff columns:** With `--cutoff-ts`, the ClickHouse migrator reads `created_at` for `traces`
+  and `persisted_at` for `trajectory_items`, and stops before the first write when a cutoff column does
+  not exist. Pass `--cutoff-ts-col start_time` for a source whose `traces` table has that column.
+
+### Fixed
+
+- **Partitions in the PostgreSQL mirror:** Rows that an attached partition already had are copied,
+  including `HASH` and `DEFAULT` partitions. The first start after an upgrade warns about partitions
+  that may have been attached earlier.
+- **Large rows in the PostgreSQL mirror:** A row that the destination or a replication message cannot
+  hold is handled by the row error policy instead of being retried.
+- **Deletes in outbound CDC:** CDC sinks receive span deletes in commit order.
+- **Shard ownership records:** Records follow the order of the Raft log, and damaged unencrypted files
+  are repaired at startup or from another replica. During an upgrade, restart one voter at a time and
+  wait for `/readyz`; see `docs/architecture/failure-model.md`.
+- **Snapshot installs:** A replica replaces local values that it cannot read and joins spans that are
+  stored in several rows before it compares them.
+- **Vector search over spans:** A filter on a field inside a payload, such as `tool_result.name`, also
+  finds rows on disk. A row without a distance is skipped when the `WHERE` clause fails on it. Failed
+  searches return their memory charges.
+- **Backup drill and alerts:** The backup verification job deletes its copy after a failure too. Ratio
+  alerts print the ratio, and an ejected endpoint counts once.
+- **Cutover verifier and sandbox checks:** The verifier authenticates on every protocol, and the sandbox
+  soak compares the stored rows with the acknowledged writes.
+
+### Added
+
+- **Filtered vector search from the index:** Direct SQL vector searches over spans use the IVF index
+  with a `WHERE` clause, with row policies and while rows are still in memory.
+- **Peer listener metrics:** `trajectdb_raft_listener_connections` and
+  `trajectdb_raft_listener_closed_total`.
+- **Mirror metric:** `trajectdb_pg_mirror_slot_position_adoptions_total` counts starts that continued
+  from the slot position because the remote checkpoint copy was older.
+- **Helm values:** `shards.preserveDowngrade` keeps an in-place rollback possible, and `shards.nvmeCache`
+  adds a disk cache for object-store reads. Both are off by default.
+- **Vector graph files:** This release can read the chunked `THN4` format. It does not write it yet.
+
 ## [1.14.2] - 2026-12-29
 
 A patch release for the client SDKs and SQL functions. The replicated apply
