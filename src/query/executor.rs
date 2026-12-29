@@ -64967,10 +64967,13 @@ fn execute_select_leaf_inner(
         // Bypasses `execute_select_with_ctes` (`RowMap -> Vec<JsonValue> -> RowMap`) round-trip,
         // pushes single-table WHERE (including `<>`, `LIKE`, `ColCmp`, DNF `OR`) AND generic
         // `InIntSet`/`InStrSet` semi-join filters straight into `.ctseg` scans with column pruning!
-        let direct_custom_target: Option<String> = if matches!(
-            jc.kind,
-            JoinKind::Inner | JoinKind::Left
-        ) {
+        let is_direct_kind = matches!(jc.kind, JoinKind::Inner | JoinKind::Left);
+        // This path, and the projections and filters pushed into the select below, read physical
+        // column names. A custom table with a column alias list is read whole instead, renamed,
+        // and joined and filtered by its new names. A replicated log entry keeps the earlier result.
+        let renames_columns = !jc.column_aliases.is_empty()
+            && crate::cluster::apply_level::forwarded_apply_level().is_none();
+        let direct_custom_target: Option<String> = if is_direct_kind || renames_columns {
             let cand_opt = match &jc.table {
                 TableRef::MaterializedView(n) => Some(join_raw_name.as_deref().unwrap_or(n.as_str())),
                 _ => join_raw_name.as_deref(),
@@ -64992,8 +64995,9 @@ fn execute_select_leaf_inner(
         } else {
             None
         };
+        let renamed_custom_right = renames_columns && direct_custom_target.is_some();
 
-        if let Some(r_actual) = direct_custom_target {
+        if let Some(r_actual) = direct_custom_target.filter(|_| !renamed_custom_right) {
             let r_actual_low = r_actual.to_ascii_lowercase();
             // Full RBAC + RLS parity check for the joined custom table.
             let mut r_rls_policies: Vec<RlsPolicy> = Vec::new();
@@ -65592,7 +65596,7 @@ fn execute_select_leaf_inner(
         }
 
         // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_cols: Option<Vec<String>> = if !jc.using_cols.is_empty() {
+        let pushed_cols: Option<Vec<String>> = if !jc.using_cols.is_empty() || renamed_custom_right {
             None
         } else {
             jc.alias
@@ -65804,6 +65808,9 @@ fn execute_select_leaf_inner(
             continue;
         }
 
+        if renamed_custom_right {
+            right_where_conjuncts.clear();
+        }
         let right_where = combine_predicates(BinOp::And, right_where_conjuncts);
 
         let sub_sel = SelectStmt {
@@ -99232,7 +99239,38 @@ impl VjGroupExpr {
     }
 }
 
-/// 3-cycle ASCII `'YYYY-...'` year parser with full fallback for non-ISO date/timestamp values.
+/// `true` for an ASCII `YYYY-MM-DD` date, alone or followed by a time of day without an offset,
+/// whose year is its first four digits however the value is read.
+#[inline]
+fn vj_is_local_iso_date(b: &[u8]) -> bool {
+    let Some(date) = b.get(..10).and_then(|d| std::str::from_utf8(d).ok()) else {
+        return false;
+    };
+    if parse_iso_date_ymd(date).is_none() {
+        return false;
+    }
+    let two = |at: usize, below: u8| {
+        b[at].is_ascii_digit()
+            && b[at + 1].is_ascii_digit()
+            && (b[at] - b'0') * 10 + (b[at + 1] - b'0') < below
+    };
+    b.len() == 10
+        || (b.len() >= 19
+            && matches!(b[10], b'T' | b' ')
+            && two(11, 24)
+            && b[13] == b':'
+            && two(14, 60)
+            && b[16] == b':'
+            && two(17, 60)
+            && (b.len() == 19
+                || (b[19] == b'.'
+                    && (21..=29).contains(&b.len())
+                    && b[20..].iter().all(u8::is_ascii_digit))))
+}
+
+/// ASCII `'YYYY-...'` year parser with full fallback for non-ISO date/timestamp values. The
+/// shortcut covers only years every timestamp of which fits in nanoseconds, so it always agrees
+/// with the fallback.
 #[inline(always)]
 fn vj_extract_year_from_bytes(b: &[u8]) -> Option<i64> {
     if b.len() >= 4
@@ -99240,14 +99278,18 @@ fn vj_extract_year_from_bytes(b: &[u8]) -> Option<i64> {
         && b[1].is_ascii_digit()
         && b[2].is_ascii_digit()
         && b[3].is_ascii_digit()
-        && (b.len() == 4 || !b[4].is_ascii_digit())
     {
-        return Some(
-            (b[0] - b'0') as i64 * 1000
-                + (b[1] - b'0') as i64 * 100
-                + (b[2] - b'0') as i64 * 10
-                + (b[3] - b'0') as i64,
-        );
+        let year = (b[0] - b'0') as i64 * 1000
+            + (b[1] - b'0') as i64 * 100
+            + (b[2] - b'0') as i64 * 10
+            + (b[3] - b'0') as i64;
+        // A replicated log entry keeps the earlier shortcut, which took any leading four digits.
+        if ((1700..=2200).contains(&year) && vj_is_local_iso_date(b))
+            || ((b.len() == 4 || !b[4].is_ascii_digit())
+                && crate::cluster::apply_level::forwarded_apply_level().is_some())
+        {
+            return Some(year);
+        }
     }
     let s = std::str::from_utf8(b).ok()?;
     let ns = value_to_unix_ns_auto(&JsonValue::String(s.to_string()))?;
@@ -104230,6 +104272,23 @@ fn vj_compact_gkey_component(col: &crate::storage::custom_tables::CtTypedCol, ro
     }
 }
 
+/// `true` when compact keys of `col` tell every group apart. NULL has the component `i64::MIN`, so
+/// an Int64 column that holds both a NULL and that value needs the lossless group-key map.
+#[inline]
+fn vj_compact_gkey_safe(col: &crate::storage::custom_tables::CtTypedCol) -> bool {
+    use crate::storage::custom_tables::CtTypedCol;
+    match col {
+        CtTypedCol::Int64 { vals, nulls } => {
+            nulls.is_none()
+                || !vals.contains(&i64::MIN)
+                || !((0..vals.len()).any(|r| col.int_at(r).is_none())
+                    && (0..vals.len()).any(|r| col.int_at(r) == Some(i64::MIN)))
+        }
+        CtTypedCol::DictStr { .. } => true,
+        _ => false,
+    }
+}
+
 /// One group column as a digit of a mixed-radix packed group key. Digits are taken from the
 /// same `i64` components as the `Vec<i64>` key (NULL already mapped to `i64::MIN`), so two rows
 /// get the same packed key exactly when their `Vec<i64>` keys are equal.
@@ -107107,10 +107166,14 @@ fn try_stream_probe_ctseg_join_rows(
             };
             let can_compact_gkey = fd_pk_dim.is_none()
                 && effective_group_exprs.iter().all(|ge| {
-                    matches!(ge, VjGroupExpr::Col(cr) if matches!(
-                        dims[cr.rel].as_ref().unwrap().cols[cr.col],
-                        CtTypedCol::Int64 { .. } | CtTypedCol::DictStr { .. }
-                    ))
+                    let VjGroupExpr::Col(cr) = ge else {
+                        return false;
+                    };
+                    let col = &dims[cr.rel].as_ref().unwrap().cols[cr.col];
+                    vj_compact_gkey_safe(col)
+                        // A replicated log entry keeps the earlier merged group.
+                        || (matches!(col, CtTypedCol::Int64 { .. })
+                            && crate::cluster::apply_level::forwarded_apply_level().is_some())
                 });
             // Compact keys are packed into one `u64` when the column radices allow it (see
             // `VjCompactSlotAssigner`); slot numbers stay first-seen in `active_rows` order.
@@ -109851,6 +109914,13 @@ fn try_execute_ctseg_distinct_join_count(
     {
         return Ok(None);
     }
+    // A column alias list renames the physical columns that this path reads by name. A
+    // replicated log entry keeps the earlier result.
+    if (!stmt.from_column_aliases.is_empty() || !jc.column_aliases.is_empty())
+        && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    {
+        return Ok(None);
+    }
     let Some(a_alias) = stmt.from_alias.clone() else {
         return Ok(None);
     };
@@ -110430,6 +110500,15 @@ fn try_execute_vectorized_ctseg_join_agg(
     let Some(from_alias) = stmt.from_alias.clone() else {
         return Ok(None);
     };
+    // Column alias lists rename the physical schema before expression resolution. This
+    // vectorized path resolves physical names directly, so defer to the general executor
+    // whenever either side declares aliases. A replicated log entry keeps the earlier result.
+    if (!stmt.from_column_aliases.is_empty()
+        || stmt.joins.iter().any(|j| !j.column_aliases.is_empty()))
+        && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    {
+        return Ok(None);
+    }
     if !stmt
         .joins
         .iter()
@@ -116250,27 +116329,40 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     let mut out_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
+    let mut out_expr_labels: Vec<String> = Vec::with_capacity(stmt.projections.len());
     for p in &stmt.projections {
         let SelectItem::Expr { expr, alias } = p else {
             return Ok(None);
         };
         out_names.push(alias.clone().unwrap_or_else(|| default_expr_name(expr)));
+        // Keep qualifiers in expression labels. `default_expr_name` intentionally strips them,
+        // which makes COUNT(o.note) and COUNT(u.note) collide in ORDER BY resolution.
+        out_expr_labels.push(crate::query::parser::expr_to_group_label(expr));
     }
+    // A replicated log entry keeps the earlier match by output name alone.
+    let log_entry = crate::cluster::apply_level::forwarded_apply_level().is_some();
     let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        let key_name = if let Some(ref e) = ob.expr {
-            match e {
-                Expr::Ordinal(_) => return Ok(None),
-                Expr::Column(c) => c.clone(),
-                other => default_expr_name(other),
-            }
-        } else {
-            ob.column.clone()
+        let by_name = |name: &str| {
+            out_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name) || n.eq_ignore_ascii_case(&ob.column))
         };
-        let Some(pos) = out_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(&key_name) || n.eq_ignore_ascii_case(&ob.column))
-        else {
+        let pos = match ob.expr {
+            Some(Expr::Ordinal(_)) => None,
+            Some(Expr::Column(ref c)) => by_name(c),
+            Some(ref other) if log_entry => by_name(&default_expr_name(other)),
+            // The qualifier-preserving label never binds COUNT(u.note) to a projected
+            // COUNT(o.note). Without an exact match the general path sorts.
+            Some(ref other) => {
+                let label = crate::query::parser::expr_to_group_label(other);
+                out_expr_labels
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&label))
+            }
+            None => by_name(&ob.column),
+        };
+        let Some(pos) = pos else {
             return Ok(None);
         };
         order_specs.push((pos, ob.desc, ob.nulls_first));
@@ -143195,6 +143287,10 @@ fn try_fast_span_self_join_agg(
     if !has_any_agg && stmt.group_by.is_empty() {
         return Ok(None);
     }
+    // Keep the projected plain columns separate so the fast path cannot silently
+    // group by an extra projected column that is absent from GROUP BY.
+    let projected_group_specs = group_specs.clone();
+    let mut group_by_specs: Vec<(Side, KeyCol)> = Vec::new();
     // Verify every GROUP BY key matches our parsed group_specs (no unprojected/expression group keys)
     if !stmt.group_by_exprs.is_empty() {
         for ge in &stmt.group_by_exprs {
@@ -143206,6 +143302,9 @@ fn try_fast_span_self_join_agg(
             let Some(sk) = resolved else {
                 return Ok(None);
             };
+            if !group_by_specs.contains(&sk) {
+                group_by_specs.push(sk);
+            }
             if !group_specs.contains(&sk) {
                 group_specs.push(sk);
             }
@@ -143217,9 +143316,21 @@ fn try_fast_span_self_join_agg(
         let Some(sk) = resolved else {
             return Ok(None);
         };
+        if !group_by_specs.contains(&sk) {
+            group_by_specs.push(sk);
+        }
         if !group_specs.contains(&sk) {
             group_specs.push(sk);
         }
+    }
+    // The general executor groups by the GROUP BY keys alone. A replicated log entry keeps the
+    // earlier result, which also grouped by the projected columns.
+    if projected_group_specs
+        .iter()
+        .any(|sk| !group_by_specs.contains(sk))
+        && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    {
+        return Ok(None);
     }
 
     if !join_exact_int_agg_legacy()
@@ -147635,6 +147746,14 @@ fn optimize_custom_inner_join_order(
     stmt: &mut SelectStmt,
     ctes: &CteMap,
 ) -> bool {
+    // The clauses rebuilt below name physical columns, so they cannot carry a column alias list.
+    // A replicated log entry keeps the earlier result.
+    if (!stmt.from_column_aliases.is_empty()
+        || stmt.joins.iter().any(|j| !j.column_aliases.is_empty()))
+        && crate::cluster::apply_level::forwarded_apply_level().is_none()
+    {
+        return false;
+    }
     if stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || !stmt
