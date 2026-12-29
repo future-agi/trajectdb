@@ -13,6 +13,9 @@ mod e2e_edge_wal_append_errors;
 mod e2e_v110_native_edge_sdks;
 #[path = "e2e_v190_edge_flight_recorder_hardening.rs"]
 mod e2e_v190_edge_flight_recorder_hardening;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "edge_cli_arguments.rs"]
+mod edge_cli_arguments;
 #[path = "edge_clip_window.rs"]
 mod edge_clip_window;
 #[cfg(not(target_arch = "wasm32"))]

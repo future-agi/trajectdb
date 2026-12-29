@@ -40358,6 +40358,37 @@ mod admin_compact_tests {
         drop(db_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Compaction drops expired rows and merges others, so a SELECT cached before it must run again.
+    #[test]
+    fn admin_compact_invalidates_cached_selects() {
+        let dir = std::env::temp_dir().join(format!(
+            "admin_compact_cache_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        let now = crate::model::ids::now_unix_nanos() as i64 / 1_000_000_000;
+        for sql in [
+            "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE".to_string(),
+            format!("INSERT INTO ev VALUES (1, {}), (2, {now})", now - 5 * 86_400),
+            "CREATE TABLE s (id Int64, v Int64) ENGINE = SummingMergeTree(v) ORDER BY id".to_string(),
+            "INSERT INTO s VALUES (1, 1)".to_string(),
+            "INSERT INTO s VALUES (1, 2)".to_string(),
+        ] {
+            db.query(&sql).unwrap();
+        }
+        for table in ["ev", "s"] {
+            let count = || db.query(&format!("SELECT count(*) FROM {table}")).unwrap().rows;
+            for _ in 0..2 {
+                assert_eq!(count(), vec![vec![JsonValue::Int(2)]], "{table}");
+            }
+            let resp = handle_admin_compact(&db, &compact_request(table));
+            assert_eq!(resp.status, 200, "{table}");
+            assert_eq!(count(), vec![vec![JsonValue::Int(1)]], "{table}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

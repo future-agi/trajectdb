@@ -114,6 +114,8 @@ mod e2e_automatic_span_split;
 mod e2e_coord_consistent_row_shape;
 #[path = "e2e_coord_route_parity.rs"]
 mod e2e_coord_route_parity;
+#[path = "e2e_coordinator_alias_lists_and_per_sample.rs"]
+mod e2e_coordinator_alias_lists_and_per_sample;
 #[path = "e2e_coordinator_voice_turn_arrays.rs"]
 mod e2e_coordinator_voice_turn_arrays;
 #[path = "e2e_coordinator_lerobot_export.rs"]

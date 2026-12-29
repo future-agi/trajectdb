@@ -1201,3 +1201,61 @@ fn prove_trace_legacy_segment_without_proof_leaves_avoids_full_interleaved_decod
         "legacy pre-PLV1 segment decoded {decoded} rows out of 500 (expected targeted tenant row decode)"
     );
 }
+
+/// Eight spans of one trace that share start time, span ID and step index.
+fn tied_spans(tid: TraceId) -> Vec<Span> {
+    let span_id = SpanId::new_random();
+    let ts = now_unix_nanos();
+    (1..=8u32)
+        .map(|n| Span {
+            trace_id: tid,
+            span_id,
+            kind: SpanKind::Llm,
+            name: format!("copy_{n}"),
+            start_ns: ts,
+            end_ns: ts + 1_000,
+            status: SpanStatus::Ok,
+            output_text: format!("payload_{n}"),
+            attributes: BTreeMap::from([
+                ("tenant_id".into(), JsonValue::String("tenant_tie".into())),
+                ("project_id".into(), JsonValue::String(format!("proj_{n}"))),
+            ]),
+            ..Span::default()
+        })
+        .collect()
+}
+
+#[test]
+fn prove_trace_tied_spans_hash_the_same_in_any_order() {
+    let tid = TraceId::new_random();
+    let forward = tied_spans(tid);
+    let mut reversed = forward.clone();
+    reversed.reverse();
+    let proofs: Vec<_> = [("tied_fwd", forward), ("tied_rev", reversed)]
+        .into_iter()
+        .map(|(tag, spans)| {
+            let dir = temp_dir(tag);
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+            db.prove_trace(&tid.to_hex(), "tenant_tie").unwrap()
+        })
+        .collect();
+    assert_eq!((proofs[0].span_count, proofs[1].span_count), (8, 8));
+    assert_eq!(proofs[0].content_hash, proofs[1].content_hash);
+    assert_eq!(proofs[0].merkle_root, proofs[1].merkle_root);
+}
+
+#[test]
+fn prove_trace_tied_spans_stable_across_rebuild_and_flush() {
+    let dir = temp_dir("tied_rebuild");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let tid = TraceId::new_random();
+    db.ingest_spans(tied_spans(tid)).unwrap();
+    let prove = || db.prove_trace(&tid.to_hex(), "tenant_tie").unwrap().content_hash;
+    let live = prove();
+    db.ingest_spans(tied_spans(TraceId::new_random()).split_off(7)).unwrap();
+    assert_eq!(prove(), live);
+    db.flush().unwrap();
+    assert_eq!(prove(), live);
+}

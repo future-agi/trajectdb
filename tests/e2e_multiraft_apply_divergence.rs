@@ -14346,3 +14346,86 @@ fn test_level3_prepared_statement_empty_name_three_servers() {
         );
     }
 }
+
+/// `REFRESH` of a view that apply would not find is refused before the log at every apply level;
+/// names that apply accepts still work.
+#[test]
+fn refresh_of_a_missing_view_is_refused_before_the_log() {
+    for level in 1..=APPLY_LEVEL_MAX {
+        let dir = make_temp_dir(&format!("refresh_missing_l{level}"));
+        let (nodes, dbs, router) =
+            spawn_three_node_shard_from_dirs_with_apply_level_max(&dir, None, true, Some(level));
+        let (leader, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+        let ddl = |sql: &str| {
+            router.propose_cmd_with_failover(
+                0,
+                &MultiRaftCmd::execute_ddl(0, sql.to_string(), None),
+                None,
+                Duration::from_secs(10),
+            )
+        };
+        let http = |sql: &str| {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.to_string()).to_canonical_string()
+            );
+            router.propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                body.as_bytes(),
+                BTreeMap::from([
+                    ("x-api-key".into(), "key_admin_super".into()),
+                    ("content-type".into(), "application/json".into()),
+                ]),
+                None,
+                Duration::from_secs(10),
+            )
+        };
+        for sql in [
+            "CREATE MATERIALIZED VIEW m AS SELECT 1 AS x",
+            "CREATE TABLE src (id Int64, v Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv_inc ENGINE = SummingMergeTree ORDER BY id AS SELECT id, sum(v) AS v FROM src GROUP BY id",
+        ] {
+            ddl(sql).unwrap_or_else(|e| panic!("level {level}: {sql}: {e:?}"));
+        }
+        for sql in ["REFRESH MATERIALIZED VIEW M", "REFRESH MATERIALIZED VIEW default.m"] {
+            ddl(sql).unwrap_or_else(|e| panic!("level {level}: {sql}: {e:?}"));
+        }
+        let log_end = || nodes[leader].shard_status(0).unwrap().commit_index;
+        for sql in [
+            "REFRESH MATERIALIZED VIEW no_such_view",
+            "REFRESH MATERIALIZED VIEW default.no_such_view",
+            "REFRESH MATERIALIZED VIEW other_db.v",
+            "REFRESH MATERIALIZED VIEW mv_inc",
+            "EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW no_such_view",
+        ] {
+            let before = log_end();
+            for (via, result) in [("ddl", ddl(sql)), ("http", http(sql))] {
+                assert!(
+                    matches!(result, Err(DbError::NotFound(_))),
+                    "level {level} {via}: {sql}: {result:?}"
+                );
+            }
+            assert_eq!(log_end(), before, "level {level}: {sql} reached the log");
+        }
+        propose_span_and_verify_all_three(
+            &nodes,
+            &dbs,
+            &router,
+            "00000000000000000000000000000932",
+            "0000000000000932",
+            "after_refused_refresh",
+        );
+        for (i, node) in nodes.iter().enumerate() {
+            assert!(!dbs[i].is_multi_raft_apply_halted(), "level {level}: node {i} halted");
+            assert_eq!(node.shard_status(0).unwrap().snapshot_index, 0, "level {level}: node {i}");
+        }
+        for node in &nodes {
+            node.stop();
+        }
+        drop((nodes, dbs, router));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

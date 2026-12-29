@@ -2134,3 +2134,32 @@ mod tests {
         assert!(verify_erasure_proof(&legacy_er, Some(&tip), &key).unwrap());
     }
 }
+
+#[cfg(all(test, feature = "full"))]
+mod trace_leaf_commitment_tests {
+    use super::*;
+    use crate::model::ids::{SpanId, TraceId};
+    use crate::model::span::Span;
+
+    /// Auditors keep trace roots, so the hash of a trace without tied spans must never change.
+    #[test]
+    fn trace_leaf_commitment_without_ties_is_unchanged() {
+        let spans: Vec<Span> = (1..=3u32)
+            .map(|n| Span {
+                trace_id: TraceId::from_hex("000102030405060708090a0b0c0d0e0f").unwrap(),
+                span_id: SpanId::from_hex(&format!("00000000000000{n:02x}")).unwrap(),
+                name: format!("step {n}"),
+                output_text: format!("out {n}"),
+                start_ns: 1_700_000_000_000_000_000 + u64::from(n),
+                end_ns: 1_700_000_000_000_001_000 + u64::from(n),
+                step_index: n,
+                ..Span::default()
+            })
+            .collect();
+        let mut refs: Vec<&Span> = spans.iter().rev().collect();
+        let (count, hash, _) = compute_trace_leaf_commitment(&mut refs);
+        assert_eq!(count, 3);
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "5b3f550f21ac7a079a0750b8674665340a55e9067c93ad9912bb10af7249339a");
+    }
+}
