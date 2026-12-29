@@ -685,10 +685,26 @@ where
         return (0..num_tasks).map(f).collect();
     }
     let slots: Vec<Mutex<Option<T>>> = (0..num_tasks).map(|_| Mutex::new(None)).collect();
-    run_scoped_limited(max_workers, num_tasks, |idx| {
-        let val = f(idx);
-        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
-    });
+    // Named-key encrypted-column tracking is thread-local. Preserve it across worker
+    // dispatch so co-partitioned and other parallel query paths still force the
+    // coordinator cache control header when a worker reads an encrypted column.
+    let track_encrypted = crate::storage::custom_tables::current_named_encrypted_col_tracking();
+    if track_encrypted {
+        let saw = std::sync::atomic::AtomicBool::new(false);
+        run_scoped_limited(max_workers, num_tasks, |idx| {
+            let (val, touched) = crate::storage::custom_tables::track_named_encrypted_col_reads(|| f(idx));
+            saw.fetch_or(touched, std::sync::atomic::Ordering::Relaxed);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        });
+        if saw.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::storage::custom_tables::mark_named_encrypted_col_read();
+        }
+    } else {
+        run_scoped_limited(max_workers, num_tasks, |idx| {
+            let val = f(idx);
+            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        });
+    }
     slots
         .into_iter()
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("scoped map task missing"))
