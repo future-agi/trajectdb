@@ -801,3 +801,31 @@ fn time_bucket_group_by_releases_its_segment_scratch() {
         minutes,
     );
 }
+
+#[test]
+fn dictionary_group_by_releases_its_segment_scratch() {
+    // `run` spans in a row share a user, so `run > 1` gives a run-length encoded column.
+    let users = |run: u64| {
+        move |n: u64| {
+            (0..2_000)
+                .map(|i| {
+                    let mut span = trace_span(TraceId([1; 16]), n * 2_000 + i);
+                    span.user_id = format!("user_{:03}", (i / run) % 200);
+                    span.input_tokens = 5;
+                    span
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let general = "SELECT user_id, uniq(name) FROM spans";
+    let count_only = "SELECT user_id, countIf(status = 'ERROR') FROM spans";
+    let simple = "SELECT user_id, count(), sum(input_tokens) FROM spans";
+    let mut sqls = Vec::new();
+    for select in [general, count_only, simple] {
+        sqls.push(format!("{select} GROUP BY user_id"));
+        sqls.push(format!("{select} WHERE name != 'step_7' GROUP BY user_id"));
+    }
+    let sqls: Vec<&str> = sqls.iter().map(String::as_str).collect();
+    check_charge("dict_scratch", &sqls, 200, 200 * 16, users(1));
+    check_charge("dict_rle_scratch", &sqls, 200, 200 * 16, users(10));
+}

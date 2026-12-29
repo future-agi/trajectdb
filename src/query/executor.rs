@@ -132325,9 +132325,9 @@ fn try_vectorized_span_aggregation(
                         .iter()
                         .filter(|lf| !matches!(lf, LeafAggSpec::CountStar))
                         .count();
-                    qctx.reserve_memory(
-                        dlen.saturating_mul(8usize.saturating_add(num_f64_cols.saturating_mul(8))),
-                    )?;
+                    let scratch_bytes =
+                        dlen.saturating_mul(8usize.saturating_add(num_f64_cols.saturating_mul(8)));
+                    qctx.reserve_memory(scratch_bytes)?;
                     let mut counts = vec![0u64; dlen];
                     match &mask_opt {
                         None => {
@@ -132940,16 +132940,21 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + dict[gid].len())?;
+                            qctx.reserve_memory(
+                                per_group_acc_bytes + new_key_bytes(&key, dict[gid].len()),
+                            )?;
                             local.insert(key, accs);
                         }
                     }
+                    release_scratch(scratch_bytes);
                     return Ok(());
                 }
 
                 // General Dict `GROUP BY`: lazy `Vec<Option<Vec<Acc>>>` avoids eager heap allocations
                 // for dictionary entries with 0 surviving rows!
-                qctx.reserve_memory(dlen.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>()))?;
+                let mut scratch_bytes =
+                    dlen.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>());
+                qctx.reserve_memory(scratch_bytes)?;
                 let mut flat_accs: Vec<Option<Vec<Acc>>> = (0..dlen).map(|_| None).collect();
                 match &mask_opt {
                     None => {
@@ -132959,6 +132964,7 @@ fn try_vectorized_span_aggregation(
                                 existing
                             } else {
                                 qctx.reserve_memory(per_slot_struct_bytes)?;
+                                scratch_bytes = scratch_bytes.saturating_add(per_slot_struct_bytes);
                                 flat_accs[gid].insert(make_accs())
                             };
                             update_row_accs(accs, &proj, &shredded, &cond_masks, i)?;
@@ -132982,6 +132988,8 @@ fn try_vectorized_span_aggregation(
                                     existing
                                 } else {
                                     qctx.reserve_memory(per_slot_struct_bytes)?;
+                                    scratch_bytes =
+                                        scratch_bytes.saturating_add(per_slot_struct_bytes);
                                     flat_accs[gid].insert(make_accs())
                                 };
                                 update_row_accs(accs, &proj, &shredded, &cond_masks, i)?;
@@ -132995,11 +133003,14 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + dict[gid].len())?;
+                            qctx.reserve_memory(
+                                per_group_acc_bytes + new_key_bytes(&key, dict[gid].len()),
+                            )?;
                             local.insert(key, accs);
                         }
                     }
                 }
+                release_scratch(scratch_bytes);
                 return Ok(());
             }
             if let Some(DecodedStringCol::DictRle {
@@ -133035,9 +133046,9 @@ fn try_vectorized_span_aggregation(
                         .iter()
                         .filter(|lf| !matches!(lf, LeafAggSpec::CountStar))
                         .count();
-                    qctx.reserve_memory(
-                        dlen.saturating_mul(8usize.saturating_add(num_f64_cols.saturating_mul(8))),
-                    )?;
+                    let scratch_bytes =
+                        dlen.saturating_mul(8usize.saturating_add(num_f64_cols.saturating_mul(8)));
+                    qctx.reserve_memory(scratch_bytes)?;
                     let mut counts = vec![0u64; dlen];
                     let mut start = 0usize;
                     for (&rid_u32, &end_u32) in run_ids.iter().zip(run_ends.iter()) {
@@ -133513,15 +133524,20 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + dict[gid].len())?;
+                            qctx.reserve_memory(
+                                per_group_acc_bytes + new_key_bytes(&key, dict[gid].len()),
+                            )?;
                             local.insert(key, accs);
                         }
                     }
+                    release_scratch(scratch_bytes);
                     return Ok(());
                 }
 
                 // General DictRle `GROUP BY`: lazy `Vec<Option<Vec<Acc>>>`!
-                qctx.reserve_memory(dlen.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>()))?;
+                let mut scratch_bytes =
+                    dlen.saturating_mul(std::mem::size_of::<Option<Vec<Acc>>>());
+                qctx.reserve_memory(scratch_bytes)?;
                 let mut flat_accs: Vec<Option<Vec<Acc>>> = (0..dlen).map(|_| None).collect();
                 let count_only = leaves
                     .iter()
@@ -133542,6 +133558,7 @@ fn try_vectorized_span_aggregation(
                                 existing
                             } else {
                                 qctx.reserve_memory(per_slot_struct_bytes)?;
+                                scratch_bytes = scratch_bytes.saturating_add(per_slot_struct_bytes);
                                 flat_accs[gid].insert(make_accs())
                             };
                             for ((acc, spec), cmask) in
@@ -133568,6 +133585,8 @@ fn try_vectorized_span_aggregation(
                                         existing
                                     } else {
                                         qctx.reserve_memory(per_slot_struct_bytes)?;
+                                        scratch_bytes =
+                                            scratch_bytes.saturating_add(per_slot_struct_bytes);
                                         flat_accs[gid].insert(make_accs())
                                     };
                                     for i in start..end {
@@ -133588,6 +133607,8 @@ fn try_vectorized_span_aggregation(
                                             existing
                                         } else {
                                             qctx.reserve_memory(per_slot_struct_bytes)?;
+                                            scratch_bytes =
+                                                scratch_bytes.saturating_add(per_slot_struct_bytes);
                                             flat_accs[gid].insert(make_accs())
                                         };
                                         update_row_accs(
@@ -133610,11 +133631,14 @@ fn try_vectorized_span_aggregation(
                         if let Some(existing) = local.get_mut(&key) {
                             merge_accs(existing, accs)?;
                         } else {
-                            qctx.reserve_memory(per_group_acc_bytes + dict[gid].len())?;
+                            qctx.reserve_memory(
+                                per_group_acc_bytes + new_key_bytes(&key, dict[gid].len()),
+                            )?;
                             local.insert(key, accs);
                         }
                     }
                 }
+                release_scratch(scratch_bytes);
                 return Ok(());
             }
             // Pillar 2 (v1.2.0): Compressed-domain FSST `GROUP BY` with adjacent run cache —
