@@ -887,6 +887,8 @@ LIMITS = [
     ("server/grpc", "MAX_FLIGHT_INGEST_BYTES", "Flight DoPut", "MiB", "Reduce the batch size."),
     ("engine", "max_entries", "Idempotency-Key cache", "entries", "Old entries can be evicted during subsequent checks."),
     ("engine", "ttl", "Completed response retention", "s", "A later retry can execute again. Restart clears the cache."),
+    ("engine", "MAX_LIVE_GRPO_ROLLOUTS_PER_TENANT", "Live GRPO stream runs", "runs", "Per tenant, runs and rewarded spans together. The oldest leave the stream first; the stored signals stay."),
+    ("engine", "MAX_LIVE_SIGNAL_KEYS_PER_TENANT", "Live GRPO stream signals", "signal keys", "Per tenant. The oldest runs leave the stream first; the stored signals stay."),
     ("engine", "MAX_INMEM_FULLTEXT_DOCS", "Hot full-text index", "documents", "An incomplete index can require a scan."),
     ("engine", "MAX_AUTO_SKETCH_HNSW_NODES", "Automatic sketch index", "nodes", "Automatic indexing stops. Explicit vectors have separate behavior."),
     ("engine", "MAX_EXPLICIT_PARTITION_DIMS", "Explicit HNSW dimension partitions", "dimensions", "Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400."),

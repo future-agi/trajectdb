@@ -4,6 +4,160 @@ All notable changes to TrajectDB are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.4] - 2026-12-29
+
+A patch release for SQL execution, custom tables, materialized views, Multi-Raft audit and recovery,
+Kafka and NATS sources, and the SDKs. The replicated apply level stays at 3, so no level change is
+needed when upgrading from 1.14.3. Read "Breaking changes" before you upgrade.
+
+### Breaking changes
+
+- **Prepared statements belong to one session:** As in PostgreSQL, a statement from `PREPARE` is visible
+  only in the session that prepared it, over PGwire, ClickHouse TCP and HTTP with `session_id`. A
+  statement prepared without a session can no longer be run by `EXECUTE` from a client that has one.
+  Prepare it in the session that runs it, or run both without a session.
+- **Limits for prepared statements:** At most 512 per session, and as many without a session, 2,048
+  across all sessions of a role, and 4,096 or 32 MiB per database. A Multi-Raft shard at its limit
+  refuses `DEALLOCATE ALL`; deallocate by name instead.
+- **Limits for text patterns:** `LIKE` and `ILIKE` refuse a compiled pattern above 256 KiB. Plain
+  prefix, suffix and substring patterns are exempt. `FUZZY_SEARCH` refuses a query word above 262,144
+  characters.
+- **Live GRPO stream cursors:** Resume cursors of `/api/v1/training/grpo/stream` and of the Arrow Flight
+  stream with `mode = "grpo"` fail once after the upgrade. Start again without `cursor_token`.
+
+- **Edge library, Rust API:** `export_wal_bytes`, `EdgeDistanceMetric::parse` and the edge
+  `match_trajectory` return a `Result`. They report a read error, an unknown metric name such as
+  `dot_product`, and server-only operators such as `>>` instead of an empty or wrong answer.
+- **C library:** `trajectdb_ingest_spans_json` is refused with SQLSTATE `0A000` while the same handle has
+  an open transaction, because `ROLLBACK` could not remove the spans.
+
+### Changed
+
+SQL:
+
+- **Stricter input checks:** `INSERT INTO scores` refuses an unknown `source`. `RECALL MEMORY ... AS OF`
+  refuses a value that is not a timestamp. A cast of malformed `{...}` text to an array is an error, and
+  array literals nest at most 6 levels. `GET /api/v1/analytics/kv-cache` answers 400 when the cached
+  price is above the input price.
+- **Stricter statements on a single server:** Migrations refuse unknown table engines, reversed
+  character ranges such as `[a-Z]`, and malformed `E'...'` strings, also when an old file runs again.
+  `MODIFY COLUMN` refuses a column `TTL` on a custom table. Multi-Raft shards still accept it.
+- **Stricter statements on Multi-Raft shards:** Writes with an `E'...'` escape other than `\n`, `\t`,
+  `\r`, `\\` and `\'` are refused, and so are `Shared*` engines with both a path and a replica name. In
+  an HTTP session, `USE` of a database other than `default` is refused.
+- **`MODIFY COLUMN` to a `Variant`:** Refused when the first member that fits the old type is narrower
+  than it. Put the widest member first, for example `Variant(Int64, UInt8, String)`.
+- **Several `arrayJoin` calls in one direct query** return every combination of their elements, and work
+  in `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`.
+- **Shared tables in `system.tables`:** A role sees the tables without an owner that it is granted.
+- **Bounded planning of direct queries:** Join planning, nested containers (128 levels), aliases,
+  derived tables and `AND`/`OR` rewrites have limits. A join order that the planner cannot represent
+  runs as written.
+- **Joins with external files on `trace_id`:** Every spelling of a trace ID matches, so the file is no
+  longer pruned by that column. A join with a very large file can reach the scan limit of 1,000,000
+  rows or 256 MiB; add a filter on another column of the file.
+
+Custom tables:
+
+- **`UInt64` values above 9,223,372,036,854,775,807** compare as numbers in direct `SELECT`, `DELETE`,
+  `UPDATE` and `ALTER`. A replicated `DELETE` on a Multi-Raft shard keeps the earlier order at apply
+  levels 1 to 3.
+- **Omitted columns in bulk loads and `COPY`** get their defaults, as in `INSERT`. A load that would need
+  more than 256 MiB of `Vector` defaults per segment is refused. An omitted TTL column that is not
+  nullable stores `1970-01-01`, and `OPTIMIZE` removes the row.
+- **Defaults with `toUnixTimestamp64*` of another column:** A load that omits such a column is refused.
+- **Automatic flush:** The in-memory part of a table is written at 256 MiB, and those of all tables
+  together at 1 GiB or 25% of the server's memory. An `INSERT` succeeds when its rows are stored and only
+  the flush after it fails.
+- **More memory counts against `max_query_memory_bytes`:** cold dictionaries, grouped
+  `COUNT(DISTINCT)`, Top-K text and full-text term lists.
+- **`EXTRACT(HOUR)` and `toHour` in `GROUP BY` on text** apply the time zone offset. A date without a time
+  gives `0`, malformed text gives `NULL`. `ORDER BY ... LIMIT` treats `-0.0` and `0.0` as equal.
+- **`manifest.json`** can hold `payload_crc32c`. Remove the field after you repair the file by hand.
+  Older releases ignore it.
+
+Cluster:
+
+- **Audit before replication:** The shard leader writes a `mutation.intent` record before a delete,
+  update, purge, drop or migration enters the Raft log. The statement fails with SQLSTATE `58030` when
+  the audit ledger cannot be written. Migration intents have fixed names without a version.
+- **After an uncertain log write,** a shard with one replica has no leader until you restart it. With
+  several replicas another one takes over, and the old leader is not ready until it applies a later
+  entry.
+- **While a shard installs a snapshot,** `GET /raft/group/<id>/status` answers 503 at once.
+- **`POST /api/v1/training/per/sample`** answers 501 on a coordinator with several shards.
+- **Hashes of tied traces:** The stored hash of a trace whose spans tie in time can change once. Voice
+  turns that were stored on a wrong shard stay there; new ones go to the right shard.
+
+Materialized views:
+
+- **Damaged view files:** Direct reads of a view with damaged files are refused; a shard still starts and
+  warns. Run `trajectdb doctor --downgrade-check` on every shard before a downgrade. It exits `1` while
+  a view is damaged. Rebuild once a view that an older release damaged in a crash.
+- **Queries that a view cannot answer,** such as dotted attributes, `end_user_id`, `id` and `output_text`,
+  read the spans instead.
+
+Storage, streams and tools:
+
+- **`REHYDRATE` and `ANALYZE COMPACTION`** use the newest conversation of a trace under every spelling of
+  its ID, so turn counts and the digest can differ from earlier releases. An unknown trace is not found.
+- **Retention:** `APPLY RETENTION` queues the payloads of expired spans, and `VACUUM` frees them. The
+  queue holds 4,194,304 payloads. Payloads beyond it stay on disk and are counted in
+  `trajectdb_retention_payloads_not_queued_total`.
+- **Kafka sources** have their own broker connections for each `client_id`. The first answer over TLS
+  must arrive within `timeout_ms`, at least 1.5 seconds.
+- **`bulk-convert --no-verify`** reports `integrity_checked=false` and `integrity_ok=false`.
+- **Go SDK:** The exporter splits a batch refused with 400, 403, 413 or 422 to find the bad spans. It
+  never sends a partly stored batch again, and it stops after 8 refused spans in a row.
+
+Edge:
+
+- **SQL limits:** One query keeps at most 128 MiB of text and attributes, and loads only the columns it
+  needs. Decimal numbers are limited to 16 KiB in builds without the server.
+- **`trajectdb-edge`:** `checkpoint` refuses a path without a database. `ingest-ndjson --wal` stores each
+  line as it arrives. Without `--wal` the import is all or nothing, up to 256 MiB.
+- **Sync:** The root of the compaction ledger covers trace heads and owners, so an older and a newer
+  library exchange data once more. A children request holds at most 256 different hashes. A delta for a
+  key list sends only the listed nodes; use `include_ancestors` for a partial list.
+- **Downgrade:** A WAL can hold a new, shorter record of the flight recorder state. Read the downgrade
+  note in `docs/interfaces/cli-reference.md` first.
+
+### Fixed
+
+- **Stale results after `ALTER TABLE`:** When an `ALTER` with several actions on a `MergeTree` table was
+  killed or failed, `SELECT` could return cached rows from before the first actions.
+- **Kafka `read_committed`:** Reads stop at the last stable offset, and rows of aborted transactions are
+  left out. A slow or unreachable leader no longer blocks the other sources.
+- **Live GRPO stream:** Each trace is one rollout made of all its stored steps.
+- **`PURGE TRACE`** reads only the media of that trace, after a first pass when the server starts.
+- **Views after a crash:** An interrupted `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` is cleaned up
+  at the next start.
+- **Memory of window functions, `ASOF JOIN`, `ARRAY JOIN` and `GROUP BY`** is returned during the query, so
+  fewer queries reach the memory limit.
+- **Top-K over scores** with equal values returns the same rows every time.
+- **Joins, set operations and expressions:** Aliases, `NULL` groups, `IN` lists, subqueries in `ORDER BY`
+  and `GROUP BY`, empty joins and wide integer sums follow PostgreSQL or ClickHouse in more cases.
+- **Branch and Arrow queries on a coordinator** read the requested branch, and a branch that is missing
+  on one shard is an error instead of a partial result.
+- **Leadership after a full disk:** A leader that cannot write its log hands over when the other
+  replicas can take over.
+- **Python, TypeScript and ROS 2 SDKs:** Capture time, step index and caller end times are kept, and
+  writes with an unknown outcome are reported as such.
+- **Edge:** Saving a `.tdb` file waits for running writes instead of failing. A forked child no longer
+  releases the lock of its parent. Files left by a killed save are removed. `camera` works with
+  `camera_id`, and `prompt_head_hash` is read from JSON spans. Zero and very wide vectors rank correctly.
+- **Studio** keeps the selected database when it reloads the catalog, and says so when the database was
+  dropped.
+
+### Added
+
+- **`GET /api/v1/audit/reconcile`** on a coordinator lists committed deletes without an audit record. It
+  covers entries committed after the upgrade and stops at 128 MiB, about 190,000 record hashes per request. A
+  range that it could not check fully reports `complete: false`.
+- **Metrics:** `trajectdb_merkle_reclaim_queue_hashes`, `trajectdb_merkle_reclaim_queue_retention_limit`
+  and `trajectdb_retention_payloads_not_queued_total`.
+- **Training stream statistics** report the number of `incomplete` runs that were left out.
+
 ## [1.14.3] - 2026-12-29
 
 A patch release for the PostgreSQL mirror, Multi-Raft recovery, SQL vector search and deployment. The

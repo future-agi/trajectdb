@@ -2,7 +2,7 @@
 #
 # Runs `deploy/sandbox/run_full_sandbox_validation.py` inside `python:3.12-slim`
 # (with an initContainer staging `/usr/local/bin/trajectdb` from the minimal
-# `ghcr.io/future-agi/trajectdb:v1.14.3` image into a shared `emptyDir`, since the
+# `ghcr.io/future-agi/trajectdb:v1.14.4` image into a shared `emptyDir`, since the
 # runtime `trajectdb` image intentionally omits Python).
 #
 # Least-privilege security:
@@ -88,7 +88,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: stage-trajectdb-bin
-          image: ghcr.io/future-agi/trajectdb:v1.14.3
+          image: ghcr.io/future-agi/trajectdb:v1.14.4
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
