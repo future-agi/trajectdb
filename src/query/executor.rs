@@ -153767,6 +153767,15 @@ struct ExternalColScope<'a> {
     table: Option<&'a str>,
     /// [`direct_sql_rules_active`] of the statement.
     direct: bool,
+    /// The source's own column names, read only when a projection alias could hide one of them.
+    source_cols: Option<&'a [String]>,
+}
+
+impl ExternalColScope<'_> {
+    fn is_source_col(&self, name: &str) -> bool {
+        self.source_cols
+            .is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(name)))
+    }
 }
 
 fn strip_external_col_alias(col: &str, scope: ExternalColScope<'_>) -> Option<String> {
@@ -153801,17 +153810,20 @@ fn strip_external_col_alias(col: &str, scope: ExternalColScope<'_>) -> Option<St
 /// A scan applies its predicate to the typed Arrow cells. Do not reapply it
 /// to the display values (notably Decimal128 is projected as a string).
 /// Only top-level ANDs may be split; preserve every unpushed residual.
+/// A conjunct that names one of `held_aliases` (lower-cased projection aliases that are not
+/// columns of the source) stays in the statement, where `finish_select` substitutes the alias.
 fn take_external_filter(
     predicate: &mut Option<Expr>,
     scope: ExternalColScope<'_>,
+    held_aliases: &HashSet<String>,
 ) -> Option<crate::storage::external_lake::ExternalPredicate> {
     use crate::storage::external_lake::ExternalPredicate;
     let expr = predicate.take()?;
     if let Expr::Binary { left, op: BinOp::And, right } = expr {
         let mut l = Some(*left);
         let mut r = Some(*right);
-        let lp = take_external_filter(&mut l, scope);
-        let rp = take_external_filter(&mut r, scope);
+        let lp = take_external_filter(&mut l, scope, held_aliases);
+        let rp = take_external_filter(&mut r, scope, held_aliases);
         *predicate = match (l, r) {
             (Some(a), Some(b)) => Some(Expr::Binary {
                 left: Box::new(a), op: BinOp::And, right: Box::new(b),
@@ -153822,6 +153834,9 @@ fn take_external_filter(
             (Some(a), Some(b)) => Some(ExternalPredicate::And(vec![a, b])),
             (l, r) => l.or(r),
         }
+    } else if !held_aliases.is_empty() && expr_names_bare_col_in(&expr, held_aliases) {
+        *predicate = Some(expr);
+        None
     } else {
         let pushed = expr_to_external_predicate(&expr, scope);
         if pushed.is_none() {
@@ -154044,6 +154059,75 @@ fn expr_to_external_predicate(
     }
 }
 
+/// `true` when `expr` names one of `names` (lower-cased) without a qualifier.
+fn expr_names_bare_col_in(expr: &Expr, names: &HashSet<String>) -> bool {
+    let mut cols = Vec::new();
+    let mut wildcard = false;
+    expr_collect_col_refs(expr, &mut cols, &mut wildcard);
+    cols.iter().any(|c| names.contains(&c.to_ascii_lowercase()))
+}
+
+/// Lower-cased projection aliases of `stmt`.
+fn projection_aliases(stmt: &SelectStmt) -> HashSet<String> {
+    stmt.projections
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr {
+                alias: Some(alias), ..
+            } => Some(alias.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `true` when a projection expression or the `WHERE` names a projection alias. The name is then
+/// either a column of the source, which wins, or the alias; only the source's schema can tell.
+fn external_alias_needs_schema(stmt: &SelectStmt, aliases: &HashSet<String>) -> bool {
+    !aliases.is_empty()
+        && (stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| expr_names_bare_col_in(w, aliases))
+            || stmt.projections.iter().any(|item| {
+                matches!(item, SelectItem::Expr { expr, .. }
+                    if expr_names_bare_col_in(expr, aliases))
+            }))
+}
+
+/// Split `stmt` into the projection and the predicate one external scan runs with, leaving in
+/// `stmt.where_clause` whatever the scan does not decide. `schema` returns the
+/// source's column names under the same access checks as the scan; it is called only when a
+/// projection alias could be mistaken for a column.
+fn plan_external_scan(
+    stmt: &mut SelectStmt,
+    scope: ExternalColScope<'_>,
+    push_where: bool,
+    schema: &dyn Fn() -> Result<Vec<String>>,
+) -> Result<(
+    Option<Vec<String>>,
+    Option<crate::storage::external_lake::ExternalPredicate>,
+)> {
+    let source_cols;
+    let mut scope = scope;
+    let mut held_aliases = HashSet::new();
+    if scope.direct && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
+        let aliases = projection_aliases(stmt);
+        if external_alias_needs_schema(stmt, &aliases) {
+            source_cols = schema()?;
+            scope.source_cols = Some(&source_cols);
+            held_aliases = aliases;
+            held_aliases.retain(|a| !scope.is_source_col(a));
+        }
+    }
+    let projection = extract_external_projection(stmt, scope);
+    let predicate = if push_where {
+        take_external_filter(&mut stmt.where_clause, scope, &held_aliases)
+    } else {
+        None
+    };
+    Ok((projection, predicate))
+}
+
 fn extract_external_projection(
     stmt: &SelectStmt,
     scope: ExternalColScope<'_>,
@@ -154119,7 +154203,7 @@ fn extract_external_projection(
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for c in raw_cols {
-        if proj_aliases.contains(&c.to_ascii_lowercase()) {
+        if proj_aliases.contains(&c.to_ascii_lowercase()) && !scope.is_source_col(&c) {
             continue;
         }
         let stripped = strip_external_col_alias(&c, scope)?;
@@ -154723,7 +154807,10 @@ fn load_v111_from_source(
         alias: from_alias.as_deref(),
         table: lake_external_table_name,
         direct: direct_sql_rules_active(),
+        source_cols: None,
     };
+    // No row passes an empty OR, so a scan with it returns the column names and reads no data.
+    let no_rows = crate::storage::external_lake::ExternalPredicate::Or(Vec::new());
     if let Some(ext_name) = lake_external_table_name {
         let (lake_caller_tenant, lake_is_super) = lake_resolved_auth.ok_or_else(|| {
             DbError::PermissionDenied(format!(
@@ -154731,7 +154818,6 @@ fn load_v111_from_source(
             ))
         })?;
         let tt = iceberg_target_to_external_tt(stmt.time_travel.as_ref());
-        let ext_proj = extract_external_projection(stmt, scope);
         // The scan checks only table-level access. A pushed WHERE must never run on a row the
         // caller cannot see: its errors (22P02 on a non-numeric cell compared with a number)
         // would reveal hidden values. With a row policy the scan drops every row that fails it
@@ -154748,44 +154834,54 @@ fn load_v111_from_source(
             && stmt.array_joins.is_empty()
             && (lake_row_policy.is_empty() || (!in_apply && stmt.from_column_aliases.is_empty()));
         let row_policy: &[(String, String)] = if push_where { lake_row_policy } else { &[] };
-        let ext_pred = if push_where {
-            take_external_filter(&mut stmt.where_clause, scope)
-        } else {
-            None
-        };
-        let res = db.scan_registered_external_table_with_row_policy(
-            ext_name,
-            lake_caller_tenant,
-            *lake_is_super,
-            Some(tt),
-            ext_proj.as_deref(),
-            ext_pred.as_ref(),
-            row_policy,
-            None,
-        )?;
+        let scan =
+            |proj: Option<&[String]>,
+             pred: Option<&crate::storage::external_lake::ExternalPredicate>| {
+                db.scan_registered_external_table_with_row_policy(
+                    ext_name,
+                    lake_caller_tenant,
+                    *lake_is_super,
+                    Some(tt.clone()),
+                    proj,
+                    pred,
+                    row_policy,
+                    None,
+                )
+            };
+        let (ext_proj, ext_pred) = plan_external_scan(stmt, scope, push_where, &|| {
+            Ok(scan(None, Some(&no_rows))?.columns)
+        })?;
+        let res = scan(ext_proj.as_deref(), ext_pred.as_ref())?;
         let rows = res.to_row_maps();
         return Ok(Some((res.columns, rows)));
     }
     if let TableRef::ExternalParquet { ref uri } = stmt.from {
-        let ext_proj = extract_external_projection(stmt, scope);
-        let ext_pred = if stmt.joins.is_empty() && stmt.array_joins.is_empty() {
-            take_external_filter(&mut stmt.where_clause, scope)
-        } else {
-            None
-        };
-        let res = db.scan_external_parquet(uri, ext_proj.as_deref(), ext_pred.as_ref(), None)?;
+        let uri = uri.clone();
+        let push_where = stmt.joins.is_empty() && stmt.array_joins.is_empty();
+        let (ext_proj, ext_pred) = plan_external_scan(stmt, scope, push_where, &|| {
+            Ok(db
+                .scan_external_parquet(&uri, None, Some(&no_rows), None)?
+                .columns)
+        })?;
+        let res = db.scan_external_parquet(&uri, ext_proj.as_deref(), ext_pred.as_ref(), None)?;
         let rows = res.to_row_maps();
         return Ok(Some((res.columns, rows)));
     }
     if let TableRef::ExternalIceberg { ref uri } = stmt.from {
         let tt = iceberg_target_to_external_tt(stmt.time_travel.as_ref());
-        let ext_proj = extract_external_projection(stmt, scope);
-        let ext_pred = if stmt.joins.is_empty() && stmt.array_joins.is_empty() {
-            take_external_filter(&mut stmt.where_clause, scope)
-        } else {
-            None
-        };
-        let res = db.scan_external_iceberg(uri, tt, ext_proj.as_deref(), ext_pred.as_ref(), None)?;
+        let uri = uri.clone();
+        let push_where = stmt.joins.is_empty() && stmt.array_joins.is_empty();
+        let (ext_proj, ext_pred) = plan_external_scan(stmt, scope, push_where, &|| {
+            let res = db.scan_external_iceberg(&uri, tt.clone(), None, Some(&no_rows), None)?;
+            Ok(res.columns)
+        })?;
+        let res = db.scan_external_iceberg(
+            &uri,
+            tt.clone(),
+            ext_proj.as_deref(),
+            ext_pred.as_ref(),
+            None,
+        )?;
         let rows = res.to_row_maps();
         return Ok(Some((res.columns, rows)));
     }

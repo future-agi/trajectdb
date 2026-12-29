@@ -5,8 +5,9 @@ use super::*;
 use crate::cluster::apply_level::ApplyLevelScope;
 use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
 use crate::engine::DbConfig;
-use crate::storage::external_lake::ExternalAccessPolicy;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
+use crate::query::parser::parse_query;
+use crate::storage::external_lake::{ExternalAccessPolicy, ExternalPredicate};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet::arrow::ArrowWriter;
 
@@ -104,8 +105,19 @@ fn ints(v: &[i64]) -> ArrayRef {
     Arc::new(Int64Array::from(v.to_vec()))
 }
 
+fn floats(v: &[f64]) -> ArrayRef {
+    Arc::new(Float64Array::from(v.to_vec()))
+}
+
 fn texts(v: &[&str]) -> ArrayRef {
     Arc::new(StringArray::from(v.to_vec()))
+}
+
+fn select(sql: &str) -> SelectStmt {
+    match parse_query(sql).unwrap() {
+        Statement::Select(s) => s,
+        _ => panic!("expected SELECT: {sql}"),
+    }
 }
 
 fn scope<'a>(alias: Option<&'a str>, table: Option<&'a str>) -> ExternalColScope<'a> {
@@ -113,6 +125,7 @@ fn scope<'a>(alias: Option<&'a str>, table: Option<&'a str>) -> ExternalColScope
         alias,
         table,
         direct: true,
+        source_cols: None,
     }
 }
 
@@ -222,4 +235,115 @@ fn limit_by_reads_its_key_from_an_external_table() {
         &["1", "2", "3"],
         &["1"],
     );
+}
+
+fn alias_file(db: &TestDb) -> String {
+    parquet_file(
+        db,
+        "alias",
+        vec![
+            col("id", DataType::Int64),
+            col("score", DataType::Float64),
+            col("region", DataType::Utf8),
+            col("raw", DataType::Float64),
+        ],
+        vec![
+            ints(&[1, 2, 3]),
+            floats(&[50.0, 85.0, 95.0]),
+            texts(&["eu", "us", "eu"]),
+            floats(&[0.5, 0.85, 0.95]),
+        ],
+    )
+}
+
+#[test]
+fn where_on_a_projection_alias_of_an_external_table() {
+    let db = open("alias");
+    let uri = alias_file(&db);
+    // A true alias: the earlier plan pushes `pct` as a file column that does not exist.
+    check(
+        &db,
+        &format!("SELECT id, raw * 100 AS pct FROM parquet('{uri}') WHERE pct > 80"),
+        &["2", "3"],
+        &[],
+    );
+    // An alias with the column's own name keeps the rows and now also the value.
+    let same = format!("SELECT id, score AS score FROM parquet('{uri}') WHERE score > 80");
+    assert_eq!(
+        rows(&db, &same),
+        vec![
+            vec![JsonValue::Int(2), JsonValue::Float(85.0)],
+            vec![JsonValue::Int(3), JsonValue::Float(95.0)],
+        ]
+    );
+    // An expression that shadows a column: the source column decides the filter.
+    let shadow =
+        format!("SELECT id, upper(region) AS region FROM parquet('{uri}') WHERE region = 'eu'");
+    assert_eq!(
+        rows(&db, &shadow),
+        vec![
+            vec![JsonValue::Int(1), JsonValue::String("EU".into())],
+            vec![JsonValue::Int(3), JsonValue::String("EU".into())],
+        ]
+    );
+    // An unprojected physical column with the alias's name also wins over the alias.
+    let hidden = format!("SELECT id, raw * 100 AS score FROM parquet('{uri}') WHERE score < 60");
+    assert_eq!(firsts(&rows(&db, &hidden)), ["1"]);
+    // Replicated entries keep the earlier rows and the earlier NULL value.
+    for level in LEVELS {
+        let got = at_level(Some(level), || rows(&db, &same));
+        assert_eq!(
+            got,
+            vec![
+                vec![JsonValue::Int(2), JsonValue::Null],
+                vec![JsonValue::Int(3), JsonValue::Null],
+            ],
+            "level {level}"
+        );
+    }
+    // The registered table takes the same path.
+    db.query(&format!(
+        "CREATE EXTERNAL TABLE lake_alias FORMAT PARQUET LOCATION '{uri}'"
+    ))
+    .unwrap();
+    check(
+        &db,
+        "SELECT id, raw * 100 AS pct FROM lake_alias WHERE pct > 80 AND id < 3",
+        &["2"],
+        &[],
+    );
+}
+
+#[test]
+fn only_conjuncts_on_a_true_alias_stay_out_of_the_scan() {
+    let mut stmt = select(
+        "SELECT id, raw * 100 AS pct, upper(region) AS region FROM t \
+         WHERE pct > 80 AND region = 'eu' AND id < 9",
+    );
+    let schema = || {
+        Ok(vec![
+            "id".to_string(),
+            "raw".to_string(),
+            "Region".to_string(),
+        ])
+    };
+    let (proj, pred) = plan_external_scan(&mut stmt, scope(None, None), true, &schema).unwrap();
+    assert_eq!(proj.unwrap(), ["id", "raw", "region"]);
+    assert_eq!(
+        pred.unwrap(),
+        ExternalPredicate::And(vec![
+            ExternalPredicate::eq("region", JsonValue::String("eu".into())),
+            ExternalPredicate::lt("id", JsonValue::Int(9)),
+        ])
+    );
+    assert_eq!(
+        stmt.where_clause,
+        select("SELECT 1 FROM t WHERE pct > 80").where_clause
+    );
+
+    // No name is ambiguous here, so the schema is not looked up.
+    let mut plain = select("SELECT id, count() AS n FROM t WHERE id > 1 GROUP BY id ORDER BY n");
+    let no_lookup = || -> Result<Vec<String>> { panic!("schema lookup") };
+    plan_external_scan(&mut plain, scope(None, None), true, &no_lookup).unwrap();
+    assert_eq!(plain.where_clause, None);
 }
