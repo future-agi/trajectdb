@@ -11,6 +11,7 @@
 //! - **Top-K Pushdown** (`LIMIT offset + limit` pushed to shards for non-grouped `ORDER BY ... LIMIT`) + two-phase distributed re-aggregation
 //! - **Coordinator Auth** on `/api/v1/cluster/topology` & `/metrics` + dedicated plaintext `--health-bind` probe port + graceful drain & worker join!
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7592,6 +7593,33 @@ fn physical_entity_alias(
     Ok(false)
 }
 
+/// Return the branch selected by a SELECT, forwarded header, or request body.
+/// Keep `main` explicit because it overrides a branch carried in the body.
+fn request_select_branch(
+    fwd_hdrs: &[(String, String)],
+    body: Option<&JsonValue>,
+) -> Option<String> {
+    extract_header_value(fwd_hdrs, "x-trajectdb-branch")
+        .map(str::to_owned)
+        .or_else(|| {
+            body.and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        })
+        .map(|branch| branch.trim().to_owned())
+        .filter(|branch| !branch.is_empty())
+}
+
+/// Return the branch used by the virtual-entity refusal check. The SQL BRANCH clause
+/// belongs to that SELECT only and is deliberately not forwarded as a request header.
+fn effective_select_branch(
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    body: Option<&JsonValue>,
+) -> Option<String> {
+    sel.branch.clone().or_else(|| request_select_branch(fwd_hdrs, body))
+}
+
 // Entity accumulators are virtual default objects. Other namespaces must go
 // through shard SQL binding, as must the physical versions of these aliases.
 fn can_shuffle_virtual_entity(
@@ -7612,15 +7640,27 @@ fn can_shuffle_virtual_entity(
     let (database, name) = crate::query::namespace::split_name(
         sel.from_raw_name.as_deref().unwrap_or_default(), active,
     );
-    Ok(database.eq_ignore_ascii_case("default")
-        && !physical_entity_alias(
-            state,
-            shard_id,
-            shard_eps,
-            name,
-            fwd_hdrs,
-            route_policy,
-        )?)
+    let is_physical = physical_entity_alias(
+        state,
+        shard_id,
+        shard_eps,
+        name,
+        fwd_hdrs,
+        route_policy,
+    )?;
+    if database.eq_ignore_ascii_case("default")
+        && !is_physical
+        && (sel.time_travel.is_some()
+            || effective_select_branch(sel, fwd_hdrs, None)
+                .is_some_and(|branch| !branch.eq_ignore_ascii_case(crate::storage::branching::MAIN_BRANCH)))
+    {
+        verify_caller_can_read_spans_for_refusal(state, fwd_hdrs)?;
+        return Err((
+            400,
+            "BRANCH and AS OF are not supported on users or conversations across multiple shards".into(),
+        ));
+    }
+    Ok(database.eq_ignore_ascii_case("default") && !is_physical)
 }
 
 fn custom_table_row_shard_key(target_lower: &str, row: &JsonValue) -> Option<String> {
@@ -10080,6 +10120,7 @@ fn try_route_dict_builtin_sql_insert(
         true,
         Some(&sql_forward),
         false,
+        None,
     );
     if resp.status == 200 {
         let mut out = BTreeMap::new();
@@ -10233,6 +10274,8 @@ fn try_route_sql_insert_with_dict_leader_timeout(
         }
     };
     let mut rows_ndjson = String::new();
+    let mut non_finite_rows = Vec::with_capacity(values.len());
+    let mut has_non_finite_rows = false;
     let mut dict_row_objs = Vec::new();
     for val_row in &values {
         if is_builtin_span || is_builtin_score {
@@ -10460,6 +10503,9 @@ fn try_route_sql_insert_with_dict_leader_timeout(
             obj.insert(col.clone(), jv);
         }
         let row_val = JsonValue::Object(obj);
+        let row_non_finite = crate::codec::json::collect_non_finite_floats(&row_val);
+        has_non_finite_rows |= !row_non_finite.is_empty();
+        non_finite_rows.push(row_non_finite);
         if dict_target.is_some() {
             dict_row_objs.push(row_val);
         } else {
@@ -10493,6 +10539,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
             true,
             None,
             span_branch.is_some(),
+            has_non_finite_rows.then_some(non_finite_rows.as_slice()),
         )
     };
     if resp.status == 200 {
@@ -11771,6 +11818,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     && matches!(req.method.as_str(), "GET" | "HEAD"))
                     || (segs.len() <= 5 && segs[2] == "iceberg" && segs[3] == "schedules"))
             {
+                if req.method == "GET" && segs.len() == 5 && segs[2] == "branches" && segs[4] == "spans" {
+                    return list_branch_spans_all_shards(state, req, &fwd_hdrs);
+                }
                 if matches!(req.method.as_str(), "GET" | "HEAD") {
                     return forward_read_to_first_shard(state, req, &fwd_hdrs);
                 }
@@ -16977,6 +17027,150 @@ fn infer_forwarded_content_type(req: &HttpRequest, body: &[u8]) -> &'static str 
     }
 }
 
+/// List branch spans from every shard and merge the shard responses into one branch view.
+/// The read ring and exclusion headers are captured together so a rebalance cannot make the
+/// result contain either a duplicate migrated span or a missing source span.
+fn list_branch_spans_all_shards(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let (_read_guard, shards, exclude_by_shard) = match state.enter_read_ring_and_exclusions(None) {
+        Ok(v) => v,
+        Err((status, msg)) => return HttpResponse::error_json(status, &msg),
+    };
+    let trace_filter = req.query.split('&').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key == "trace_id" && !value.is_empty()).then(|| {
+            crate::server::routes::url_decode_path_segment(value)
+        })
+    });
+    if let Some(trace_id) = trace_filter {
+        let key = canonical_shard_key(&trace_id);
+        return forward_to_key_shard(
+            state,
+            &key,
+            "GET",
+            &full_target_path(req),
+            &req.body,
+            fwd_hdrs,
+        );
+    }
+
+    let shared_used = AtomicU64::new(0);
+    let branch_name = req
+        .path
+        .split('/')
+        .nth(4)
+        .map(crate::server::routes::url_decode_path_segment)
+        .unwrap_or_default();
+    let is_main = branch_name.is_empty() || branch_name == "main";
+    let mut all: Vec<(u32, JsonValue, bool)> = Vec::new();
+    let mut first_meta: Option<(JsonValue, JsonValue)> = None;
+    let shard_count = shards.len();
+    let mut saw_404 = 0usize;
+    let mut missing_shards = Vec::new();
+    for (sid, configured) in shards {
+        let endpoints = leader_first_read_endpoints(state, sid, &configured);
+        let mut headers = fwd_hdrs.to_vec();
+        if let Some(exclude) = exclude_by_shard.get(&sid) {
+            headers.push(("X-TrajectDB-Exclude-Migrated-To".into(), exclude.clone()));
+        }
+        let response = send_with_safe_failover_budgeted_with_headers(
+            state,
+            &endpoints,
+            "GET",
+            &full_target_path(req),
+            &req.body,
+            &headers,
+            true,
+            state.max_fanin_bytes,
+            Some((&shared_used, state.max_fanin_bytes as u64)),
+        );
+        let (status, _response_headers, body) = match response {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error_json(502, &format!("branch spans shard {sid}: {e}"));
+            }
+        };
+        if status == 404 {
+            saw_404 += 1;
+            missing_shards.push(sid);
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return HttpResponse::error_json(
+                status,
+                &format!("branch spans shard {sid} returned HTTP {status}: {}", String::from_utf8_lossy(&body)),
+            );
+        }
+        let value = match json::parse(std::str::from_utf8(&body).unwrap_or_default()) {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::error_json(502, &format!("branch spans shard {sid} returned invalid JSON: {e}")),
+        };
+        let Some(spans) = value.get("spans").and_then(JsonValue::as_array) else {
+            return HttpResponse::error_json(502, &format!("branch spans shard {sid} returned no spans array"));
+        };
+        if first_meta.is_none() {
+            first_meta = Some((
+                value.get("branch").cloned().unwrap_or(JsonValue::String(branch_name.clone())),
+                value.get("tenant_id").cloned().unwrap_or(JsonValue::Null),
+            ));
+        }
+        let exclusion = exclude_by_shard.get(&sid).and_then(|raw| {
+            crate::query::executor::RebalanceExcludeFilter::parse_header(raw)
+        });
+        for span in spans {
+            let excluded = exclusion.as_ref().and_then(|f| {
+                extract_span_json_explicit_partition_key(span).map(|key| f.should_exclude_trace_key(&key))
+            }).unwrap_or(false);
+            all.push((sid, span.clone(), excluded));
+        }
+    }
+    if saw_404 == shard_count {
+        return HttpResponse::error_json(404, "branch not found on any shard");
+    }
+    if saw_404 > 0 {
+        let shards = missing_shards
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return HttpResponse::error_json(
+            502,
+            &format!("branch spans missing on shards: {shards}"),
+        );
+    }
+    // Named branch overlays are not copied during a rebalance. Keep an excluded overlay unless
+    // another shard has the same live row, while main drops every excluded source copy.
+    let mut key_counts: HashMap<(String, String), usize> = HashMap::new();
+    for (_, span, _) in &all {
+        if let Some((trace, span_id)) = span
+            .get("trace_id").and_then(JsonValue::as_str)
+            .zip(span.get("span_id").and_then(JsonValue::as_str))
+        {
+            *key_counts.entry((trace.to_string(), span_id.to_string())).or_default() += 1;
+        }
+    }
+    all.retain(|(_, span, excluded)| {
+        if !*excluded { return true; }
+        if is_main { return false; }
+        let key = span.get("trace_id").and_then(JsonValue::as_str).zip(span.get("span_id").and_then(JsonValue::as_str));
+        key.is_some_and(|(trace, span_id)| key_counts.get(&(trace.to_string(), span_id.to_string())).copied().unwrap_or(0) > 1)
+    });
+    all.sort_by_key(|(_, span, _)| (
+        span.get("start_ns").and_then(JsonValue::as_i64).unwrap_or_default(),
+        span.get("step_index").and_then(JsonValue::as_i64).unwrap_or_default(),
+    ));
+    let mut out = BTreeMap::new();
+    let (branch, tenant) = first_meta.unwrap_or((JsonValue::String(branch_name), JsonValue::Null));
+    out.insert("branch".into(), branch);
+    out.insert("tenant_id".into(), tenant);
+    out.insert("span_count".into(), JsonValue::Int(all.len() as i64));
+    out.insert("spans".into(), JsonValue::Array(all.into_iter().map(|(_, span, _)| span).collect()));
+    HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+}
+
 fn forward_read_to_first_shard(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -21958,17 +22152,29 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) = self.build_req_and_headers(principal)?;
         let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let non_finite_rows = rows
+            .iter()
+            .any(JsonValue::contains_non_finite_float)
+            .then(|| {
+                rows.iter()
+                    .map(crate::codec::json::collect_non_finite_floats)
+                    .collect::<Vec<_>>()
+            });
         let ndjson: String = rows
             .iter()
             .map(|r| r.to_canonical_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let resp = route_clickhouse_jsoneachrow_insert(
+        let resp = route_clickhouse_jsoneachrow_insert_inner(
             &self.state,
             &synthetic_req,
             &header_part,
             &ndjson,
             &fwd_hdrs,
+            false,
+            None,
+            false,
+            non_finite_rows.as_deref(),
         );
         if resp.status == 200 {
             Ok(rows.len())
@@ -23053,6 +23259,14 @@ fn execute_scatter_gather_sql_depth_cancellable_full(
                 | Some(crate::query::ast::Statement::SetOp { .. })
                 | Some(crate::query::ast::Statement::Stats)
         );
+    // SQL map planning scans clause boundaries after parsing. Replace comments with spaces
+    // for read statements so a comment cannot hide the FROM/LIMIT boundary.
+    let blanked_sql_text = if is_read_only_select {
+        Some(blank_sql_comments(sql_text, sql_dialect))
+    } else {
+        None
+    };
+    let sql_text = blanked_sql_text.as_deref().unwrap_or(sql_text);
     // Any non-read-only SQL executed via single-shard Coordinator (DELETE, CREATE POLICY/ROLE,
     // GRANT, PURGE, REFRESH MV, etc.) must linearize & invalidate `CoordQueryCache`!
     let _single_shard_mut_guard = if !is_read_only_select && !sql_text.is_empty() {
@@ -27527,12 +27741,16 @@ fn scatter_gather_query(
     {
         return resp;
     }
+    // Forward only the request-level branch. A query's own BRANCH clause is scoped to
+    // that SELECT and must not leak into subqueries on the shard.
+    let request_branch = crate::server::routes::resolve_request_branch_opt(req, parsed_req_obj.as_ref());
+    let query_fwd_hdrs = with_optional_branch_header(fwd_hdrs, request_branch.as_deref());
     let want_tdbr = accepts_tdbr(&req.headers);
     let merged = match execute_scatter_gather_sql_with_width_defer(
         state,
         &sql_text,
         parsed_req_obj,
-        fwd_hdrs,
+        &query_fwd_hdrs,
         want_tdbr,
     ) {
         Ok(m) => m,
@@ -27644,8 +27862,18 @@ fn scatter_gather_flight_query(
         Ok(st) => st,
         Err(e) => return HttpResponse::error_json(400, &format!("invalid Arrow query SQL: {e}")),
     };
+    let single_shard_meta = is_single_shard_metadata_sql(&sql_text, &Some(parsed_stmt.clone()))
+        || match &parsed_stmt {
+            crate::query::ast::Statement::Explain(inner)
+            | crate::query::ast::Statement::ExplainAnalyze(inner)
+            | crate::query::ast::Statement::ExplainEstimate(inner) =>
+                is_single_shard_metadata_sql("", &Some((**inner).clone())),
+            _ => false,
+        };
+    let request_branch = crate::server::routes::resolve_request_branch_opt(req, parsed_req_obj.as_ref());
+    let query_fwd_hdrs = with_optional_branch_header(fwd_hdrs, request_branch.as_deref());
     let pinned_tid = extract_pinned_trace_id_from_stmt(&parsed_stmt);
-    let (_read_guard, shards, exclude_by_shard) =
+    let (_read_guard, mut shards, exclude_by_shard) =
         match state.enter_read_ring_and_exclusions(pinned_tid.as_deref()) {
             Ok(pair) => pair,
             Err((code, msg)) => return HttpResponse::error_json(code, &msg),
@@ -27674,11 +27902,11 @@ fn scatter_gather_flight_query(
     };
 
     let (arrow_use_readers, arrow_allow_writer_fallback) =
-        resolve_read_split_mode(state, true, fwd_hdrs);
+        resolve_read_split_mode(state, true, &query_fwd_hdrs);
     let arrow_staleness_bound_ms = if arrow_use_readers && state.multi_raft_router.is_some() {
         match effective_reader_staleness_bound_ms(
             state.reader_max_staleness_ms,
-            extract_header_value(fwd_hdrs, "x-trajectdb-max-staleness"),
+            extract_header_value(&query_fwd_hdrs, "x-trajectdb-max-staleness"),
         ) {
             Ok(bound) => bound,
             Err(msg) => return HttpResponse::error_json(400, &msg),
@@ -27687,11 +27915,71 @@ fn scatter_gather_flight_query(
         0
     };
 
+    // Arrow scans over tableless, system, or fully replicated reference sources are answered by
+    // one shard. Fanning these requests out duplicates node metadata and broadcast rows.
+    if shards.len() > 1 {
+        let active_db = extract_header_value(&query_fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+        let mut probe_tables = HashSet::new();
+        if let Some(ref sel) = parsed_sel {
+            collect_default_db_probe_tables(
+                sel,
+                active_db,
+                &HashSet::new(),
+                0,
+                &mut probe_tables,
+            );
+        }
+        let route_policy = ShardReadRoutePolicy {
+            use_readers: arrow_use_readers,
+            allow_writer_fallback: arrow_allow_writer_fallback,
+            reader_staleness_bound_ms: arrow_staleness_bound_ms,
+        };
+        let (single_shard_tables, customer_tables) = if !probe_tables.is_empty() {
+            match probe_shard_table_routing_with_ctx(
+                state,
+                &shards,
+                &probe_tables,
+                &query_fwd_hdrs,
+                TableRoutingProbeCtx {
+                    hrw_affinity_scope: "all",
+                    route_policy,
+                    cancelled: None,
+                    busy_budget: &TableRoutingBusyBudget::new(SHARD_RPC_TIMEOUT),
+                },
+            ) {
+                Ok(v) => v,
+                Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+            }
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
+        let single_shard_read = parsed_sel.as_ref().is_some_and(|sel| {
+            single_shard_meta
+                || select_reads_only_reference_sources(
+                    sel,
+                    &state.broadcast_dimension_tables,
+                    &single_shard_tables,
+                    active_db,
+                    &HashSet::new(),
+                    false,
+                    0,
+                )
+        });
+        if single_shard_read {
+            shards.truncate(1);
+        }
+        let _ = customer_tables;
+    }
+
     if shards.len() > 1
         && let Some(ref sel) = parsed_sel
-        && let Err((code, msg)) = check_multi_shard_select_refusal(state, sel, false, fwd_hdrs)
     {
-        return HttpResponse::error_json(code, &msg);
+        if select_is_tableless_source(sel) || select_is_system_table_source(sel) {
+            return HttpResponse::error_json(400, NODE_METADATA_SHARDED_SUBQUERY_MSG);
+        }
+        if let Err((code, msg)) = check_multi_shard_select_refusal(state, sel, false, &query_fwd_hdrs) {
+            return HttpResponse::error_json(code, &msg);
+        }
     }
 
     let needs_two_phase_merge = force_coord_merge
@@ -27710,7 +27998,7 @@ fn scatter_gather_flight_query(
                         _ => false,
                     });
                 let arrow_active_db =
-                    extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+                    extract_header_value(&query_fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
                 let colocated_join = is_trace_colocated_join(sel)
                     && !select_has_any_subquery(sel)
                     && !select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
@@ -27753,6 +28041,7 @@ fn scatter_gather_flight_query(
                     || sel.having.is_some()
                     || !sel.order_by.is_empty()
                     || sel.limit.is_some()
+                    || sel.limit_by.is_some()
                     || sel.offset > 0
                     || has_agg
             }
@@ -27761,12 +28050,12 @@ fn scatter_gather_flight_query(
         };
 
     if needs_two_phase_merge {
-        let merged = match execute_scatter_gather_sql(state, &sql_text, parsed_req_obj, fwd_hdrs) {
+        let merged = match execute_scatter_gather_sql(state, &sql_text, parsed_req_obj, &query_fwd_hdrs) {
             Ok(m) => m,
             Err((code, msg)) => return scatter_sql_error_json(code, &msg),
         };
         let type_hints =
-            resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, fwd_hdrs);
+            resolve_coordinator_arrow_type_hints(state, &merged.columns, &sql_text, &query_fwd_hdrs);
         let rows_pos = MergedQueryResult::take_positional_rows(&merged.columns, merged.rows);
         return match stream_arrow_ipc_chunks_with_types(merged.columns, type_hints, rows_pos, 4096)
         {
@@ -27782,6 +28071,7 @@ fn scatter_gather_flight_query(
     let max_fanin = state.max_fanin_bytes as u64;
     let total_bytes = AtomicU64::new(0);
     let sql_scope = sql_text.as_str();
+    let base_fwd_hdrs = query_fwd_hdrs.clone();
     let shard_streams: Vec<std::result::Result<Vec<u8>, (u16, String)>> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
@@ -27789,8 +28079,9 @@ fn scatter_gather_flight_query(
                 let tb = &total_bytes;
                 let ex_hdr = exclude_by_shard.get(sid).cloned();
                 let shard_id = *sid;
+                let base_fwd_hdrs = base_fwd_hdrs.clone();
                 scope.spawn(move || {
-                    let mut sh_hdrs = fwd_hdrs.to_vec();
+                    let mut sh_hdrs = base_fwd_hdrs;
                     if let Some(ex) = ex_hdr {
                         sh_hdrs.push(("X-TrajectDB-Exclude-Migrated-To".into(), ex));
                     }
@@ -28319,6 +28610,17 @@ fn custom_table_replacing_delete_col(
 /// Distributed ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow` router:
 /// parses FutureAGI/ClickHouse NDJSON rows into canonical `Span`s or `EvalScore`s, partitions by
 /// consistent-hash shard (`trace_id`), and fans out in parallel via Multi-Raft quorum or HTTP!
+fn json_non_finite_as_strings(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Float(f) if f.is_nan() => JsonValue::String("nan".into()),
+        JsonValue::Float(f) if *f == f64::INFINITY => JsonValue::String("inf".into()),
+        JsonValue::Float(f) if *f == f64::NEG_INFINITY => JsonValue::String("-inf".into()),
+        JsonValue::Array(values) => JsonValue::Array(values.iter().map(json_non_finite_as_strings).collect()),
+        JsonValue::Object(values) => JsonValue::Object(values.iter().map(|(key, value)| (key.clone(), json_non_finite_as_strings(value))).collect()),
+        _ => value.clone(),
+    }
+}
+
 fn route_clickhouse_jsoneachrow_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -28335,6 +28637,7 @@ fn route_clickhouse_jsoneachrow_insert(
         false,
         None,
         false,
+        None,
     )
 }
 
@@ -28348,6 +28651,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     skip_dict_lookup: bool,
     sql_insert: Option<&SqlInsertShardForward>,
     branch_given: bool,
+    non_finite_rows: Option<&[Vec<JsonValue>]>,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -28476,6 +28780,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         }
     }
     let count = rows_json.len();
+    let has_non_finite = rows_json.iter().any(JsonValue::contains_non_finite_float)
+        || non_finite_rows.is_some_and(|entries| entries.iter().any(|entry| !entry.is_empty()));
     if count == 0 && (is_span_target || is_core_score_target) {
         return HttpResponse::bytes(200, "text/plain; charset=utf-8", b"OK 0\n".to_vec());
     }
@@ -28559,6 +28865,21 @@ fn route_clickhouse_jsoneachrow_insert_inner(
             && (all_shards.len() > 1 || state.multi_raft_router.is_some());
         let is_dict_target = needs_dict_check
             && lookup_coordinator_dictionary_name(state, target_preserved, fwd_hdrs).is_some();
+        if !is_dict_target
+            && !is_span_target
+            && !is_score_target
+            && let Some(entries) = non_finite_rows
+        {
+            if entries.len() != rows_json.len() {
+                return HttpResponse::error_json(
+                    400,
+                    "non-finite float metadata does not match parsed row count",
+                );
+            }
+            for (row, row_entries) in rows_json.iter_mut().zip(entries.iter()) {
+                crate::codec::json::restore_non_finite_floats(row, row_entries);
+            }
+        }
         let mut by_shard: BTreeMap<u32, (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
         if is_dict_target {
             for sg in &all_shards {
@@ -28726,6 +29047,25 @@ fn route_clickhouse_jsoneachrow_insert_inner(
         let allow_direct_multiraft = !is_dict_target
             && state.can_use_direct_multiraft_write(req, role_ref)
             && default_database_context(fwd_hdrs);
+        let use_non_finite_text_form = if has_non_finite && state.multi_raft_router.is_some() {
+            let endpoints_by_shard: BTreeMap<u32, Vec<String>> = all_shards
+                .iter()
+                .map(|sg| (sg.shard_id, sg.endpoints.clone()))
+                .collect();
+            match check_edge_sync_resolution_support(
+                state,
+                &endpoints_by_shard,
+                crate::cluster::apply_level::LEVEL_RELATIONAL_TYPE_COERCION,
+            ) {
+                EdgeSyncResolutionSupport::AllSupported => true,
+                EdgeSyncResolutionSupport::LegacyCompat => false,
+                EdgeSyncResolutionSupport::Unavailable(msg) => {
+                    return HttpResponse::error_json(503, &msg);
+                }
+            }
+        } else {
+            has_non_finite
+        };
         let idemp_key = fwd_hdrs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
@@ -28840,7 +29180,12 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             }
                             let mut body = String::from(hdr_prefix);
                             for r in &rows {
-                                body.push_str(&r.to_canonical_string());
+                                let wire = if use_non_finite_text_form {
+                                    json_non_finite_as_strings(r)
+                                } else {
+                                    r.clone()
+                                };
+                                body.push_str(&wire.to_canonical_string());
                                 body.push('\n');
                             }
                             let mut sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
@@ -28857,7 +29202,12 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                         }
                         let mut body = String::from(hdr_prefix);
                         for r in &rows {
-                            body.push_str(&r.to_canonical_string());
+                            let wire = if use_non_finite_text_form {
+                                json_non_finite_as_strings(r)
+                            } else {
+                                r.clone()
+                            };
+                            body.push_str(&wire.to_canonical_string());
                             body.push('\n');
                         }
                         let mut sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
@@ -39256,18 +39606,9 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             && format_expr_sql(be).is_some();
         match self.classify(be) {
             CoordinatorLimitByKey::Ordinal => {
-                if self.has_plain_wildcard {
-                    return true;
-                }
-                if let Some(key_name) = format_expr_label(be)
-                    && self.sel.projections.iter().any(|p| {
-                        projection_output_name(p)
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
-                    })
-                {
-                    return true;
-                }
-                can_inject_this
+                // ClickHouse permits an out-of-range ordinal and treats its value as constant.
+                // Keep it mergeable so the post-merge key can use a sentinel column index.
+                matches!(be, crate::query::ast::Expr::Ordinal(ord) if *ord >= 1)
             }
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
@@ -39340,25 +39681,10 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
     ) -> Option<String> {
         match self.classify(be) {
             CoordinatorLimitByKey::Ordinal => {
-                if self.has_plain_wildcard {
-                    return None;
-                }
-                if let Some(key_name) = format_expr_label(be)
-                    && self.sel.projections.iter().enumerate().any(|(item, p)| {
-                        Self::projection_emits_name_directly(p, &key_name)
-                            || (projection_output_name(p)
-                                .is_some_and(|c| c.eq_ignore_ascii_case(&key_name))
-                                && crate::query::executor::select_item_position(
-                                    &self.sel.projections,
-                                    item,
-                                    usize::MAX,
-                                )
-                                .is_some())
-                    })
-                {
-                    return None;
-                }
-                format_expr_sql_with_dialect(be, sql_dialect)
+                // A positional LIMIT BY key is already part of the result projection.  Injecting
+                // the literal ordinal would group every row together, so there is no hidden
+                // projection for this form.
+                None
             }
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
@@ -39474,11 +39800,13 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
         }
         let visible_cols = &columns[..projected_width.min(columns.len())];
         match self.classify(be) {
-            CoordinatorLimitByKey::Ordinal => format_expr_label(be).and_then(|key_name| {
-                visible_cols
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&key_name))
-            }),
+            CoordinatorLimitByKey::Ordinal => match be {
+                crate::query::ast::Expr::Ordinal(ord) if *ord >= 1 => {
+                    let idx = ord.saturating_sub(1);
+                    Some(if idx < visible_cols.len() { idx } else { usize::MAX })
+                }
+                _ => None,
+            },
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
                 norm_sql,
@@ -42468,10 +42796,126 @@ fn normalize_agg_key(name: &str, args: &[crate::query::ast::Expr]) -> Option<Str
 /// Extract the exact `FROM ... [WHERE ...]` slice of a SQL statement, stopping BEFORE any
 /// top-level `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, or `OFFSET` clause so `build_dremel_plan`
 /// can rebuild `GROUP BY` with expanded expressions (preventing shifted ordinal bugs!).
+fn blank_sql_comments(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_escape_string = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if in_escape_string && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+                in_escape_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == b'E' || b == b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            in_single = true;
+            in_escape_string = true;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                in_escape_string = ch_bs;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                let out_ref = out.get_or_insert_with(|| sql.as_bytes().to_vec());
+                for byte in out_ref.iter_mut().take(i).skip(start) {
+                    *byte = b' ';
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut end = i + 2;
+                while end + 1 < bytes.len()
+                    && !(bytes[end] == b'*' && bytes[end + 1] == b'/')
+                {
+                    end += 1;
+                }
+                if end + 1 >= bytes.len() {
+                    return Cow::Borrowed(sql);
+                }
+                i = end + 2;
+                let out_ref = out.get_or_insert_with(|| sql.as_bytes().to_vec());
+                for byte in out_ref.iter_mut().take(i).skip(start) {
+                    if *byte != b'\n' && *byte != b'\r' {
+                        *byte = b' ';
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    match out {
+        Some(bytes) => Cow::Owned(String::from_utf8(bytes).expect("SQL comments preserve UTF-8")),
+        None => Cow::Borrowed(sql),
+    }
+}
+
 fn extract_from_to_where_slice_with_dialect(
     sql: &str,
     dialect: crate::query::lexer::SqlDialect,
 ) -> Option<String> {
+    let cleaned = blank_sql_comments(sql, dialect);
+    let sql = cleaned.as_ref();
     let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
     let trimmed = sql.trim().trim_end_matches(';');
     let bytes = trimmed.as_bytes();
@@ -49533,6 +49977,16 @@ fn expr_produces_plan_clock(expr: &crate::query::ast::Expr, plan: &DremelPlan) -
     expr_produces_plan_clock_inner(expr, plan, &mut visited, 0)
 }
 
+fn in_list_result(found: bool, has_null: bool, negated: bool) -> JsonValue {
+    if found {
+        JsonValue::Bool(!negated)
+    } else if has_null {
+        JsonValue::Null
+    } else {
+        JsonValue::Bool(negated)
+    }
+}
+
 fn eval_having_val_guarded(
     e: &crate::query::ast::Expr,
     acc: &[DremelAcc],
@@ -49792,39 +50246,33 @@ fn eval_having_val_guarded(
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
-        Expr::InList { expr, list } => {
+        whole @ Expr::InList { expr, list } | whole @ Expr::NotInList { expr, list } => {
+            let negated = matches!(whole, Expr::NotInList { .. });
+            if list.is_empty() {
+                return in_list_result(false, false, negated);
+            }
             let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
+            let mut found = false;
+            let mut has_null = false;
+            for lit in list {
                 let lit_expr = Expr::Literal(lit.clone());
                 let lv = eval_having_val_guarded(
                     &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
                 );
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            JsonValue::Bool(found)
-        }
-        Expr::NotInList { expr, list } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                if matches!(lv, JsonValue::Null) {
+                    has_null = true;
+                } else if predicate_cmp(
+                    &v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false)
+                ) == Some(std::cmp::Ordering::Equal) {
+                    found = true;
+                    break;
+                }
             }
-            let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
-                let lit_expr = Expr::Literal(lit.clone());
-                let lv = eval_having_val_guarded(
-                    &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
-                );
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            JsonValue::Bool(!found)
+            in_list_result(found, has_null, negated)
         }
         Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1, allow_clock) {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node.
@@ -51332,51 +51780,33 @@ fn eval_derived_row_expr_guarded(
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
-        Expr::InList { expr, list } => {
+        whole @ Expr::InList { expr, list } | whole @ Expr::NotInList { expr, list } => {
+            let negated = matches!(whole, Expr::NotInList { .. });
+            if list.is_empty() {
+                return in_list_result(false, false, negated);
+            }
             let v = eval_derived_row_expr_guarded(
-                expr,
-                row,
-                ctx,
-                active_projs,
-                alias_cache,
-                hit_cycle,
-                depth + 1,
+                expr, row, ctx, active_projs, alias_cache, hit_cycle, depth + 1,
             );
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
+            let mut found = false;
+            let mut has_null = false;
+            for lit in list {
                 let lv = eval_literal_json(lit);
                 let lit_expr = Expr::Literal(lit.clone());
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            JsonValue::Bool(found)
-        }
-        Expr::NotInList { expr, list } => {
-            let v = eval_derived_row_expr_guarded(
-                expr,
-                row,
-                ctx,
-                active_projs,
-                alias_cache,
-                hit_cycle,
-                depth + 1,
-            );
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
+                if matches!(lv, JsonValue::Null) {
+                    has_null = true;
+                } else if predicate_cmp(
+                    &v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false)
+                ) == Some(std::cmp::Ordering::Equal) {
+                    found = true;
+                    break;
+                }
             }
-            let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
-                let lv = eval_literal_json(lit);
-                let lit_expr = Expr::Literal(lit.clone());
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            JsonValue::Bool(!found)
+            in_list_result(found, has_null, negated)
         }
         Expr::UnaryNeg(x) => match eval_derived_row_expr_guarded(
             x,
@@ -53140,35 +53570,31 @@ fn eval_derived_group_expr(
                 && upper != Some(std::cmp::Ordering::Greater);
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
         }
-        Expr::InList { expr, list } => {
+        whole @ Expr::InList { expr, list } | whole @ Expr::NotInList { expr, list } => {
+            let negated = matches!(whole, Expr::NotInList { .. });
+            if list.is_empty() {
+                return Ok(in_list_result(false, false, negated));
+            }
             let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
             if matches!(v, JsonValue::Null) {
                 return Ok(JsonValue::Null);
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
+            let mut found = false;
+            let mut has_null = false;
+            for lit in list {
                 let lv = eval_literal_json(lit);
                 let lit_expr = Expr::Literal(lit.clone());
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            Ok(JsonValue::Bool(found))
-        }
-        Expr::NotInList { expr, list } => {
-            let v = eval_derived_group_expr(expr, group, ctx, active_projs, depth + 1)?;
-            if matches!(v, JsonValue::Null) {
-                return Ok(JsonValue::Null);
+                if matches!(lv, JsonValue::Null) {
+                    has_null = true;
+                } else if predicate_cmp(
+                    &v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false)
+                ) == Some(std::cmp::Ordering::Equal) {
+                    found = true;
+                    break;
+                }
             }
-            let expr_ns = expr_is_unix_ns_active(expr);
-            let found = list.iter().any(|lit| {
-                let lv = eval_literal_json(lit);
-                let lit_expr = Expr::Literal(lit.clone());
-                !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
-                        == Some(std::cmp::Ordering::Equal)
-            });
-            Ok(JsonValue::Bool(!found))
+            Ok(in_list_result(found, has_null, negated))
         }
         Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1)? {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node.
@@ -73844,6 +74270,12 @@ mod route_fence_cutover_tests {
             panic!("expected select");
         };
         assert!(detect_late_payload_plan(&sel_lp).is_none());
+
+        let escaped = "SELECT 1 WHERE name = E'a\\'/*x*/b' /* real */";
+        assert_eq!(blank_sql_comments(escaped, crate::query::lexer::SqlDialect::Standard).as_ref(),
+            "SELECT 1 WHERE name = E'a\\'/*x*/b'           ");
+        let unterminated = "SELECT 1 /* keep this text";
+        assert_eq!(blank_sql_comments(unterminated, crate::query::lexer::SqlDialect::Standard).as_ref(), unterminated);
     }
 
     #[test]
@@ -73992,6 +74424,15 @@ mod route_fence_cutover_tests {
             Some(0),
             "grouped LIMIT 1 BY attributes.team must resolve to projected `team` column"
         );
+
+        let Statement::Select(sel_ordinal) = crate::query::parser::parse_query(
+            "SELECT model, name FROM spans LIMIT 2 BY 5",
+        ).unwrap() else { panic!("expected select"); };
+        let matcher_ordinal = CoordinatorLimitByMatcher::new(&sel_ordinal, "default");
+        let (_, ordinal_exprs) = sel_ordinal.limit_by.as_ref().unwrap();
+        assert!(matcher_ordinal.is_mergeable(&ordinal_exprs[0]));
+        let visible = vec!["model".to_string(), "name".to_string()];
+        assert_eq!(matcher_ordinal.resolve_column_index(0, &ordinal_exprs[0], &visible, &[], visible.len()), Some(usize::MAX));
     }
 
     #[test]
