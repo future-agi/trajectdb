@@ -227,3 +227,5 @@ mod e2e_derived_identity_merge_and_wide_int_fast_topk;
 mod e2e_mv_map_missing_key_default_and_coalesce;
 #[path = "e2e_radix_pass2_cancellation_and_deadline.rs"]
 mod e2e_radix_pass2_cancellation_and_deadline;
+#[path = "e2e_sql_edge_cases.rs"]
+mod e2e_sql_edge_cases;

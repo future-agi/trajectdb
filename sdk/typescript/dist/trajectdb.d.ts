@@ -11,6 +11,7 @@
  */
 export interface BatchSpanProcessorOptions {
     maxBatchSize?: number;
+    maxBatchBytes?: number;
     flushIntervalMs?: number;
     maxQueueSize?: number;
     maxBatchAgeMs?: number;
@@ -36,8 +37,15 @@ export interface TrajectClientOptions {
     clientCertPem?: string | Buffer;
     clientKeyPem?: string | Buffer;
     rejectUnauthorized?: boolean;
+    /**
+     * Additional normalized origins (`scheme://host[:port]`) trusted for 307/308
+     * credentialed redirects beyond the exact request origin. HTTPS-to-HTTP
+     * downgrades and embedded userinfo are always refused.
+     */
+    trustedRedirectOrigins?: string[];
     batchExport?: boolean;
     batchSize?: number;
+    batchMaxBytes?: number;
     batchFlushMs?: number;
     maxQueueSize?: number;
     maxBatchAgeMs?: number;
@@ -394,6 +402,9 @@ export declare class TrajectHttpError extends Error {
     readonly status: number;
     readonly body: string;
     readonly path: string;
+    ingested?: number;
+    shardsWritten?: number;
+    idempotencyKey?: string;
     constructor(status: number, body: string, path: string);
 }
 export declare class AmbiguousWriteError extends Error {
@@ -414,16 +425,18 @@ export declare class AmbiguousWriteError extends Error {
 export declare class BatchSpanProcessor {
     private readonly client;
     private readonly maxBatchSize;
+    private readonly maxBatchBytes;
     private readonly flushIntervalMs;
     private readonly maxQueueSize;
     private readonly maxBatchAgeMs;
     private readonly onDrop?;
     private readonly onExportError?;
     private readonly queue;
+    private queuedBytes;
     private enqueuedCount;
     private finishedCount;
     private readonly flushWaiters;
-    private pendingBatch?;
+    private pendingBatches;
     private outageAttempt;
     private outageUntilMs;
     private timer?;
@@ -445,7 +458,10 @@ export declare class BatchSpanProcessor {
     private notifyDrop;
     private notifyExportError;
     enqueue(span: SpanPayload): boolean;
+    private drainQueueBatch;
     private triggerDrain;
+    private static classifyBatch4xx;
+    private isolateRejectedBatch;
     flush(timeoutMs?: number): Promise<boolean>;
     close(timeoutMs?: number): Promise<void>;
     shutdown(timeoutMs?: number): Promise<void>;
@@ -457,6 +473,7 @@ export declare class TrajectClient {
     private readonly maxRetries;
     private readonly backoffBaseMs;
     private readonly backoffMaxMs;
+    private readonly trustedRedirectOrigins;
     private readonly tlsConfig;
     private httpAgent?;
     private httpsAgent?;
@@ -568,79 +585,78 @@ export declare class TrajectClient {
     listExternalTables(tenantId?: string): Promise<Record<string, unknown>>;
     queryExternalLake(opts: QueryExternalLakeOptions): Promise<Record<string, unknown>>;
     dropExternalTable(name: string, opts?: DropOptions): Promise<Record<string, unknown>>;
-    record_compaction: (edge: CompactionEdgePayload, opts?: RecordCompactionOptions) => Promise<Record<string, unknown>>;
-    rehydrate_trajectory: (traceId: string, opts?: RehydrateTrajectoryOptions) => Promise<Record<string, unknown>>;
-    analyze_compaction: (traceId: string, tenantId?: string) => Promise<Record<string, unknown>>;
-    prove_trace: (traceId: string, tenantId?: string) => Promise<Record<string, unknown>>;
-    prove_erasure: (keyName: string) => Promise<Record<string, unknown>>;
-    verify_proof: (proof: Record<string, unknown> | string) => Promise<Record<string, unknown>>;
-    create_branch: (name: string, opts?: CreateBranchOptions) => Promise<Record<string, unknown>>;
-    list_branches: (tenantId?: string) => Promise<Record<string, unknown>>;
-    diff_branches: (base: string, target: string, tenantId?: string) => Promise<Record<string, unknown>>;
-    merge_branch: (source: string, target: string, opts?: MergeBranchOptions) => Promise<Record<string, unknown>>;
-    drop_branch: (name: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
-    create_continuous_alert: (name: string, condition: string | Record<string, unknown>, opts?: CreateContinuousAlertOptions) => Promise<Record<string, unknown>>;
-    list_continuous_alerts: (tenantId?: string) => Promise<Record<string, unknown>>;
-    drop_continuous_alert: (name: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
-    alert_history: (opts?: AlertHistoryOptions) => Promise<Record<string, unknown>>;
-    stream_alerts: (opts?: AlertHistoryOptions) => Promise<Record<string, unknown>[]>;
-    ingest_mcap: (mcapBytes: Buffer | Uint8Array, opts?: IngestMcapOptions) => Promise<Record<string, unknown>>;
-    mine_scenarios: (opts?: MineScenariosOptions) => Promise<Record<string, unknown>>;
-    deploy_flight_trigger_policy: (policyId: string, rules: Record<string, unknown>[], opts?: FlightTriggerPolicyOptions) => Promise<Record<string, unknown>>;
-    list_flight_trigger_policies: () => Promise<Record<string, unknown>>;
-    export_rlvr_dlpack_shm: (ringPath: string, opts?: DlpackExportOptions) => Promise<Record<string, unknown>>;
-    get_attestation_public_key: () => Promise<Record<string, unknown>>;
-    ingest_video_track: (trackId: string, cameraName: string, rawData: Buffer | Uint8Array | string, opts?: IngestVideoTrackOptions) => Promise<Record<string, unknown>>;
-    slice_video: (trackOrRig: string, startNs: number | bigint | string, endNs: number | bigint | string, opts?: SliceVideoOptions) => Promise<Record<string, unknown>>;
-    ingest_spatial_4d: (entries: Spatial4dEntryInput[], tenantId?: string) => Promise<Record<string, unknown>>;
-    query_spatial_4d: (opts: QuerySpatial4dOptions) => Promise<Record<string, unknown>>;
-    update_training_priorities: (updatesOrOpts: TrainingPriorityUpdate[] | UpdateTrainingPrioritiesOptions, tenantId?: string) => Promise<Record<string, unknown>>;
-    sample_per_batch: (opts?: SamplePerBatchOptions) => Promise<Record<string, unknown>>;
-    stream_grpo_batches: (opts?: StreamGrpoBatchesOptions) => Promise<Record<string, unknown>>;
-    training_stream_stats: (tenantId?: string) => Promise<Record<string, unknown>>;
-    iceberg_set_ref: (namespace: string, table: string, refName: string, snapshotId: number | bigint | string, opts?: IcebergSetRefOptions) => Promise<Record<string, unknown>>;
-    iceberg_remove_ref: (namespace: string, table: string, refName: string) => Promise<Record<string, unknown>>;
-    verify_compliance: () => Promise<Record<string, unknown>>;
-    create_rollup_view: (name: string, opts: CreateRollupViewOptions) => Promise<Record<string, unknown>>;
-    list_rollup_views: (tenantId?: string) => Promise<Record<string, unknown>>;
-    query_rollup_view: (name: string, opts?: QueryRollupViewOptions) => Promise<Record<string, unknown>>;
-    drop_rollup_view: (name: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
-    list_stream_sources: (tenantId?: string) => Promise<Record<string, unknown>>;
-    register_stream_source: (sourceId: string, kind: Record<string, unknown>, opts?: RegisterStreamSourceOptions) => Promise<Record<string, unknown>>;
-    drop_stream_source: (sourceId: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
-    list_cdc_sinks: (tenantId?: string) => Promise<Record<string, unknown>>;
-    register_cdc_sink: (sinkId: string, target: Record<string, unknown>, opts?: RegisterCdcSinkOptions) => Promise<Record<string, unknown>>;
-    drop_cdc_sink: (sinkId: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
-    cdc_sink_stats: () => Promise<Record<string, unknown>>;
-    set_geo_residency_policy: (tenantId: string, homeRegion: string, opts?: SetGeoResidencyPolicyOptions) => Promise<Record<string, unknown>>;
-    list_geo_residency_policies: () => Promise<Record<string, unknown>>;
-    delete_geo_residency_policy: (tenantId: string, opts?: {
-        if_exists?: boolean;
-    }) => Promise<Record<string, unknown>>;
-    geo_replication_status: () => Promise<Record<string, unknown>>;
-    create_external_table: (name: string, format: string, location: string, opts?: CreateExternalTableOptions) => Promise<Record<string, unknown>>;
-    list_external_tables: (tenantId?: string) => Promise<Record<string, unknown>>;
-    query_external_lake: (opts: QueryExternalLakeOptions) => Promise<Record<string, unknown>>;
-    drop_external_table: (name: string, opts?: DropOptions) => Promise<Record<string, unknown>>;
+    record_compaction: any;
+    rehydrate_trajectory: any;
+    analyze_compaction: any;
+    prove_trace: any;
+    prove_erasure: any;
+    verify_proof: any;
+    create_branch: any;
+    list_branches: any;
+    diff_branches: any;
+    merge_branch: any;
+    drop_branch: any;
+    create_continuous_alert: any;
+    list_continuous_alerts: any;
+    drop_continuous_alert: any;
+    alert_history: any;
+    stream_alerts: any;
+    ingest_mcap: any;
+    mine_scenarios: any;
+    deploy_flight_trigger_policy: any;
+    list_flight_trigger_policies: any;
+    export_rlvr_dlpack_shm: any;
+    get_attestation_public_key: any;
+    ingest_video_track: any;
+    slice_video: any;
+    ingest_spatial_4d: any;
+    query_spatial_4d: any;
+    update_training_priorities: any;
+    sample_per_batch: any;
+    stream_grpo_batches: any;
+    training_stream_stats: any;
+    iceberg_set_ref: any;
+    iceberg_remove_ref: any;
+    verify_compliance: any;
+    create_rollup_view: any;
+    list_rollup_views: any;
+    query_rollup_view: any;
+    drop_rollup_view: any;
+    list_stream_sources: any;
+    register_stream_source: any;
+    drop_stream_source: any;
+    list_cdc_sinks: any;
+    register_cdc_sink: any;
+    drop_cdc_sink: any;
+    cdc_sink_stats: any;
+    set_geo_residency_policy: any;
+    list_geo_residency_policies: any;
+    delete_geo_residency_policy: any;
+    geo_replication_status: any;
+    create_external_table: any;
+    list_external_tables: any;
+    query_external_lake: any;
+    drop_external_table: any;
 }
 export declare const TrajectDbClient: typeof TrajectClient;
 export declare const TrajectDB: typeof TrajectClient;
 export interface EmbeddedDbOptions {
     /** Path to `trajectdb` CLI binary (defaults to `TRAJECTDB_BIN` or `trajectdb` on PATH). */
     binaryPath?: string;
+    /**
+     * Optional maximum wait time in milliseconds for a Windows `embedded-session` command
+     * (`open`, `save`, `close`). Defaults to `0` (wait while the session child process remains
+     * alive, matching the Unix `spawnSync` path so multi-GiB `.tdb` bundles never hit a 60 s cap).
+     */
+    sessionTimeoutMs?: number;
 }
-/**
- * Zero-server embedded TrajectDB wrapper for Node.js/TypeScript ("SQLite for AI Agents").
- * Supports `":memory:"`, native directories, and single-file portable `.tdb` containers.
- * A bundle can contain up to 16 GiB uncompressed, including paths and entry headers.
- * Failed packing keeps this handle open and reports the retained working directory.
- */
 export declare class EmbeddedTrajectDb {
     private readonly targetPath;
     private readonly isMemory;
     private readonly isSingleFile;
     private workDir;
     private readonly bin;
+    private readonly sessionTimeoutMs;
     private dirty;
     private lockFd?;
     private sessionChild?;

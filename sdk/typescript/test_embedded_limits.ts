@@ -47,6 +47,17 @@ function run(): void {
     db.close();
     const reopened = new EmbeddedTrajectDb(target, { binaryPath });
     assert.equal(Object.values(reopened.query("SELECT count() AS n FROM spans").rows[0])[0], 2);
+
+    // Multi-statement embedded SQL returns the final statement result without JSON parse errors.
+    const multi1 = reopened.query(
+      "CREATE TABLE multi_stmt_t (x INT); INSERT INTO multi_stmt_t VALUES (1); SELECT count(*) AS n FROM multi_stmt_t"
+    );
+    assert.equal(Object.values(multi1.rows[0])[0], 1);
+    const multi2 = reopened.query(
+      "INSERT INTO multi_stmt_t VALUES (2); SELECT count(*) AS n FROM multi_stmt_t"
+    );
+    assert.equal(Object.values(multi2.rows[0])[0], 2);
+
     reopened.close();
     console.log("Node pack/close failure, sparse size guard and two-span reopen passed");
   } finally {

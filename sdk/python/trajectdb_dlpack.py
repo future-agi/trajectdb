@@ -21,15 +21,22 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import datetime
+import email.utils
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import logging
 import math
 import mmap
 import os
+import uuid
+import socket
+import random
 import re
+import ssl
 import stat
 import struct
 import threading
@@ -89,6 +96,10 @@ __all__ = [
     "TrajectDbGrainSource",
     "RayReadTask",
     "TrajectDbRayDatasource",
+    "PriorityUpdateOutcomeUncertainError",
+    "DEFAULT_MAX_HTTP_PAGE_BYTES",
+    "DEFAULT_MAX_HTTP_JSON_PAGE_BYTES",
+    "DEFAULT_MAX_HTTP_ERROR_BYTES",
 ]
 
 # ── Official DLPack v1.0 Constants ───────────────────────────────────────────────────────────────
@@ -749,16 +760,19 @@ class ShmRingReader:
                 return
             remaining: List[Tuple[Any, Callable[[], None]]] = []
             for wref, rel_fn in self._mv_watchers:
-                mv = wref()
-                if mv is None:
+                obj = wref()
+                if obj is None:
                     to_release.append(rel_fn)
                     continue
-                try:
-                    _ = mv.nbytes
+                if isinstance(obj, memoryview):
+                    try:
+                        _ = obj.nbytes
+                        remaining.append((wref, rel_fn))
+                    except ValueError:
+                        # `mv.release()` has already been invoked!
+                        to_release.append(rel_fn)
+                else:
                     remaining.append((wref, rel_fn))
-                except ValueError:
-                    # `mv.release()` has already been invoked!
-                    to_release.append(rel_fn)
             self._mv_watchers = remaining
         for rel_fn in to_release:
             rel_fn()
@@ -984,6 +998,88 @@ class ShmRingReader:
             )
             return ("ready", batch)
 
+    def try_peek_next_encoded_size(self) -> Tuple[str, Optional[int]]:
+        """Inspect the next unread slot and compute its exact encoded `TDBDL1` frame size
+        without claiming or retiring the slot."""
+        self._sweep_mv_watchers()
+        with self._lock:
+            if self._mm is None:
+                return ("closed", None)
+            write_seq = self._load_u64(_OFF_WRITE_SEQ)
+            if self._claimed_seq >= write_seq:
+                if self._load_u64(_OFF_PRODUCER_CLOSED) != 0 and self._claimed_seq >= self._load_u64(
+                    _OFF_WRITE_SEQ
+                ):
+                    return ("closed", None)
+                return ("empty", None)
+
+            seq = self._claimed_seq
+            if seq >= _U64_MAX:
+                raise ValueError("corrupt shm ring: claimed_seq reached u64::MAX")
+            slot_idx = seq % self.slot_count
+            slot_off = SHM_RING_HEADER_SIZE + slot_idx * self.slot_stride_bytes
+            fields = _SLOT_HEADER_STRUCT.unpack_from(self._mm, slot_off)
+            slot_kind = fields[4]
+            byte_len, batch_seq = fields[6], fields[7]
+            payload_offset, tensor_count = fields[11], fields[12]
+
+            if batch_seq != seq:
+                raise ValueError(
+                    f"corrupt slot {seq}: batch_seq mismatch (header has {batch_seq}, expected {seq})"
+                )
+            if (
+                payload_offset < SHM_SLOT_HEADER_SIZE
+                or (payload_offset % TENSOR_ALIGNMENT) != 0
+                or byte_len > MAX_TENSOR_BYTES
+                or payload_offset + byte_len > self.slot_stride_bytes
+                or slot_off + payload_offset + byte_len > self._len
+            ):
+                raise ValueError(
+                    f"corrupt slot {seq}: payload_offset={payload_offset}, byte_len={byte_len}"
+                )
+
+            if slot_kind == SLOT_KIND_SINGLE_TENSOR:
+                tensor_lens = [int(byte_len)]
+            else:
+                if tensor_count == 0 or tensor_count > MAX_BUNDLE_TENSORS:
+                    raise ValueError(f"corrupt bundle tensor_count {tensor_count}")
+                desc_bytes = tensor_count * SHM_BUNDLE_DESC_SIZE
+                if desc_bytes > byte_len:
+                    raise ValueError("corrupt bundle descriptor table exceeds slot byte_len")
+                tensor_lens = []
+                for i in range(tensor_count):
+                    df = _BUNDLE_DESC_STRUCT.unpack_from(
+                        self._mm, slot_off + payload_offset + i * SHM_BUNDLE_DESC_SIZE
+                    )
+                    t_len = int(df[6])
+                    if t_len > MAX_TENSOR_BYTES:
+                        raise ValueError(f"corrupt bundle tensor {i} length {t_len}")
+                    tensor_lens.append(t_len)
+
+            pos = TDBDL1_HEADER_SIZE + len(tensor_lens) * SHM_BUNDLE_DESC_SIZE
+            for t_len in tensor_lens:
+                pos = _align_up(pos, TENSOR_ALIGNMENT) + t_len
+            return ("ready", pos)
+
+    def peek_next_encoded_size(self, timeout_s: float = 5.0) -> Optional[int]:
+        """Wait for the next unread slot and return its exact `TDBDL1` encoded size, or `None` on EOF."""
+        deadline = time.monotonic() + timeout_s
+        spins = 0
+        while True:
+            status, size = self.try_peek_next_encoded_size()
+            if status == "ready":
+                return size
+            if status == "closed":
+                return None
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out after {timeout_s:.3f}s waiting for ShmTensorRing slot {self._claimed_seq}"
+                )
+            if spins < 32:
+                spins += 1
+            else:
+                time.sleep(0.0002)
+
     def pop_batch(self, timeout_s: float = 5.0) -> Optional["ShmTensorBatch"]:
         """Blocking pop returning the next zero-copy `ShmTensorBatch`, or `None` on producer EOF."""
         deadline = time.monotonic() + timeout_s
@@ -1161,8 +1257,9 @@ class ShmTensorView:
     def memoryview(self) -> memoryview:
         """Return a zero-copy Python `memoryview` directly over the `mmap` tensor payload.
 
-        Slices `memoryview(reader._mm)` directly so CPython's PEP-3118 buffer export counter
-        prevents premature `munmap`, and pins the slot lease until the returned view is released.
+        Pins the slot lease on the underlying buffer owner so derived views (`.cast()`,
+        slices, `memoryview(mv)`, and `np.frombuffer(mv, ...)`) keep the slot lease and
+        shared-memory mapping alive until every derived view is released.
         """
         if self._released or self._lease is None:
             raise BufferError("ShmTensorView has already been released")
@@ -1171,13 +1268,11 @@ class ShmTensorView:
         mm = self._reader._mm
         if mm is None:
             raise BufferError("ShmRingReader mapping is closed")
-        base_mv = memoryview(mm)
-        try:
-            mv = base_mv[self._abs_off : self._abs_off + self.nbytes]
-        finally:
-            base_mv.release()
 
         lease_ref = self._lease.acquire()
+        # `arr` only knows an address. This export makes `mmap.close()` raise BufferError instead of
+        # unmapping the memory under a live view.
+        mapping_export = memoryview(mm)
         released_flag = [False]
         flag_lock = threading.Lock()
 
@@ -1188,10 +1283,18 @@ class ShmTensorView:
                     released_flag[0] = True
                     should_release = True
             if should_release:
+                mapping_export.release()
                 lease_ref.release()
 
-        weakref.finalize(mv, _release_mv_lease)
-        self._reader._register_mv_watcher(weakref.ref(mv), _release_mv_lease)
+        arr = (ctypes.c_uint8 * self.nbytes).from_address(self._data_ptr)
+        # Not at interpreter exit: a daemon thread or a later exit handler may still read the view.
+        weakref.finalize(arr, _release_mv_lease).atexit = False
+        self._reader._register_mv_watcher(weakref.ref(arr), _release_mv_lease)
+        raw_mv = memoryview(arr)
+        try:
+            mv = raw_mv.cast("B")
+        finally:
+            raw_mv.release()
         return mv
 
     def read_flat(self) -> Tuple[Any, ...]:
@@ -1225,6 +1328,24 @@ class ShmTensorView:
                 self._lease.release()
                 self._lease = None
             self._reader._sweep_mv_watchers()
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if self._released or self._lease is None:
+            raise BufferError("cannot pickle a released ShmTensorView")
+        with self.memoryview() as mv:
+            data_bytes = bytes(mv)
+        return (
+            _unpickle_tdbdl_tensor_view,
+            (
+                self.name,
+                int(self.dtype.code),
+                int(self.dtype.bits),
+                int(self.dtype.lanes),
+                tuple(self.shape),
+                tuple(self.strides),
+                data_bytes,
+            ),
+        )
 
     def __del__(self) -> None:
         try:
@@ -1287,6 +1408,12 @@ class ShmTensorBatch:
         """Release all `ShmTensorView` handles in this batch (exported DLPack tensors stay pinned)."""
         for v in self._views:
             v.release()
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if any(v._released or v._lease is None for v in self._views):
+            raise BufferError("cannot pickle a released ShmTensorBatch")
+        frame_bytes = _snapshot_shm_batch_to_tdbdl1(self)
+        return (_unpickle_tdbdl_frame_batch, (frame_bytes,))
 
     def __enter__(self) -> "ShmTensorBatch":
         return self
@@ -1847,11 +1974,65 @@ class TdbdlTensorView:
             self._released = True
             self._raw_buf = None
 
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if self._released or self._raw_buf is None:
+            raise BufferError("cannot pickle a released TdbdlTensorView")
+        with self.memoryview() as mv:
+            data_bytes = bytes(mv)
+        return (
+            _unpickle_tdbdl_tensor_view,
+            (
+                self.name,
+                int(self.dtype.code),
+                int(self.dtype.bits),
+                int(self.dtype.lanes),
+                tuple(self.shape),
+                tuple(self.strides),
+                data_bytes,
+            ),
+        )
+
     def __enter__(self) -> "TdbdlTensorView":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
+
+
+def _unpickle_tdbdl_tensor_view(
+    name: str,
+    dtype_code: int,
+    dtype_bits: int,
+    dtype_lanes: int,
+    shape: Tuple[int, ...],
+    strides: Tuple[int, ...],
+    data_bytes: bytes,
+) -> TdbdlTensorView:
+    nbytes = len(data_bytes)
+    raw_buf = (ctypes.c_uint8 * (max(1, nbytes) + TENSOR_ALIGNMENT))()
+    raw_addr = ctypes.addressof(raw_buf)
+    pad = (TENSOR_ALIGNMENT - (raw_addr % TENSOR_ALIGNMENT)) % TENSOR_ALIGNMENT
+    if nbytes > 0:
+        dst_mv = memoryview(raw_buf).cast("B")
+        try:
+            dst_mv[pad : pad + nbytes] = data_bytes
+        finally:
+            dst_mv.release()
+    return TdbdlTensorView(
+        name=name,
+        raw_buf=raw_buf,
+        buf_offset=pad,
+        data_ptr=(raw_addr + pad) if nbytes > 0 else 0,
+        dtype=DLDataType(dtype_code, dtype_bits, dtype_lanes),
+        shape=shape,
+        strides=strides,
+        nbytes=nbytes,
+    )
+
+
+def _unpickle_tdbdl_frame_batch(frame_bytes: bytes) -> "TdbdlFrameBatch":
+    batch, _ = decode_dlpack_stream_frame(frame_bytes, verify_crc=False)
+    return batch
 
 
 class TdbdlFrameBatch:
@@ -1868,6 +2049,9 @@ class TdbdlFrameBatch:
         crc32c_val: int,
         cursor_token: Optional[str],
         views: Sequence[TdbdlTensorView],
+        frame_raw_buf: Optional[Any] = None,
+        frame_pad: int = 0,
+        frame_len: int = 0,
     ) -> None:
         self.batch_seq = int(batch_seq)
         self.epoch = int(epoch)
@@ -1879,6 +2063,9 @@ class TdbdlFrameBatch:
         self.is_final = bool(flags & TDBDL1_FLAG_FINAL_FRAME)
         self._views: List[TdbdlTensorView] = list(views)
         self._by_name: Dict[str, TdbdlTensorView] = {v.name: v for v in self._views}
+        self._frame_raw_buf: Optional[Any] = frame_raw_buf
+        self._frame_pad: int = int(frame_pad)
+        self._frame_len: int = int(frame_len)
 
     @property
     def tensor(self) -> TdbdlTensorView:
@@ -1904,6 +2091,32 @@ class TdbdlFrameBatch:
     def release(self) -> None:
         for v in self._views:
             v.release()
+        self._frame_raw_buf = None
+
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if any(v._released or v._raw_buf is None for v in self._views):
+            raise BufferError("cannot pickle a released TdbdlFrameBatch")
+        if self._frame_raw_buf is not None and self._frame_len > 0:
+            mv = memoryview(self._frame_raw_buf).cast("B")
+            try:
+                frame_bytes = bytes(mv[self._frame_pad : self._frame_pad + self._frame_len])
+            finally:
+                mv.release()
+        else:
+            tensors = []
+            for v in self._views:
+                with v.memoryview() as mv:
+                    tensors.append((v.name, v.dtype, v.shape, bytes(mv)))
+            frame_bytes = encode_dlpack_stream_frame(
+                tensors,
+                epoch=self.epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                batch_seq=self.batch_seq,
+                flags=self.flags,
+                cursor_token=self.cursor_token,
+            )
+        return (_unpickle_tdbdl_frame_batch, (frame_bytes,))
 
     def __enter__(self) -> "TdbdlFrameBatch":
         return self
@@ -1969,9 +2182,21 @@ def encode_dlpack_stream_frame(
     cursor_pos = TDBDL1_HEADER_SIZE + desc_table_bytes + len(cursor_bytes)
 
     descs: List[bytes] = []
-    payload_spans: List[Tuple[int, bytes]] = []
+    payload_spans: List[Tuple[int, Union[bytes, memoryview]]] = []
     for name, dtype, shape, raw_data in tensors:
-        data_bytes = bytes(raw_data)
+        data_bytes: Union[bytes, memoryview]
+        if (
+            isinstance(raw_data, memoryview)
+            and raw_data.readonly
+            and raw_data.format == "B"
+            and raw_data.ndim == 1
+            and raw_data.c_contiguous
+        ):
+            # Flat read-only bytes are read in place, so only the finished frame is allocated. A
+            # writable buffer is copied: a change between checksum and join would corrupt the frame.
+            data_bytes = raw_data
+        else:
+            data_bytes = bytes(raw_data)
         shape_t = tuple(int(d) for d in shape)
         strides = _compute_c_strides(shape_t)
         cursor_pos = _align_up(cursor_pos, TENSOR_ALIGNMENT)
@@ -2018,9 +2243,9 @@ def encode_dlpack_stream_frame(
     else:
         eff_flags &= ~TDBDL1_FLAG_HAS_CURSOR
 
-    out = bytearray(total_len)
+    header = bytearray(TDBDL1_HEADER_SIZE)
     _TDBDL1_HEADER_STRUCT.pack_into(
-        out,
+        header,
         0,
         TDBDL1_MAGIC,
         eff_flags,
@@ -2035,19 +2260,23 @@ def encode_dlpack_stream_frame(
         0,
         0,
     )
-    for i, d_bytes in enumerate(descs):
-        off = TDBDL1_HEADER_SIZE + i * SHM_BUNDLE_DESC_SIZE
-        out[off : off + SHM_BUNDLE_DESC_SIZE] = d_bytes
+    # Checksum and join the parts in wire order instead of filling a second full-size buffer.
+    parts: List[Union[bytes, bytearray, memoryview]] = [header, *descs]
     if cursor_bytes:
-        c_off = TDBDL1_HEADER_SIZE + desc_table_bytes
-        out[c_off : c_off + len(cursor_bytes)] = cursor_bytes
+        parts.append(cursor_bytes)
+    pos = TDBDL1_HEADER_SIZE + desc_table_bytes + len(cursor_bytes)
     for data_offset, data_bytes in payload_spans:
-        if data_bytes:
-            out[data_offset : data_offset + len(data_bytes)] = data_bytes
+        if data_offset > pos:
+            parts.append(bytes(data_offset - pos))
+        if len(data_bytes):
+            parts.append(data_bytes)
+        pos = data_offset + len(data_bytes)
 
-    checksum = crc32c(out)
-    struct.pack_into("<I", out, 40, checksum)
-    return bytes(out)
+    checksum = 0
+    for part in parts:
+        checksum = crc32c_append(checksum, part)
+    struct.pack_into("<I", header, 40, checksum)
+    return b"".join(parts)
 
 
 def decode_dlpack_stream_frame(
@@ -2188,6 +2417,9 @@ def decode_dlpack_stream_frame(
             crc32c_val=expected_crc,
             cursor_token=cursor_token,
             views=views,
+            frame_raw_buf=raw_buf,
+            frame_pad=pad,
+            frame_len=total_len,
         )
         return (batch, total_len)
     finally:
@@ -2333,20 +2565,96 @@ def _make_tdbdl_bytes_slice_reader(
     return _read
 
 
+class _RayFrameReadFn:
+    """Picklable Ray read task over drained `TDBDL1` frames.
+
+    Holds references to the datasource's frames instead of a joined copy, so all tasks together
+    stay within the `max_drain_bytes` already spent on the drain.
+    """
+
+    def __init__(self, frames: Sequence[bytes], verify_crc: bool, framework: Optional[str]) -> None:
+        self.frames = tuple(frames)
+        self.verify_crc = verify_crc
+        self.framework = framework
+
+    def __call__(self) -> Iterator[Any]:
+        for frame in self.frames:
+            batch, _ = decode_dlpack_stream_frame(frame, verify_crc=self.verify_crc)
+            yield _convert_batch_framework(batch, self.framework)
+
+
+DEFAULT_MAX_RING_DRAIN_BYTES = 512 * 1024 * 1024
+
+
+def _drain_shm_ring_snapshot(
+    ring_path: str,
+    *,
+    timeout_s: float,
+    verify_crc: bool,
+    max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
+    allow_oversized_single: bool = False,
+) -> List[bytes]:
+    """Drain a shared-memory ring into aligned `TDBDL1` frame chunks with a strict byte cap.
+
+    Projected frame sizes are checked before popping each slot so an unread batch that
+    would exceed `max_drain_bytes` remains unretired in the ring. If waiting times out
+    after at least one batch has already been drained, returns the drained batches.
+    """
+    if max_drain_bytes is not None and max_drain_bytes <= 0:
+        raise ValueError(f"max_drain_bytes must be > 0 or None, got {max_drain_bytes}")
+    chunks: List[bytes] = []
+    total_bytes = 0
+    with ShmRingReader(ring_path, verify_crc=verify_crc) as reader:
+        while True:
+            if max_drain_bytes is not None:
+                try:
+                    projected = reader.peek_next_encoded_size(timeout_s=timeout_s)
+                except TimeoutError:
+                    if chunks:
+                        break
+                    raise
+                if projected is None:
+                    break
+                if total_bytes + projected > max_drain_bytes:
+                    if chunks:
+                        break
+                    if not allow_oversized_single:
+                        raise ValueError(
+                            f"SHM batch encoded size ({projected} bytes) exceeds max_drain_bytes ({max_drain_bytes})"
+                        )
+            try:
+                batch = reader.pop_batch(timeout_s=timeout_s)
+            except TimeoutError:
+                if chunks:
+                    break
+                raise
+            if batch is None:
+                break
+            with batch:
+                frame = _snapshot_shm_batch_to_tdbdl1(batch)
+            chunks.append(frame)
+            total_bytes += len(frame)
+    return chunks
+
+
 def _snapshot_shm_batch_to_tdbdl1(batch: ShmTensorBatch) -> bytes:
-    tensors: List[Tuple[str, DLDataType, Tuple[int, ...], bytes]] = []
-    for name, view in batch.items():
-        with view.memoryview() as mv:
-            tensors.append((name, view.dtype, view.shape, bytes(mv)))
-    return encode_dlpack_stream_frame(
-        tensors,
-        epoch=batch.epoch,
-        rank=batch.rank,
-        world_size=batch.world_size,
-        batch_seq=batch.batch_seq,
-        flags=TDBDL1_FLAG_CRC32C,
-        cursor_token=None,
-    )
+    """Encode `batch` straight from the ring slot; the returned frame is the only payload copy."""
+    tensors: List[Tuple[str, DLDataType, Tuple[int, ...], memoryview]] = []
+    try:
+        for name, view in batch.items():
+            tensors.append((name, view.dtype, view.shape, view.memoryview().toreadonly()))
+        return encode_dlpack_stream_frame(
+            tensors,
+            epoch=batch.epoch,
+            rank=batch.rank,
+            world_size=batch.world_size,
+            batch_seq=batch.batch_seq,
+            flags=TDBDL1_FLAG_CRC32C,
+            cursor_token=None,
+        )
+    finally:
+        for _, _, _, mv in tensors:
+            mv.release()
 
 
 # ── Optional PyTorch IterableDataset Base Class (Zero Required Dependencies!) ────────────────────
@@ -2368,18 +2676,402 @@ except ImportError:
     _HAS_TORCH = False
 
 
+DEFAULT_MAX_HTTP_PAGE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_HTTP_JSON_PAGE_BYTES = 96 * 1024 * 1024
+DEFAULT_MAX_HTTP_ERROR_BYTES = 64 * 1024
+_DEFAULT_MAX_PRIORITY_RESP_BYTES = 1024 * 1024
+_DLPACK_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+class PriorityUpdateOutcomeUncertainError(RuntimeError):
+    """Raised when a non-idempotent priority update fails after send so callers can reconcile."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        cause: Optional[BaseException] = None,
+    ) -> None:
+        self.status = status
+        self.cause = cause
+        self.outcome_uncertain = True
+        super().__init__(message)
+
+
+def _dlpack_sanitize_url(raw_url: str, max_len: int = 256) -> str:
+    cleaned = _DLPACK_CTRL_RE.sub("", raw_url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(cleaned)
+        if parts.scheme or parts.netloc:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            netloc = f"{host}:{port}" if port is not None else host
+            sanitized = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        else:
+            sanitized = parts.path
+    except Exception:
+        sanitized = cleaned.split("?", 1)[0].split("#", 1)[0]
+    sanitized = _DLPACK_CTRL_RE.sub(" ", sanitized).strip()
+    if len(sanitized) > max_len:
+        return sanitized[:max_len] + "... [truncated]"
+    return sanitized
+
+
+def _dlpack_normalized_origin(url: Optional[str]) -> Optional[Tuple[str, str, int]]:
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return None
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    eff_port = int(port) if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parts.hostname.lower(), eff_port)
+
+
+def _dlpack_client_origin(client: Any) -> Optional[Tuple[str, str, int]]:
+    if client is None:
+        return None
+    scheme = getattr(client, "_scheme", None)
+    host = getattr(client, "_host", None)
+    port = getattr(client, "_port", None)
+    if isinstance(scheme, str) and isinstance(host, str) and port is not None:
+        s = scheme.lower()
+        if s in ("http", "https") and host:
+            return (s, host.lower(), int(port))
+    return _dlpack_normalized_origin(getattr(client, "base_url", None))
+
+
+def _dlpack_validate_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    if not headers:
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in headers.items():
+        ks = str(k)
+        vs = str(v)
+        if not ks or len(ks) > 256 or _DLPACK_CTRL_RE.search(ks) or ":" in ks:
+            raise ValueError(f"invalid HTTP header name {ks!r}")
+        if len(vs) > 8192 or _DLPACK_CTRL_RE.search(vs):
+            raise ValueError(f"invalid HTTP header value for {ks!r}")
+        out[ks] = vs
+    return out
+
+
+def _dlpack_resolve_effective_tenant(
+    explicit_tenant: Optional[str],
+    endpoint: Optional[str],
+    headers: Dict[str, str],
+) -> Optional[str]:
+    """Resolve a single effective tenant across explicit arg, URL query, and headers,
+    rejecting conflicting values."""
+    candidates: List[Tuple[str, str]] = []
+    if explicit_tenant is not None:
+        t = str(explicit_tenant).strip()
+        if t:
+            candidates.append(("tenant_id argument", t))
+    if endpoint and endpoint.startswith(("http://", "https://")):
+        parts = urllib.parse.urlsplit(endpoint)
+        for qk, qv in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+            if qk in ("tenant_id", "tenant"):
+                tv = qv.strip()
+                if tv:
+                    candidates.append((f"URL query '{qk}'", tv))
+    for hk, hv in headers.items():
+        hl = hk.lower()
+        if hl in ("x-trajectdb-tenant", "x-tenant-id"):
+            tv = hv.strip()
+            if tv:
+                candidates.append((f"header '{hk}'", tv))
+    if not candidates:
+        return None
+    first_src, first_val = candidates[0]
+    for src, val in candidates[1:]:
+        if val != first_val:
+            raise ValueError(
+                f"conflicting tenant_id: {first_src} specifies {first_val!r} "
+                f"but {src} specifies {val!r}"
+            )
+    return first_val
+
+
+def _dlpack_read_bounded(
+    resp: Any,
+    max_bytes: int,
+    *,
+    allow_partial_on_incomplete: bool = False,
+) -> Tuple[bytes, Optional[Exception]]:
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be > 0, got {max_bytes}")
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        raw_cl = headers.get("Content-Length")
+        if raw_cl is not None:
+            raw_cl_s = str(raw_cl).strip()
+            if raw_cl_s.isdecimal() and int(raw_cl_s) > max_bytes:
+                raise ValueError(
+                    f"HTTP response Content-Length ({int(raw_cl_s)} bytes) exceeds limit ({max_bytes} bytes)"
+                )
+    chunks: List[bytes] = []
+    total = 0
+    chunk_size = min(65536, max_bytes + 1)
+    try:
+        while True:
+            remaining = (max_bytes + 1) - total
+            piece = resp.read(min(chunk_size, remaining))
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise ValueError(
+                    f"HTTP response body exceeded limit ({max_bytes} bytes)"
+                )
+            chunks.append(piece)
+        return b"".join(chunks), None
+    except http.client.IncompleteRead as inc:
+        if not allow_partial_on_incomplete:
+            raise
+        partial = bytes(inc.partial)
+        if total + len(partial) > max_bytes:
+            raise ValueError(
+                f"HTTP response body exceeded limit ({max_bytes} bytes)"
+            ) from inc
+        chunks.append(partial)
+        return b"".join(chunks), inc
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP 3xx redirects rather than following them automatically."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        loc = headers.get("Location") or newurl
+        loc = _dlpack_sanitize_url(headers.get("Location") or newurl or "")
         raise urllib.error.HTTPError(
-            req.full_url,
+            _dlpack_sanitize_url(req.full_url),
             code,
             f"Unexpected HTTP {code} redirect to {loc}",
             headers,
             fp,
         )
+
+
+_DLPACK_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _dlpack_parse_retry_after(value: Optional[str], max_delay: float) -> Optional[float]:
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    cap = max(0.0, float(max_delay))
+    try:
+        secs = float(raw)
+        if math.isfinite(secs) and secs >= 0.0:
+            return min(secs, cap)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, min(dt.timestamp() - time.time(), cap))
+
+
+def _dlpack_extract_client_tls_scalars(
+    client: Any,
+) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], bool]]:
+    if client is None:
+        return None
+    c_ca = getattr(client, "_tls_ca_cert", None)
+    c_cert = getattr(client, "_tls_client_cert", None)
+    c_key = getattr(client, "_tls_client_key", None)
+    c_verify = bool(getattr(client, "_tls_verify", True))
+    if c_ca is not None or c_cert is not None or c_key is not None or not c_verify:
+        return (c_ca, c_cert, c_key, c_verify)
+    return None
+
+
+def _dlpack_build_ssl_context(
+    *,
+    target_url: Optional[str] = None,
+    client: Optional[Any] = None,
+    client_origin: Optional[Tuple[str, str, int]] = None,
+    client_tls_scalars: Optional[Tuple[Optional[str], Optional[str], Optional[str], bool]] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    ssl_context_factory: Optional[Callable[[], ssl.SSLContext]] = None,
+    ca_cert: Optional[str] = None,
+    client_cert: Optional[str] = None,
+    client_key: Optional[str] = None,
+    verify: Optional[bool] = None,
+) -> Optional[ssl.SSLContext]:
+    target_origin = _dlpack_normalized_origin(target_url) if target_url is not None else None
+    if target_origin is not None and target_origin[0] != "https":
+        return None
+    if ssl_context is not None:
+        return ssl_context
+    if ssl_context_factory is not None:
+        return ssl_context_factory()
+    has_explicit_tls = (
+        ca_cert is not None
+        or client_cert is not None
+        or client_key is not None
+        or verify is not None
+    )
+    if has_explicit_tls:
+        eff_verify = True if verify is None else bool(verify)
+        if not eff_verify:
+            ctx = ssl._create_unverified_context()
+        elif ca_cert:
+            ctx = ssl.create_default_context(cafile=ca_cert)
+        else:
+            ctx = ssl.create_default_context()
+        if client_cert:
+            ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+        return ctx
+
+    # Only inherit client TLS configuration when destination matches the client's exact origin.
+    eff_client_origin = client_origin if client_origin is not None else _dlpack_client_origin(client)
+    if target_origin is not None and (eff_client_origin is None or target_origin != eff_client_origin):
+        return None
+    if client is not None:
+        existing = getattr(client, "_ssl_ctx", None)
+        if existing is not None:
+            return existing
+        scalars = _dlpack_extract_client_tls_scalars(client)
+    else:
+        scalars = client_tls_scalars
+    if scalars is not None:
+        c_ca, c_cert, c_key, c_verify = scalars
+        return _dlpack_build_ssl_context(
+            ca_cert=c_ca,
+            client_cert=c_cert,
+            client_key=c_key,
+            verify=c_verify,
+        )
+    return None
+
+
+def _dlpack_require_response_tenant(payload: Any, tenant_id: Optional[str]) -> None:
+    """Reject a 2xx priority response that does not name the tenant the update was meant for."""
+    expected = tenant_id if tenant_id is not None else "default"
+    if not isinstance(payload, dict) or "tenant_id" not in payload:
+        raise ValueError(
+            f"priority response has no tenant_id; expected {expected!r}. The endpoint accepted the "
+            f"update but did not confirm which tenant it changed. A service that cannot return "
+            f"tenant_id needs priority_callback"
+        )
+    actual = payload["tenant_id"]
+    if not isinstance(actual, str) or actual != expected:
+        hint = "" if tenant_id is not None else "; no tenant is configured, set tenant_id if the API key selects one"
+        raise ValueError(
+            f"priority response tenant_id {repr(actual)[:128]} does not match expected tenant_id {expected!r}{hint}"
+        )
+
+
+def _dlpack_is_definite_presend_error(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+def _dlpack_open_http(
+    url: str,
+    *,
+    method: str,
+    headers: Dict[str, str],
+    data: Optional[bytes],
+    timeout_s: float,
+    ssl_ctx: Optional[ssl.SSLContext],
+    max_retries: int,
+    backoff_base_secs: float,
+    backoff_max_secs: float,
+    retry_policy: str = "read",
+    max_error_bytes: int = DEFAULT_MAX_HTTP_ERROR_BYTES,
+) -> Any:
+    handlers: List[Any] = [_NoRedirectHandler()]
+    if ssl_ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
+    retries = max(0, int(max_retries))
+    base_delay = max(0.01, float(backoff_base_secs))
+    max_delay = max(base_delay, float(backoff_max_secs))
+    safe_url = _dlpack_sanitize_url(url)
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            return opener.open(req, timeout=timeout_s)
+        except urllib.error.HTTPError as err:
+            retry_after = err.headers.get("Retry-After") if err.headers is not None else None
+            # "per_strict" and "none" are POSTs without an Idempotency-Key. The server may have
+            # applied the update before answering, so no HTTP status makes resending it safe.
+            can_retry = (
+                attempt < retries
+                and retry_policy in ("read", "post_idempotent")
+                and err.code in _DLPACK_RETRYABLE_STATUSES
+            )
+            if can_retry:
+                try:
+                    err.read(max_error_bytes + 1)
+                except Exception:
+                    pass
+                try:
+                    err.close()
+                except Exception:
+                    pass
+                parsed = _dlpack_parse_retry_after(retry_after, max_delay)
+                if parsed is not None:
+                    delay = parsed
+                else:
+                    cap = min(max_delay, base_delay * (2 ** attempt))
+                    delay = random.uniform(cap * 0.25, cap)
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
+            if retry_policy in ("per_strict", "none") and err.code in {502, 503, 504}:
+                setattr(err, "outcome_uncertain", True)
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
+            reason = getattr(err, "reason", err)
+            if isinstance(reason, ssl.SSLError) and not isinstance(
+                reason, (ssl.SSLEOFError, ssl.SSLZeroReturnError)
+            ):
+                raise
+            if retry_policy in ("per_strict", "none"):
+                if attempt < retries and _dlpack_is_definite_presend_error(err):
+                    cap = min(max_delay, base_delay * (2 ** attempt))
+                    delay = random.uniform(cap * 0.25, cap)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    continue
+                raise PriorityUpdateOutcomeUncertainError(
+                    f"TrajectDB priority update outcome uncertain on {safe_url} ({type(reason).__name__}); "
+                    f"not retrying without an idempotency contract",
+                    cause=err,
+                ) from err
+            if attempt < retries:
+                cap = min(max_delay, base_delay * (2 ** attempt))
+                delay = random.uniform(cap * 0.25, cap)
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
+            raise
 
 
 class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
@@ -2419,7 +3111,23 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         cursor_signing_key: Optional[bytes] = None,
         ring_scope: str = "rank",
         shard_by_rank: bool = False,
+        client: Optional[Any] = None,
+        ca_cert: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        verify: Optional[bool] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        ssl_context_factory: Optional[Callable[[], ssl.SSLContext]] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_secs: Optional[float] = None,
+        backoff_max_secs: Optional[float] = None,
+        max_page_bytes: int = DEFAULT_MAX_HTTP_PAGE_BYTES,
+        max_json_page_bytes: int = DEFAULT_MAX_HTTP_JSON_PAGE_BYTES,
+        allow_priority_retry: bool = False,
         _worker_info_override: Optional[Tuple[int, int]] = None,
+        _client_origin: Optional[Tuple[str, str, int]] = None,
+        _client_api_key: Optional[str] = None,
+        _client_tls_scalars: Optional[Tuple[Optional[str], Optional[str], Optional[str], bool]] = None,
     ) -> None:
         super().__init__()
         if framework not in (None, "torch", "jax", "numpy"):
@@ -2439,30 +3147,63 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         rank_i = int(rank)
         world_i = int(world_size)
         epoch_i = int(epoch)
-        parsed_cur: Optional[Dict[str, Any]] = None
-        if cursor is not None:
-            parsed_cur = verify_cursor_token(cursor, signing_key=cursor_signing_key)
-            self._validate_cursor_binding(
-                parsed_cur,
-                tenant_id=tenant_id,
-                rank=rank_i,
-                world_size=world_i,
-                epoch=epoch_i,
-            )
-
         self.ring_path = ring_path
         self.endpoint = endpoint
         self.stream_bytes = bytes(stream_bytes) if stream_bytes is not None else None
         self.rank = rank_i
         self.world_size = world_i
         self.epoch = epoch_i
-        self.tenant_id = tenant_id
+        self.headers = _dlpack_validate_headers(headers)
+        self.tenant_id = _dlpack_resolve_effective_tenant(tenant_id, endpoint, self.headers)
         self.framework = framework
         self.timeout_s = float(timeout_s)
         self.verify_crc = bool(verify_crc)
         self.priority_endpoint = priority_endpoint
         self.priority_callback = priority_callback
-        self.headers = dict(headers) if headers else {}
+        self.client = client
+        self._client_origin: Optional[Tuple[str, str, int]] = (
+            _dlpack_client_origin(client) if client is not None else _client_origin
+        )
+        self._client_api_key: Optional[str] = (
+            None if client is not None else _client_api_key
+        )
+        self._client_tls_scalars: Optional[Tuple[Optional[str], Optional[str], Optional[str], bool]] = (
+            _dlpack_extract_client_tls_scalars(client)
+            if client is not None
+            else _client_tls_scalars
+        )
+        self.ca_cert = ca_cert
+        self.client_cert = client_cert
+        self.client_key = client_key
+        self._verify_explicit: bool = verify is not None
+        self.verify: bool = True if verify is None else bool(verify)
+        self.ssl_context = ssl_context
+        self.ssl_context_factory = ssl_context_factory
+        self._explicit_tls: bool = (
+            ssl_context is not None
+            or ssl_context_factory is not None
+            or ca_cert is not None
+            or client_cert is not None
+            or client_key is not None
+            or self._verify_explicit
+        )
+        self.max_page_bytes = int(max_page_bytes)
+        self.max_json_page_bytes = int(max_json_page_bytes)
+        if self.max_page_bytes <= 0 or self.max_json_page_bytes <= 0:
+            raise ValueError("max_page_bytes and max_json_page_bytes must be > 0")
+        self.allow_priority_retry = bool(allow_priority_retry)
+        self._ssl_ctx = self._ssl_context_for(endpoint)
+        default_retries = getattr(client, "max_retries", 3) if client is not None else 3
+        default_base = getattr(client, "backoff_base_secs", 0.2) if client is not None else 0.2
+        default_max = getattr(client, "backoff_max_secs", 10.0) if client is not None else 10.0
+        self.max_retries = max(0, int(default_retries if max_retries is None else max_retries))
+        self.backoff_base_secs = max(
+            0.01, float(default_base if backoff_base_secs is None else backoff_base_secs)
+        )
+        self.backoff_max_secs = max(
+            self.backoff_base_secs,
+            float(default_max if backoff_max_secs is None else backoff_max_secs),
+        )
         self._cursor_signing_key: Optional[bytes] = (
             bytes(cursor_signing_key) if cursor_signing_key is not None else None
         )
@@ -2470,24 +3211,116 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self.shard_by_rank = bool(shard_by_rank)
         self._worker_info_override = _worker_info_override
 
+        parsed_cur = None
+        if cursor is not None:
+            parsed_cur = self._checked_cursor(cursor, self.tenant_id)
         self._cursor: Optional[str] = cursor
         self._cursor_epoch: int = epoch_i
         self._last_batch_seq: int = (
             max(-1, int(parsed_cur["seq_cursor"]) - 1) if parsed_cur is not None else -1
         )
+        self._ring_last_batch_seq: Dict[str, int] = {}
         self._batches_yielded: int = 0
         self._pending_priority_updates: List[Tuple[int, float]] = []
         self._state_lock = threading.Lock()
 
-    @staticmethod
-    def _validate_cursor_binding(
-        parsed_cur: Dict[str, Any],
-        *,
-        tenant_id: Optional[str],
-        rank: int,
-        world_size: int,
-        epoch: int,
-    ) -> None:
+    def _effective_client_api_key_for(self, target_url: str) -> Optional[str]:
+        target_origin = _dlpack_normalized_origin(target_url)
+        client_origin = (
+            _dlpack_client_origin(self.client)
+            if self.client is not None
+            else getattr(self, "_client_origin", None)
+        )
+        if target_origin is None or client_origin is None or target_origin != client_origin:
+            return None
+        if self.client is not None:
+            # Never fall back to a stale cached key when a live client clears its key.
+            key = getattr(self.client, "api_key", None)
+            return key if key else None
+        key = getattr(self, "_client_api_key", None)
+        return key if key else None
+
+    def _ssl_context_for(self, target_url: Optional[str]) -> Optional[ssl.SSLContext]:
+        verify_arg: Optional[bool] = self.verify if getattr(self, "_verify_explicit", False) else None
+        client_origin = (
+            _dlpack_client_origin(self.client)
+            if self.client is not None
+            else getattr(self, "_client_origin", None)
+        )
+        return _dlpack_build_ssl_context(
+            target_url=target_url,
+            client=self.client,
+            client_origin=client_origin,
+            client_tls_scalars=getattr(self, "_client_tls_scalars", None),
+            ssl_context=self.ssl_context,
+            ssl_context_factory=getattr(self, "ssl_context_factory", None),
+            ca_cert=self.ca_cert,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+            verify=verify_arg,
+        )
+
+    def __getstate__(self) -> Dict[str, Any]:
+        if self.ssl_context is not None and getattr(self, "ssl_context_factory", None) is None:
+            raise TypeError(
+                "Cannot serialize TrajectDbRlvrIterableDataset with a custom ssl.SSLContext; "
+                "pass scalar TLS options (ca_cert/client_cert/client_key/verify) or ssl_context_factory"
+            )
+        with self._state_lock:
+            state = dict(self.__dict__)
+            state["_ring_last_batch_seq"] = dict(self._ring_last_batch_seq)
+            state["_pending_priority_updates"] = list(self._pending_priority_updates)
+            state["headers"] = dict(self.headers)
+        state.pop("_state_lock", None)
+        state.pop("_ssl_ctx", None)
+        client = state.get("client")
+        if client is not None:
+            state["_client_origin"] = _dlpack_client_origin(client)
+            state["_client_api_key"] = getattr(client, "api_key", None) or None
+            state["_client_tls_scalars"] = (
+                None if state.get("_explicit_tls", False) else _dlpack_extract_client_tls_scalars(client)
+            )
+            state["client"] = None
+        state["ssl_context"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "_ring_last_batch_seq" not in self.__dict__:
+            self._ring_last_batch_seq = {}
+        if "_client_api_key" not in self.__dict__:
+            self._client_api_key = None
+        if "_client_origin" not in self.__dict__:
+            self._client_origin = None
+        if "_client_tls_scalars" not in self.__dict__:
+            self._client_tls_scalars = None
+        if "_verify_explicit" not in self.__dict__:
+            self._verify_explicit = not self.verify
+        if "_explicit_tls" not in self.__dict__:
+            self._explicit_tls = (
+                self.ca_cert is not None
+                or self.client_cert is not None
+                or self.client_key is not None
+                or self._verify_explicit
+                or getattr(self, "ssl_context_factory", None) is not None
+            )
+        if "ssl_context_factory" not in self.__dict__:
+            self.ssl_context_factory = None
+        if "max_page_bytes" not in self.__dict__:
+            self.max_page_bytes = DEFAULT_MAX_HTTP_PAGE_BYTES
+        if "max_json_page_bytes" not in self.__dict__:
+            self.max_json_page_bytes = DEFAULT_MAX_HTTP_JSON_PAGE_BYTES
+        if "allow_priority_retry" not in self.__dict__:
+            self.allow_priority_retry = False
+        self._state_lock = threading.Lock()
+        self._ssl_ctx = self._ssl_context_for(self.endpoint)
+
+    def _checked_cursor(self, cursor: str, tenant_id: Optional[str]) -> Dict[str, Any]:
+        parsed_cur = verify_cursor_token(cursor, signing_key=self._cursor_signing_key)
+        rank, world_size, epoch = self.rank, self.world_size, self.epoch
+        # HTTP requests use a separate server partition for each loader worker.
+        if self.endpoint and self.endpoint.startswith(("http://", "https://")):
+            _, _, rank, world_size = self._effective_worker()
         if tenant_id is not None and parsed_cur["tenant_id"] != tenant_id:
             raise ValueError(
                 f"cursor tenant_id {parsed_cur['tenant_id']!r} does not match dataset tenant_id {tenant_id!r}"
@@ -2504,6 +3337,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             raise ValueError(
                 f"cursor epoch {parsed_cur['epoch']} does not match dataset epoch {epoch}"
             )
+        return parsed_cur
 
     def set_epoch(self, epoch: int) -> None:
         """Advance to a new training epoch, resetting cursor/sequence resume state if epoch changed."""
@@ -2514,6 +3348,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 self.epoch = epoch
                 self._cursor = None
                 self._last_batch_seq = -1
+                self._ring_last_batch_seq.clear()
                 self._cursor_epoch = epoch
 
     @property
@@ -2543,6 +3378,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 "tenant_id": self.tenant_id,
                 "cursor": self._cursor,
                 "last_batch_seq": self._last_batch_seq,
+                "ring_last_batch_seq": dict(self._ring_last_batch_seq),
                 "batches_yielded": self._batches_yielded,
             }
 
@@ -2568,31 +3404,45 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         cursor = state.get("cursor")
         parsed_cur: Optional[Dict[str, Any]] = None
         if cursor is not None:
-            parsed_cur = verify_cursor_token(cursor, signing_key=self._cursor_signing_key)
-            self._validate_cursor_binding(
-                parsed_cur,
-                tenant_id=self.tenant_id,
-                rank=self.rank,
-                world_size=self.world_size,
-                epoch=self.epoch,
+            parsed_cur = self._checked_cursor(
+                cursor, self.tenant_id if self.tenant_id is not None else state_tenant
             )
         last_batch_seq = int(state.get("last_batch_seq", -1))
         if parsed_cur is not None:
             last_batch_seq = max(last_batch_seq, int(parsed_cur["seq_cursor"]) - 1)
+        raw_ring_seqs = state.get("ring_last_batch_seq")
+        ring_last_batch_seq: Dict[str, int] = {}
+        if isinstance(raw_ring_seqs, dict):
+            for rk, rv in raw_ring_seqs.items():
+                ring_last_batch_seq[str(rk)] = int(rv)
         with self._state_lock:
             if self.tenant_id is None and state_tenant is not None:
                 self.tenant_id = state_tenant
             self._cursor = cursor
             self._cursor_epoch = self.epoch
             self._last_batch_seq = last_batch_seq
+            self._ring_last_batch_seq = ring_last_batch_seq
             self._batches_yielded = int(state.get("batches_yielded", 0))
 
     def update_priorities(
         self,
         sample_ids: Sequence[int],
         priorities: Sequence[float],
+        *,
+        idempotency_key: Optional[str] = None,
     ) -> Any:
-        """Push live updated TD-errors / priorities back to TrajectDB's PER SumTree."""
+        """Push live updated TD-errors / priorities back to TrajectDB's PER SumTree.
+
+        The update is sent once. Only `idempotency_key` (or `allow_priority_retry=True`, which
+        generates a key) lets it be sent again after a 429, 502, 503, 504, or lost reply.
+
+        The response of the built-in route and of an explicit `priority_endpoint` must be a JSON
+        object whose `tenant_id` equals the dataset's tenant (`"default"` when none is set);
+        anything else raises `ValueError`. The same holds for the `<endpoint>/priorities` route
+        derived from a custom stream URL when a tenant is set by argument, stream URL, header, or
+        restored state. Without a tenant that route may omit `tenant_id`, which is logged; one it
+        does return must be `"default"`. Use `priority_callback` for services that cannot return it.
+        """
         ids_list = list(sample_ids)
         prios_list = list(priorities)
         if len(ids_list) != len(prios_list):
@@ -2614,45 +3464,111 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             res = self.priority_callback(validated_ids, validated_prios)
             return res if isinstance(res, dict) else {"updated": len(validated_ids), "result": res}
 
+        if not validated_ids:
+            return {
+                "updated_count": 0,
+                "updated": 0,
+                "tenant_id": self.tenant_id if self.tenant_id is not None else "default",
+            }
+
         target_url = self.priority_endpoint
+        require_count = False
         if target_url is None and self.endpoint and self.endpoint.startswith(("http://", "https://")):
-            target_url = self.endpoint.rstrip("/") + "/priorities"
+            parts = urllib.parse.urlsplit(self.endpoint)
+            path = parts.path.rstrip("/")
+            stream = "/api/v1/training/grpo/stream"
+            if path.endswith(stream):
+                path = path[:-len(stream)] + "/api/v1/training/per/priorities"
+                require_count = True
+            else:
+                # Keep the existing convention for custom stream services.
+                path += "/priorities"
+            target_url = urllib.parse.urlunsplit(parts._replace(path=path, query="", fragment=""))
 
         if target_url is not None and target_url.startswith(("http://", "https://")):
+            eff_tenant = _dlpack_resolve_effective_tenant(self.tenant_id, target_url, self.headers)
             payload = json.dumps(
                 {
                     "sample_ids": validated_ids,
                     "priorities": validated_prios,
-                    "tenant_id": self.tenant_id,
+                    "tenant_id": eff_tenant,
                     "rank": self.rank,
                     "world_size": self.world_size,
                 }
             ).encode("utf-8")
             req_headers = {"Content-Type": "application/json", **self.headers}
-            req = urllib.request.Request(target_url, data=payload, headers=req_headers, method="POST")
-            opener = urllib.request.build_opener(_NoRedirectHandler)
-            with opener.open(req, timeout=self.timeout_s) as resp:
+            if eff_tenant is not None and not any(
+                k.lower() == "x-trajectdb-tenant" for k in req_headers
+            ):
+                req_headers["X-TrajectDB-Tenant"] = eff_tenant
+            client_api_key = self._effective_client_api_key_for(target_url)
+            if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
+                req_headers["Authorization"] = f"Bearer {client_api_key}"
+
+            if idempotency_key is None and self.allow_priority_retry:
+                header_key = next((v for k, v in req_headers.items() if k.lower() == "idempotency-key"), "")
+                idempotency_key = header_key.strip() or uuid.uuid4().hex
+            if idempotency_key is not None:
+                # Same rule as TrajectClient. The server ignores a blank or longer key, which would
+                # make the retries unsafe.
+                if not re.fullmatch(r"[!-~]{1,256}", str(idempotency_key)):
+                    raise ValueError("idempotency_key must contain 1 to 256 visible ASCII characters")
+                req_headers = {k: v for k, v in req_headers.items() if k.lower() != "idempotency-key"}
+                req_headers["Idempotency-Key"] = str(idempotency_key)
+                retry_policy = "post_idempotent"
+            elif require_count:
+                retry_policy = "per_strict"
+            else:
+                retry_policy = "none"
+
+            target_ssl_ctx = self._ssl_context_for(target_url)
+            with _dlpack_open_http(
+                target_url,
+                method="POST",
+                headers=req_headers,
+                data=payload,
+                timeout_s=self.timeout_s,
+                ssl_ctx=target_ssl_ctx,
+                max_retries=self.max_retries,
+                backoff_base_secs=self.backoff_base_secs,
+                backoff_max_secs=self.backoff_max_secs,
+                retry_policy=retry_policy,
+            ) as resp:
                 status = getattr(resp, "status", None) or resp.getcode()
                 if not (200 <= status < 300):
                     raise urllib.error.HTTPError(
-                        target_url,
+                        _dlpack_sanitize_url(target_url),
                         status,
                         f"Unexpected HTTP {status} response from priority endpoint",
                         resp.headers,
                         None,
                     )
-                raw = resp.read()
-                if not raw:
-                    return {"status": status, "updated": len(validated_ids)}
-                try:
-                    return json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raw, _ = _dlpack_read_bounded(resp, _DEFAULT_MAX_PRIORITY_RESP_BYTES)
+                if require_count:
+                    result = json.loads(raw)
+                    count = result.get("updated_count") if isinstance(result, dict) else None
+                    if type(count) is not int or count != len(validated_ids):
+                        raise ValueError("PER response updated_count does not match the submitted updates")
+                    _dlpack_require_response_tenant(result, eff_tenant)
+                    return result
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed = {"status": status, "updated": None}
+                else:
+                    parsed = {"status": status, "updated": len(validated_ids)}
+                names_tenant = isinstance(parsed, dict) and "tenant_id" in parsed
+                if names_tenant or self.priority_endpoint is not None or eff_tenant is not None:
+                    _dlpack_require_response_tenant(parsed, eff_tenant)
+                else:
                     logger.warning(
-                        "TrajectDB priority endpoint returned non-JSON HTTP %s response: %s",
+                        "TrajectDB priority endpoint %s returned HTTP %s without a tenant_id; "
+                        "cannot confirm which tenant was updated",
+                        _dlpack_sanitize_url(target_url),
                         status,
-                        exc,
                     )
-                    return {"status": status, "updated": None}
+                return parsed
 
         with self._state_lock:
             self._pending_priority_updates.extend(zip(validated_ids, validated_prios))
@@ -2671,8 +3587,18 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         eff_rank = self.rank * nworkers + wid
         return (wid, nworkers, eff_rank, eff_world)
 
-    def _record_batch_progress(self, batch_seq: int, cursor_token: Optional[str]) -> None:
+    def _record_batch_progress(
+        self,
+        batch_seq: int,
+        cursor_token: Optional[str],
+        *,
+        ring_key: Optional[str] = None,
+    ) -> None:
         with self._state_lock:
+            if ring_key is not None:
+                prev = self._ring_last_batch_seq.get(ring_key, -1)
+                if batch_seq > prev:
+                    self._ring_last_batch_seq[ring_key] = batch_seq
             if batch_seq > self._last_batch_seq:
                 self._last_batch_seq = batch_seq
             if cursor_token is not None:
@@ -2723,9 +3649,24 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             return
 
         with self._state_lock:
-            resume_after = self._last_batch_seq
+            ring_resume_map = dict(self._ring_last_batch_seq)
+            legacy_resume_after = self._last_batch_seq
+
+        single_ring_mode = len(assigned_paths) == 1 and (
+            not isinstance(rp, (list, tuple)) or len(rp) == 1
+        )
+        in_worker_process = _torch_get_worker_info() is not None
 
         for resolved_path in assigned_paths:
+            ring_key = os.path.abspath(resolved_path)
+            if ring_key in ring_resume_map:
+                resume_after = ring_resume_map[ring_key]
+            elif resolved_path in ring_resume_map:
+                resume_after = ring_resume_map[resolved_path]
+            elif single_ring_mode and not ring_resume_map:
+                resume_after = legacy_resume_after
+            else:
+                resume_after = -1
             with TrajectDataLoader(
                 resolved_path,
                 timeout_s=self.timeout_s,
@@ -2736,8 +3677,13 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     if batch.batch_seq <= resume_after:
                         batch.release()
                         continue
-                    self._record_batch_progress(batch.batch_seq, None)
-                    yield _convert_batch_framework(batch, self.framework)
+                    self._record_batch_progress(batch.batch_seq, None, ring_key=ring_key)
+                    if self.framework is None and in_worker_process:
+                        with batch:
+                            frame_bytes = _snapshot_shm_batch_to_tdbdl1(batch)
+                        yield decode_dlpack_stream_frame(frame_bytes, verify_crc=False)[0]
+                    else:
+                        yield _convert_batch_framework(batch, self.framework)
 
     def _iter_tdbdl1_stream(
         self,
@@ -2813,6 +3759,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             cur = self._cursor or initial_url_cursor
             resume_after = self._last_batch_seq
 
+        short_read_retries = 0
         while True:
             q = dict(base_q)
             q.pop("cursor_token", None)
@@ -2830,28 +3777,77 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 req_headers["X-TrajectDB-Cursor"] = cur
             if self.tenant_id:
                 req_headers["X-TrajectDB-Tenant"] = self.tenant_id
+            client_api_key = self._effective_client_api_key_for(url)
+            if client_api_key and not any(k.lower() == "authorization" for k in req_headers):
+                req_headers["Authorization"] = f"Bearer {client_api_key}"
 
-            req = urllib.request.Request(url, headers=req_headers, method="GET")
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            # Buffer the full bounded page before yielding so slow training steps never hold
+            # the server socket open across yields or trip the server write timeout.
+            short_read_exc: Optional[Exception] = None
+            stream_ssl_ctx = self._ssl_context_for(url)
+            with _dlpack_open_http(
+                url,
+                method="GET",
+                headers=req_headers,
+                data=None,
+                timeout_s=self.timeout_s,
+                ssl_ctx=stream_ssl_ctx,
+                max_retries=self.max_retries,
+                backoff_base_secs=self.backoff_base_secs,
+                backoff_max_secs=self.backoff_max_secs,
+                retry_policy="read",
+            ) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 hdr_has_more = (resp.headers.get("X-TrajectDB-Has-More") or "").strip().lower()
-                hdr_cursor = (resp.headers.get("X-TrajectDB-Cursor") or "").strip() or None
-                prefix = _read_exact(resp, len(TDBDL1_MAGIC))
-                if not prefix:
-                    return
-                if prefix == TDBDL1_MAGIC:
-                    chained = _PrefixedStream(prefix, resp)
-                    page_resume_after = resume_after
-                    page_max_seq = resume_after
-                    saw_final = False
-                    page_batches = 0
-                    page_cursor = hdr_cursor
-                    for batch in iter_dlpack_stream_frames(chained, verify_crc=self.verify_crc):
+                advertised_page_cursor = (resp.headers.get("X-TrajectDB-Cursor") or "").strip() or None
+                is_json_ctype = ("json" in ctype or "ndjson" in ctype) and "octet-stream" not in ctype
+                page_limit = self.max_json_page_bytes if is_json_ctype else self.max_page_bytes
+                body, short_read_exc = _dlpack_read_bounded(
+                    resp, page_limit, allow_partial_on_incomplete=True
+                )
+
+            if not body:
+                if short_read_exc is not None:
+                    if short_read_retries < self.max_retries:
+                        cap = min(
+                            self.backoff_max_secs,
+                            self.backoff_base_secs * (2 ** short_read_retries),
+                        )
+                        short_read_retries += 1
+                        delay = random.uniform(cap * 0.25, cap)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise short_read_exc
+                return
+
+            if body[: len(TDBDL1_MAGIC)] == TDBDL1_MAGIC:
+                page_resume_after = resume_after
+                page_max_seq = resume_after
+                saw_final = False
+                page_batches = 0
+                decoded_cursor: Optional[str] = None
+                truncated_exc: Optional[Exception] = short_read_exc
+                mv = memoryview(body)
+                off = 0
+                total = len(mv)
+                try:
+                    while off < total:
+                        try:
+                            batch, consumed = decode_dlpack_stream_frame(
+                                mv[off:], verify_crc=self.verify_crc
+                            )
+                        except ValueError as exc:
+                            if "truncated TDBDL1" in str(exc):
+                                truncated_exc = exc
+                                break
+                            raise
+                        off += consumed
                         page_batches += 1
                         if batch.is_final:
                             saw_final = True
                         if batch.cursor_token:
-                            page_cursor = batch.cursor_token
+                            decoded_cursor = batch.cursor_token
                         if batch.batch_seq <= page_resume_after:
                             batch.release()
                             continue
@@ -2859,70 +3855,110 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                             page_max_seq = batch.batch_seq
                         self._record_batch_progress(batch.batch_seq, batch.cursor_token)
                         yield _convert_batch_framework(batch, self.framework)
-                    has_more = (hdr_has_more == "true") or (
-                        hdr_has_more != "false" and not saw_final and page_batches > 0
-                    )
-                    if not has_more:
-                        return
-                    if not page_cursor or page_cursor == cur:
-                        raise RuntimeError(
-                            "GRPO HTTP stream indicated more pages without providing a new cursor"
+                finally:
+                    mv.release()
+
+                if truncated_exc is not None:
+                    # Only advance cursor when a complete verified frame advanced it;
+                    # never advance to the page-end header cursor on a truncated page.
+                    if decoded_cursor is not None and decoded_cursor != cur:
+                        cur = decoded_cursor
+                        resume_after = page_max_seq
+                        short_read_retries = 0
+                        continue
+                    if short_read_retries < self.max_retries:
+                        if page_max_seq > resume_after:
+                            resume_after = page_max_seq
+                        cap = min(
+                            self.backoff_max_secs,
+                            self.backoff_base_secs * (2 ** short_read_retries),
                         )
-                    resume_after = page_max_seq
-                    cur = page_cursor
+                        short_read_retries += 1
+                        delay = random.uniform(cap * 0.25, cap)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise truncated_exc
+
+                short_read_retries = 0
+                page_cursor = decoded_cursor or advertised_page_cursor
+                has_more = (hdr_has_more == "true") or (
+                    hdr_has_more != "false" and not saw_final and page_batches > 0
+                )
+                if not has_more:
+                    return
+                if not page_cursor or page_cursor == cur:
+                    raise RuntimeError(
+                        "GRPO HTTP stream indicated more pages without providing a new cursor"
+                    )
+                resume_after = page_max_seq
+                cur = page_cursor
+            else:
+                if short_read_exc is not None:
+                    if short_read_retries < self.max_retries:
+                        cap = min(
+                            self.backoff_max_secs,
+                            self.backoff_base_secs * (2 ** short_read_retries),
+                        )
+                        short_read_retries += 1
+                        delay = random.uniform(cap * 0.25, cap)
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    raise short_read_exc
+                short_read_retries = 0
+                text = body.decode("utf-8").strip()
+                if not text:
+                    return
+                page_resume_after = resume_after
+                page_max_seq = resume_after
+                json_has_more: Optional[bool] = None
+                json_cursor: Optional[str] = advertised_page_cursor
+                if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
+                    records = [json.loads(line) for line in text.splitlines() if line.strip()]
                 else:
-                    body = prefix + resp.read()
-                    text = body.decode("utf-8").strip()
-                    if not text:
-                        return
-                    page_resume_after = resume_after
-                    page_max_seq = resume_after
-                    json_has_more: Optional[bool] = None
-                    json_cursor: Optional[str] = hdr_cursor
-                    if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
-                        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+                    parsed_json = json.loads(text)
+                    if isinstance(parsed_json, list):
+                        records = parsed_json
+                    elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
+                        records = parsed_json["batches"]
+                        if isinstance(parsed_json.get("has_more"), bool):
+                            json_has_more = parsed_json["has_more"]
+                        if isinstance(parsed_json.get("cursor_token"), str) and parsed_json["cursor_token"]:
+                            json_cursor = parsed_json["cursor_token"]
                     else:
-                        parsed_json = json.loads(text)
-                        if isinstance(parsed_json, list):
-                            records = parsed_json
-                        elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
-                            records = parsed_json["batches"]
-                            if isinstance(parsed_json.get("has_more"), bool):
-                                json_has_more = parsed_json["has_more"]
-                            if isinstance(parsed_json.get("cursor_token"), str) and parsed_json["cursor_token"]:
-                                json_cursor = parsed_json["cursor_token"]
-                        else:
-                            records = [parsed_json]
-                    for i, rec in enumerate(records):
-                        seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
-                        cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
-                        if cur_tok:
-                            json_cursor = cur_tok
-                        if seq <= page_resume_after:
-                            continue
-                        if seq > page_max_seq:
-                            page_max_seq = seq
-                        self._record_batch_progress(seq, cur_tok)
-                        yield rec
-                    has_more = (
-                        json_has_more
-                        if json_has_more is not None
-                        else (hdr_has_more == "true")
+                        records = [parsed_json]
+                for i, rec in enumerate(records):
+                    seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
+                    cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
+                    if cur_tok:
+                        json_cursor = cur_tok
+                    if seq <= page_resume_after:
+                        continue
+                    if seq > page_max_seq:
+                        page_max_seq = seq
+                    self._record_batch_progress(seq, cur_tok)
+                    yield rec
+                has_more = (
+                    json_has_more
+                    if json_has_more is not None
+                    else (hdr_has_more == "true")
+                )
+                if not has_more:
+                    return
+                if not records or not json_cursor or json_cursor == cur:
+                    raise RuntimeError(
+                        "GRPO HTTP stream indicated more pages without providing a new cursor"
                     )
-                    if not has_more:
-                        return
-                    if not records or not json_cursor or json_cursor == cur:
-                        raise RuntimeError(
-                            "GRPO HTTP stream indicated more pages without providing a new cursor"
-                        )
-                    resume_after = page_max_seq
-                    cur = json_cursor
+                resume_after = page_max_seq
+                cur = json_cursor
 
     def __iter__(self) -> Iterator[Any]:
         with self._state_lock:
             if self.epoch != self._cursor_epoch:
                 self._cursor = None
                 self._last_batch_seq = -1
+                self._ring_last_batch_seq.clear()
                 self._cursor_epoch = self.epoch
         wid, nworkers, eff_rank, eff_world = self._effective_worker()
         if self.ring_path is not None:
@@ -2984,6 +4020,7 @@ class TrajectDbGrainSource:
         verify_crc: bool = True,
         timeout_s: float = 5.0,
         epoch: int = 0,
+        max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
     ) -> None:
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
@@ -2997,12 +4034,14 @@ class TrajectDbGrainSource:
         self.framework = framework
         self.verify_crc = bool(verify_crc)
         self.timeout_s = float(timeout_s)
+        self.max_drain_bytes = max_drain_bytes
         self._epoch = int(epoch)
         self._iter_index = 0
         self._last_cursor: Optional[str] = None
         self._source_desc = ""
 
         self._tdbdl_buf: Optional[bytes] = None
+        self._tdbdl_chunks: Optional[List[bytes]] = None
         self._tdbdl_index: List[Tuple[int, int]] = []
         self._preloaded: Optional[List[Any]] = None
 
@@ -3016,17 +4055,15 @@ class TrajectDbGrainSource:
             self._tdbdl_index = _index_tdbdl1_frames(self._tdbdl_buf)
             self._source_desc = f"tdbdl1_file({stream_path}, {len(self._tdbdl_index)} frames)"
         elif ring_path is not None:
-            # Drain ring cleanly while preserving 64-byte aligned TDBDL1 frames for safe O(1) random access.
-            chunks: List[bytes] = []
-            with TrajectDataLoader(
-                ring_path, timeout_s=self.timeout_s, verify_crc=self.verify_crc, framework=None
-            ) as loader:
-                for batch in loader:
-                    with batch:
-                        chunks.append(_snapshot_shm_batch_to_tdbdl1(batch))
-            self._tdbdl_buf = b"".join(chunks)
-            self._tdbdl_index = _index_tdbdl1_frames(self._tdbdl_buf)
-            self._source_desc = f"shm_ring({ring_path}, {len(self._tdbdl_index)} frames)"
+            # Drain ring cleanly into per-frame chunks without doubling memory via b"".join().
+            chunks = _drain_shm_ring_snapshot(
+                ring_path,
+                timeout_s=self.timeout_s,
+                verify_crc=self.verify_crc,
+                max_drain_bytes=self.max_drain_bytes,
+            )
+            self._tdbdl_chunks = chunks
+            self._source_desc = f"shm_ring({ring_path}, {len(chunks)} frames)"
         else:
             assert batches is not None
             self._preloaded = list(batches)
@@ -3035,6 +4072,8 @@ class TrajectDbGrainSource:
     def __len__(self) -> int:
         if self._preloaded is not None:
             return len(self._preloaded)
+        if self._tdbdl_chunks is not None:
+            return len(self._tdbdl_chunks)
         return len(self._tdbdl_index)
 
     def __getitem__(self, index: int) -> Any:
@@ -3048,12 +4087,18 @@ class TrajectDbGrainSource:
             if isinstance(item, (ShmTensorBatch, TdbdlFrameBatch)):
                 return _convert_batch_framework(item, self.framework, release_batch=False)
             return item
-        assert self._tdbdl_buf is not None
-        off, flen = self._tdbdl_index[index]
-        batch, _ = decode_dlpack_stream_frame(
-            memoryview(self._tdbdl_buf)[off : off + flen],
-            verify_crc=self.verify_crc,
-        )
+        if self._tdbdl_chunks is not None:
+            batch, _ = decode_dlpack_stream_frame(
+                memoryview(self._tdbdl_chunks[index]),
+                verify_crc=self.verify_crc,
+            )
+        else:
+            assert self._tdbdl_buf is not None
+            off, flen = self._tdbdl_index[index]
+            batch, _ = decode_dlpack_stream_frame(
+                memoryview(self._tdbdl_buf)[off : off + flen],
+                verify_crc=self.verify_crc,
+            )
         if batch.cursor_token is not None:
             self._last_cursor = batch.cursor_token
         return _convert_batch_framework(batch, self.framework)
@@ -3094,7 +4139,7 @@ class TrajectDbGrainSource:
 
 
 class RayReadTask:
-    """Ray Data-compatible `ReadTask` representing one deterministic rank partition."""
+    """Callable reader for one deterministic rank partition."""
 
     def __init__(
         self,
@@ -3112,7 +4157,10 @@ class RayReadTask:
 
 
 class TrajectDbRayDatasource:
-    """Ray Data-compatible partitioned block datasource (`get_read_tasks(parallelism)`).
+    """Manual partition readers (`get_read_tasks(parallelism)`).
+
+    Call each returned task directly or schedule it with a worker. This class
+    does not implement the Ray Data Datasource interface for read_datasource().
 
     Deterministically splits data across `rank = 0..parallelism`, `world_size = parallelism`
     with 0 duplicates and 0 omissions across all read tasks.
@@ -3131,6 +4179,19 @@ class TrajectDbRayDatasource:
         verify_crc: bool = True,
         timeout_s: float = 5.0,
         headers: Optional[Dict[str, str]] = None,
+        client: Optional[Any] = None,
+        ca_cert: Optional[str] = None,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        verify: Optional[bool] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        ssl_context_factory: Optional[Callable[[], ssl.SSLContext]] = None,
+        max_retries: Optional[int] = None,
+        backoff_base_secs: Optional[float] = None,
+        backoff_max_secs: Optional[float] = None,
+        max_drain_bytes: Optional[int] = DEFAULT_MAX_RING_DRAIN_BYTES,
+        max_page_bytes: int = DEFAULT_MAX_HTTP_PAGE_BYTES,
+        max_json_page_bytes: int = DEFAULT_MAX_HTTP_JSON_PAGE_BYTES,
     ) -> None:
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
@@ -3146,11 +4207,135 @@ class TrajectDbRayDatasource:
         self.stream_bytes = bytes(stream_bytes) if stream_bytes is not None else None
         self.endpoint = endpoint
         self.epoch = int(epoch)
-        self.tenant_id = tenant_id
+        self.headers = _dlpack_validate_headers(headers)
+        self.tenant_id = _dlpack_resolve_effective_tenant(tenant_id, endpoint, self.headers)
         self.framework = framework
         self.verify_crc = bool(verify_crc)
         self.timeout_s = float(timeout_s)
-        self.headers = dict(headers) if headers else {}
+        self.client = client
+        self._client_origin: Optional[Tuple[str, str, int]] = _dlpack_client_origin(client)
+        self._client_api_key: Optional[str] = None
+        self._client_tls_scalars: Optional[Tuple[Optional[str], Optional[str], Optional[str], bool]] = (
+            _dlpack_extract_client_tls_scalars(client)
+        )
+        self.ca_cert = ca_cert
+        self.client_cert = client_cert
+        self.client_key = client_key
+        self._verify_explicit: bool = verify is not None
+        self.verify: bool = True if verify is None else bool(verify)
+        self.ssl_context = ssl_context
+        self.ssl_context_factory = ssl_context_factory
+        self._explicit_tls: bool = (
+            ssl_context is not None
+            or ssl_context_factory is not None
+            or ca_cert is not None
+            or client_cert is not None
+            or client_key is not None
+            or self._verify_explicit
+        )
+        default_retries = getattr(client, "max_retries", 3) if client is not None else 3
+        default_base = getattr(client, "backoff_base_secs", 0.2) if client is not None else 0.2
+        default_max = getattr(client, "backoff_max_secs", 10.0) if client is not None else 10.0
+        self.max_retries = max(0, int(default_retries if max_retries is None else max_retries))
+        self.backoff_base_secs = max(
+            0.01, float(default_base if backoff_base_secs is None else backoff_base_secs)
+        )
+        self.backoff_max_secs = max(
+            self.backoff_base_secs,
+            float(default_max if backoff_max_secs is None else backoff_max_secs),
+        )
+        self.max_drain_bytes = max_drain_bytes
+        self.max_page_bytes = int(max_page_bytes)
+        self.max_json_page_bytes = int(max_json_page_bytes)
+        self._ring_snapshot_lock = threading.Lock()
+        self._single_ring_snapshots: Dict[str, List[bytes]] = {}
+
+    def _snapshot_http_transport_policy(self) -> Dict[str, Any]:
+        if self.ssl_context is not None and self.ssl_context_factory is None:
+            raise TypeError(
+                "Cannot serialize TrajectDbRayDatasource HTTP transport with a custom ssl.SSLContext; "
+                "pass scalar TLS options (ca_cert/client_cert/client_key/verify) or ssl_context_factory"
+            )
+        if self.client is not None:
+            c_origin = _dlpack_client_origin(self.client)
+            c_key = getattr(self.client, "api_key", None) or None
+            c_tls = None if self._explicit_tls else _dlpack_extract_client_tls_scalars(self.client)
+        else:
+            c_origin = self._client_origin
+            c_key = self._client_api_key
+            c_tls = None if self._explicit_tls else self._client_tls_scalars
+        return {
+            "endpoint": self.endpoint,
+            "epoch": self.epoch,
+            "tenant_id": self.tenant_id,
+            "framework": self.framework,
+            "timeout_s": self.timeout_s,
+            "verify_crc": self.verify_crc,
+            "headers": dict(self.headers),
+            "ca_cert": self.ca_cert,
+            "client_cert": self.client_cert,
+            "client_key": self.client_key,
+            "verify": self.verify if self._verify_explicit else None,
+            "ssl_context_factory": self.ssl_context_factory,
+            "max_retries": self.max_retries,
+            "backoff_base_secs": self.backoff_base_secs,
+            "backoff_max_secs": self.backoff_max_secs,
+            "max_page_bytes": self.max_page_bytes,
+            "max_json_page_bytes": self.max_json_page_bytes,
+            "_client_origin": c_origin,
+            "_client_api_key": c_key,
+            "_client_tls_scalars": c_tls,
+        }
+
+    def __getstate__(self) -> Dict[str, Any]:
+        if self.ssl_context is not None and self.ssl_context_factory is None:
+            raise TypeError(
+                "Cannot serialize TrajectDbRayDatasource with a custom ssl.SSLContext; "
+                "pass scalar TLS options (ca_cert/client_cert/client_key/verify) or ssl_context_factory"
+            )
+        with self._ring_snapshot_lock:
+            state = dict(self.__dict__)
+            state["_single_ring_snapshots"] = dict(self._single_ring_snapshots)
+            state["headers"] = dict(self.headers)
+        state.pop("_ring_snapshot_lock", None)
+        client = state.get("client")
+        if client is not None:
+            state["_client_origin"] = _dlpack_client_origin(client)
+            state["_client_api_key"] = getattr(client, "api_key", None) or None
+            state["_client_tls_scalars"] = (
+                None if state.get("_explicit_tls", False) else _dlpack_extract_client_tls_scalars(client)
+            )
+            state["client"] = None
+        state["ssl_context"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "_single_ring_snapshots" not in self.__dict__:
+            self._single_ring_snapshots = {}
+        if "_client_origin" not in self.__dict__:
+            self._client_origin = None
+        if "_client_api_key" not in self.__dict__:
+            self._client_api_key = None
+        if "_client_tls_scalars" not in self.__dict__:
+            self._client_tls_scalars = None
+        if "_verify_explicit" not in self.__dict__:
+            self._verify_explicit = not self.verify
+        if "_explicit_tls" not in self.__dict__:
+            self._explicit_tls = (
+                self.ca_cert is not None
+                or self.client_cert is not None
+                or self.client_key is not None
+                or self._verify_explicit
+                or getattr(self, "ssl_context_factory", None) is not None
+            )
+        if "ssl_context_factory" not in self.__dict__:
+            self.ssl_context_factory = None
+        if "max_page_bytes" not in self.__dict__:
+            self.max_page_bytes = DEFAULT_MAX_HTTP_PAGE_BYTES
+        if "max_json_page_bytes" not in self.__dict__:
+            self.max_json_page_bytes = DEFAULT_MAX_HTTP_JSON_PAGE_BYTES
+        self._ring_snapshot_lock = threading.Lock()
 
     def _build_bytes_read_tasks(self, buf: bytes, parallelism: int) -> List[RayReadTask]:
         index = _index_tdbdl1_frames(buf)
@@ -3257,16 +4442,17 @@ class TrajectDbRayDatasource:
                 single_ring = rp[0]
 
             if single_ring is not None:
-                chunks: List[bytes] = []
-                with TrajectDataLoader(
-                    single_ring,
-                    timeout_s=self.timeout_s,
-                    verify_crc=self.verify_crc,
-                    framework=None,
-                ) as loader:
-                    for batch in loader:
-                        with batch:
-                            chunks.append(_snapshot_shm_batch_to_tdbdl1(batch))
+                ring_key = os.path.abspath(single_ring)
+                with self._ring_snapshot_lock:
+                    chunks = self._single_ring_snapshots.get(ring_key)
+                    if chunks is None:
+                        chunks = _drain_shm_ring_snapshot(
+                            single_ring,
+                            timeout_s=self.timeout_s,
+                            verify_crc=self.verify_crc,
+                            max_drain_bytes=self.max_drain_bytes,
+                        )
+                        self._single_ring_snapshots[ring_key] = chunks
                 n = len(chunks)
                 base = n // parallelism
                 rem = n % parallelism
@@ -3275,26 +4461,15 @@ class TrajectDbRayDatasource:
                     start = r * base + min(r, rem)
                     length = base + (1 if r < rem else 0)
                     task_chunks = chunks[start : start + length]
-                    rel_spans: List[Tuple[int, int]] = []
-                    rel_off = 0
-                    for ch in task_chunks:
-                        rel_spans.append((rel_off, len(ch)))
-                        rel_off += len(ch)
-                    chunk_bytes = b"".join(task_chunks)
                     tasks.append(
                         RayReadTask(
-                            read_fn=_make_tdbdl_bytes_slice_reader(
-                                chunk_bytes,
-                                rel_spans,
-                                self.verify_crc,
-                                self.framework,
-                            ),
+                            read_fn=_RayFrameReadFn(task_chunks, self.verify_crc, self.framework),
                             metadata={
                                 "rank": r,
                                 "world_size": parallelism,
                                 "epoch": self.epoch,
                                 "num_blocks": len(task_chunks),
-                                "size_bytes": rel_off,
+                                "size_bytes": sum(len(ch) for ch in task_chunks),
                             },
                         )
                     )
@@ -3364,30 +4539,16 @@ class TrajectDbRayDatasource:
                 )
             return tasks
 
-        # Remote HTTP endpoint partitioned by (rank, world_size, epoch)
+        # Remote HTTP endpoint partitioned by (rank, world_size, epoch).
+        # Capture only resolved scalar transport policy so every RayReadTask is picklable
+        # and never retains a live TrajectClient, connection pool lock, or raw SSLContext.
         assert self.endpoint is not None
+        policy = self._snapshot_http_transport_policy()
         tasks = []
         for r in range(parallelism):
-            def _make_http_reader(rank_id: int = r) -> Callable[[], Iterator[Any]]:
-                def _read() -> Iterator[Any]:
-                    ds = TrajectDbRlvrIterableDataset(
-                        endpoint=self.endpoint,
-                        rank=rank_id,
-                        world_size=parallelism,
-                        epoch=self.epoch,
-                        tenant_id=self.tenant_id,
-                        framework=self.framework,
-                        timeout_s=self.timeout_s,
-                        verify_crc=self.verify_crc,
-                        headers=self.headers,
-                    )
-                    yield from ds
-
-                return _read
-
             tasks.append(
                 RayReadTask(
-                    read_fn=_make_http_reader(),
+                    read_fn=_RayHttpReadFn(rank=r, world_size=parallelism, policy=dict(policy)),
                     metadata={
                         "rank": r,
                         "world_size": parallelism,
@@ -3398,3 +4559,40 @@ class TrajectDbRayDatasource:
                 )
             )
         return tasks
+
+
+class _RayHttpReadFn:
+    """Top-level picklable Ray HTTP read task carrying only resolved scalar transport policy."""
+
+    def __init__(self, *, rank: int, world_size: int, policy: Dict[str, Any]) -> None:
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.policy = dict(policy)
+
+    def __call__(self) -> Iterator[Any]:
+        p = self.policy
+        ds = TrajectDbRlvrIterableDataset(
+            endpoint=p["endpoint"],
+            rank=self.rank,
+            world_size=self.world_size,
+            epoch=p["epoch"],
+            tenant_id=p["tenant_id"],
+            framework=p["framework"],
+            timeout_s=p["timeout_s"],
+            verify_crc=p["verify_crc"],
+            headers=p["headers"],
+            ca_cert=p["ca_cert"],
+            client_cert=p["client_cert"],
+            client_key=p["client_key"],
+            verify=p["verify"],
+            ssl_context_factory=p["ssl_context_factory"],
+            max_retries=p["max_retries"],
+            backoff_base_secs=p["backoff_base_secs"],
+            backoff_max_secs=p["backoff_max_secs"],
+            max_page_bytes=p["max_page_bytes"],
+            max_json_page_bytes=p["max_json_page_bytes"],
+            _client_origin=p["_client_origin"],
+            _client_api_key=p["_client_api_key"],
+            _client_tls_scalars=p["_client_tls_scalars"],
+        )
+        yield from ds

@@ -10,7 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
 #include <filesystem>
+#include <functional>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -45,7 +48,30 @@ std::vector<std::byte> read_file_bytes(const std::filesystem::path& p) {
     return out;
 }
 
+// A temporary directory of this process. Two Rust tests compile and run this file at the same time.
+std::filesystem::path process_temp_dir(const char* name) {
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long long>(::getpid());
+#endif
+    return std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(pid));
+}
+
+// Runs right before this binary publishes a snapshot with link(), so a test can act at that point.
+std::function<void(const char* to)> before_link;
+
 }  // namespace
+
+#ifndef _WIN32
+#ifndef __THROW
+#define __THROW
+#endif
+extern "C" int link(const char* from, const char* to) __THROW {
+    if (before_link) before_link(to);
+    return ::linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+#endif
 
 int main() {
     using namespace trajectdb;
@@ -335,6 +361,312 @@ int main() {
     require(!sensor.exec_json(R"({"op":"ingest_sensor_frame","episode_id":"bad","modality":"imu","values":[1e39]})"),
             "C ABI rejects f32 overflow");
     require(!sensor.exec_json(R"({"op":"search_vectors","vector":[1e39]})"), "C ABI rejects query overflow");
+
+    // 7. Format-level-2 passphrase snapshot & persistent open with generated salt
+    {
+        namespace fs = std::filesystem;
+        const fs::path pass_dir = process_temp_dir("tdb_cpp_passphrase_open_test");
+        std::error_code ec;
+        fs::remove_all(pass_dir, ec);
+        fs::create_directories(pass_dir);
+        const std::string p1 = (pass_dir / "rekeyed.tedge").string();
+        const std::string p2 = (pass_dir / "fresh_pass.tedge").string();
+        try {
+            {
+                auto db = EdgeDb::open_persistent(p1).value();
+                require(db.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s1","name":"before_rekey"})").has_value(),
+                        "ingest before rekey");
+                require(db.set_format_level(2).has_value(), "set format level 2");
+                require(db.set_encryption_passphrase_generated_salt("correct-passphrase-1").has_value(),
+                        "set generated-salt passphrase");
+                require(db.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s2","name":"after_rekey_wal"})").has_value(),
+                        "ingest after rekey into WAL");
+                require(db.flush_wal().has_value(), "flush WAL");
+                auto snap = db.save_snapshot().value();
+                auto snap_ok = EdgeDb::open_snapshot_with_passphrase(snap, "correct-passphrase-1");
+                require(snap_ok.has_value(), "open_snapshot_with_passphrase must succeed");
+                require(!EdgeDb::open_snapshot_with_passphrase(snap, "wrong-passphrase").has_value(),
+                        "open_snapshot_with_passphrase must fail with wrong passphrase");
+            }
+            require(!EdgeDb::open_persistent(p1).has_value(), "keyless open must refuse encrypted file");
+            require(!EdgeDb::open_persistent_passphrase(p1, "wrong-passphrase").has_value(),
+                    "wrong passphrase must fail persistent open");
+            {
+                auto reopened = EdgeDb::open_persistent_passphrase(p1, "correct-passphrase-1").value();
+                require(reopened.is_encrypted().value(), "reopened passphrase DB must be encrypted");
+                require(reopened.format_level().value() == 2, "reopened DB must retain format level 2");
+                auto q = reopened.query_sql("SELECT name FROM spans").value();
+                require(q.find("before_rekey") != std::string::npos, "must retain pre-rekey row");
+                require(q.find("after_rekey_wal") != std::string::npos, "must replay post-rekey WAL row");
+                require(reopened.ingest_span_json(R"({"trace_id":"11111111111111111111111111111111","span_id":"s3","name":"after_reopen_ckpt"})").has_value(),
+                        "ingest after reopen");
+                require(reopened.checkpoint().has_value(), "checkpoint must preserve KDF block");
+            }
+            {
+                auto reopened2 = EdgeDb::open_persistent_passphrase(p1, "correct-passphrase-1").value();
+                auto q = reopened2.query_sql("SELECT name FROM spans").value();
+                require(q.find("after_reopen_ckpt") != std::string::npos,
+                        "passphrase reopen after checkpoint must succeed and preserve KDF block");
+            }
+            {
+                auto fresh = EdgeDb::open_persistent_passphrase(p2, "fresh-pass-2").value();
+                require(fresh.ingest_span_json(R"({"trace_id":"22222222222222222222222222222222","span_id":"f1","name":"fresh_row"})").has_value(),
+                        "fresh passphrase persistent ingest");
+                require(fresh.flush_wal().has_value(), "fresh passphrase flush");
+            }
+            {
+                auto fresh_reopen = EdgeDb::open_persistent_passphrase(p2, "fresh-pass-2").value();
+                auto q = fresh_reopen.query_sql("SELECT name FROM spans").value();
+                require(q.find("fresh_row") != std::string::npos, "fresh passphrase persistent reopen must recover row");
+            }
+        } catch (...) {
+            fs::remove_all(pass_dir, ec);
+            throw;
+        }
+        fs::remove_all(pass_dir, ec);
+    }
+
+    // 10. Verify documented C/C++ contracts: plaintext format level 2 writes TEDW\x02 WAL header,
+    //     and higher-priority flight clip eviction causes NACK of an evicted in-flight clip to return false.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto contract_dir = process_temp_dir("trajectdb_cpp_contract_test");
+        fs::remove_all(contract_dir, ec);
+        fs::create_directories(contract_dir, ec);
+        const auto lvl2_path = (contract_dir / "plain_lvl2.tedge").string();
+        try {
+            {
+                auto db = EdgeDb::open_persistent(lvl2_path).value();
+                require(db.set_format_level(2).has_value(), "plaintext set_format_level(2)");
+                require(
+                    db.ingest_span_json(R"({"trace_id":"33333333333333333333333333333333","span_id":"l2","name":"lvl2"})")
+                        .has_value(),
+                    "plaintext lvl2 ingest"
+                );
+                require(db.flush_wal().has_value(), "plaintext lvl2 flush_wal");
+            }
+            std::ifstream wal_in(lvl2_path + ".wal", std::ios::binary);
+            char hdr[5] = {};
+            wal_in.read(hdr, 5);
+            require(wal_in.gcount() == 5, "level 2 plaintext WAL must have >= 5 bytes");
+            require(
+                hdr[0] == 'T' && hdr[1] == 'E' && hdr[2] == 'D' && hdr[3] == 'W' && hdr[4] == 2,
+                "level 2 plaintext WAL header must be TEDW\\x02"
+            );
+
+            // Flight recorder higher-priority eviction of an in-flight lower-priority clip.
+            auto fdb = EdgeDb::open().value();
+            const std::string evict_policy = R"({
+                "policy_id": "evict-p0-over-p2",
+                "version": 1,
+                "fleet_id": "fleet-cpp",
+                "vehicle_or_node_id": "node-cpp",
+                "max_ring_bytes": 1048576,
+                "max_ring_duration_ms": 60000,
+                "max_frozen_clips": 1,
+                "rules": [
+                    {
+                        "rule_id": "p2_minor",
+                        "priority": 2,
+                        "pre_trigger_ms": 1000,
+                        "post_trigger_ms": 500,
+                        "cooldown_ms": 0,
+                        "max_clips_per_hour": 100,
+                        "condition": {"type": "metric_threshold", "metric": "minor", "op": ">", "value": 0.5}
+                    },
+                    {
+                        "rule_id": "p0_crit",
+                        "priority": 0,
+                        "pre_trigger_ms": 1000,
+                        "post_trigger_ms": 500,
+                        "cooldown_ms": 0,
+                        "max_clips_per_hour": 100,
+                        "condition": {"type": "metric_threshold", "metric": "crit", "op": ">", "value": 0.5}
+                    }
+                ]
+            })";
+            require(fdb.flight_deploy_policy_json(evict_policy).has_value(), "deploy eviction policy");
+            require(
+                fdb.flight_ingest_frame_json(R"({"timestamp_ms":1000,"modality":"imu","payload_text":"p2","metrics":{"minor":1.0}})")
+                    .has_value(),
+                "ingest p2 frame"
+            );
+            require(fdb.flight_flush_clips().has_value(), "seal p2 clip");
+            auto drained_p2 = fdb.flight_drain_clips(1024 * 1024).value();
+            require(drained_p2.size() == 1 && drained_p2[0].priority == 2, "drain p2 clip");
+
+            require(
+                fdb.flight_ingest_frame_json(R"({"timestamp_ms":3000,"modality":"imu","payload_text":"p0","metrics":{"crit":1.0}})")
+                    .has_value(),
+                "ingest p0 frame"
+            );
+            require(fdb.flight_flush_clips().has_value(), "seal p0 clip (evicts in-flight p2)");
+            auto nack_p2 = fdb.flight_nack_clip(drained_p2[0].clip_id).value();
+            require(!nack_p2, "NACK of evicted in-flight P2 clip returns false (0)");
+            auto fstats = fdb.flight_stats().value();
+            require(
+                fstats.find("\"clips_evicted_low_priority\":1") != std::string::npos,
+                "flight_stats must report clips_evicted_low_priority == 1"
+            );
+        } catch (...) {
+            fs::remove_all(contract_dir, ec);
+            throw;
+        }
+        fs::remove_all(contract_dir, ec);
+    }
+
+
+    // 11. Hardened open_persistent_passphrase — fail-closed inspection errors,
+    //     orphan WAL rejection, max_snapshot_bytes bound, and non-clobbering concurrent creation.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto open_dir = process_temp_dir("trajectdb_cpp_open_test");
+        fs::remove_all(open_dir, ec);
+        fs::create_directories(open_dir, ec);
+        try {
+            // 11a. Orphan .wal without snapshot fails closed and preserves the WAL bytes.
+            const auto orphan_base = (open_dir / "orphan.tedge").string();
+            const auto orphan_wal = orphan_base + ".wal";
+            {
+                std::ofstream out(orphan_wal, std::ios::binary);
+                out << "ORPHAN_WAL_SENTINEL";
+            }
+            auto orphan_res = EdgeDb::open_persistent_passphrase(orphan_base, "pass-orphan");
+            require(!orphan_res && orphan_res.error().code == ErrorCode::OpenFailed,
+                    "orphan WAL without snapshot must fail closed with OpenFailed");
+            require(!fs::exists(orphan_base), "orphan WAL rejection must not create snapshot file");
+            {
+                std::ifstream in(orphan_wal, std::ios::binary);
+                std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                require(contents == "ORPHAN_WAL_SENTINEL", "orphan WAL must remain untouched");
+            }
+
+            // 11b. Non-ENOENT filesystem inspection failure (path under regular file -> ENOTDIR) fails closed.
+            const auto not_dir_file = (open_dir / "not_a_dir").string();
+            {
+                std::ofstream out(not_dir_file, std::ios::binary);
+                out << "file";
+            }
+            auto inspect_res = EdgeDb::open_persistent_passphrase(not_dir_file + "/child.tedge", "pass-err");
+            require(!inspect_res && inspect_res.error().code == ErrorCode::IoFailed,
+                    "non-ENOENT path inspection error must fail closed with IoFailed");
+
+            // 11c. Existing snapshot larger than max_snapshot_bytes is rejected before full read.
+            const auto big_path = (open_dir / "bounded.tedge").string();
+            {
+                auto db = EdgeDb::open_persistent_passphrase(big_path, "pass-bound").value();
+                require(db.ingest_span_json(R"({"trace_id":"44444444444444444444444444444444","span_id":"b1","name":"bounded_row"})").has_value(),
+                        "bounded ingest");
+                require(db.checkpoint().has_value(), "bounded checkpoint");
+            }
+            auto bound_err = EdgeDb::open_persistent_passphrase(big_path, "pass-bound", false, 0, 16);
+            require(!bound_err && bound_err.error().code == ErrorCode::IoFailed,
+                    "snapshot exceeding max_snapshot_bytes must fail closed with IoFailed");
+
+            // 11e. An empty WAL beside a database the engine has opened before is no interrupted first
+            //      open: its snapshot is missing.
+            fs::remove(big_path);
+            fs::resize_file(big_path + ".wal", 0);
+            require(!EdgeDb::open_persistent_passphrase(big_path, "pass-bound"),
+                    "a missing snapshot must not be replaced by a new empty database");
+
+#ifndef _WIN32
+            // 11f. Another writer tries to add a WAL at the very moment the new snapshot is published.
+            const auto late_path = (open_dir / "late_wal.tedge").string();
+            const auto sentinel_path = (open_dir / "wal_sentinel").string();
+            { std::ofstream(sentinel_path, std::ios::binary) << "ORPHAN_WAL_SENTINEL"; }
+            int attempts = 0;
+            int added = 0;
+            before_link = [&](const char* to) {
+                if (to != late_path) return;
+                ++attempts;
+                if (::linkat(AT_FDCWD, sentinel_path.c_str(), AT_FDCWD, (late_path + ".wal").c_str(), 0) == 0) ++added;
+            };
+            {
+                auto db = EdgeDb::open_persistent_passphrase(late_path, "pass-late");
+                before_link = nullptr;
+                require(attempts == 1, "the snapshot must be published exactly once");
+                require(added == 0, "no foreign WAL may be added while the snapshot is published");
+                require(db.has_value(), "the new database must open");
+            }
+
+            // 11g. An empty WAL left by an interrupted first open does not block creation. A linked
+            //      database keeps its WAL beside the target: while the target is away, opening fails and
+            //      must not leave a WAL beside the link that would hide the real one later.
+            const auto volume = open_dir / "volume";
+            const auto linked_path = (open_dir / "linked.tedge").string();
+            fs::create_directory(volume);
+            fs::create_symlink(volume / "real.tedge", linked_path);
+            { std::ofstream(volume / "real.tedge.wal", std::ios::binary); }
+            {
+                auto db = EdgeDb::open_persistent_passphrase((volume / "real.tedge").string(), "pass-link").value();
+                require(db.ingest_span_json(R"({"trace_id":"77777777777777777777777777777777","span_id":"l1","name":"linked_row"})").has_value(),
+                        "linked ingest");
+                require(db.flush_wal().has_value(), "linked flush");
+            }
+            fs::rename(volume, open_dir / "volume_away");
+            require(!EdgeDb::open_persistent_passphrase(linked_path, "pass-link"), "missing link target must fail");
+            require(!fs::exists(linked_path + ".wal"), "no WAL may be created beside a link");
+            fs::rename(open_dir / "volume_away", volume);
+            {
+                auto db = EdgeDb::open_persistent_passphrase(linked_path, "pass-link").value();
+                auto rows = db.query_sql("SELECT COUNT(*) FROM spans WHERE name = 'linked_row'").value();
+                require(rows.find("[1]") != std::string::npos, "rows in the target's WAL must be visible again");
+            }
+#endif
+
+            // 11d. Concurrent creation race with different passphrases: winner persists, loser never overwrites.
+            const auto race_path = (open_dir / "race.tedge").string();
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::string winner_pass;
+            std::mutex win_mu;
+            int wins = 0;
+            int losses = 0;
+            auto worker = [&](const std::string& pass, const std::string& span_name) {
+                ready.fetch_add(1);
+                while (!go.load()) {
+                    std::this_thread::yield();
+                }
+                auto res = EdgeDb::open_persistent_passphrase(race_path, pass);
+                std::lock_guard<std::mutex> lk(win_mu);
+                if (res.has_value()) {
+                    ++wins;
+                    winner_pass = pass;
+                    require(res.value().ingest_span_json(
+                        std::string(R"({"trace_id":"55555555555555555555555555555555","span_id":"r1","name":")") +
+                        span_name + R"("})"
+                    ).has_value(), "winner ingest");
+                    require(res.value().flush_wal().has_value(), "winner flush");
+                } else {
+                    ++losses;
+                }
+            };
+            std::thread t1(worker, "race-pass-alpha", "alpha_row");
+            std::thread t2(worker, "race-pass-beta", "beta_row");
+            while (ready.load() < 2) {
+                std::this_thread::yield();
+            }
+            go.store(true);
+            t1.join();
+            t2.join();
+            require(wins == 1 && losses == 1, "concurrent creators with distinct passphrases must have 1 winner and 1 loser");
+            const std::string loser_pass = (winner_pass == "race-pass-alpha") ? "race-pass-beta" : "race-pass-alpha";
+            const std::string expected_row = (winner_pass == "race-pass-alpha") ? "alpha_row" : "beta_row";
+            require(!EdgeDb::open_persistent_passphrase(race_path, loser_pass).has_value(),
+                    "loser passphrase must not unlock winner snapshot");
+            auto reopened_winner = EdgeDb::open_persistent_passphrase(race_path, winner_pass).value();
+            auto wq = reopened_winner.query_sql("SELECT name FROM spans").value();
+            require(wq.find(expected_row) != std::string::npos,
+                    "winner data must survive concurrent creation race intact");
+        } catch (...) {
+            fs::remove_all(open_dir, ec);
+            throw;
+        }
+        fs::remove_all(open_dir, ec);
+    }
 
     std::cout << "ALL_CPP20_EDGE_E2E_PASSED version=" << ver
               << " tdfr_bytes=" << clip.tdfr_bytes.size() << "\n";

@@ -24,6 +24,7 @@ const _WAL_MUTATING_OPS = new Set([
   "ingest_sensor_frame",
   "import_ndjson",
   "apply_sync_delta",
+  "compaction_record",
   "compaction_apply_delta",
   "flight_configure",
   "flight_flush_clips",
@@ -96,15 +97,18 @@ function validateOpenOptions(methodName, options, { allowAutoFlush = false } = {
   }
   const allowed = allowAutoFlush
     ? new Set(["encryptionKeyHex", "autoFlushOnWrite", "autoFlushOnPageHide", "onFlushError"])
-    : new Set(["encryptionKeyHex", "autoFlushOnWrite", "autoFlushOnPageHide"]);
+    : new Set(["encryptionKeyHex"]);
   for (const key of Object.keys(options)) {
     if (!allowed.has(key)) {
-      if (!allowAutoFlush && key === "onFlushError") {
+      if (
+        !allowAutoFlush &&
+        (key === "autoFlushOnWrite" || key === "autoFlushOnPageHide" || key === "onFlushError")
+      ) {
         if (options[key] === undefined || options[key] === null || options[key] === false) {
           continue;
         }
         throw new TypeError(
-          `${methodName}() does not support '${key}'; use openFromOpfsWithWal() for automatic OPFS WAL flushing.`
+          `${methodName}() does not support enabling '${key}'; use openFromOpfsWithWal() for automatic OPFS WAL flushing.`
         );
       }
       const hint = /encrypt|key/i.test(key) ? " Did you mean 'encryptionKeyHex'?" : "";
@@ -276,12 +280,26 @@ export class OpfsCheckpointError extends Error {
 
 /**
  * Error thrown when an existing OPFS `.tedge` snapshot file is zero-length, truncated, or has an
- * invalid header and no valid `.prev` fallback snapshot exists.
+ * invalid header and no valid `.prev` fallback snapshot exists, and by opening or saving when the
+ * marker of an interrupted key rotation (`<filename>.rot.commit`) is unreadable.
  */
 export class OpfsSnapshotCorruptError extends Error {
   constructor(filename, message, { code = "OPFS_CORRUPT_SNAPSHOT", cause = undefined } = {}) {
     super(message, cause !== undefined ? { cause } : undefined);
     this.name = "OpfsSnapshotCorruptError";
+    this.code = code;
+    this.filename = filename;
+  }
+}
+
+/**
+ * Error thrown when `openFromOpfs()` is called on a database that has a non-empty sibling
+ * `<filename>.wal` file containing uncheckpointed frames. Open with `openFromOpfsWithWal()` instead.
+ */
+export class OpfsWalPendingError extends Error {
+  constructor(filename, message, { code = "OPFS_WAL_PENDING", cause = undefined } = {}) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "OpfsWalPendingError";
     this.code = code;
     this.filename = filename;
   }
@@ -423,6 +441,140 @@ async function removeOpfsEntryBestEffort(root, name) {
   }
 }
 
+/** Atomically rename a staged file to `name`. Returns false where the browser cannot do it. */
+async function moveOpfsFile(root, fh, name) {
+  if (!fh || typeof fh.move !== "function") {
+    return false;
+  }
+  // WebKit requires the directory argument; the form without it is for engines that lack this one.
+  for (const args of [[root, name], [name]]) {
+    try {
+      await fh.move(...args);
+      return true;
+    } catch {
+      // Try the next form; the caller copies the file if neither works.
+    }
+  }
+  return false;
+}
+
+/** Shape of a `fingerprintBytes()` result for a file that is not empty. */
+const ROTATION_FINGERPRINT = /^[1-9][0-9]*:[0-9a-f]{1,8}:[0-9a-f]{1,8}$/;
+
+/**
+ * Decode a `<name>.rot.commit` marker. Returns null unless every field that decides between
+ * roll-forward and roll-back is present, well formed and consistent with the others: a staged WAL
+ * has a fingerprint, and a rotation without one records "empty".
+ */
+function parseRotationMarker(bytes) {
+  if (bytes === null) {
+    return null;
+  }
+  let marker;
+  try {
+    marker = JSON.parse(textDecoder.decode(bytes));
+  } catch {
+    return null;
+  }
+  const valid =
+    marker !== null &&
+    typeof marker === "object" &&
+    typeof marker.snap_fp === "string" &&
+    typeof marker.wal_staged === "boolean" &&
+    typeof marker.wal_fp === "string" &&
+    ROTATION_FINGERPRINT.test(marker.snap_fp) &&
+    (marker.wal_staged ? ROTATION_FINGERPRINT.test(marker.wal_fp) : marker.wal_fp === "empty");
+  return valid ? marker : null;
+}
+
+/**
+ * Write `<name>.rot.commit` through `<name>.rot.commit.tmp`. Where `move()` is unavailable the marker
+ * is briefly empty, so the staged copy stays until the marker is complete and stands in for it.
+ */
+async function writeRotationMarker(root, name, bytes) {
+  const tmpName = `${name}.tmp`;
+  if (await moveOpfsFile(root, await writeOpfsFileBytes(root, tmpName, bytes), name)) {
+    return;
+  }
+  await writeOpfsFileBytes(root, name, bytes);
+  await removeOpfsEntryBestEffort(root, tmpName);
+}
+
+/**
+ * Finish or discard a key rotation that stopped after `<name>.rot.commit` was written, so that
+ * `<name>` and `<name>.wal` belong to the same key. Must run before anything else is written to these
+ * files. `onWalSettled` receives the fingerprint of `<name>.wal` when the rotation had already
+ * replaced the snapshot, also if removing the marker fails afterwards.
+ */
+async function settleOpfsRotation(root, normName, { snapBytes = undefined, onWalSettled = () => {} } = {}) {
+  const markerName = `${normName}.rot.commit`;
+  const stageName = `${normName}.wal.stage`;
+  const walName = `${normName}.wal`;
+  const markerBytes = await readOpfsFileBytesIfExists(root, markerName);
+  if (markerBytes === null) {
+    // Staged files without a marker belong to a rotation that was never committed or is complete.
+    await removeOpfsEntryBestEffort(root, `${markerName}.tmp`);
+    await removeOpfsEntryBestEffort(root, stageName);
+    return;
+  }
+  const marker =
+    parseRotationMarker(markerBytes) ??
+    parseRotationMarker(await readOpfsFileBytesIfExists(root, `${markerName}.tmp`));
+  if (marker === null) {
+    // Without the marker nothing proves whether `<name>` was already replaced, so neither the
+    // staged WAL nor `<name>.wal` can be discarded. Leave every file as it is.
+    throw new OpfsSnapshotCorruptError(
+      normName,
+      `OPFS rotation marker '${markerName}' is unreadable or inconsistent (${markerBytes.length} bytes); refusing to use '${normName}' because its snapshot and WAL may belong to different keys. No file was changed. Restore these files from a backup, or discard the database: save an open handle under another name, close it, and call deleteFromOpfs('${normName}').`
+    );
+  }
+  const snapshot = snapBytes !== undefined ? snapBytes : await readOpfsFileBytesIfExists(root, normName);
+  if (marker.snap_fp === fingerprintBytes(snapshot)) {
+    // Skip a WAL that was already replaced: the staged copy may be gone by then.
+    const walBytes = await readOpfsFileBytesIfExists(root, walName);
+    if (fingerprintWalBytes(walBytes) !== marker.wal_fp) {
+      if (marker.wal_staged) {
+        const stagedWal = await readOpfsFileBytesIfExists(root, stageName);
+        if (!stagedWal || fingerprintWalBytes(stagedWal) !== marker.wal_fp) {
+          throw new OpfsSnapshotCorruptError(
+            normName,
+            `OPFS rotation recovery for '${normName}' found missing or mismatched staged WAL '${stageName}'; refusing mixed generation pair.`
+          );
+        }
+        await writeOpfsFileBytes(root, walName, stagedWal);
+      } else {
+        await clearOpfsWal(root, walName);
+      }
+    }
+    onWalSettled(marker.wal_fp);
+  }
+  await dropOpfsRotationFiles(root, normName);
+}
+
+/**
+ * End a rotation. The marker goes first and must really be gone: a staged WAL without a marker is
+ * ignored, but a marker left behind would be applied again after later WAL writes.
+ */
+async function dropOpfsRotationFiles(root, normName) {
+  const markerName = `${normName}.rot.commit`;
+  try {
+    await root.removeEntry(markerName);
+  } catch (err) {
+    if (!(err && err.name === "NotFoundError")) {
+      throw err;
+    }
+  }
+  await removeOpfsEntryBestEffort(root, `${markerName}.tmp`);
+  await removeOpfsEntryBestEffort(root, `${normName}.wal.stage`);
+}
+
+async function clearOpfsWal(root, walName) {
+  await removeOpfsEntryBestEffort(root, walName);
+  if ((await readOpfsFileBytesIfExists(root, walName)) !== null) {
+    await writeOpfsFileBytes(root, walName, new Uint8Array(0));
+  }
+}
+
 async function writeOpfsSnapshotAtomic(root, normName, bytes, existingBytes) {
   const tmpName = `${normName}.tmp`;
   const prevName = `${normName}.prev`;
@@ -442,16 +594,7 @@ async function writeOpfsSnapshotAtomic(root, normName, bytes, existingBytes) {
   }
 
   // 3. Promote `<name>.tmp` to `<name>` via atomic move() when supported, else copy + remove `.tmp`.
-  let moved = false;
-  if (tmpFh && typeof tmpFh.move === "function") {
-    try {
-      await tmpFh.move(normName);
-      moved = true;
-    } catch {
-      // Some OPFS implementations lack cross-overwrite move(); fall back to writing `<name>`.
-    }
-  }
-  if (!moved) {
+  if (!(await moveOpfsFile(root, tmpFh, normName))) {
     try {
       await writeOpfsFileBytes(root, normName, bytes);
     } catch (writeErr) {
@@ -801,7 +944,9 @@ export class TrajectEdgeWasm {
         handle = this._normPtr(this._exports.traject_edge_open_bytes(ptr, u8.length));
       }
       if (!handle) throw new Error(this._lastError());
-      return new TrajectEdgeInstance(this, handle);
+      const db = new TrajectEdgeInstance(this, handle);
+      db._fromSnapshot = true;
+      return db;
     } finally {
       if (keyPtr && keyBuf && keyBuf.length > 0) {
         new Uint8Array(this._memory.buffer, keyPtr, keyBuf.length).fill(0);
@@ -830,6 +975,9 @@ export class TrajectEdgeWasm {
       const root = await navigator.storage.getDirectory();
       const snapBuf = await readOpfsFileBytesIfExists(root, normName);
       const prevBuf = await readOpfsFileBytesIfExists(root, `${normName}.prev`);
+      // Settle an interrupted key rotation before opening the snapshot or reading
+      // `<name>.wal`, guaranteeing a consistent generation pair.
+      await settleOpfsRotation(root, normName, { snapBytes: snapBuf });
       const snapFp = fingerprintBytes(snapBuf);
 
       const openFresh = () => {
@@ -928,6 +1076,15 @@ export class TrajectEdgeWasm {
           globalThis.addEventListener("pagehide", onPageHide);
         }
       } else {
+        const walBuf = await readOpfsFileBytesIfExists(root, `${normName}.wal`);
+        const walFp = fingerprintWalBytes(walBuf);
+        if (walBuf && walBuf.length > 0) {
+          throw new OpfsWalPendingError(
+            normName,
+            `OPFS database '${normName}' has a non-empty sibling WAL ('${normName}.wal', ${walBuf.length} bytes); use openFromOpfsWithWal('${normName}') to replay pending WAL frames instead of openFromOpfs().`
+          );
+        }
+        db._opfsExpectedWalFp = walFp;
         db.exec({ op: "enable_wal", enabled: false, bind_identity: true });
       }
       return db;
@@ -951,7 +1108,8 @@ export class TrajectEdgeWasm {
 
   /**
    * Delete an OPFS database and all sibling files (`<filename>`, `<filename>.wal`,
-   * `<filename>.prev`, `<filename>.tmp`). Acquires the exclusive filename lock while deleting.
+   * `<filename>.prev`, `<filename>.tmp`, and the files of an interrupted key rotation).
+   * Acquires the exclusive filename lock while deleting.
    */
   static async deleteFromOpfs(filename = "trajectdb.tedge") {
     const normName = normalizeOpfsFilename(filename);
@@ -960,8 +1118,9 @@ export class TrajectEdgeWasm {
     try {
       await waitPendingOpfsWalFlushes(normName);
       const root = await navigator.storage.getDirectory();
-      for (const entry of [normName, `${normName}.wal`, `${normName}.prev`, `${normName}.tmp`]) {
-        await removeOpfsEntryBestEffort(root, entry);
+      const suffixes = ["", ".wal", ".prev", ".tmp", ".wal.stage", ".rot.commit.tmp", ".rot.commit"];
+      for (const suffix of suffixes) {
+        await removeOpfsEntryBestEffort(root, `${normName}${suffix}`);
       }
     } finally {
       lock.release();
@@ -1046,12 +1205,17 @@ export class TrajectEdgeInstance {
     this._handle = handle;
     this._opfsLock = null;
     this._opfsFilename = null;
+    this._opfsWalFilename = null;
+    this._opfsWriteStarted = false;
+    this._fromSnapshot = false;
     this._opfsWriteInFlight = 0;
     this._opfsExpectedSnapFp = undefined;
     this._opfsExpectedWalFp = undefined;
     this._opfsCheckpointGen = 0;
     this._opfsCheckpointPending = false;
     this._opfsCheckpointSavedFiles = new Set();
+    this._opfsKeyGen = 0;
+    this._opfsKeyRotationPending = false;
     this._idbLock = null;
     this._idbTarget = null;
     this._idbExpectedFp = undefined;
@@ -1163,6 +1327,29 @@ export class TrajectEdgeInstance {
     }
   }
 
+  _markEncryptionKeyChanged(before) {
+    this._markCheckpointIfRotated(before);
+    const hasPersistedOpfsState =
+      this._opfsFilename !== null &&
+      ((this._opfsExpectedSnapFp !== undefined && this._opfsExpectedSnapFp !== "missing") ||
+        (this._opfsExpectedWalFp !== undefined && this._opfsExpectedWalFp !== "empty"));
+    // Always advance BOTH key generation and checkpoint generation on every key change, so an
+    // in-flight save captured under an older key can never clear the barrier or restart auto-flush.
+    // The one exception is the first key of a new database: nothing exists under another key, and
+    // its WAL can be opened without a snapshot. After a second key change it no longer can.
+    this._opfsKeyGen += 1;
+    if (
+      hasPersistedOpfsState ||
+      this._opfsCheckpointPending ||
+      this._opfsWriteStarted ||
+      this._fromSnapshot ||
+      this._opfsKeyGen > 1
+    ) {
+      this._markCheckpointPending();
+      this._opfsKeyRotationPending = true;
+    }
+  }
+
   /** Enable XChaCha20-Poly1305 encryption (`TEDE` v1 / `TEWE` v1) using a 64-char hex 256-bit key. */
   setEncryptionKeyHex(keyHex) {
     const handle = this._requireOpen();
@@ -1180,7 +1367,7 @@ export class TrajectEdgeInstance {
       new Uint8Array(this._rt._memory.buffer, ptr, encoded.length).set(encoded);
       const rc = this._rt._exports.traject_edge_set_encryption_key_hex(handle, ptr, encoded.length);
       if (rc !== 0) throw new Error(this._rt._lastError());
-      this._markCheckpointIfRotated(walBefore);
+      this._markEncryptionKeyChanged(walBefore);
     } finally {
       if (ptr && encoded.length > 0) {
         new Uint8Array(this._rt._memory.buffer, ptr, encoded.length).fill(0);
@@ -1191,7 +1378,7 @@ export class TrajectEdgeInstance {
   }
 
   /**
-   * Derive a 256-bit XChaCha20-Poly1305 encryption key from `(passphrase, salt)` using
+   * Derive a 256-bit XChaCha20-Poly1305 key from `(passphrase, salt)` using
    * PBKDF2-HMAC-SHA256 with 600,000 iterations (salt of at least 16 bytes) and activate
    * encryption on this database.
    */
@@ -1208,9 +1395,8 @@ export class TrajectEdgeInstance {
     const saltBytes =
       typeof salt === "string"
         ? textEncoder.encode(salt)
-        : salt instanceof Uint8Array
-          ? salt.slice()
-          : new Uint8Array(salt);
+        // Buffer.slice() and Uint8Array(ArrayBuffer) can share the caller's storage.
+        : Uint8Array.from(salt instanceof Uint8Array ? salt : new Uint8Array(salt));
     const passPtr = this._rt._normPtr(this._rt._exports.traject_edge_alloc(passBytes.length));
     if (!passPtr && passBytes.length > 0) throw new Error("WASM OOM allocating passphrase buffer");
     let saltPtr = 0;
@@ -1227,7 +1413,7 @@ export class TrajectEdgeInstance {
         saltBytes.length
       );
       if (rc !== 0) throw new Error(this._rt._lastError());
-      this._markCheckpointIfRotated(walBefore);
+      this._markEncryptionKeyChanged(walBefore);
     } finally {
       if (saltPtr && saltBytes.length > 0) {
         new Uint8Array(this._rt._memory.buffer, saltPtr, saltBytes.length).fill(0);
@@ -1253,7 +1439,7 @@ export class TrajectEdgeInstance {
     return rc === 1;
   }
 
-  exec(opObj) {
+  _execJsonRaw(opObj) {
     const handle = this._requireOpen();
     const encoded = textEncoder.encode(JSON.stringify(opObj));
     const inPtr = this._rt._normPtr(this._rt._exports.traject_edge_alloc(encoded.length));
@@ -1264,22 +1450,76 @@ export class TrajectEdgeInstance {
         this._rt._exports.traject_edge_exec_json(handle, inPtr, encoded.length)
       );
       if (!outPtr) throw new Error(this._rt._lastError());
-      let parsed;
       try {
-        parsed = JSON.parse(this._rt._readCString(outPtr));
+        return JSON.parse(this._rt._readCString(outPtr));
       } finally {
         this._rt._exports.traject_edge_free_str(outPtr);
       }
-      if (opObj && opObj.op === "checkpoint") {
-        this._markCheckpointPending();
-      }
-      if (isWalMutatingOp(opObj)) {
-        this._scheduleOpfsWalAutoFlush();
-      }
-      return parsed;
     } finally {
       this._rt._exports.traject_edge_dealloc(inPtr, encoded.length);
     }
+  }
+
+  _filterRecallNeighborsByUser(userId, hits) {
+    let hasNeighborContent = false;
+    for (const hit of hits) {
+      if (hit && Array.isArray(hit.neighbors)) {
+        for (const nb of hit.neighbors) {
+          if (nb && nb.target_content !== null && nb.target_content !== undefined) {
+            hasNeighborContent = true;
+            break;
+          }
+        }
+      }
+      if (hasNeighborContent) break;
+    }
+    if (!hasNeighborContent) {
+      return;
+    }
+    const res = this._execJsonRaw({
+      op: "query_sql",
+      sql: "SELECT id, user_id FROM memories",
+    });
+    const cols = Array.isArray(res?.columns) ? res.columns : [];
+    const idIdx = cols.indexOf("id") >= 0 ? cols.indexOf("id") : 0;
+    const userIdx = cols.indexOf("user_id") >= 0 ? cols.indexOf("user_id") : 1;
+    const ownerById = new Map();
+    if (Array.isArray(res?.rows)) {
+      for (const row of res.rows) {
+        if (Array.isArray(row) && typeof row[idIdx] === "string" && typeof row[userIdx] === "string") {
+          ownerById.set(row[idIdx], row[userIdx]);
+        }
+      }
+    }
+    for (const hit of hits) {
+      if (!hit || !Array.isArray(hit.neighbors)) continue;
+      for (const nb of hit.neighbors) {
+        if (!nb || nb.target_content === null || nb.target_content === undefined) continue;
+        const owner = ownerById.get(nb.target_id);
+        if (owner !== undefined && owner !== userId) {
+          nb.target_content = null;
+        }
+      }
+    }
+  }
+
+  exec(opObj) {
+    const parsed = this._execJsonRaw(opObj);
+    if (
+      opObj &&
+      opObj.op === "recall_memory" &&
+      typeof opObj.user_id === "string" &&
+      Array.isArray(parsed?.hits)
+    ) {
+      this._filterRecallNeighborsByUser(opObj.user_id, parsed.hits);
+    }
+    if (opObj && opObj.op === "checkpoint") {
+      this._markCheckpointPending();
+    }
+    if (isWalMutatingOp(opObj)) {
+      this._scheduleOpfsWalAutoFlush();
+    }
+    return parsed;
   }
 
   /**
@@ -1323,15 +1563,30 @@ export class TrajectEdgeInstance {
     const ownsFile = this._opfsFilename === normName;
     const hadNoOpfsOwner = !this._opfsFilename;
     const fallbackCheckpointGen = this._opfsCheckpointGen;
-    let attemptWalBytes = null;
-    if (this._opfsWalFilename) {
+    const fallbackKeyGen = this._opfsKeyGen;
+    const fallbackKeyRotationPending = this._opfsKeyRotationPending;
+    const exportWalForSave = (requireWal) => {
       try {
-        attemptWalBytes = this.exportWalBytes();
-      } catch (_) {}
+        return this.exportWalBytes();
+      } catch (err) {
+        if (requireWal) {
+          throw err;
+        }
+        const msg = err && err.message ? String(err.message).toLowerCase() : "";
+        if (msg.includes("not enabled") || msg.includes("disabled")) {
+          return null;
+        }
+        throw err;
+      }
+    };
+    let attemptWalBytes = null;
+    if (this._opfsWalFilename || fallbackKeyRotationPending) {
+      attemptWalBytes = exportWalForSave(Boolean(this._opfsWalFilename));
     }
     this._cancelAutoFlushTimer();
     const prev = this._opfsWriteChain || Promise.resolve();
     const priorTargetPending = _pendingOpfsWalFlushes.get(normName) || null;
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const execSave = async () => {
       let transientLock = null;
@@ -1347,13 +1602,15 @@ export class TrajectEdgeInstance {
         }
         let bytes = fallbackBytes;
         let checkpointGen = fallbackCheckpointGen;
+        let keyGen = fallbackKeyGen;
+        let keyRotationPending = fallbackKeyRotationPending;
         if (this._handle) {
           bytes = this.saveBytes();
           checkpointGen = this._opfsCheckpointGen;
-          if (this._opfsWalFilename) {
-            try {
-              attemptWalBytes = this.exportWalBytes();
-            } catch (_) {}
+          keyGen = this._opfsKeyGen;
+          keyRotationPending = this._opfsKeyRotationPending;
+          if (this._opfsWalFilename || keyRotationPending) {
+            attemptWalBytes = exportWalForSave(Boolean(this._opfsWalFilename));
           }
         }
         const root = await navigator.storage.getDirectory();
@@ -1367,11 +1624,77 @@ export class TrajectEdgeInstance {
             );
           }
         }
+        const walName = `${normName}.wal`;
+        // Always check the expected WAL fingerprint before modifying snapshot or WAL,
+        // including on WAL-attached handles and key rotations.
+        if (ownsFile && this._opfsExpectedWalFp !== undefined) {
+          const diskWalBytes = await readOpfsFileBytesIfExists(root, walName);
+          if (fingerprintWalBytes(diskWalBytes) !== this._opfsExpectedWalFp) {
+            throw new OpfsLockError(
+              normName,
+              `OPFS WAL '${walName}' was modified externally since this handle opened or last saved it; refusing to overwrite or orphan concurrent WAL writes.`,
+              { code: "OPFS_CONCURRENT_WRITE" }
+            );
+          }
+        }
+        // An earlier attempt may have replaced the snapshot but not the WAL. Settle it first: this
+        // attempt's marker would hide that the two on disk belong to different keys.
+        await settleOpfsRotation(root, normName, {
+          snapBytes: diskBytes,
+          onWalSettled: (walFp) => {
+            if (ownsFile) this._opfsExpectedWalFp = walFp;
+          },
+        });
+        const transitionedToEncrypted =
+          isEncryptedSnapshotBytes(bytes) && diskBytes !== null && !isEncryptedSnapshotBytes(diskBytes);
+        const needsWalReplace = Boolean(keyRotationPending || transitionedToEncrypted);
+        const rotCommitName = `${normName}.rot.commit`;
+        const rotWalStageName = `${normName}.wal.stage`;
+        const hasNewWal = Boolean(attemptWalBytes && attemptWalBytes.length > 0);
+        if (needsWalReplace) {
+          if (hasNewWal) {
+            await writeOpfsFileBytes(root, rotWalStageName, attemptWalBytes);
+          } else {
+            await removeOpfsEntryBestEffort(root, rotWalStageName);
+          }
+          const markerPayload = textEncoder.encode(
+            JSON.stringify({
+              snap_fp: fingerprintBytes(bytes),
+              wal_staged: hasNewWal,
+              wal_fp: hasNewWal ? fingerprintWalBytes(attemptWalBytes) : "empty",
+            })
+          );
+          await writeRotationMarker(root, rotCommitName, markerPayload);
+        }
         await writeOpfsSnapshotAtomic(root, normName, bytes, diskBytes);
         if (ownsFile) {
           this._opfsExpectedSnapFp = fingerprintBytes(bytes);
         }
-        if (this._opfsCheckpointGen === checkpointGen) {
+        if (needsWalReplace) {
+          if (hasNewWal) {
+            await writeOpfsFileBytes(root, walName, attemptWalBytes);
+            if (ownsFile) {
+              this._opfsExpectedWalFp = fingerprintWalBytes(attemptWalBytes);
+            }
+            if (this._opfsWalFilename === normName) {
+              this._lastSavedWalBytes = new Uint8Array(attemptWalBytes);
+            }
+          } else {
+            await clearOpfsWal(root, walName);
+            if (ownsFile) {
+              this._opfsExpectedWalFp = "empty";
+            }
+            if (this._opfsWalFilename === normName) {
+              this._lastSavedWalBytes = new Uint8Array(0);
+            }
+          }
+          await dropOpfsRotationFiles(root, normName);
+          if (this._opfsKeyGen === keyGen && (hadNoOpfsOwner || ownsFile)) {
+            this._opfsKeyRotationPending = false;
+          }
+        }
+        // Require BOTH checkpointGen AND keyGen to match before clearing barrier or marking saved.
+        if (this._opfsCheckpointGen === checkpointGen && this._opfsKeyGen === keyGen) {
           this._opfsCheckpointSavedFiles.add(normName);
           if (hadNoOpfsOwner || ownsFile) {
             this._opfsCheckpointPending = false;
@@ -1479,11 +1802,23 @@ export class TrajectEdgeInstance {
   }
 
   ingestSpan(span) {
+    if (
+      span &&
+      typeof span === "object" &&
+      !Array.isArray(span) &&
+      span.prompt_head_hash !== undefined &&
+      span.prompt_head_hash !== null
+    ) {
+      throw new TypeError(
+        "ingestSpan() does not accept 'prompt_head_hash'; pass 'messages' on the span or call ingestMessages() to link a prompt head."
+      );
+    }
     return this.exec({ op: "ingest_span", span });
   }
 
   ingestMessages(traceId, messages, meta = {}) {
-    return this.exec({ op: "ingest_messages", trace_id: traceId, messages, ...meta });
+    const extra = meta && typeof meta === "object" && !Array.isArray(meta) ? meta : {};
+    return this.exec({ ...extra, op: "ingest_messages", trace_id: traceId, messages });
   }
 
   reconstructConversation(headHash) {
@@ -1541,6 +1876,16 @@ export class TrajectEdgeInstance {
   }
 
   remember(id, userId, content, { embedding = null, validFromMs = 0, importance = 0.7 } = {}) {
+    if (
+      typeof validFromMs !== "number" ||
+      !Number.isFinite(validFromMs) ||
+      !Number.isInteger(validFromMs) ||
+      validFromMs < 0
+    ) {
+      throw new RangeError(
+        `remember() validFromMs must be a non-negative integer, got ${validFromMs}`
+      );
+    }
     const req = { op: "remember", id, user_id: userId, content, wall_ms: Date.now(), valid_from_ms: validFromMs, importance };
     if (embedding !== null) req.embedding = Array.from(embedding);
     return this.exec(req);
@@ -1549,7 +1894,17 @@ export class TrajectEdgeInstance {
   recall(userId, query = "", { vector = null, asOfMs = null, topK = 5 } = {}) {
     const req = { op: "recall_memory", user_id: userId, query, top_k: topK };
     if (vector !== null) req.vector = Array.from(vector);
-    if (asOfMs !== null) req.as_of_ms = asOfMs;
+    if (asOfMs !== null && asOfMs !== undefined) {
+      if (
+        typeof asOfMs !== "number" ||
+        !Number.isFinite(asOfMs) ||
+        !Number.isInteger(asOfMs) ||
+        asOfMs < 0
+      ) {
+        throw new RangeError(`recall() asOfMs must be a non-negative integer, got ${asOfMs}`);
+      }
+      req.as_of_ms = asOfMs;
+    }
     return this.exec(req).hits;
   }
 
@@ -1643,6 +1998,7 @@ export class TrajectEdgeInstance {
     this._cancelAutoFlushTimer();
     const prev = this._opfsWriteChain || Promise.resolve();
     const priorTargetPending = _pendingOpfsWalFlushes.get(normName) || null;
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const execSave = async () => {
       let transientLock = null;
@@ -1683,6 +2039,12 @@ export class TrajectEdgeInstance {
             );
           }
         }
+        // A marker left by a failed save would replace the WAL written here at the next open.
+        await settleOpfsRotation(root, normName, {
+          onWalSettled: (walFp) => {
+            if (ownsFile) this._opfsExpectedWalFp = walFp;
+          },
+        });
         const fh = await root.getFileHandle(walName, { create: true });
         const writable = await fh.createWritable();
         try {
@@ -2012,11 +2374,13 @@ export class TrajectEdgeInstance {
    */
   recordCompaction(req) {
     const jsonStr = typeof req === "string" ? req : JSON.stringify(req);
-    return this._withUtf8Arg(jsonStr, (reqPtr, reqLen) =>
+    const res = this._withUtf8Arg(jsonStr, (reqPtr, reqLen) =>
       this._callTdbOutJson("tdb_edge_compaction_record_json", (fn, h, outP, outL) =>
         fn(h, reqPtr, reqLen, outP, outL)
       )
     );
+    this._scheduleOpfsWalAutoFlush();
+    return res;
   }
 
   /**
@@ -2236,7 +2600,8 @@ export class TrajectEdgeInstance {
       !this._handle ||
       !this._opfsWalFilename ||
       !this._autoFlushOnWrite ||
-      this._opfsCheckpointPending
+      this._opfsCheckpointPending ||
+      this._opfsKeyRotationPending
     ) {
       return;
     }
@@ -2260,6 +2625,7 @@ export class TrajectEdgeInstance {
       !this._handle ||
       !this._opfsWalFilename ||
       this._opfsCheckpointPending ||
+      this._opfsKeyRotationPending ||
       _activeOpfsWalOwners.get(this._opfsWalFilename) !== this
     ) {
       return this._opfsWriteChain || Promise.resolve();
@@ -2277,12 +2643,14 @@ export class TrajectEdgeInstance {
     }
     const snapshot = new Uint8Array(walBytes);
     const chain = this._opfsWriteChain || Promise.resolve();
+    this._opfsWriteStarted = true;
     this._opfsWriteInFlight += 1;
     const next = chain.then(async () => {
       try {
         if (
           _activeOpfsWalOwners.get(filename) !== this ||
           this._opfsCheckpointPending ||
+          this._opfsKeyRotationPending ||
           this._walBytesMatchLastSaved(snapshot)
         ) {
           return 0;

@@ -27,6 +27,11 @@ pub struct PushdownHints {
     pub experiment_id: Option<String>,
     pub min_start_ns: Option<u64>,
     pub max_start_ns: Option<u64>,
+    /// Bounds on the stored start time from a comparison that truncates it, such as
+    /// `toDate(start_time) >= X`. They only decide which segments and row groups to skip (see
+    /// `may_match_truncated_start`) and must never be used as a filter on rows.
+    pub truncated_min_start_ns: Option<u64>,
+    pub truncated_max_start_ns: Option<u64>,
     pub min_duration_ns: Option<u64>,
     pub max_duration_ns: Option<u64>,
     pub min_cost_usd: Option<f64>,
@@ -77,6 +82,8 @@ impl PushdownHints {
             && self.experiment_id.is_none()
             && self.min_start_ns.is_none()
             && self.max_start_ns.is_none()
+            && self.truncated_min_start_ns.is_none()
+            && self.truncated_max_start_ns.is_none()
             && self.min_duration_ns.is_none()
             && self.max_duration_ns.is_none()
             && self.min_cost_usd.is_none()
@@ -598,7 +605,9 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     return;
                 }
             }
-            if let (Expr::Column(col), Some(lit)) = (left.as_ref(), extract_hint_lit(right)) {
+            if let Expr::Column(col) = left.as_ref()
+                && let Some(lit) = extract_col_hint_lit(col, right)
+            {
                 apply_col_hint(col, *op, lit, hints);
             } else if let (Expr::JsonExtract { column, path, .. }, Some(lit)) =
                 (left.as_ref(), extract_hint_lit(right))
@@ -648,7 +657,8 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     }
                     _ => {}
                 }
-            } else if let (Some(lit), Expr::Column(col)) = (extract_hint_lit(left), right.as_ref())
+            } else if let Expr::Column(col) = right.as_ref()
+                && let Some(lit) = extract_col_hint_lit(col, left)
             {
                 let flipped = match op {
                     BinOp::Lt => BinOp::Gt,
@@ -658,6 +668,8 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
                     other => *other,
                 };
                 apply_col_hint(col, flipped, lit, hints);
+            } else {
+                apply_truncated_start_bounds(left, *op, right, hints);
             }
         }
         Expr::InList { expr: target, list } => {
@@ -743,12 +755,15 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
             negated: false,
         } => {
             if let Expr::Column(col) = expr.as_ref() {
-                if let Some(l) = extract_hint_lit(low) {
+                if let Some(l) = extract_col_hint_lit(col, low) {
                     apply_col_hint(col, BinOp::Ge, l, hints);
                 }
-                if let Some(h) = extract_hint_lit(high) {
+                if let Some(h) = extract_col_hint_lit(col, high) {
                     apply_col_hint(col, BinOp::Le, h, hints);
                 }
+            } else {
+                apply_truncated_start_bounds(expr, BinOp::Ge, low, hints);
+                apply_truncated_start_bounds(expr, BinOp::Le, high, hints);
             }
         }
         Expr::Matches(q) => hints.fulltext_queries.push(q.clone()),
@@ -817,12 +832,190 @@ fn extract_hint_lit(expr: &Expr) -> Option<&Literal> {
     }
 }
 
+/// Like [`extract_hint_lit`], for a comparison with the bare column `col`.
+///
+/// `SELECT` replaces a constant call by its value before planning. One that is still here has a
+/// value before 1970-04-26 or failed to evaluate, and the literal inside it is not a bound on the
+/// start time: `toDateTime('1970-01-01 00:00:10.9')` drops the fraction and `toDateTime(20)` is
+/// 20 s, not 20 ns. Replicated apply keeps the bound it has always used.
+fn extract_col_hint_lit<'a>(col: &str, expr: &'a Expr) -> Option<&'a Literal> {
+    if !matches!(without_mark(expr), Expr::Literal(_))
+        && is_start_time_col(col)
+        && !crate::query::executor::keeps_replicated_rules()
+    {
+        return None;
+    }
+    extract_hint_lit(expr)
+}
+
+fn is_start_time_col(col: &str) -> bool {
+    let bare = col.rsplit('.').next().unwrap_or(col);
+    (bare.eq_ignore_ascii_case("start_ns") || bare.eq_ignore_ascii_case("start_time"))
+        && crate::query::executor::extract_dotted_attr_col(col).is_none()
+}
+
+fn plain_time_literal_ns(expr: &Expr) -> Option<u64> {
+    let ns = match without_mark(expr) {
+        Expr::Literal(Literal::Int(ns)) => *ns,
+        // Basic ISO (`20260601T000000Z`) is left out: next to a date it can compare as text.
+        Expr::Literal(Literal::Str(s)) if s.trim().as_bytes().get(4) == Some(&b'-') => {
+            crate::query::executor::parse_iso_str_to_unix_ns_signed_v2(s)?
+        }
+        _ => return None,
+    };
+    u64::try_from(ns).ok().filter(|ns| is_plain_time_ns(*ns))
+}
+
+/// Longest length of a truncation unit, so that a bound for months or years is never too narrow.
+fn longest_step_ns(unit: &str) -> Option<u64> {
+    let days = match unit {
+        "week" | "weeks" => 7,
+        "month" | "months" => 31,
+        "quarter" | "quarters" => 92,
+        "year" | "years" => 366,
+        _ => {
+            return crate::query::executor::trunc_ns_fixed_step(unit)
+                .and_then(|step| u64::try_from(step).ok());
+        }
+    };
+    Some(days * 86_400_000_000_000)
+}
+
+/// Resolve calls that only round a time down (`toDate(ts)`, `toStartOfHour(ts)`,
+/// `CAST(ts AS DateTime)`, nested or not) to `(column, late)`: the stored time is at or after the
+/// value, by at most `late` nanoseconds. Calls with a non-UTC zone are not resolved.
+fn truncated_time_col(expr: &Expr) -> Option<(&Expr, u64)> {
+    let (inner, step) = match expr {
+        Expr::Column(_) => return Some((expr, 0)),
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } => {
+            let target = target_type.trim();
+            let unit = if crate::query::executor::is_datetime_cast_target(target) {
+                "second"
+            } else if target.eq_ignore_ascii_case("date") || target.eq_ignore_ascii_case("date32") {
+                "day"
+            } else {
+                return None;
+            };
+            (inner.as_ref(), longest_step_ns(unit)?)
+        }
+        Expr::Function { name, args } if name == "DATE_TRUNC" => {
+            let [Expr::Literal(Literal::Str(unit)), inner] = args.as_slice() else {
+                return None;
+            };
+            (inner, longest_step_ns(&unit.to_ascii_lowercase())?)
+        }
+        Expr::Function { name, args } => {
+            let (unit, zone_idx): (&str, usize) = match name.as_str() {
+                "TODATETIME" | "TOSTARTOFSECOND" => ("second", 1),
+                "TODATETIME64" => ("second", 2),
+                "TOSTARTOFMINUTE" => ("minute", 1),
+                "TOSTARTOFFIVEMINUTES" => ("5minute", 1),
+                "TOSTARTOFTENMINUTES" => ("10minute", 1),
+                "TOSTARTOFFIFTEENMINUTES" => ("15minute", 1),
+                "TOSTARTOFHOUR" => ("hour", 1),
+                "TODATE" | "TOSTARTOFDAY" => ("day", 1),
+                "TOMONDAY" => ("week", 1),
+                "TOSTARTOFWEEK" => ("week", 2),
+                "TOSTARTOFMONTH" => ("month", 1),
+                "TOSTARTOFQUARTER" => ("quarter", 1),
+                "TOSTARTOFYEAR" => ("year", 1),
+                _ => return None,
+            };
+            if args.get(zone_idx).is_some_and(|zone| {
+                !matches!(zone, Expr::Literal(Literal::Str(z))
+                    if crate::query::executor::is_utc_timezone_name(z))
+            }) {
+                return None;
+            }
+            (args.first()?, longest_step_ns(unit)?)
+        }
+        _ => return None,
+    };
+    let (col, late) = truncated_time_col(inner)?;
+    Some((col, late.saturating_add(step - 1)))
+}
+
+/// Bounds `(column, min, max)` in Unix nanoseconds that a comparison such as
+/// `toDate(ts) = '2026-06-01'` puts on the stored time. They are wider than the comparison, so a
+/// caller may skip data with them but must still evaluate the comparison on every row it reads.
+/// They hold for times stored as nanoseconds, as in `spans`. A custom table can store a time as
+/// text or in another unit, and its pushed predicates also filter rows, so it does not use them.
+///
+/// Always `None` inside replicated apply, where every build must keep the same plan.
+fn truncated_time_bounds<'a>(
+    left: &'a Expr,
+    op: BinOp,
+    right: &'a Expr,
+) -> Option<(&'a Expr, Option<u64>, Option<u64>)> {
+    if crate::query::executor::keeps_replicated_rules() {
+        return None;
+    }
+    let (value, op, ns) = if let Some(ns) = plain_time_literal_ns(right) {
+        (left, op, ns)
+    } else {
+        let flipped = match op {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            other => other,
+        };
+        (right, flipped, plain_time_literal_ns(left)?)
+    };
+    if matches!(value, Expr::Column(_)) {
+        return None;
+    }
+    let (col, late) = truncated_time_col(value)?;
+    let max = ns.saturating_add(late);
+    match op {
+        BinOp::Eq => Some((col, Some(ns), Some(max))),
+        BinOp::Gt | BinOp::Ge => Some((col, Some(ns), None)),
+        BinOp::Lt | BinOp::Le => Some((col, None, Some(max))),
+        _ => None,
+    }
+}
+
+fn apply_truncated_start_bounds(left: &Expr, op: BinOp, right: &Expr, hints: &mut PushdownHints) {
+    let Some((Expr::Column(col), min, max)) = truncated_time_bounds(left, op, right) else {
+        return;
+    };
+    if !is_start_time_col(col) {
+        return;
+    }
+    if let Some(min) = min {
+        let cur = hints.truncated_min_start_ns.unwrap_or(0);
+        hints.truncated_min_start_ns = Some(min.max(cur));
+    }
+    if let Some(max) = max {
+        let cur = hints.truncated_max_start_ns.unwrap_or(u64::MAX);
+        hints.truncated_max_start_ns = Some(max.min(cur));
+    }
+}
+
+/// `false` only when no start time in `min..=max` can satisfy the truncated start time bounds.
+fn may_match_truncated_start(hints: &PushdownHints, min: u64, max: u64) -> bool {
+    if !is_plain_time_ns(min) || !is_plain_time_ns(max) {
+        return true;
+    }
+    hints.truncated_min_start_ns.is_none_or(|lo| max >= lo)
+        && hints.truncated_max_start_ns.is_none_or(|hi| min <= hi)
+}
+
 fn lit_to_timestamp_ns(lit: &Literal) -> Option<u64> {
     match lit {
         Literal::Int(v) if *v >= 0 => Some(*v as u64),
         Literal::Str(s) => crate::model::span::parse_timestamp_str_to_ns(s),
         _ => None,
     }
+}
+
+/// Whether every evaluation path reads the stored start time `ns` as nanoseconds. It can read an
+/// earlier value (before 1973) as epoch seconds, milliseconds or microseconds.
+pub(crate) fn is_plain_time_ns(ns: u64) -> bool {
+    (100_000_000_000_000_000..=9_000_000_000_000_000_000).contains(&ns)
 }
 
 fn apply_col_hint(col: &str, op: BinOp, lit: &Literal, hints: &mut PushdownHints) {
@@ -1054,7 +1247,9 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
             && !zm.may_match_experiment(e) {
                 return false;
             }
-        if !zm.may_match_time_range(hints.min_start_ns, hints.max_start_ns) {
+        if !zm.may_match_time_range(hints.min_start_ns, hints.max_start_ns)
+            || !may_match_truncated_start(hints, zm.min_start_ns, zm.max_start_ns)
+        {
             return false;
         }
         if zm.row_count == 0 || zm.min_duration_ns <= zm.max_duration_ns {
@@ -1180,7 +1375,9 @@ pub fn row_group_may_match(
         return false;
     }
     if is_span_table {
-        if !rg.overlaps_time_range(hints.min_start_ns, hints.max_start_ns) {
+        if !rg.overlaps_time_range(hints.min_start_ns, hints.max_start_ns)
+            || !may_match_truncated_start(hints, rg.min_start_ns, rg.max_start_ns)
+        {
             return false;
         }
         if let Some(lo) = hints.min_duration_ns
@@ -2164,7 +2361,10 @@ fn build_select_plan_with_cbo(
         TableRef::MaterializedView(n) => format!("table_or_view({})", super::namespace::implicit_alias(n)),
         TableRef::ExternalParquet { uri } => format!("parquet('{uri}')"),
         TableRef::ExternalIceberg { uri } => format!("iceberg('{uri}')"),
-        TableRef::RollupView { name } => format!("rollup('{name}')"),
+        TableRef::RollupView { name, tenant: None } => format!("rollup('{name}')"),
+        TableRef::RollupView { name, tenant: Some(tenant) } => {
+            format!("rollup('{name}', '{tenant}')")
+        }
     };
 
     let uses_bm25_index = !hints.fulltext_queries.is_empty()
@@ -2203,7 +2403,11 @@ fn build_select_plan_with_cbo(
                     || !hints.upper_payload_trigram_needles.is_empty()
                     || !hints.upper_any_text_trigram_needles.is_empty())),
         uses_zonemap: is_span_table
-            && (hints.model.is_some() || hints.min_start_ns.is_some() || hints.max_start_ns.is_some()),
+            && (hints.model.is_some()
+                || hints.min_start_ns.is_some()
+                || hints.max_start_ns.is_some()
+                || hints.truncated_min_start_ns.is_some()
+                || hints.truncated_max_start_ns.is_some()),
         uses_bm25_index,
         uses_hnsw_index,
         uses_trajectory_matcher: !hints.trajectory_patterns.is_empty(),

@@ -9170,7 +9170,13 @@ struct SqlInsertShardForward {
     rows: Vec<SqlInsertRowCells>,
 }
 
-fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
+fn skip_sql_ws_and_comments(s: &str, i: usize) -> usize {
+    skip_sql_ws_and_closed_comments(s, i).unwrap_or(s.len())
+}
+
+/// [`skip_sql_ws_and_comments`], or `None` at a block comment without an end, which the SQL lexer
+/// refuses.
+fn skip_sql_ws_and_closed_comments(s: &str, mut i: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -9185,12 +9191,15 @@ fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 2;
         } else {
             break;
         }
     }
-    i
+    Some(i)
 }
 
 /// Extract the exact raw cell text slices from each `VALUES (...)` tuple of an `INSERT INTO`
@@ -24613,8 +24622,11 @@ fn strip_leading_sql_comments(mut s: &str) -> &str {
 
 /// Return `true` when `sql` is a cluster-wide DDL or schema-evolution / table-mutation
 /// statement that must be broadcast across all shards (and replicated via Multi-Raft
-/// `MultiRaftCmd::ExecuteDdl` when Multi-Raft is attached).
+/// `MultiRaftCmd::ExecuteDdl` when Multi-Raft is attached). Text with several statements, or with
+/// a comment or quote that does not end, is not broadcast, because a shard refuses it. Text that is
+/// one statement in either SQL dialect is, since the dialect is not known here.
 pub fn is_cluster_broadcast_ddl(sql: &str) -> bool {
+    use crate::query::lexer::SqlDialect;
     // Classified from the parsed statement, so an inline comment
     // (`OPTIMIZE /* x */ TABLE spans FINAL`) cannot slip past the word match below:
     // `broadcast_cluster_ddl` then refuses it.
@@ -24673,53 +24685,35 @@ pub fn is_cluster_broadcast_ddl(sql: &str) -> bool {
             | ["REVOKE", ..]
             | ["REFRESH", "MATERIALIZED", "VIEW", ..]
             | ["APPLY", "RETENTION", ..]
-    )
+    ) && (is_single_sql_statement(sql, SqlDialect::Standard)
+        || is_single_sql_statement(sql, SqlDialect::ClickHouse))
 }
 
+/// The first words of `sql` in upper case. Comments and quoted text are read as the SQL lexer reads
+/// them: a block comment ends at the first `*/`, and quoted text belongs to one word.
 fn extract_first_n_sql_words_upper(sql: &str, max_words: usize) -> Vec<String> {
+    use crate::cluster::multi_raft::sql_quoted_span_end;
+    use crate::query::lexer::SqlDialect;
     let mut out = Vec::with_capacity(max_words);
     let b = sql.as_bytes();
     let n = b.len();
     let mut i = 0usize;
-    while i < n && out.len() < max_words {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if i + 1 < n && b[i] == b'-' && b[i + 1] == b'-' {
-            i += 2;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < n && depth > 0 {
-                if b[i] == b'/' && b[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && b[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                break;
-            }
-            continue;
+    while out.len() < max_words {
+        i = skip_sql_ws_and_comments(sql, i);
+        if i >= n {
+            break;
         }
         let start = i;
-        while i < n && !b[i].is_ascii_whitespace() {
-            if i + 1 < n
-                && ((b[i] == b'-' && b[i + 1] == b'-') || (b[i] == b'/' && b[i + 1] == b'*'))
-            {
-                break;
+        while i < n && !b[i].is_ascii_whitespace() && skip_sql_ws_and_comments(sql, i) == i {
+            if let Some((end, _)) = sql_quoted_span_end(sql, i, SqlDialect::Standard) {
+                i = end;
+                // `"db"."table"` is one word, `"table"SET` is two.
+                if b.get(i) != Some(&b'.') {
+                    break;
+                }
+            } else {
+                i += 1;
             }
-            i += 1;
         }
         let tok = sql[start..i].trim_end_matches(';');
         if !tok.is_empty() {
@@ -24727,6 +24721,31 @@ fn extract_first_n_sql_words_upper(sql: &str, max_words: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// `true` when every comment and quote of `sql` ends and no SQL follows its first `;`. A `;` in a
+/// comment or in quoted text of `dialect` does not count. Comments and further `;` may follow.
+fn is_single_sql_statement(sql: &str, dialect: crate::query::lexer::SqlDialect) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    let mut ended = false;
+    while let Some(next) = skip_sql_ws_and_closed_comments(sql, i) {
+        i = next;
+        match b.get(i) {
+            None => return true,
+            Some(b';') => {
+                ended = true;
+                i += 1;
+            }
+            Some(_) if ended => return false,
+            Some(_) => match crate::cluster::multi_raft::sql_quoted_span_end(sql, i, dialect) {
+                Some((end, true)) => i = end,
+                Some((_, false)) => return false,
+                None => i += 1,
+            },
+        }
+    }
+    false
 }
 
 /// `true` when `sql` is `OPTIMIZE TABLE <span table> FINAL`, the operator full LWW reconcile
@@ -31232,7 +31251,7 @@ fn parse_migration_record_payload_at(
     let mut has_irreversible = false;
     let mut fallback_irreversible = false;
     for (idx, stmt) in stmts.iter().enumerate() {
-        let parsed = crate::query::parser::parse_query(stmt).map_err(|e| {
+        let parsed = crate::query::parser::parse_migration_query(stmt).map_err(|e| {
             HttpResponse::error_json(
                 400,
                 &format!(
@@ -33355,7 +33374,7 @@ fn central_migration_value_check(
     };
     let mut stmts = Vec::with_capacity(sqls.len());
     for sql in &sqls {
-        stmts.push(crate::query::parser::parse_query(sql).ok()?);
+        stmts.push(crate::query::parser::parse_migration_query(sql).ok()?);
     }
     let writes_values = |stmt: &Statement| match crate::query::executor::unwrap_explain_analyze(stmt)
     {
@@ -38349,7 +38368,7 @@ fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
         TableRef::QueryLog => Some("query_log"),
         TableRef::TableStats => Some("table_stats"),
         TableRef::AttributeCatalog => Some("attribute_catalog"),
-        TableRef::MaterializedView(n) | TableRef::RollupView { name: n } => Some(n.as_str()),
+        TableRef::MaterializedView(n) | TableRef::RollupView { name: n, .. } => Some(n.as_str()),
         TableRef::Subquery(_)
         | TableRef::ExternalParquet { .. }
         | TableRef::ExternalIceberg { .. }
@@ -48749,7 +48768,7 @@ fn eval_dremel_scalar_fn(
             }
         }
         "ABS" => match args.first() {
-            Some(JsonValue::Int(i)) => JsonValue::Int(i.saturating_abs()),
+            Some(JsonValue::Int(i)) => crate::query::executor::abs_int(*i),
             Some(v) => v.as_f64().map(|f| JsonValue::Float(f.abs())).unwrap_or(JsonValue::Null),
             None => JsonValue::Null,
         },
@@ -73775,10 +73794,14 @@ mod route_fence_cutover_tests {
         let (_, hav_out) = eval_select_over_derived_table(&hav_sel, &cols, &big_row).unwrap();
         assert_eq!(hav_out, vec![vec![JsonValue::Int(1)]]);
 
-        // i64::MIN % -1 must return NULL (matching single-node checked_rem).
+        // i64::MIN % -1 is 0 and abs(i64::MIN) is its full magnitude, as on a single node.
         assert_eq!(
             evaluate(&[vec![JsonValue::Int(i64::MIN)]], "x % -1 AS m"),
-            vec![JsonValue::Null]
+            vec![JsonValue::Int(0)]
+        );
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(i64::MIN)]], "abs(x) AS m"),
+            vec![JsonValue::Float(9_223_372_036_854_775_808.0)]
         );
         // Positive control: small integer modulo stays Int, not Float.
         assert_eq!(

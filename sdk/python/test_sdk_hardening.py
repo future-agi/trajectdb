@@ -9,7 +9,9 @@ import gc
 import http.server
 import importlib.util
 import json
+import multiprocessing
 import os
+import pickle
 import shutil
 import socket
 import ssl
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 import urllib.error
@@ -62,6 +65,126 @@ def _make_tdbdl1_stream(num_frames: int, *, rank: int = 0, world_size: int = 1, 
             )
         )
     return b"".join(frames)
+
+
+class _TestShmRingWriter:
+    """Minimal TDBSHM01 ring producer fixture for deterministic shared-memory tests."""
+
+    def __init__(self, path: str, *, slot_count: int = 16, slot_stride: int = 1024) -> None:
+        self.path = path
+        self.slot_count = slot_count
+        self.slot_stride = slot_stride
+        self.write_seq = 0
+        total_size = dlp.SHM_RING_HEADER_SIZE + slot_count * slot_stride
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, total_size)
+            buf = bytearray(dlp.SHM_RING_HEADER_SIZE)
+            dlp._RING_GEOM_STRUCT.pack_into(
+                buf,
+                0,
+                dlp.SHM_RING_MAGIC,
+                dlp.SHM_RING_VERSION,
+                dlp.SHM_RING_HEADER_SIZE,
+                slot_count,
+                slot_stride,
+                dlp.SHM_SLOT_HEADER_SIZE,
+                dlp.SHM_RING_FLAG_CRC32C,
+            )
+            os.pwrite(fd, buf, 0)
+        finally:
+            os.close(fd)
+
+    def push_int64_batch(
+        self,
+        values: list[int],
+        *,
+        name: str = "tokens",
+        epoch: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> int:
+        seq = self.write_seq
+        payload = struct.pack(f"<{len(values)}q", *values)
+        payload_off = dlp.SHM_SLOT_HEADER_SIZE
+        tensor_off = payload_off + dlp.SHM_BUNDLE_DESC_SIZE
+        byte_len = dlp.SHM_BUNDLE_DESC_SIZE + len(payload)
+        slot_off = dlp.SHM_RING_HEADER_SIZE + (seq % self.slot_count) * self.slot_stride
+
+        slot_buf = bytearray(payload_off + byte_len)
+        name_raw = name.encode("utf-8")[:32].ljust(32, b"\x00")
+        shape = [len(values)] + [0] * 7
+        strides = [1] + [0] * 7
+        dlp._BUNDLE_DESC_STRUCT.pack_into(
+            slot_buf,
+            payload_off,
+            name_raw,
+            dlp.KDL_INT,
+            64,
+            1,
+            1,
+            tensor_off,
+            len(payload),
+            0,
+            *shape,
+            *strides,
+        )
+        slot_buf[tensor_off : tensor_off + len(payload)] = payload
+        dlp._SLOT_HEADER_STRUCT.pack_into(
+            slot_buf,
+            0,
+            dlp.KDL_INT,
+            64,
+            1,
+            1,
+            dlp.SLOT_KIND_NAMED_BUNDLE,
+            0,
+            byte_len,
+            seq,
+            epoch,
+            rank,
+            world_size,
+            payload_off,
+            1,
+            0,
+            dlp.SHM_RING_FLAG_CRC32C,
+            *shape,
+            *strides,
+        )
+        crc = dlp.crc32c(slot_buf)
+        struct.pack_into("<I", slot_buf, 12, crc)
+
+        fd = os.open(self.path, os.O_RDWR)
+        try:
+            os.pwrite(fd, slot_buf, slot_off)
+            self.write_seq = seq + 1
+            os.pwrite(fd, struct.pack("<Q", self.write_seq), dlp._OFF_WRITE_SEQ)
+            os.pwrite(fd, struct.pack("<Q", self.write_seq), dlp._OFF_TOTAL_BATCHES_PUSHED)
+        finally:
+            os.close(fd)
+        return seq
+
+    def close_producer(self) -> None:
+        fd = os.open(self.path, os.O_RDWR)
+        try:
+            os.pwrite(fd, struct.pack("<Q", 1), dlp._OFF_PRODUCER_CLOSED)
+        finally:
+            os.close(fd)
+
+    def read_seq(self) -> int:
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            return struct.unpack("<Q", os.pread(fd, 8, dlp._OFF_READ_SEQ))[0]
+        finally:
+            os.close(fd)
+
+
+def _spawn_rlvr_worker(ds, out_queue):
+    """Top-level worker helper for cross-process spawn pickling tests."""
+    for batch in ds:
+        out_queue.put(batch)
+    out_queue.put(None)
 
 
 class PythonSdkHardeningTests(unittest.TestCase):
@@ -2535,6 +2658,8 @@ else:
                     self.wfile.write(body)
                     return
                 body = b'{"ok":true,"updated":2}'
+                if mode[0] == "json_tenant":
+                    body = b'{"ok":true,"updated":2,"tenant_id":"default"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -2559,26 +2684,18 @@ else:
                     ds.update_priorities([1, 2], [0.5, 1.5])
                 self.assertEqual(ctx.exception.code, int(err_code))
 
-            mode[0] = "204"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 204, "updated": 2})
+            # A 2xx reply that does not name the updated tenant is never reported as success.
+            for no_tenant in ("204", "empty200", "text200", "json_list", "json_bool", "json"):
+                mode[0] = no_tenant
+                with self.subTest(reply=no_tenant):
+                    with self.assertRaisesRegex(ValueError, "no tenant_id"):
+                        ds.update_priorities([1, 2], [0.5, 1.5])
 
-            mode[0] = "empty200"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"status": 200, "updated": 2})
-
-            mode[0] = "text200"
-            with self.assertLogs("trajectdb_dlpack", level="WARNING") as cm:
-                res = ds.update_priorities([1, 2], [0.5, 1.5])
-            self.assertEqual(res, {"status": 200, "updated": None})
-            self.assertTrue(any("non-JSON" in line for line in cm.output))
-
-            mode[0] = "json_list"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), [1, 2])
-
-            mode[0] = "json_bool"
-            self.assertIs(ds.update_priorities([1, 2], [0.5, 1.5]), True)
-
-            mode[0] = "json"
-            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"ok": True, "updated": 2})
+            mode[0] = "json_tenant"
+            self.assertEqual(
+                ds.update_priorities([1, 2], [0.5, 1.5]),
+                {"ok": True, "updated": 2, "tenant_id": "default"},
+            )
         finally:
             _stop_server(srv, thr)
 
@@ -3107,6 +3224,1926 @@ else:
         finally:
             _stop_server(srv, thr)
 
+    def test_direct_url_repo_roots_requires_dir_info_checkout_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Wheel installed from <root>/sub/trajectdb.whl has archive_info, not dir_info: must be ignored.
+            (root / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            whl = sub / "trajectdb-1.13.2-py3-none-any.whl"
+            whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+            class _FakeDist:
+                def __init__(self, payload: dict):
+                    self._payload = payload
+
+                def read_text(self, name: str):
+                    return json.dumps(self._payload) if name == "direct_url.json" else None
+
+            import importlib.metadata as _im
+
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": whl.as_uri(), "archive_info": {"hash": "sha256=00"}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 2. dir_info pointing to a directory NOT under <root>/sdk/python must be ignored.
+            other_dir = root / "other" / "pkg"
+            other_dir.mkdir(parents=True)
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": other_dir.as_uri(), "dir_info": {"editable": False}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 3. dir_info under <root>/sdk/python with non-trajectdb Cargo.toml must be ignored.
+            wrong_root = root / "wrong_proj"
+            wrong_sdk = wrong_root / "sdk" / "python"
+            wrong_sdk.mkdir(parents=True)
+            (wrong_root / "Cargo.toml").write_text('[package]\nname = "other_crate"\n', encoding="utf-8")
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": wrong_sdk.as_uri(), "dir_info": {"editable": True}}),
+            ):
+                self.assertEqual(trajectdb._direct_url_repo_roots(), [])
+
+            # 4. Valid <root>/sdk/python dir_info with trajectdb Cargo.toml is accepted,
+            #    and candidate search dirs include only target/{release,debug}, never root itself.
+            good_root = root / "good_checkout"
+            good_sdk = good_root / "sdk" / "python"
+            good_sdk.mkdir(parents=True)
+            (good_root / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            (good_root / "target" / "release").mkdir(parents=True)
+            with patch.object(
+                _im,
+                "distribution",
+                return_value=_FakeDist({"url": good_sdk.as_uri(), "dir_info": {"editable": False}}),
+            ):
+                roots = trajectdb._direct_url_repo_roots()
+                self.assertEqual(roots, [os.path.abspath(str(good_root))])
+                cands = trajectdb._candidate_native_search_dirs()
+                self.assertIn(os.path.abspath(str(good_root / "target" / "release")), cands)
+                self.assertNotIn(os.path.abspath(str(good_root)), cands)
+
+    def test_server_reported_ambiguous_write_and_retried_delete(self):
+        # 1. HTTP 500 with SQLSTATE 40003 / outcome_unknown=true raises AmbiguousWriteError.
+        class Sqlstate40003Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                body = b'{"error":"SQLSTATE 40003: propose outcome unknown","outcome_unknown":true,"retryable":false}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Sqlstate40003Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("UPDATE t SET x = 1")
+            self.assertEqual(ctx.exception.status, 500)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 2. Nested shard error with SQLSTATE 40003 raises AmbiguousWriteError.
+        class NestedShardHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                body = b'{"error":"shard_insert_failure","shards":[{"shard":1,"error":"SQLSTATE 40003: unknown"}]}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(NestedShardHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=0)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.query("INSERT INTO t VALUES (1)")
+            self.assertEqual(ctx.exception.status, 500)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 3. 503 with ambiguous=true followed by 503 with ambiguous=false retains AmbiguousWriteError.
+        calls_503 = [0]
+
+        class Latch503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                calls_503[0] += 1
+                body = (
+                    b'{"error":"wal fsync failed","ambiguous":true}'
+                    if calls_503[0] == 1
+                    else b'{"error":"wal latched","ambiguous":false}'
+                )
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Latch503Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.ingest_otlp_json({"resourceSpans": []})
+            self.assertEqual(ctx.exception.status, 503)
+            self.assertEqual(calls_503[0], 3)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 4. Retried DELETE returning 404 after lost reply raises AmbiguousWriteError(404).
+        del_calls = [0]
+
+        class LostReplyDeleteHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                del_calls[0] += 1
+                if del_calls[0] == 1:
+                    self.close_connection = True
+                    return
+                body = b'{"error":"source not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(LostReplyDeleteHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx:
+                cli.drop_stream_source("src-lost")
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertEqual(del_calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        # 5. Direct 404 on attempt 1 still raises TrajectHttpError(404); exhausted lost-reply DELETE raises AmbiguousWriteError.
+        class Direct404Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                body = b'{"error":"not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(Direct404Handler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx:
+                cli.drop_cdc_sink("missing-sink")
+            self.assertEqual(ctx.exception.status, 404)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+        class AlwaysCloseDeleteHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                self.close_connection = True
+
+        srv, thr, url = _start_server(AlwaysCloseDeleteHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.drop_cdc_sink("lost-sink")
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_embedded_handle_inherited_across_fork_does_not_hang_on_exit(self):
+        try:
+            lib_path = trajectdb._find_native_library()
+        except FileNotFoundError as exc:
+            if os.environ.get("TRAJECTDB_LIB_PATH") or os.environ.get("TRAJECTDB_REQUIRE_NATIVE") == "1":
+                raise
+            self.skipTest(f"native library not built: {exc}")
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if (
+                not os.environ.get("TRAJECTDB_LIB_PATH")
+                and os.environ.get("TRAJECTDB_REQUIRE_NATIVE") != "1"
+                and ("could not find" in msg or "not found" in msg or "libtrajectdb" in msg)
+            ):
+                self.skipTest(f"native library not built: {exc}")
+            raise
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "fork_safe.tdb")
+            script = (
+                f"import os, sys; sys.path.insert(0, {str(SDK_DIR)!r})\n"
+                "import trajectdb\n"
+                f"with trajectdb.open({db_path!r}, lib_path={lib_path!r}) as db:\n"
+                "    db.ingest_span({'trace_id': '1'*32, 'span_id': '2'*16, 'name': 'parent_before'})\n"
+                "    pid = os.fork()\n"
+                "    if pid == 0:\n"
+                "        try:\n"
+                "            db.query('SELECT count() FROM spans')\n"
+                "            os._exit(99)\n"
+                "        except trajectdb.TrajectEmbeddedError:\n"
+                "            pass\n"
+                "        sys.exit(0)\n"
+                "    _, status = os.waitpid(pid, 0)\n"
+                "    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f'child status={status}'\n"
+                "    db.ingest_span({'trace_id': '1'*32, 'span_id': '3'*16, 'name': 'parent_after'})\n"
+                f"with trajectdb.open({db_path!r}, lib_path={lib_path!r}) as db2:\n"
+                "    res = db2.query('SELECT count() AS n FROM spans')\n"
+                "    row0 = res['rows'][0]\n"
+                "    cnt = row0['n'] if isinstance(row0, dict) else row0[0]\n"
+                "    assert cnt == 2, res\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_rlvr_and_ray_http_retry_503_and_private_ca_mtls(self):
+        stream_bytes = _make_tdbdl1_stream(2, rank=0, world_size=1)
+
+        # 1. 503 + Retry-After retries the GET stream; the priority POST retries only with a key.
+        get_calls = [0]
+        post_calls = [0]
+        seen_auth: List[Optional[str]] = []
+
+        class BusyRlvrHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                get_calls[0] += 1
+                seen_auth.append(self.headers.get("Authorization"))
+                if get_calls[0] == 1:
+                    body = b'{"error":"governor busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("Content-Length", str(len(stream_bytes)))
+                self.end_headers()
+                self.wfile.write(stream_bytes)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                post_calls[0] += 1
+                if post_calls[0] == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"updated_count":2,"tenant_id":"default"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(BusyRlvrHandler)
+        cli = trajectdb.TrajectClient(url, api_key="rlvr-secret-token", max_retries=2, backoff_base_secs=0.01)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                client=cli,
+            )
+            batches = list(ds)
+            self.assertEqual(len(batches), 2)
+            for b in batches:
+                b.release()
+            self.assertEqual(get_calls[0], 2)
+            self.assertEqual(seen_auth, ["Bearer rlvr-secret-token", "Bearer rlvr-secret-token"])
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ds.update_priorities([10, 20], [1.5, 2.5])
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertEqual(post_calls[0], 1)
+
+            post_calls[0] = 0
+            prio_res = ds.update_priorities([10, 20], [1.5, 2.5], idempotency_key="prio-step-1")
+            self.assertEqual(prio_res["updated_count"], 2)
+            self.assertEqual(post_calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_rlvr_and_ray_private_ca_mtls_and_pickled_task(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl binary not found")
+        stream_bytes = _make_tdbdl1_stream(2, rank=0, world_size=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ca_key = tdir / "ca.key"
+            ca_crt = tdir / "ca.crt"
+            srv_key = tdir / "srv.key"
+            srv_csr = tdir / "srv.csr"
+            srv_crt = tdir / "srv.crt"
+            srv_ext = tdir / "srv.ext"
+            cli_key = tdir / "cli.key"
+            cli_csr = tdir / "cli.csr"
+            cli_crt = tdir / "cli.crt"
+            srv_ext.write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\n", encoding="utf-8")
+
+            cmds = [
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=TestCA", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-subj", "/CN=127.0.0.1", "-keyout", str(srv_key), "-out", str(srv_csr)],
+                ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+                 "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(srv_ext)],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-subj", "/CN=TestClient", "-keyout", str(cli_key), "-out", str(cli_csr)],
+                ["openssl", "x509", "-req", "-in", str(cli_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+                 "-CAcreateserial", "-out", str(cli_crt), "-days", "1"],
+            ]
+            for cmd in cmds:
+                subprocess.run(cmd, check=True, capture_output=True)
+
+            class TlsRlvrHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(stream_bytes)))
+                    self.end_headers()
+                    self.wfile.write(stream_bytes)
+
+            tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TlsRlvrHandler)
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+            srv_ctx.load_verify_locations(cafile=str(ca_crt))
+            srv_ctx.verify_mode = ssl.CERT_REQUIRED
+            tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+            tls_thr = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+            tls_thr.start()
+            https_url = f"https://127.0.0.1:{tls_srv.server_address[1]}/api/v1/training/grpo/stream"
+            try:
+                # Without ca_cert, untrusted self-signed cert fails verification.
+                ds_untrusted = dlp.TrajectDbRlvrIterableDataset(endpoint=https_url, max_retries=0)
+                with self.assertRaises(urllib.error.URLError):
+                    list(ds_untrusted)
+
+                # Direct ca_cert + client_cert + client_key verifies mTLS cleanly.
+                ds_mtls = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=https_url,
+                    ca_cert=str(ca_crt),
+                    client_cert=str(cli_crt),
+                    client_key=str(cli_key),
+                )
+                mtls_batches = list(ds_mtls)
+                self.assertEqual(len(mtls_batches), 2)
+                for b in mtls_batches:
+                    b.release()
+
+                # TrajectDbRayDatasource forwarding TrajectClient TLS config verifies mTLS cleanly.
+                tls_cli = trajectdb.TrajectClient(
+                    f"https://127.0.0.1:{tls_srv.server_address[1]}",
+                    ca_cert=str(ca_crt),
+                    client_cert=str(cli_crt),
+                    client_key=str(cli_key),
+                )
+                try:
+                    ray_ds = dlp.TrajectDbRayDatasource(endpoint=https_url, client=tls_cli)
+                    tasks = ray_ds.get_read_tasks(1)
+                    # Round-trip both datasource and RayReadTask through pickle to prove
+                    # worker serialization preserves mTLS trust policy without live client/locks.
+                    pickled_task = pickle.loads(pickle.dumps(tasks[0]))
+                    ray_batches = list(pickled_task())
+                    self.assertEqual(len(ray_batches), 2)
+                    for b in ray_batches:
+                        b.release()
+                    pickled_ray = pickle.loads(pickle.dumps(ray_ds))
+                    ray_batches2 = list(pickled_ray.get_read_tasks(1)[0]())
+                    self.assertEqual(len(ray_batches2), 2)
+                    for b in ray_batches2:
+                        b.release()
+                finally:
+                    tls_cli.close()
+            finally:
+                _stop_server(tls_srv, tls_thr)
+
+    def test_replay_cassette_player_raises_on_failed_tool_call(self):
+        plan = {
+            "remaining_cassettes": [
+                {
+                    "tool_name": "fetch",
+                    "status": "ERROR",
+                    "result": "",
+                    "status_message": "TimeoutError: upstream timed out",
+                },
+                {
+                    "tool_name": "fetch",
+                    "status": "ERROR",
+                    "result": "",
+                },
+                {
+                    "tool_name": "fetch",
+                    "status": "OK",
+                    "result": '{"ok":true}',
+                },
+            ]
+        }
+        player = trajectdb.ReplayCassettePlayer(plan)
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx1:
+            player.play_tool("fetch")
+        self.assertEqual(ctx1.exception.tool_name, "fetch")
+        self.assertEqual(ctx1.exception.status, "ERROR")
+        self.assertIn("upstream timed out", str(ctx1.exception))
+
+        # Cassette with ERROR status and no status_message must still raise ReplayToolError.
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx2:
+            player.play_tool("fetch")
+        self.assertEqual(ctx2.exception.status, "ERROR")
+
+        # Subsequent retry cassette succeeds cleanly.
+        self.assertEqual(player.play_tool("fetch"), '{"ok":true}')
+
+    def test_sql_read_only_classifier_handles_cte_explain_analyze_and_atql(self):
+        for ro_sql in (
+            "SELECT 1",
+            "/* comment */ -- line\n WITH t AS (SELECT 1 AS a) SELECT a FROM t",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+            "WITH x AS (SELECT 'INSERT' AS verb) SELECT verb FROM x",
+            "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 LIMIT 5",
+            "MINE GRPO GROUPS FROM spans",
+            "RECALL MEMORY 'user pref'",
+            "HYBRID SEARCH 'agent loop'",
+            "STATS",
+            "EXPLAIN INSERT INTO t VALUES (1)",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+            "EXPLAIN ANALYZE WITH t AS (SELECT 1) SELECT * FROM t",
+            "SELECT 1; ",
+        ):
+            self.assertTrue(trajectdb._is_read_only_sql({"query": ro_sql}), f"expected read-only: {ro_sql}")
+
+        for mut_sql in (
+            "INSERT INTO t VALUES (1)",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
+            "EXPLAIN ANALYZE WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "WITH x AS (SELECT 1) UPDATE t SET a = 1",
+            "SELECT 1; INSERT INTO t VALUES (1)",
+            "ANALYZE TABLE spans",
+            "/* unterminated comment SELECT 1",
+        ):
+            self.assertFalse(trajectdb._is_read_only_sql({"query": mut_sql}), f"expected mutating: {mut_sql}")
+
+        class DropAfterReadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.close_connection = True
+
+        srv, thr, url = _start_server(DropAfterReadHandler)
+        client = trajectdb.TrajectClient(url, max_retries=0, timeout=2.0)
+        try:
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                client.query("EXPLAIN ANALYZE INSERT INTO t VALUES (1)")
+            with self.assertRaises(Exception) as ctx:
+                client.query("WITH x AS (SELECT 1 AS a) SELECT a FROM x")
+            self.assertNotIsInstance(ctx.exception, trajectdb.AmbiguousWriteError)
+        finally:
+            client.close()
+            _stop_server(srv, thr)
+
+    def test_shm_memoryview_derived_views_pin_slot_lease_and_close_fd_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "pin_test.shm")
+            writer = _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024)
+            expected = [101, 202, 303, 404]
+            writer.push_int64_batch(expected)
+
+            reader = dlp.ShmRingReader(ring_path)
+            batch = reader.pop_batch(timeout_s=1.0)
+            self.assertIsNotNone(batch)
+            assert batch is not None
+
+            casted = batch["tokens"].memoryview().cast("q")
+            sliced = batch["tokens"].memoryview()[:8]
+            batch.release()
+            del batch
+            gc.collect()
+
+            # Slot 0 must remain leased while derived views exist (read_seq still 0).
+            self.assertEqual(reader.stats().read_seq, 0)
+            self.assertEqual(list(casted), expected)
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
+
+            # Releasing casted leaves sliced holding the lease.
+            casted.release()
+            del casted
+            gc.collect()
+            self.assertEqual(reader.stats().read_seq, 0)
+
+            # Request close while sliced is still pinned; mapping stays alive until sliced frees.
+            reader.close()
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
+            self.assertGreaterEqual(reader._fd, 0)
+            # Not even closing the mmap directly may unmap memory under a live derived view.
+            with self.assertRaises(BufferError):
+                reader._mm.close()
+            self.assertEqual(struct.unpack("<q", sliced)[0], expected[0])
+
+            # Releasing the last derived view retires slot 0 and closes both mmap and fd cleanly.
+            sliced.release()
+            del sliced
+            gc.collect()
+            self.assertEqual(writer.read_seq(), 1)
+            self.assertIsNone(reader._mm)
+            self.assertEqual(reader._fd, -1)
+
+    def test_shm_memoryview_stays_readable_during_interpreter_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "exit.shm")
+            _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024).push_int64_batch([7, 8])
+            script = (
+                "import atexit, sys\n"
+                f"sys.path.insert(0, {str(SDK_DIR)!r})\n"
+                "views = []\n"
+                "atexit.register(lambda: print('at exit', views[0].cast('q').tolist(), flush=True))\n"
+                "import trajectdb_dlpack as dlp\n"
+                f"reader = dlp.ShmRingReader({ring_path!r})\n"
+                "batch = reader.pop_batch(timeout_s=1.0)\n"
+                "views.append(batch['tokens'].memoryview())\n"
+                "batch.release()\n"
+                "reader.close()\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual((proc.returncode, proc.stdout), (0, "at exit [7, 8]\n"), proc.stderr)
+
+    def test_grain_and_ray_ring_drain_preserve_batches_on_timeout_and_cache_read_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: open ring (producer pauses without closing) preserves drained batches.
+            open_ring = os.path.join(tmp, "open_ring.shm")
+            w_open = _TestShmRingWriter(open_ring, slot_count=16, slot_stride=1024)
+            for i in range(6):
+                w_open.push_int64_batch([i, i + 10, i + 20, i + 30])
+            grain = dlp.TrajectDbGrainSource(ring_path=open_ring, timeout_s=0.05)
+            self.assertEqual(len(grain), 6)
+            self.assertEqual(grain[0]["tokens"].read_flat(), (0, 10, 20, 30))
+            self.assertEqual(grain[5]["tokens"].read_flat(), (5, 15, 25, 35))
+
+            # Empty open ring still raises TimeoutError without moving read_seq.
+            empty_ring = os.path.join(tmp, "empty_ring.shm")
+            w_empty = _TestShmRingWriter(empty_ring, slot_count=4, slot_stride=1024)
+            with self.assertRaises(TimeoutError):
+                dlp.TrajectDbGrainSource(ring_path=empty_ring, timeout_s=0.03)
+            self.assertEqual(w_empty.read_seq(), 0)
+
+            # Byte cap bounds drain and leaves remaining slots unretired in the ring.
+            capped_ring = os.path.join(tmp, "capped_ring.shm")
+            w_cap = _TestShmRingWriter(capped_ring, slot_count=16, slot_stride=1024)
+            for i in range(8):
+                w_cap.push_int64_batch([i] * 8)
+            w_cap.close_producer()
+            capped_grain = dlp.TrajectDbGrainSource(
+                ring_path=capped_ring, timeout_s=0.2, max_drain_bytes=500
+            )
+            self.assertGreaterEqual(len(capped_grain), 1)
+            self.assertLess(len(capped_grain), 8)
+            self.assertEqual(w_cap.read_seq(), len(capped_grain))
+
+            # Case 2: Ray single-ring fan-out caches snapshot so repeated get_read_tasks() works.
+            closed_ring = os.path.join(tmp, "closed_ring.shm")
+            w_closed = _TestShmRingWriter(closed_ring, slot_count=16, slot_stride=1024)
+            for i in range(6):
+                w_closed.push_int64_batch([i * 100 + j for j in range(4)])
+            w_closed.close_producer()
+
+            ray_ds = dlp.TrajectDbRayDatasource(ring_paths=closed_ring, timeout_s=0.2)
+            tasks_first = ray_ds.get_read_tasks(3)
+            tasks_second = ray_ds.get_read_tasks(3)
+            self.assertEqual(sum(t.metadata["num_blocks"] for t in tasks_first), 6)
+            self.assertEqual(sum(t.metadata["num_blocks"] for t in tasks_second), 6)
+            seqs_first = sorted(b.batch_seq for t in tasks_first for b in t())
+            seqs_second = sorted(b.batch_seq for t in tasks_second for b in t())
+            self.assertEqual(seqs_first, list(range(6)))
+            self.assertEqual(seqs_second, list(range(6)))
+
+    def test_rlvr_multiring_resume_tracks_per_ring_sequence_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_a = os.path.join(tmp, "ring_a.shm")
+            ring_b = os.path.join(tmp, "ring_b.shm")
+            wa = _TestShmRingWriter(ring_a, slot_count=16, slot_stride=1024)
+            wb = _TestShmRingWriter(ring_b, slot_count=16, slot_stride=1024)
+            for i in range(10):
+                wa.push_int64_batch([1000 + i, i])
+                wb.push_int64_batch([2000 + i, i])
+            wa.close_producer()
+            wb.close_producer()
+
+            ds1 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_a, ring_b], timeout_s=0.2)
+            first_pass = []
+            for b in ds1:
+                first_pass.append(b["tokens"].read_flat()[0])
+                b.release()
+                if len(first_pass) == 13:  # all 10 of A + 3 of B
+                    break
+            self.assertEqual(first_pass, [1000 + i for i in range(10)] + [2000, 2001, 2002])
+
+            state = ds1.state_dict()
+            ds2 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_a, ring_b], timeout_s=0.2)
+            ds2.load_state_dict(state)
+            resumed = []
+            for b in ds2:
+                resumed.append(b["tokens"].read_flat()[0])
+                b.release()
+            self.assertEqual(resumed, [2000 + i for i in range(3, 10)])
+
+            # Also verify timeout on ring B followed by re-iteration does not discard ring B batches.
+            ring_c = os.path.join(tmp, "ring_c.shm")
+            ring_d = os.path.join(tmp, "ring_d.shm")
+            wc = _TestShmRingWriter(ring_c, slot_count=16, slot_stride=1024)
+            wd = _TestShmRingWriter(ring_d, slot_count=16, slot_stride=1024)
+            for i in range(5):
+                wc.push_int64_batch([3000 + i])
+            wc.close_producer()
+
+            ds3 = dlp.TrajectDbRlvrIterableDataset(ring_path=[ring_c, ring_d], timeout_s=0.05)
+            seen_c = []
+            with self.assertRaises(TimeoutError):
+                for b in ds3:
+                    seen_c.append(b["tokens"].read_flat()[0])
+                    b.release()
+            self.assertEqual(seen_c, [3000 + i for i in range(5)])
+
+            for i in range(4):
+                wd.push_int64_batch([4000 + i])
+            wd.close_producer()
+            seen_d = []
+            for b in ds3:
+                seen_d.append(b["tokens"].read_flat()[0])
+                b.release()
+            self.assertEqual(seen_d, [4000 + i for i in range(4)])
+
+    def test_rlvr_dataset_and_batches_pickle_across_spawn_worker(self):
+        stream = _make_tdbdl1_stream(6, payload_ints=8)
+        ds = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, framework=None)
+
+        # Dataset itself pickles cleanly (no unpicklable _state_lock / _ssl_ctx).
+        ds_rt = pickle.loads(pickle.dumps(ds))
+        self.assertIsInstance(ds_rt, dlp.TrajectDbRlvrIterableDataset)
+
+        # Individual TdbdlFrameBatch, TdbdlTensorView, ShmTensorBatch, and ShmTensorView pickle cleanly.
+        b0, _ = dlp.decode_dlpack_stream_frame(stream)
+        b0_rt = pickle.loads(pickle.dumps(b0))
+        self.assertEqual(b0_rt["tokens"].read_flat(), b0["tokens"].read_flat())
+        self.assertEqual(b0_rt["tokens"].data_ptr % dlp.TENSOR_ALIGNMENT, 0)
+        v0_rt = pickle.loads(pickle.dumps(b0["tokens"]))
+        self.assertEqual(v0_rt.read_flat(), b0["tokens"].read_flat())
+        self.assertEqual(v0_rt.data_ptr % dlp.TENSOR_ALIGNMENT, 0)
+        b0.release()
+        b0_rt.release()
+        v0_rt.release()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ring_path = os.path.join(tmp, "pickle_ring.shm")
+            w = _TestShmRingWriter(ring_path, slot_count=4, slot_stride=1024)
+            w.push_int64_batch([7, 8, 9, 10])
+            w.close_producer()
+            with dlp.ShmRingReader(ring_path) as r:
+                sb = r.pop_batch(timeout_s=1.0)
+                assert sb is not None
+                sb_rt = pickle.loads(pickle.dumps(sb))
+                sv_rt = pickle.loads(pickle.dumps(sb["tokens"]))
+                self.assertEqual(sb_rt["tokens"].read_flat(), (7, 8, 9, 10))
+                self.assertEqual(sv_rt.read_flat(), (7, 8, 9, 10))
+                sb.release()
+                sb_rt.release()
+                sv_rt.release()
+
+        # Real cross-process spawn worker sending framework=None batches over Queue.
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        proc = ctx.Process(target=_spawn_rlvr_worker, args=(ds, q))
+        proc.start()
+        received = []
+        try:
+            while True:
+                item = q.get(timeout=15.0)
+                if item is None:
+                    break
+                received.append((item.batch_seq, item["tokens"].read_flat(), item["tokens"].data_ptr % 64))
+                item.release()
+        finally:
+            proc.join(timeout=10.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5.0)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertEqual([r[0] for r in received], list(range(6)))
+        self.assertTrue(all(r[2] == 0 for r in received))
+        self.assertEqual(received[3][1], tuple(300 + j for j in range(8)))
+
+    def test_http_rlvr_buffers_page_before_yield_and_reconnects_on_short_read(self):
+        import base64
+
+        def make_cursor(seq: int) -> str:
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "epoch": 0,
+                    "rank": 0,
+                    "world_size": 1,
+                    "seq_cursor": seq,
+                    "groups_consumed": seq,
+                    "seed": 0,
+                    "tenant_id": "t_http",
+                    "min_policy_version": 0,
+                    "partition_fingerprint": 0,
+                }
+            ).encode("utf-8")
+            crc = dlp.crc32c_append(dlp.crc32c(b"TDBCUR01."), payload)
+            return f"TDBCUR01.{base64.b64encode(payload).decode('ascii')}.{crc:08x}"
+
+        frames = []
+        for i in range(4):
+            raw = struct.pack("<2048q", *[i * 10000 + j for j in range(2048)])
+            frames.append(
+                dlp.encode_dlpack_stream_frame(
+                    [("tokens", dlp.DLDataType(dlp.KDL_INT, 64, 1), (2048,), raw)],
+                    epoch=0,
+                    rank=0,
+                    world_size=1,
+                    batch_seq=i,
+                    flags=dlp.TDBDL1_FLAG_CRC32C | (dlp.TDBDL1_FLAG_FINAL_FRAME if i == 3 else 0),
+                    cursor_token=make_cursor(i + 1),
+                )
+            )
+        full_body = b"".join(frames)
+        handler_done = threading.Event()
+        req_cursors: list[str | None] = []
+        truncate_first = [True]
+
+        class BufferedAndReconnectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                import urllib.parse
+
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                cur = qs.get("cursor", [None])[0]
+                req_cursors.append(cur)
+                if truncate_first[0]:
+                    truncate_first[0] = False
+                    # Send 2 full frames + half of frame 2 with full Content-Length, then close.
+                    partial = frames[0] + frames[1] + frames[2][: len(frames[2]) // 2]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(full_body)))
+                    self.end_headers()
+                    self.wfile.write(partial)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                tail = frames[2] + frames[3]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("Content-Length", str(len(tail)))
+                self.end_headers()
+                self.wfile.write(tail)
+                self.wfile.flush()
+                handler_done.set()
+
+        srv, thr, url = _start_server(BufferedAndReconnectHandler)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                tenant_id="t_http",
+                max_retries=2,
+                backoff_base_secs=0.01,
+            )
+            got_seqs = []
+            for b in ds:
+                got_seqs.append(b.batch_seq)
+                if b.batch_seq == 2:
+                    # Server finished writing the entire second response BEFORE batch 2 was yielded!
+                    self.assertTrue(handler_done.wait(timeout=1.0))
+                    time.sleep(0.15)
+                b.release()
+            self.assertEqual(got_seqs, [0, 1, 2, 3])
+            self.assertEqual(len(req_cursors), 2)
+            self.assertIsNone(req_cursors[0])
+            self.assertEqual(req_cursors[1], make_cursor(2))
+        finally:
+            _stop_server(srv, thr)
+
+    def test_setup_normalizes_versioned_lib_name_and_clears_stale_native_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sdk"
+            source.mkdir()
+            fake_setup = source / "setup.py"
+            fake_setup.write_text((SDK_DIR / "setup.py").read_text(encoding="utf-8"), encoding="utf-8")
+
+            import platform as _plat
+
+            canonical = {
+                "Windows": "trajectdb.dll",
+                "Darwin": "libtrajectdb.dylib",
+            }.get(_plat.system(), "libtrajectdb.so")
+            versioned_name = {
+                "Windows": "trajectdb-1.12.0.dll",
+                "Darwin": "libtrajectdb-1.12.0.dylib",
+            }.get(_plat.system(), "libtrajectdb-1.12.0.so")
+
+            old_fixture = root / canonical
+            old_fixture.write_bytes(b"OLD_STALE_ENGINE_BINARY")
+            new_fixture = root / versioned_name
+            new_fixture.write_bytes(b"NEW_VERSIONED_ENGINE_BINARY")
+
+            build_lib = root / "build_lib"
+            fake_setuptools = types.ModuleType("setuptools")
+            fake_setuptools.Distribution = type("Distribution", (), {"has_ext_modules": lambda self: False})
+            fake_setuptools.setup = lambda **kwargs: None
+            fake_cmd = types.ModuleType("setuptools.command")
+            fake_bdist = types.ModuleType("setuptools.command.bdist_wheel")
+            fake_bdist.bdist_wheel = type("bdist_wheel", (), {"get_tag": lambda self: ("py3", "none", "any")})
+            fake_build_py = types.ModuleType("setuptools.command.build_py")
+            fake_build_py.build_py = type(
+                "build_py",
+                (),
+                {
+                    "__init__": lambda self, *a, **k: None,
+                    "run": lambda self: None,
+                    "get_outputs": lambda self, **k: [],
+                },
+            )
+            stub_mods = {
+                "setuptools": fake_setuptools,
+                "setuptools.command": fake_cmd,
+                "setuptools.command.bdist_wheel": fake_bdist,
+                "setuptools.command.build_py": fake_build_py,
+            }
+
+            def run_build_py(lib_path: Path, mod_name: str) -> None:
+                spec = importlib.util.spec_from_file_location(mod_name, fake_setup)
+                mod = importlib.util.module_from_spec(spec)
+                with patch.dict(os.environ, {"TRAJECTDB_LIB_PATH": str(lib_path)}, clear=False), patch.dict(
+                    sys.modules, stub_mods
+                ):
+                    spec.loader.exec_module(mod)
+                cmd = mod.BuildPyWithNativeMeta()
+                cmd.build_lib = str(build_lib)
+                cmd.editable_mode = False
+                cmd.run()
+
+            # Stage canonical old library first, then rebuild in the same build_lib with versioned name.
+            run_build_py(old_fixture, "test_setup_versioned_step0")
+            native_dir = build_lib / "_trajectdb_native"
+            self.assertEqual([p.name for p in native_dir.iterdir()], [canonical])
+            self.assertEqual((native_dir / canonical).read_bytes(), b"OLD_STALE_ENGINE_BINARY")
+
+            # Also plant a leftover versioned file (e.g. libtrajectdb.so.1) to ensure cleanup removes it.
+            (native_dir / f"{canonical}.1").write_bytes(b"LEFTOVER_SONAME")
+
+            run_build_py(new_fixture, "test_setup_versioned_step1")
+            self.assertEqual([p.name for p in native_dir.iterdir()], [canonical])
+            self.assertEqual((native_dir / canonical).read_bytes(), b"NEW_VERSIONED_ENGINE_BINARY")
+            meta_text = (build_lib / "_trajectdb_build_meta.py").read_text(encoding="utf-8")
+            self.assertIn(f"BUNDLED_LIB_NAME = {canonical!r}", meta_text)
+
+
+
+def _test_picklable_ssl_context_factory() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    return ctx
+
+
+class PythonSdkHardeningRegressionTests(unittest.TestCase):
+    """Regression tests for SDK transport, batching and recovery behavior."""
+
+    def test_f01_rlvr_origin_bound_credentials_and_live_key_removal(self):
+        stream_bytes = _make_tdbdl1_stream(1, rank=0, world_size=1)
+        seen_a: List[Tuple[str, Optional[str]]] = []
+        seen_b: List[Tuple[str, Optional[str]]] = []
+
+        def make_handler(bucket):
+            class H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    bucket.append(("GET", self.headers.get("Authorization")))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("X-TrajectDB-Has-More", "false")
+                    self.send_header("Content-Length", str(len(stream_bytes)))
+                    self.end_headers()
+                    self.wfile.write(stream_bytes)
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if n:
+                        self.rfile.read(n)
+                    bucket.append(("POST", self.headers.get("Authorization")))
+                    body = b'{"updated_count":1,"tenant_id":"default"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            return H
+
+        srv_a, thr_a, url_a = _start_server(make_handler(seen_a))
+        srv_b, thr_b, url_b = _start_server(make_handler(seen_b))
+        cli_a = trajectdb.TrajectClient(url_a, api_key="secret-origin-a", max_retries=0)
+        cli_https = trajectdb.TrajectClient(
+            url_a.replace("http://", "https://"), api_key="https-only-secret", max_retries=0
+        )
+        try:
+            # Same origin inherits client bearer token on GET and POST.
+            ds_same = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream", client=cli_a
+            )
+            for b in ds_same:
+                b.release()
+            ds_same.update_priorities([1], [1.0])
+            self.assertEqual(seen_a, [("GET", "Bearer secret-origin-a"), ("POST", "Bearer secret-origin-a")])
+
+            # Different port must NOT inherit client bearer token on GET or priority POST.
+            ds_diff_port = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_b}/api/v1/training/grpo/stream", client=cli_a
+            )
+            for b in ds_diff_port:
+                b.release()
+            ds_diff_port.update_priorities([1], [1.0])
+            self.assertEqual(seen_b, [("GET", None), ("POST", None)])
+
+            # Priority endpoint on another port must NOT inherit client bearer token even if stream is same-origin.
+            seen_b.clear()
+            ds_split_prio = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream",
+                priority_endpoint=f"{url_b}/api/v1/training/per/priorities",
+                client=cli_a,
+            )
+            ds_split_prio.update_priorities([1], [1.0])
+            self.assertEqual(seen_b, [("POST", None)])
+
+            # Explicit caller auth is preserved for another origin.
+            seen_b.clear()
+            ds_explicit = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_b}/api/v1/training/grpo/stream",
+                client=cli_a,
+                headers={"Authorization": "Bearer explicit-b-token"},
+            )
+            for b in ds_explicit:
+                b.release()
+            self.assertEqual(seen_b, [("GET", "Bearer explicit-b-token")])
+
+            # HTTPS client must NEVER inherit token onto HTTP endpoint (implicit TLS downgrade).
+            seen_a.clear()
+            ds_downgrade = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url_a}/api/v1/training/grpo/stream", client=cli_https
+            )
+            for b in ds_downgrade:
+                b.release()
+            self.assertEqual(seen_a, [("GET", None)])
+
+            # Clearing api_key on a live client must stop sending auth immediately (no stale cached fallback).
+            seen_a.clear()
+            cli_a.api_key = None
+            for b in ds_same:
+                b.release()
+            ds_same.update_priorities([1], [1.0])
+            self.assertEqual(seen_a, [("GET", None), ("POST", None)])
+
+            # Pickled worker preserves origin restriction too.
+            seen_a.clear()
+            seen_b.clear()
+            cli_a.api_key = "worker-secret-a"
+            ds_pickled_diff = pickle.loads(
+                pickle.dumps(
+                    dlp.TrajectDbRlvrIterableDataset(
+                        endpoint=f"{url_b}/api/v1/training/grpo/stream", client=cli_a
+                    )
+                )
+            )
+            for b in ds_pickled_diff:
+                b.release()
+            self.assertEqual(seen_b, [("GET", None)])
+        finally:
+            cli_a.close()
+            cli_https.close()
+            _stop_server(srv_a, thr_a)
+            _stop_server(srv_b, thr_b)
+
+    def test_f02_short_first_frame_and_mid_page_truncation_do_not_skip_batches(self):
+        import base64
+        def make_cursor(seq: int) -> str:
+            payload = json.dumps(
+                {
+                    "v": 1,
+                    "epoch": 0,
+                    "rank": 0,
+                    "world_size": 1,
+                    "seq_cursor": seq,
+                    "groups_consumed": seq,
+                    "seed": 42,
+                    "tenant_id": "t_priority",
+                    "min_policy_version": 0,
+                    "partition_fingerprint": 0,
+                }
+            ).encode("utf-8")
+            crc = dlp.crc32c_append(dlp.crc32c(b"TDBCUR01."), payload)
+            return f"TDBCUR01.{base64.b64encode(payload).decode('ascii')}.{crc:08x}"
+
+        frames = [
+            dlp.encode_dlpack_stream_frame(
+                [("tokens", dlp.DLDataType(0, 64, 1), (2,), struct.pack("<2q", i * 10, i * 10 + 1))],
+                epoch=0,
+                rank=0,
+                world_size=1,
+                batch_seq=i,
+                flags=dlp.TDBDL1_FLAG_CRC32C | (dlp.TDBDL1_FLAG_FINAL_FRAME if i == 2 else 0),
+                cursor_token=make_cursor(i + 1),
+            )
+            for i in range(3)
+        ]
+        full_page = b"".join(frames)
+        req_cursors: List[Optional[str]] = []
+        calls = [0]
+
+        class TruncatingPageHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                calls[0] += 1
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                cur = qs.get("cursor", [None])[0]
+                req_cursors.append(cur)
+                # Server always advertises page-end cursor (cursor 3) in X-TrajectDB-Cursor header.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("X-TrajectDB-Cursor", make_cursor(3))
+                if calls[0] == 1:
+                    # Truncate inside frame 0 (contains TDBDL1 magic + partial frame 0).
+                    self.send_header("Content-Length", str(len(full_page)))
+                    self.end_headers()
+                    self.wfile.write(frames[0][:24])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if calls[0] == 2:
+                    # Deliver full frame 0 + truncated frame 1.
+                    self.send_header("Content-Length", str(len(full_page)))
+                    self.end_headers()
+                    self.wfile.write(frames[0] + frames[1][:20])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                # Attempt 3: server resumes from cursor 1 -> delivers frames 1 and 2.
+                rem = b"".join(frames[1:]) if cur == make_cursor(1) else full_page
+                self.send_header("Content-Length", str(len(rem)))
+                self.end_headers()
+                self.wfile.write(rem)
+
+        srv, thr, url = _start_server(TruncatingPageHandler)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                tenant_id="t_priority",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            seqs = []
+            for b in ds:
+                seqs.append(b.batch_seq)
+                b.release()
+            self.assertEqual(seqs, [0, 1, 2])
+            self.assertEqual(req_cursors, [None, None, make_cursor(1)])
+        finally:
+            _stop_server(srv, thr)
+
+        # Always-truncating first frame must fail boundedly instead of skipping.
+        bad_calls = [0]
+
+        class AlwaysShortFirstFrame(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                bad_calls[0] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-TrajectDB-Has-More", "false")
+                self.send_header("X-TrajectDB-Cursor", make_cursor(3))
+                self.send_header("Content-Length", str(len(full_page)))
+                self.end_headers()
+                self.wfile.write(frames[0][:20])
+                self.close_connection = True
+
+        srv2, thr2, url2 = _start_server(AlwaysShortFirstFrame)
+        try:
+            ds2 = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url2}/api/v1/training/grpo/stream",
+                tenant_id="t_priority",
+                max_retries=2,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises((http.client.IncompleteRead, ValueError)):
+                list(ds2)
+            self.assertEqual(bad_calls[0], 3)
+        finally:
+            _stop_server(srv2, thr2)
+
+    def test_a7_a8_f03_f14_batch_400_stop_rule_and_no_partial_acceptance_replay(self):
+        # 1. Partial acceptance on 400 (coordinator mixed shard result) must NOT split or replay.
+        partial_reqs = [0]
+
+        class Partial400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                partial_reqs[0] += 1
+                body = b'{"ingested":2,"rejected":2,"shards_written":1,"error":"shard 1 HTTP 400: bad"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv1, thr1, url1 = _start_server(Partial400Handler)
+        errs1 = []
+        cli1 = trajectdb.TrajectClient(
+            url1, batch_export=True, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs1.append((len(rows), exc)),
+        )
+        try:
+            for i in range(4):
+                cli1.batch_processor.enqueue({"name": f"s{i}"})
+            cli1.batch_processor.flush(timeout=5)
+            self.assertEqual(partial_reqs[0], 1)
+            self.assertEqual(cli1.batch_processor.exported_spans, 0)
+            self.assertEqual(cli1.batch_processor.failed_spans, 4)
+            self.assertEqual(len(errs1), 1)
+            self.assertEqual(getattr(errs1[0][1], "ingested", None), 2)
+            self.assertEqual(getattr(errs1[0][1], "shards_written", None), 1)
+        finally:
+            cli1.close()
+            _stop_server(srv1, thr1)
+
+        # 2. Request-level 400 (malformed Host header) stops at 1 request and 1 callback.
+        host_reqs = [0]
+
+        class Host400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                host_reqs[0] += 1
+                body = b'{"error":"malformed Host header"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv2, thr2, url2 = _start_server(Host400Handler)
+        errs2 = []
+        cli2 = trajectdb.TrajectClient(
+            url2, batch_export=True, batch_size=64, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs2.append(len(rows)),
+        )
+        try:
+            for i in range(64):
+                cli2.batch_processor.enqueue({"name": f"h{i}"})
+            cli2.batch_processor.flush(timeout=5)
+            self.assertEqual(host_reqs[0], 1)
+            self.assertEqual(errs2, [64])
+            self.assertEqual(cli2.batch_processor.failed_spans, 64)
+        finally:
+            cli2.close()
+            _stop_server(srv2, thr2)
+
+        # 3. Opaque all-bad 400 stops after 8 consecutive singleton failures with 0 accepted spans.
+        opaque_reqs = [0]
+
+        class Opaque400Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                opaque_reqs[0] += 1
+                body = b'{"error":"invalid span payload"}'
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv3, thr3, url3 = _start_server(Opaque400Handler)
+        errs3 = []
+        cli3 = trajectdb.TrajectClient(
+            url3, batch_export=True, batch_size=64, batch_flush_secs=60, max_retries=0,
+            on_export_error=lambda rows, exc: errs3.append(len(rows)),
+        )
+        try:
+            for i in range(64):
+                cli3.batch_processor.enqueue({"name": f"o{i}"})
+            cli3.batch_processor.flush(timeout=5)
+            self.assertLess(opaque_reqs[0], 30)
+            self.assertEqual(sum(errs3), 64)
+            self.assertEqual(cli3.batch_processor.failed_spans, 64)
+        finally:
+            cli3.close()
+            _stop_server(srv3, thr3)
+
+    def test_a9_f06_priority_tenant_resolution_conflict_and_response_verification(self):
+        seen_posts: List[Tuple[Optional[str], Dict[str, Any]]] = []
+        reply_tenant = ["acme"]
+
+        class TenantHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n))
+                seen_posts.append((self.headers.get("X-TrajectDB-Tenant"), body))
+                resp = json.dumps({"updated_count": len(body["sample_ids"]), "tenant_id": reply_tenant[0]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv, thr, url = _start_server(TenantHandler)
+        try:
+            # URL-only ?tenant_id=acme, URL-only ?tenant=acme, header-only X-TrajectDB-Tenant: acme
+            cases = [
+                dlp.TrajectDbRlvrIterableDataset(endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme"),
+                dlp.TrajectDbRlvrIterableDataset(endpoint=f"{url}/api/v1/training/grpo/stream?tenant=acme"),
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream",
+                    headers={"X-TrajectDB-Tenant": "acme"},
+                ),
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream", tenant_id="acme"
+                ),
+            ]
+            for ds in cases:
+                res = ds.update_priorities([11], [2.0])
+                self.assertEqual(res["tenant_id"], "acme")
+                self.assertEqual(seen_posts[-1][0], "acme")
+                self.assertEqual(seen_posts[-1][1]["tenant_id"], "acme")
+
+            # Server answering with wrong tenant ("default") must be rejected!
+            reply_tenant[0] = "default"
+            with self.assertRaisesRegex(ValueError, "tenant_id"):
+                cases[0].update_priorities([11], [2.0])
+
+            # Conflicting tenant sources must raise ValueError immediately.
+            with self.assertRaisesRegex(ValueError, "conflicting tenant_id"):
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme",
+                    tenant_id="beta",
+                )
+            with self.assertRaisesRegex(ValueError, "conflicting tenant_id"):
+                dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream?tenant_id=acme",
+                    headers={"X-TrajectDB-Tenant": "beta"},
+                )
+
+            # Empty update_priorities([], []) succeeds locally without sending a 400-rejected empty POST.
+            before = len(seen_posts)
+            empty_res = cases[0].update_priorities([], [])
+            self.assertEqual(empty_res["updated_count"], 0)
+            self.assertEqual(len(seen_posts), before)
+        finally:
+            _stop_server(srv, thr)
+
+    def test_f08_worker_serialization_tls_precedence_and_custom_ssl_context(self):
+        unverified_cli = trajectdb.TrajectClient("https://127.0.0.1:9443", verify=False)
+        try:
+            # Explicit verify=True must NOT inherit client's verify=False after pickling.
+            ds_strict = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                client=unverified_cli,
+                verify=True,
+            )
+            rt = pickle.loads(pickle.dumps(ds_strict))
+            self.assertTrue(rt.verify)
+            self.assertIsNotNone(rt._ssl_ctx)
+            self.assertNotEqual(rt._ssl_ctx.verify_mode, ssl.CERT_NONE)
+
+            # Custom non-reconstructable SSLContext without factory must fail loudly on pickle.
+            custom_ctx = ssl.create_default_context()
+            ds_custom = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context=custom_ctx,
+            )
+            with self.assertRaises(TypeError):
+                pickle.dumps(ds_custom)
+
+            ray_custom = dlp.TrajectDbRayDatasource(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context=custom_ctx,
+            )
+            with self.assertRaises(TypeError):
+                pickle.dumps(ray_custom)
+            with self.assertRaises(TypeError):
+                ray_custom.get_read_tasks(1)
+
+            # Picklable ssl_context_factory round-trips cleanly.
+            ds_factory = dlp.TrajectDbRlvrIterableDataset(
+                endpoint="https://127.0.0.1:9443/api/v1/training/grpo/stream",
+                ssl_context_factory=_test_picklable_ssl_context_factory,
+            )
+            rt_factory = pickle.loads(pickle.dumps(ds_factory))
+            self.assertIsNotNone(rt_factory._ssl_ctx)
+            self.assertTrue(rt_factory._ssl_ctx.check_hostname)
+        finally:
+            unverified_cli.close()
+
+    def test_f09_shm_strict_precommit_cap_and_bounded_http_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Pre-commit byte cap stops BEFORE crossing cap and rejects oversized first slot without retiring.
+            ring = os.path.join(tmp, "strict_cap.shm")
+            w = _TestShmRingWriter(ring, slot_count=8, slot_stride=2048)
+            for i in range(4):
+                w.push_int64_batch([i] * 16)  # ~320 bytes per TDBDL1 frame
+            w.close_producer()
+
+            # Tiny cap smaller than a single frame must reject without retiring slot 0.
+            with self.assertRaises(ValueError):
+                dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2, max_drain_bytes=64)
+            self.assertEqual(w.read_seq(), 0)
+
+            # Cap allowing only 1 frame drains strictly 1 frame and leaves slots 1..3 unread.
+            grain = dlp.TrajectDbGrainSource(ring_path=ring, timeout_s=0.2, max_drain_bytes=500)
+            self.assertEqual(len(grain), 1)
+            self.assertEqual(w.read_seq(), 1)
+            b0 = grain[0]
+            self.assertEqual(b0.batch_seq, 0)
+            b0.release()
+
+        # 2. Bounded HTTP page reads reject oversized Content-Length and chunked/unbounded responses.
+        big_payload = b"X" * 4096
+
+        class OversizedHttpHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if "chunked" in self.path:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b'{"batches":[' + b"1," * 1024 + b"1]}"
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(big_payload)))
+                self.end_headers()
+                self.wfile.write(big_payload)
+
+        srv, thr, url = _start_server(OversizedHttpHandler)
+        try:
+            ds_cl = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                max_page_bytes=512,
+                max_retries=0,
+            )
+            with self.assertRaisesRegex(ValueError, "exceeds limit|exceeded limit"):
+                list(ds_cl)
+
+            ds_chunked = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/chunked",
+                max_json_page_bytes=512,
+                max_retries=0,
+            )
+            with self.assertRaisesRegex(ValueError, "exceeds limit|exceeded limit"):
+                list(ds_chunked)
+        finally:
+            _stop_server(srv, thr)
+
+    def test_f10_priority_post_no_blind_retry_without_idempotency_contract(self):
+        post_calls = [0]
+        seen_keys: List[Optional[str]] = []
+        mode = ["drop"]
+
+        class PrioPostHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                post_calls[0] += 1
+                seen_keys.append(self.headers.get("Idempotency-Key"))
+                if mode[0] == "drop":
+                    self.close_connection = True
+                    return
+                if mode[0] == "503_retry_after" and post_calls[0] == 1:
+                    body = b'{"error":"busy"}'
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.01")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"updated_count":1,"tenant_id":"default"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(PrioPostHandler)
+        try:
+            # Lost reply after commit must NOT retry POST; raises PriorityUpdateOutcomeUncertainError.
+            ds_std = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises(dlp.PriorityUpdateOutcomeUncertainError):
+                ds_std.update_priorities([1], [0.9])
+            self.assertEqual(post_calls[0], 1)
+
+            # Custom priority_endpoint without idempotency key must NOT retry 503.
+            post_calls[0] = 0
+            mode[0] = "503_retry_after"
+            ds_custom = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                priority_endpoint=f"{url}/custom/priorities",
+                max_retries=3,
+                backoff_base_secs=0.01,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ds_custom.update_priorities([1], [0.9])
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertTrue(getattr(ctx.exception, "outcome_uncertain", False))
+            self.assertEqual(post_calls[0], 1)
+
+            # Explicit idempotency_key allows retrying with that exact stable key.
+            post_calls[0] = 0
+            seen_keys.clear()
+            res = ds_custom.update_priorities([1], [0.9], idempotency_key="stable-prio-key-1")
+            self.assertEqual(res["updated_count"], 1)
+            self.assertEqual(post_calls[0], 2)
+            self.assertEqual(seen_keys, ["stable-prio-key-1", "stable-prio-key-1"])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_priority_post_without_key_is_sent_once_for_every_retryable_status(self):
+        seen_keys: List[Optional[str]] = []
+        status = [503]
+
+        class BusyPriorityHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen_keys.append(self.headers.get("Idempotency-Key"))
+                first = len(seen_keys) == 1
+                body = b'{"error":"busy"}' if first else b'{"updated_count":1,"tenant_id":"default"}'
+                self.send_response(status[0] if first else 200)
+                if first:
+                    self.send_header("Retry-After", "0.01")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(BusyPriorityHandler)
+        try:
+            for priority_endpoint in (None, f"{url}/custom/priorities"):
+                ds = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{url}/api/v1/training/grpo/stream",
+                    priority_endpoint=priority_endpoint,
+                    max_retries=3,
+                    backoff_base_secs=0.01,
+                )
+                for code in (429, 502, 503, 504):
+                    with self.subTest(priority_endpoint=priority_endpoint, code=code):
+                        status[0] = code
+                        seen_keys.clear()
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            ds.update_priorities([1], [0.9])
+                        self.assertEqual(ctx.exception.code, code)
+                        self.assertEqual(getattr(ctx.exception, "outcome_uncertain", False), code != 429)
+                        self.assertEqual(seen_keys, [None])
+
+                        # The same reply is retried once the caller supplies a key.
+                        seen_keys.clear()
+                        res = ds.update_priorities([1], [0.9], idempotency_key="step-7")
+                        self.assertEqual(res["updated_count"], 1)
+                        self.assertEqual(seen_keys, ["step-7", "step-7"])
+
+            # The server ignores a blank or over-long key, so such a key must not enable retries.
+            seen_keys.clear()
+            for bad_key in ("", " ", "a b", "k" * 257):
+                with self.assertRaisesRegex(ValueError, "idempotency_key"):
+                    ds.update_priorities([1], [0.9], idempotency_key=bad_key)
+            self.assertEqual(seen_keys, [])
+            ds_auto = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/api/v1/training/grpo/stream",
+                headers={"idempotency-key": " "},
+                allow_priority_retry=True,
+                backoff_base_secs=0.01,
+            )
+            ds_auto.update_priorities([1], [0.9])
+            self.assertEqual(len(seen_keys), 2)
+            self.assertRegex(seen_keys[0], r"^[0-9a-f]{32}$")
+            self.assertEqual(seen_keys[0], seen_keys[1])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_priority_response_must_confirm_tenant_on_every_endpoint(self):
+        reply: List[Any] = [None]
+
+        class PriorityReplyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.dumps(reply[0]).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        wrong_tenants = ("other", "", None, 7, ["acme"])
+        srv, thr, url = _start_server(PriorityReplyHandler)
+        try:
+            # The route derived from a custom stream URL must confirm a configured tenant, whichever
+            # way it was configured.
+            stream = f"{url}/v1/rlvr/stream"
+            restored = dlp.TrajectDbRlvrIterableDataset(endpoint=stream, max_retries=0)
+            restored.load_state_dict({"version": 1, "tenant_id": "acme"})
+            configured = {
+                "argument": dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=stream, tenant_id="acme", max_retries=0
+                ),
+                "restored state": restored,
+            }
+            for query in ("tenant_id", "tenant"):
+                configured[f"URL {query}"] = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=f"{stream}?{query}=acme", max_retries=0
+                )
+            for header in ("X-TrajectDB-Tenant", "x-tenant-id"):
+                configured[f"header {header}"] = dlp.TrajectDbRlvrIterableDataset(
+                    endpoint=stream, headers={header: "acme"}, max_retries=0
+                )
+            for source, ds in configured.items():
+                with self.subTest(derived_route_tenant_from=source):
+                    reply[0] = {"ok": True, "tenant_id": "acme"}
+                    self.assertEqual(ds.update_priorities([1], [0.9]), reply[0])
+                    for unnamed in ({"ok": True, "updated": 1}, {}, [1], True, None):
+                        reply[0] = unnamed
+                        with self.assertRaisesRegex(ValueError, "no tenant_id; expected 'acme'"):
+                            ds.update_priorities([1], [0.9])
+                    for wrong in wrong_tenants + ("default",):
+                        reply[0] = {"ok": True, "tenant_id": wrong}
+                        with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                            ds.update_priorities([1], [0.9])
+
+            # With no tenant configured there is nothing to confirm: a reply that omits the tenant is
+            # logged, but one that names another tenant is still refused.
+            untenanted = dlp.TrajectDbRlvrIterableDataset(endpoint=stream, max_retries=0)
+            for ok_reply in ({"ok": True, "updated": 1}, [1], True):
+                reply[0] = ok_reply
+                with self.assertLogs("trajectdb_dlpack", level="WARNING") as logs:
+                    self.assertEqual(untenanted.update_priorities([1], [0.9]), ok_reply)
+                self.assertIn("without a tenant_id", logs.output[0])
+            reply[0] = {"ok": True, "tenant_id": "default"}
+            self.assertEqual(untenanted.update_priorities([1], [0.9]), reply[0])
+            for wrong in wrong_tenants:
+                reply[0] = {"ok": True, "tenant_id": wrong}
+                with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                    untenanted.update_priorities([1], [0.9])
+
+            for priority_endpoint in (None, f"{url}/custom/priorities"):
+                for tenant in (None, "acme"):
+                    expected = tenant or "default"
+                    ds = dlp.TrajectDbRlvrIterableDataset(
+                        endpoint=f"{url}/api/v1/training/grpo/stream",
+                        priority_endpoint=priority_endpoint,
+                        tenant_id=tenant,
+                        max_retries=0,
+                    )
+                    with self.subTest(priority_endpoint=priority_endpoint, tenant=tenant):
+                        reply[0] = {"updated_count": 1, "tenant_id": expected}
+                        self.assertEqual(ds.update_priorities([1], [0.9]), reply[0])
+
+                        reply[0] = {"updated_count": 1}
+                        with self.assertRaisesRegex(ValueError, "no tenant_id"):
+                            ds.update_priorities([1], [0.9])
+                        for wrong in wrong_tenants:
+                            reply[0] = {"updated_count": 1, "tenant_id": wrong}
+                            with self.assertRaisesRegex(ValueError, "does not match expected tenant_id"):
+                                ds.update_priorities([1], [0.9])
+        finally:
+            _stop_server(srv, thr)
+
+    def test_ray_single_ring_fan_out_stays_within_max_drain_bytes(self):
+        def peak_bytes(fn):
+            gc.collect()
+            tracemalloc.start()
+            try:
+                result = fn()
+                return result, tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        def make_ring(path: str, frames: int, values: int) -> int:
+            writer = _TestShmRingWriter(path, slot_count=8, slot_stride=8 * values + 4096)
+            for i in range(frames):
+                writer.push_int64_batch([i] * values)
+            writer.close_producer()
+            with dlp.ShmRingReader(path) as reader:
+                return reader.peek_next_encoded_size(timeout_s=0.2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ring = os.path.join(tmp, "fan_out.shm")
+            frame_bytes = make_ring(ring, 8, 2048)
+            self.assertGreater(frame_bytes, 16 * 1024)
+            # Room for the drained frames and bookkeeping, but not for one more joined partition.
+            cap = 8 * frame_bytes + frame_bytes
+            ds = dlp.TrajectDbRayDatasource(ring_paths=ring, timeout_s=0.2, max_drain_bytes=cap)
+            tasks, peak = peak_bytes(lambda: ds.get_read_tasks(2))
+            self.assertLessEqual(peak, cap)
+            self.assertEqual([t.metadata["num_blocks"] for t in tasks], [4, 4])
+            self.assertEqual([t.metadata["size_bytes"] for t in tasks], [4 * frame_bytes] * 2)
+
+            # A second split reuses the drained frames instead of copying them.
+            again, peak = peak_bytes(lambda: ds.get_read_tasks(3))
+            self.assertLess(peak, frame_bytes)
+            for split in (tasks, again, pickle.loads(pickle.dumps(tasks))):
+                rows = [(b.batch_seq, b["tokens"].read_flat()) for t in split for b in t()]
+                self.assertEqual(rows, [(i, (i,) * 2048) for i in range(8)])
+
+            # One frame that nearly fills the cap must not be held twice while it is encoded.
+            single = os.path.join(tmp, "single.shm")
+            frame_bytes = make_ring(single, 1, 8192)
+            cap = frame_bytes + frame_bytes // 2
+            grain, peak = peak_bytes(
+                lambda: dlp.TrajectDbGrainSource(ring_path=single, timeout_s=0.2, max_drain_bytes=cap)
+            )
+            self.assertEqual(len(grain), 1)
+            self.assertLessEqual(peak, cap)
+
+    def test_f12_ambiguous_write_gated_on_mutations_409_and_flattened_shards(self):
+        step = [0]
+
+        class AmbHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"error":"SQLSTATE 40003 quoted in read","ambiguous":true}'
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                step[0] += 1
+                if self.path == "/api/v1/query" and b"SELECT" in raw:
+                    body = b'{"error":"SQLSTATE 40003 in SELECT"}'
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/v1/spans" and step[0] == 1:
+                    # 409 + Retry-After carrying explicit outcome_unknown flag.
+                    body = b'{"outcome_unknown":true,"error":"in-flight"}'
+                    self.send_response(409)
+                    self.send_header("Retry-After", "0.01")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/v1/spans" and step[0] == 2:
+                    # Second attempt returns a definite-looking 500 -> must STILL raise AmbiguousWriteError.
+                    body = b'{"error":"storage error"}'
+                    self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                # Flattened coordinator shard string with embedded JSON ambiguous flag.
+                body = json.dumps(
+                    {"error": 'shard 0 HTTP 500: {"ambiguous":true,"detail":"raft timeout"}'}
+                ).encode()
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(AmbHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=2, backoff_base_secs=0.01)
+        try:
+            # Reads quoting SQLSTATE 40003 / ambiguous=true must raise TrajectHttpError, NOT AmbiguousWriteError.
+            with self.assertRaises(trajectdb.TrajectHttpError) as r1:
+                cli.health()
+            self.assertNotIsInstance(r1.exception, trajectdb.AmbiguousWriteError)
+
+            with self.assertRaises(trajectdb.TrajectHttpError) as r2:
+                cli.query("SELECT 1")
+            self.assertNotIsInstance(r2.exception, trajectdb.AmbiguousWriteError)
+
+            # Flagged 409 + Retry-After followed by plain 500 preserves AmbiguousWriteError.
+            step[0] = 0
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.ingest_span({"name": "flagged409"})
+
+            # Coordinator-flattened shard error string with "ambiguous":true raises AmbiguousWriteError on mutation.
+            step[0] = 10
+            with self.assertRaises(trajectdb.AmbiguousWriteError):
+                cli.ingest_span({"name": "flattened"})
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_f13_sanitized_replay_redirect_and_receipt_errors(self):
+        plan = {
+            "remaining_cassettes": [
+                {"tool_name": "secret_tool", "status": "ERROR", "result": "SENSITIVE_RESULT_TOKEN_98765"}
+            ]
+        }
+        player = trajectdb.ReplayCassettePlayer(plan)
+        with self.assertRaises(trajectdb.ReplayToolError) as ctx:
+            player.play_tool("secret_tool")
+        self.assertNotIn("SENSITIVE_RESULT_TOKEN_98765", str(ctx.exception))
+        self.assertNotIn("SENSITIVE_RESULT_TOKEN_98765", repr(ctx.exception))
+        self.assertEqual(ctx.exception.result, "SENSITIVE_RESULT_TOKEN_98765")
+
+        class RedirSecretHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://alice:topsecret@other.test/next?token=secret_tok#frag")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                body = b'{"ambiguous":true,"detail":"err"}'
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(RedirSecretHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=0)
+        try:
+            with self.assertRaises(trajectdb.TrajectHttpError) as ctx2:
+                cli.health()
+            self.assertIn("https://other.test/next", str(ctx2.exception))
+            self.assertNotIn("topsecret", str(ctx2.exception))
+            self.assertNotIn("secret_tok", str(ctx2.exception))
+
+            full_key = "receipt-secret-abcdef1234567890"
+            with self.assertRaises(trajectdb.AmbiguousWriteError) as ctx3:
+                cli.ingest_span({"name": "x"}, idempotency_key=full_key)
+            self.assertEqual(ctx3.exception.idempotency_key, full_key)
+            self.assertNotIn(full_key, str(ctx3.exception))
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_f15_sql_escape_strings_and_transport_retry(self):
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT E'it\\'s; DROP TABLE spans'"))
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT e'can\\'t; INSERT INTO x VALUES (1)'"))
+        self.assertTrue(trajectdb._is_read_only_sql("SELECT 'it''s; DROP TABLE spans'"))
+        # In E'...', \\\\ is an escaped backslash so the following ' closes the literal -> mutating!
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT E'ends\\\\'; DROP TABLE spans"))
+        # In standard '...', \\ is literal so the following ' closes the literal -> mutating!
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT 'ends\\'; DROP TABLE spans"))
+        # Unterminated escape string is conservative -> mutating.
+        self.assertFalse(trajectdb._is_read_only_sql("SELECT E'unterminated\\'"))
+
+        # Transport retry check on dropped reply for E'...' read query.
+        calls = [0]
+
+        class EscQueryHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                calls[0] += 1
+                if calls[0] == 1:
+                    self.close_connection = True
+                    return
+                body = b'{"columns":["v"],"rows":[["ok"]]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(EscQueryHandler)
+        cli = trajectdb.TrajectClient(url, max_retries=1, backoff_base_secs=0.01)
+        try:
+            res = cli.query("SELECT E'it\\'s; DROP TABLE spans' AS v")
+            self.assertEqual(res["rows"], [["ok"]])
+            self.assertEqual(calls[0], 2)
+        finally:
+            cli.close()
+            _stop_server(srv, thr)
+
+    def test_sec_c_sibling_spans_with_trace_id_without_counter_increment(self):
+        records: List[Dict[str, Any]] = []
+        cli = trajectdb.TrajectClient("http://127.0.0.1:9", batch_export=False)
+        cli.ingest_span = records.append
+        t_tok = trajectdb._current_trace_id.set("external-trace-id-1234567890123456")
+        s_tok = trajectdb._current_step.set(0)
+        try:
+            with cli.span("sib1"):
+                pass
+            with cli.span("sib2"):
+                pass
+            self.assertEqual([r["step_index"] for r in records], [0, 1])
+        finally:
+            trajectdb._current_step.reset(s_tok)
+            trajectdb._current_trace_id.reset(t_tok)
+            cli.close()
 
 if __name__ == "__main__":
     unittest.main()

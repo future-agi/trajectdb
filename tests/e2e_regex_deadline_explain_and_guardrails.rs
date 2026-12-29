@@ -760,6 +760,17 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         while !started.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Cancel only after action 1 is visible: a cancel that arrives earlier changes nothing.
+        // Each read uses new text, so none is answered from the query cache.
+        let visible_by = Instant::now() + Duration::from_secs(30);
+        for probe in 1.. {
+            let sum = format!("SELECT sum(v) FROM {table} WHERE id > -{probe}");
+            if scalar_i64(&db, &sum) == 230 {
+                break;
+            }
+            assert!(Instant::now() < visible_by, "{label}: action 1 did not become visible");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let kill_at = kill_matching_query_in_processlist(&db, "991234568");
         let res = handle.join().expect("alter thread panicked");
         let err = res.expect_err(&format!("{label}: expected cancellation error"));
