@@ -465,7 +465,8 @@ fn check_score_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
     Ok(())
 }
 
-/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc_until`]: the best `limit`
+/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc_until`] and
+/// [`EvalScoreSnapshot::visit_scores_filtered`]: the best `limit`
 /// winners by `created_ns DESC, score_id ASC`, then score key ascending so that ties resolve
 /// the same way whatever order the sources are read in, plus the score keys already resolved.
 struct TopByCreatedDesc {
@@ -2881,26 +2882,23 @@ impl EvalScoreSnapshot {
             None => SCORE_NS_PREFIX.to_string(),
         };
 
-        // Descending `created_ns` ordering with optional `LIMIT`: keep a bounded heap of winners
-        // when `limit` is set, or collect and sort when unbounded, polling cancellation throughout.
+        // Descending `created_ns` ordering with optional `LIMIT`: keep the best `limit` winners
+        // when it is set, or collect and sort when unbounded, polling cancellation throughout.
+        // Entries stream in composite-key order, which says nothing about `score_id` order.
         if filter.desc_created_at {
-            let mut winners: Vec<EvalScore> = Vec::new();
-            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String, usize)>> =
-                std::collections::BinaryHeap::new();
-            let lim = filter.limit;
+            let mut top = filter.limit.map(TopByCreatedDesc::new);
+            let mut unbounded: Vec<EvalScore> = Vec::new();
             self.stream_merged_prefix_checked(
                 &full_prefix,
                 Some(filter),
                 &mut check_cancel,
-                |_k, entry| {
+                |k, entry| {
                     if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                         return Ok(true);
                     }
-                    if let Some(l) = lim
-                        && heap.len() >= l
+                    if let Some(ref top) = top
                         && let Some(meta) = extract_score_meta_from_bin(&entry.payload)
-                        && let Some(std::cmp::Reverse((floor_ns, _, _))) = heap.peek()
-                        && meta.created_ns < *floor_ns
+                        && top.below_floor(meta.created_ns)
                     {
                         return Ok(true);
                     }
@@ -2909,31 +2907,25 @@ impl EvalScoreSnapshot {
                     if !score_matches_filter(&sc, filter) {
                         return Ok(true);
                     }
-                    if let Some(l) = lim {
-                        let key = (sc.created_ns, sc.score_id.clone());
-                        if heap.len() < l {
-                            let slot = winners.len();
-                            winners.push(sc);
-                            heap.push(std::cmp::Reverse((key.0, key.1, slot)));
-                        } else if let Some(&std::cmp::Reverse((w_ns, ref w_id, w_slot))) =
-                            heap.peek()
-                            && (key.0 > w_ns || (key.0 == w_ns && key.1 < *w_id))
-                        {
-                            heap.pop();
-                            winners[w_slot] = sc;
-                            heap.push(std::cmp::Reverse((key.0, key.1, w_slot)));
-                        }
-                    } else {
-                        winners.push(sc);
+                    match top.as_mut() {
+                        Some(top) => top.offer(k.to_string(), sc),
+                        None => unbounded.push(sc),
                     }
                     Ok(true)
                 },
             )?;
-            winners.sort_unstable_by(|a, b| {
-                b.created_ns
-                    .cmp(&a.created_ns)
-                    .then_with(|| a.score_id.cmp(&b.score_id))
-            });
+            let winners = match top {
+                Some(top) => top.into_sorted(),
+                None => {
+                    // Stable, so full ties stay in composite-key order as in `into_sorted`.
+                    unbounded.sort_by(|a, b| {
+                        b.created_ns
+                            .cmp(&a.created_ns)
+                            .then_with(|| a.score_id.cmp(&b.score_id))
+                    });
+                    unbounded
+                }
+            };
             for (pos, sc) in winners.into_iter().enumerate() {
                 if (pos & 255) == 0 {
                     check_cancel()?;
@@ -19093,6 +19085,106 @@ mod tests {
 
         drop(reopened2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_snapshot_top_k_ranks_equal_timestamps_by_score_id_not_key_order() {
+        // Traces, and so composite keys, ascend while the score ids do not.
+        let newest = ["2", "3", "0", "5", "1", "4"];
+        let score = |n: usize, id: &str, created_ns: u64, version_ns: u64| {
+            let tid = TraceId([n as u8 + 1; 16]);
+            zm_score(id, tid, ScoreSource::Human, "alice", created_ns, version_ns)
+        };
+        let read = |snap: &EvalScoreSnapshot, limit: Option<usize>| {
+            let filter = EvalScoreFilter {
+                desc_created_at: true,
+                limit,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            snap.visit_scores_filtered(
+                &filter,
+                || Ok(()),
+                |sc| {
+                    out.push((sc.created_ns, sc.score_id));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            out
+        };
+        // Whether score `n` is flushed to an SST; the rest stay in the memtable.
+        type Flushed = fn(usize) -> bool;
+        let layouts: [(&str, Flushed); 4] = [
+            ("sst", |_| true),
+            ("memtable", |_| false),
+            ("sst then memtable", |n| n < 3),
+            ("interleaved", |n| n % 2 == 0),
+        ];
+        for (layout, flushed) in layouts {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_eval_lsm_snapshot_top_k_{}_{}",
+                layout.replace(' ', "_"),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+            for on_disk in [true, false] {
+                for (n, id) in newest.iter().enumerate() {
+                    if flushed(n) == on_disk {
+                        lsm.put_score(&score(n, id, 100, 1)).unwrap();
+                        lsm.put_score(&score(n + 10, &format!("9{id}"), 50, 1)).unwrap();
+                    }
+                }
+                if on_disk {
+                    // An older version of a memtable row, and a row deleted below.
+                    lsm.put_score(&score(30, "00", 200, 1)).unwrap();
+                    lsm.put_score(&score(31, "000", 200, 1)).unwrap();
+                    lsm.flush().unwrap();
+                }
+            }
+            lsm.put_score(&score(30, "00", 40, 2)).unwrap();
+            lsm.delete_score(&score(31, "000", 200, 1).lsm_key(), 2).unwrap();
+
+            let cold = lsm.snapshot_scores().unwrap();
+            assert!(cold.hot.is_none(), "{layout}");
+            assert!(!cold.ssts.is_empty() && !cold.memtable.is_empty(), "{layout}");
+            let all = read(&cold, None);
+            let mut want: Vec<(u64, String)> = Vec::new();
+            for (ns, prefix) in [(100, ""), (50, "9")] {
+                want.extend((0..6).map(|id| (ns, format!("{prefix}{id}"))));
+            }
+            want.push((40, "00".into()));
+            assert_eq!(all, want, "{layout}");
+
+            for limit in 1..=want.len() + 1 {
+                let top = &want[..limit.min(want.len())];
+                assert_eq!(read(&cold, Some(limit)), top, "{layout} cold limit {limit}");
+                let store: Vec<(u64, String)> = lsm
+                    .query_scores_filtered(&EvalScoreFilter {
+                        desc_created_at: true,
+                        limit: Some(limit),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into_iter()
+                    .map(|sc| (sc.created_ns, sc.score_id))
+                    .collect();
+                assert_eq!(store, top, "{layout} store limit {limit}");
+            }
+            lsm.get_or_build_hot_score_index().unwrap().unwrap();
+            let hot = lsm.snapshot_scores().unwrap();
+            assert!(hot.hot.is_some(), "{layout}");
+            for limit in 1..=want.len() + 1 {
+                assert_eq!(
+                    read(&hot, Some(limit)),
+                    read(&cold, Some(limit)),
+                    "{layout} hot limit {limit}"
+                );
+            }
+            drop(lsm);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
