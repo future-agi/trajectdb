@@ -3150,11 +3150,11 @@ fn idle_multi_raft_leader_change_publishes_noop_checkpoint_for_bounded_readers()
             .is_ok_and(|st| {
                 st.role == RaftRole::Leader
                     && st.current_term > term1
-                    && st.commit_index > commit1
+                    && st.commit_index > prev_status.commit_index
             })
     });
     let new_commit = nodes[target_idx].shard_status(0).unwrap().commit_index;
-    assert!(new_commit > commit1);
+    assert!(new_commit > prev_status.commit_index);
 
     // 6. Wait for all replicas to apply the leader no-op and publish the new Raft checkpoint
     //    automatically (zero writes, zero manual flushes), then wait past the 400 ms staleness
